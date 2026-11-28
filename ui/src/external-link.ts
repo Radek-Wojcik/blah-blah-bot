@@ -1,5 +1,6 @@
 import type { Backend } from "./ipc/backend";
 
+// eslint-disable-next-line no-control-regex -- rejecting control characters is the point
 const FORBIDDEN_CHARS = /[\s\u0000-\u001f\u007f-\u009f"\\]/;
 const HTTP_WITH_AUTHORITY = /^https?:\/\/[^/?#\\]/i;
 

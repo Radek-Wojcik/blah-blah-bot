@@ -14,9 +14,7 @@ describe("external URL scheme allowlist", () => {
     expect(normalizeExternalUrl("https://github.com/settings/tokens?type=beta")).toBe(
       "https://github.com/settings/tokens?type=beta",
     );
-    expect(normalizeExternalUrl("  http://localhost:8080/a#b  ")).toBe(
-      "http://localhost:8080/a#b",
-    );
+    expect(normalizeExternalUrl("  http://localhost:8080/a#b  ")).toBe("http://localhost:8080/a#b");
     expect(normalizeExternalUrl("HTTPS://discord.com/developers/applications")).toBe(
       "https://discord.com/developers/applications",
     );
@@ -55,7 +53,7 @@ describe("external URL scheme allowlist", () => {
   });
 
   it("invokes backend.openExternalUrl only for allowed URLs", async () => {
-    const spy = vi.fn(async (_url: string) => {});
+    const spy = vi.fn(async () => {});
     const ok = await openExternalUrl("https://github.com/settings/tokens", {
       openExternalUrl: spy,
     });
@@ -137,7 +135,9 @@ describe("ExternalLink and MarkdownView", () => {
       root.render(
         <BackendProvider value={backend}>
           <MarkdownView
-            source={"See [GitHub](https://github.com/org/repo).\n\n---\n[Full transcript](transcript.md)\n"}
+            source={
+              "See [GitHub](https://github.com/org/repo).\n\n---\n[Full transcript](transcript.md)\n"
+            }
             variant="github"
             label="Report preview"
             onOpenTranscript={openTranscript}

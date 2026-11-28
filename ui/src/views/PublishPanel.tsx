@@ -267,8 +267,7 @@ export function PublishPanel(props: {
                         {n.title}{" "}
                         {existingHref ? (
                           <span className="person-meta">
-                            (
-                            <ExternalLink href={existingHref}>existing page</ExternalLink> —
+                            (<ExternalLink href={existingHref}>existing page</ExternalLink> —
                             updated, status kept)
                           </span>
                         ) : n.existingUrl ? (

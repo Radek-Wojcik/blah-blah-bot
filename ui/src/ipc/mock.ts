@@ -2295,7 +2295,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       return result;
     },
     reportDefaults: async (cycleId) => cycles.reportDefaults(cycleId),
-    openExternalUrl: async (_url) => {},
+    openExternalUrl: async () => {},
     onCyclesChanged: (cb) => subscribe(cycleListeners, cb),
     ...briefing,
 
