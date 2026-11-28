@@ -392,7 +392,8 @@ test.describe("publishing on the mock backend", () => {
   });
 
   test("the rule of every project is set in the settings as well", async ({ page }) => {
-    await page.goto(MAIN + "&page=settings&tab=preferences");
+    await page.goto(MAIN + "&page=settings&tab=publishing");
+    await page.getByRole("button", { name: /Per-project publishing rules/ }).click();
     const github = page.getByRole("radiogroup", {
       name: "GitHub, project Nomad rover publishing rule",
     });
@@ -419,7 +420,8 @@ test.describe("publishing on the mock backend", () => {
   test("the global rule is the default of a project and a project can override it", async ({
     page,
   }) => {
-    await page.goto(MAIN + "&page=settings&tab=preferences");
+    await page.goto(MAIN + "&page=settings&tab=publishing");
+    await page.getByRole("button", { name: /Per-project publishing rules/ }).click();
     const globalGithub = page.getByRole("radiogroup", {
       name: "GitHub, all projects publishing rule",
     });
