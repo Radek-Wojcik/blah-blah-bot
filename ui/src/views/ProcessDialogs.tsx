@@ -121,31 +121,48 @@ export function CloudConfirmDialog(props: {
       });
   };
 
+  const footer =
+    preview && !preview.transcriptReady ? (
+      <div className="actions">
+        <button className="btn btn-ghost" autoFocus onClick={onCancel}>
+          Cancel
+        </button>
+        {onProcessLocally && (
+          <button className="btn btn-record" onClick={onProcessLocally}>
+            Process locally up to the transcript
+          </button>
+        )}
+      </div>
+    ) : preview && preview.transcriptReady ? (
+      <div className="actions">
+        <button className="btn btn-ghost" autoFocus onClick={onCancel}>
+          Cancel
+        </button>
+        <button className="btn btn-record" disabled={busy} onClick={send}>
+          Send text to {preview.endpointHost}
+        </button>
+      </div>
+    ) : !preview && error ? (
+      <div className="actions">
+        <button className="btn btn-ghost" autoFocus onClick={onCancel}>
+          Close
+        </button>
+      </div>
+    ) : undefined;
+
   return (
-    <Modal title="Send this meeting to the cloud?" onClose={onCancel} wide>
+    <Modal title="Send this meeting to the cloud?" onClose={onCancel} wide footer={footer}>
       {error && (
         <p className="error" role="alert">
           {error}
         </p>
       )}
       {preview && !preview.transcriptReady && (
-        <>
-          <p className="modal-text">
-            The meeting has no transcript yet, so the amount of text that would be sent is not
-            known. The confirmation happens after transcription, when you can see exactly what will
-            be sent to {preview.endpointHost}. Nothing is sent now.
-          </p>
-          <div className="actions">
-            <button className="btn btn-ghost" autoFocus onClick={onCancel}>
-              Cancel
-            </button>
-            {onProcessLocally && (
-              <button className="btn btn-record" onClick={onProcessLocally}>
-                Process locally up to the transcript
-              </button>
-            )}
-          </div>
-        </>
+        <p className="modal-text">
+          The meeting has no transcript yet, so the amount of text that would be sent is not known.
+          The confirmation happens after transcription, when you can see exactly what will be sent
+          to {preview.endpointHost}. Nothing is sent now.
+        </p>
       )}
       {preview && preview.transcriptReady && (
         <>
@@ -177,22 +194,7 @@ export function CloudConfirmDialog(props: {
             sent too, also those of meetings you processed only on this computer.
           </p>
           <p className="modal-text modal-strong">No audio and no images are sent.</p>
-          <div className="actions">
-            <button className="btn btn-ghost" autoFocus onClick={onCancel}>
-              Cancel
-            </button>
-            <button className="btn btn-record" disabled={busy} onClick={send}>
-              Send text to {preview.endpointHost}
-            </button>
-          </div>
         </>
-      )}
-      {!preview && error && (
-        <div className="actions">
-          <button className="btn btn-ghost" autoFocus onClick={onCancel}>
-            Close
-          </button>
-        </div>
       )}
     </Modal>
   );
@@ -234,7 +236,24 @@ export function BuildDraftDialog(props: {
     );
   }
   return (
-    <Modal title="Build the draft" onClose={onClose}>
+    <Modal
+      title="Build the draft"
+      onClose={onClose}
+      footer={
+        <div className="actions">
+          <button className="btn btn-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            className="btn btn-record"
+            disabled={!isConfigured(settings, kind)}
+            onClick={() => (kind === "cloud" ? setCloud(true) : run(kind))}
+          >
+            Build draft
+          </button>
+        </div>
+      }
+    >
       <p className="modal-text">
         The transcript is ready. The draft report is made from it by a language model.
       </p>
@@ -244,18 +263,6 @@ export function BuildDraftDialog(props: {
           {error}
         </p>
       )}
-      <div className="actions">
-        <button className="btn btn-ghost" onClick={onClose}>
-          Cancel
-        </button>
-        <button
-          className="btn btn-record"
-          disabled={!isConfigured(settings, kind)}
-          onClick={() => (kind === "cloud" ? setCloud(true) : run(kind))}
-        >
-          Build draft
-        </button>
-      </div>
     </Modal>
   );
 }

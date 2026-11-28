@@ -811,6 +811,10 @@ test.describe("meeting detection on the mock backend", () => {
       "false",
     );
 
+    const appsToggle = section.getByRole("button", { name: /Applications that count as calls/ });
+    await expect(appsToggle).toHaveAttribute("aria-expanded", "false");
+    await appsToggle.click();
+    await expect(appsToggle).toHaveAttribute("aria-expanded", "true");
     const list = section.getByRole("list", { name: "Watched applications" });
     await expect(list.getByRole("listitem")).toHaveCount(6);
     await section.getByRole("button", { name: "Turn off Zoom" }).click();

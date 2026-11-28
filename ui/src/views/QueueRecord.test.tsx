@@ -92,7 +92,7 @@ describe("RecordView", () => {
     await act(async () => {
       helpBtn.click();
     });
-    expect(host.querySelector(".help-popover-card")?.textContent).toContain("Main window recorder");
+    expect(document.querySelector(".help-popover-card")?.textContent).toContain("Main window recorder");
 
     // Record and stop to trigger ProcessPrompt dialog, then dismiss with Later.
     const recordBtn = host.querySelector("button.btn-record") as HTMLButtonElement;
@@ -424,7 +424,7 @@ describe("QueueView", () => {
     await act(async () => {
       forceHelpBtn.click();
     });
-    expect(waitingCard.querySelector(".help-popover-card")?.textContent).toContain(
+    expect(document.querySelector(".help-popover-card")?.textContent).toContain(
       "GPU utilization limit",
     );
 

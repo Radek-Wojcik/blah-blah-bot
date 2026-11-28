@@ -883,13 +883,7 @@ test("hero GIF", async ({ page }) => {
   await next();
   await expect(page.getByText("Everything needed is ready.")).toBeVisible();
   await gif.hold(200);
-  await page.getByRole("button", { name: "Continue", exact: true }).click();
-  await page.getByLabel("Project id").fill("ORBIT");
-  await page.getByLabel("Project name").fill("Orbit weekly");
-  await page.getByRole("button", { name: "Create first project" }).click();
-  await expect(page.getByText("Project ORBIT was created.")).toBeVisible();
-  await gif.snap(TRANSITION_MS, 80);
-  await page.getByRole("button", { name: "Finish" }).click();
+  await page.getByRole("button", { name: "Finish", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Projects", level: 2 })).toBeVisible();
   await gif.hold(200);
   // Process a meeting and follow its stages in the queue.

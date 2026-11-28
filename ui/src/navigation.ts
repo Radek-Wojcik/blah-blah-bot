@@ -1,6 +1,12 @@
 export type Page = "projects" | "project" | "record" | "queue" | "settings" | "meeting";
 export type MeetingTab = "draft" | "transcript" | "speakers";
-export type SettingsTab = "models" | "connectors" | "preferences" | "processing" | "voices";
+export type SettingsTab =
+  | "models"
+  | "connectors"
+  | "publishing"
+  | "preferences"
+  | "processing"
+  | "voices";
 
 export interface Route {
   page: Page;
