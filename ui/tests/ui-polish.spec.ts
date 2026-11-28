@@ -221,6 +221,7 @@ test.describe("UI polish layout regressions", () => {
     // Verify main app sidebar has no horizontal overflow either.
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/?window=main&page=projects");
+    await page.waitForSelector(".sidebar > .panel-body");
     const mainSidebar = await page.evaluate(() => {
       const nav = document.querySelector<HTMLElement>(".sidebar")!;
       const body = document.querySelector<HTMLElement>(".sidebar > .panel-body")!;
@@ -246,7 +247,9 @@ test.describe("UI polish layout regressions", () => {
     // GitHub permissions list does not overlap "Token stored in Windows Credential Manager".
     const githubGap = await page.evaluate(() => {
       const perms = document.querySelector<HTMLElement>('[data-testid="github-permissions"]')!;
-      const tokenState = perms.nextElementSibling?.querySelector<HTMLElement>(".token-state")!;
+      const tokenState = perms.nextElementSibling?.querySelector<HTMLElement>(
+        ".token-state",
+      ) as HTMLElement;
       return {
         permsBottom: perms.getBoundingClientRect().bottom,
         tokenTop: tokenState.getBoundingClientRect().top,

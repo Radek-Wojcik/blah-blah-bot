@@ -3866,7 +3866,9 @@ textarea {
   text-transform: uppercase;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s, color 0.15s;
+  transition:
+    border-color 0.15s,
+    color 0.15s;
 }
 .collapsible-toggle:hover,
 .collapsible-toggle:focus-visible {

@@ -169,7 +169,9 @@ describe("when to publish (When to publish tab)", () => {
     expect(host.textContent).toContain("When to publish");
     expect(host.textContent).toContain("never written back automatically");
     expect(
-      host.querySelector('[role="radiogroup"][aria-label="GitHub, project Nomad rover publishing rule"]'),
+      host.querySelector(
+        '[role="radiogroup"][aria-label="GitHub, project Nomad rover publishing rule"]',
+      ),
     ).toBeNull();
     await expandProjects();
     const github = group("GitHub, project Nomad rover publishing rule");

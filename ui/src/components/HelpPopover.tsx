@@ -102,6 +102,7 @@ export function HelpPopover(props: HelpPopoverProps) {
   const { title, label, text, recommended, children } = props;
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
+  const [portalTarget, setPortalTarget] = useState<Element | null>(null);
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -133,10 +134,7 @@ export function HelpPopover(props: HelpPopoverProps) {
   }, []);
 
   useLayoutEffect(() => {
-    if (!open) {
-      setPlacement(null);
-      return;
-    }
+    if (!open) return;
     reposition();
     window.addEventListener("resize", reposition);
     window.addEventListener("scroll", reposition, true);
@@ -163,11 +161,7 @@ export function HelpPopover(props: HelpPopoverProps) {
     };
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
-      if (
-        target &&
-        !rootRef.current?.contains(target) &&
-        !cardRef.current?.contains(target)
-      ) {
+      if (target && !rootRef.current?.contains(target) && !cardRef.current?.contains(target)) {
         setOpen(false);
       }
     };
@@ -178,8 +172,6 @@ export function HelpPopover(props: HelpPopoverProps) {
       document.removeEventListener("mousedown", onPointerDown);
     };
   }, [open]);
-
-  const portalTarget = rootRef.current?.closest(".modal-backdrop") ?? document.body;
 
   const card = open ? (
     <div
@@ -232,12 +224,16 @@ export function HelpPopover(props: HelpPopoverProps) {
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          if (!open) {
+            setPlacement(null);
+            setPortalTarget(e.currentTarget.closest(".modal-backdrop") ?? document.body);
+          }
           setOpen((prev) => !prev);
         }}
       >
         ?
       </button>
-      {card && createPortal(card, portalTarget)}
+      {card && portalTarget && createPortal(card, portalTarget)}
     </span>
   );
 }
