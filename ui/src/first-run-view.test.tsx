@@ -191,8 +191,10 @@ describe("first-run wizard", () => {
     await click("Find model files");
     const files = host.querySelectorAll("input[name=llm-file]");
     expect(files).toHaveLength(2);
-    // The projector of a vision model is not a language model.
+    // Vision models and projectors belong to screenshot analysis, not the language model picker.
     expect(text()).not.toContain("mmproj");
+    expect(text()).not.toContain("Qwen3VL");
+    expect(text()).toContain("gemma-4-12b-q4_k_m.gguf");
     await act(async () => (files[0] as HTMLInputElement).click());
     await click("Use this model");
     await until(() => text().includes("A language model is chosen."), "model saved");

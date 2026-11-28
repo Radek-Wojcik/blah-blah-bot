@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { ExternalLink } from "./ExternalLink";
 import {
   BOT_INTENTS_NOTE,
   BOT_PERMISSIONS_VALUE,
@@ -42,10 +43,7 @@ export function DiscordInviteBox(props: { compact?: boolean }) {
       )}
       {url && (
         <p className="secret-result" role="status">
-          Invite URL:{" "}
-          <a href={url} target="_blank" rel="noreferrer noopener">
-            {url}
-          </a>
+          Invite URL: <ExternalLink href={url}>{url}</ExternalLink>
         </p>
       )}
       {!props.compact && (

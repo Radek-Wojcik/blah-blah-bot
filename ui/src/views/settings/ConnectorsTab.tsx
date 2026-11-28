@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../../backend-context";
+import { ExternalLink } from "../ExternalLink";
 import { HelpPopover } from "../../components/HelpPopover";
 import { errorMessage, useCycles } from "../../hooks";
 import type { CycleListItem, ProcessingSettings, PublishingSecrets } from "../../ipc/types";
@@ -141,15 +142,13 @@ function SecretCard(props: {
       <div className="actions">
         {props.tokenPage !== undefined &&
           (props.tokenPage ? (
-            <a
+            <ExternalLink
               className="btn btn-ghost"
               href={props.tokenPage}
               aria-label={`Open token page for ${service}`}
-              target="_blank"
-              rel="noreferrer noopener"
             >
               Open token page
-            </a>
+            </ExternalLink>
           ) : (
             <button
               type="button"
@@ -640,15 +639,13 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               </HelpPopover>
             </div>
             {DISCORD_TOKEN_PAGE && (
-              <a
+              <ExternalLink
                 className="btn btn-small btn-ghost"
                 href={DISCORD_TOKEN_PAGE}
                 aria-label="Open Discord token page"
-                target="_blank"
-                rel="noreferrer noopener"
               >
                 Open token page
-              </a>
+              </ExternalLink>
             )}
           </div>
           {secrets ? (
@@ -721,15 +718,13 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               </HelpPopover>
             </div>
             {NOTION_TOKEN_PAGE && (
-              <a
+              <ExternalLink
                 className="btn btn-small btn-ghost"
                 href={NOTION_TOKEN_PAGE}
                 aria-label="Open Notion token page"
-                target="_blank"
-                rel="noreferrer noopener"
               >
                 Open token page
-              </a>
+              </ExternalLink>
             )}
           </div>
           {secrets ? (

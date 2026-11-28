@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
+import { ExternalLink } from "./ExternalLink";
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type {
@@ -267,10 +268,8 @@ export function PublishPanel(props: {
                         {existingHref ? (
                           <span className="person-meta">
                             (
-                            <a href={existingHref} target="_blank" rel="noreferrer noopener">
-                              existing page
-                            </a>{" "}
-                            — updated, status kept)
+                            <ExternalLink href={existingHref}>existing page</ExternalLink> —
+                            updated, status kept)
                           </span>
                         ) : n.existingUrl ? (
                           <span className="person-meta">
@@ -462,11 +461,7 @@ function OpRow(props: {
             {op.attempts === 1 ? "1 attempt" : `${op.attempts} attempts`}
           </span>
         )}
-        {link && (
-          <a href={link.href} target="_blank" rel="noreferrer noopener">
-            {link.text}
-          </a>
-        )}
+        {link && <ExternalLink href={link.href}>{link.text}</ExternalLink>}
       </div>
       {line && (
         <p className={op.state === "failed" ? "op-line op-error" : "op-line"} role="status">

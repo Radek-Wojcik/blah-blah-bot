@@ -2796,6 +2796,15 @@ textarea {
   color: var(--cyan);
   text-decoration: underline dotted;
 }
+.md-ref-btn {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
 .md a {
   color: var(--cyan);
 }

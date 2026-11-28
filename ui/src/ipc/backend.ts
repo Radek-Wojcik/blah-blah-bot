@@ -516,6 +516,9 @@ export interface Backend {
     unlinkCycleId?: string | null,
   ): Promise<VoicesData>;
 
+  /** Open an http/https URL in the user's default browser. */
+  openExternalUrl(url: string): Promise<void>;
+
   onRecordingState(cb: (state: RecordingState) => void): Promise<Unsubscribe>;
   onRecordingLevels(cb: (levels: RecordingLevels) => void): Promise<Unsubscribe>;
   onMeetingsChanged(cb: () => void): Promise<Unsubscribe>;
