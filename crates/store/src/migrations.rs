@@ -331,6 +331,12 @@ fn ensure_ux_schema(conn: &Connection) -> Result<()> {
     if !has_column(conn, "jobs", "scheduled_unix_ms")? {
         conn.execute("ALTER TABLE jobs ADD COLUMN scheduled_unix_ms INTEGER", [])?;
     }
+    if !has_column(conn, "jobs", "dismissed")? {
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     if !has_column(conn, "participants", "sample_clip_file")? {
         conn.execute(
             "ALTER TABLE participants ADD COLUMN sample_clip_file TEXT",
@@ -1111,5 +1117,43 @@ mod tests {
             s.get_meeting("m1").unwrap().unwrap().meeting.title,
             "Legacy Weekly"
         );
+    }
+
+    #[test]
+    fn existing_v8_database_without_jobs_dismissed_column_gains_it_on_open() {
+        let dir = crate::test_tmp::TestDir::new("store-v8-jobs-dismissed");
+        let path = dir.join("legacy-v8.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in MIGRATIONS {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", LATEST).unwrap();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_unix_ms, state, dir)
+                 VALUES ('m1', 'Legacy Weekly', 100, 'stopped', 'm1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (meeting_id, created_unix_ms, updated_unix_ms, options)
+                 VALUES ('m1', 100, 100, '{}')",
+                [],
+            )
+            .unwrap();
+            assert!(!has_column(&conn, "jobs", "dismissed").unwrap());
+        }
+
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST);
+        assert!(has_column(&s.conn, "jobs", "dismissed").unwrap());
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(!job.dismissed);
+        assert!(s.set_job_dismissed("m1", true).unwrap());
+        drop(s);
+
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.get_job("m1").unwrap().unwrap().dismissed);
     }
 }

@@ -294,16 +294,29 @@ test.describe("processing pipeline on the mock backend", () => {
     await expect(running.getByText("Separating speakers")).toBeVisible();
     await expect(running.getByText("Running 40%")).toBeVisible();
     await expect(running.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+    await expect(running.getByRole("button", { name: "Remove from list" })).toHaveCount(0);
 
     const waiting = page.getByRole("article", { name: "Budget check-in" });
     await expect(waiting.getByText("GPU is busy (62% utilization, limit 40%)")).toBeVisible();
+    await expect(waiting.getByText("#2", { exact: true })).toBeVisible();
+    await expect(waiting.getByRole("button", { name: "Remove from list" })).toHaveCount(0);
 
     const failed = page.getByRole("article", { name: "Ground station planning" });
     await expect(failed.getByText(/access to the model was denied/)).toBeVisible();
+    await expect(failed.getByRole("button", { name: "Remove from list" })).toBeVisible();
 
-    // A job that is not running can be removed.
+    const finished = page.getByRole("article", { name: "ORBIT weekly sync" });
+    await expect(finished.getByRole("button", { name: "Remove from list" })).toBeVisible();
+    await finished.getByRole("button", { name: "Remove from list" }).click();
+    await expect(finished).toHaveCount(0);
+
+    // A job that is not running can be cancelled.
     await waiting.getByRole("button", { name: "Cancel" }).click();
     await expect(waiting).toHaveCount(0);
+
+    // A failed job can be removed from the queue list via the dismiss button.
+    await failed.getByRole("button", { name: "Remove from list" }).click();
+    await expect(failed).toHaveCount(0);
   });
 
   test("a failed job can be retried", async ({ page }) => {

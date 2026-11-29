@@ -223,6 +223,7 @@ mod tests {
             updated_unix_ms: 0,
             options: "{}".into(),
             scheduled_unix_ms: None,
+            dismissed: false,
             stages: STAGES
                 .iter()
                 .enumerate()

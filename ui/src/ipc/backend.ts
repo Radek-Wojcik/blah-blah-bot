@@ -160,6 +160,8 @@ export interface Backend {
   retryJob(id: string): Promise<void>;
   /** Removes a job that is not running. */
   cancelJob(id: string): Promise<void>;
+  /** Hides a finished or failed job from the queue list without deleting meeting data. */
+  dismissJob(id: string): Promise<void>;
   /** Rejects with the code `not_ready` while the meeting has no transcript. */
   getTranscript(id: string): Promise<TranscriptData>;
   editSegment(id: string, segmentId: number, edit: SegmentEdit): Promise<void>;

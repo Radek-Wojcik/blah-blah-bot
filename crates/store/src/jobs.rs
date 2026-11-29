@@ -64,6 +64,9 @@ pub struct JobRow {
     /// Optional future timestamp (Unix ms) before which the job should not start automatically.
     #[serde(default)]
     pub scheduled_unix_ms: Option<i64>,
+    /// Whether the user manually hid this finished or failed job from the queue list.
+    #[serde(default)]
+    pub dismissed: bool,
     pub stages: Vec<StageRow>,
 }
 
@@ -109,7 +112,7 @@ impl Store {
         let head = self
             .conn
             .query_row(
-                "SELECT created_unix_ms, updated_unix_ms, options, scheduled_unix_ms
+                "SELECT created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed
                  FROM jobs WHERE meeting_id = ?1",
                 params![meeting_id],
                 |r| {
@@ -118,11 +121,13 @@ impl Store {
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)? != 0,
                     ))
                 },
             )
             .optional()?;
-        let Some((created_unix_ms, updated_unix_ms, options, scheduled_unix_ms)) = head else {
+        let Some((created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed)) = head
+        else {
             return Ok(None);
         };
         let mut stmt = self.conn.prepare(
@@ -159,6 +164,7 @@ impl Store {
             updated_unix_ms,
             options,
             scheduled_unix_ms,
+            dismissed,
             stages,
         }))
     }
@@ -275,6 +281,15 @@ impl Store {
         )? > 0)
     }
 
+    /// Mark or unmark a job as manually dismissed from the queue list.
+    /// Returns `false` when the meeting has no job.
+    pub fn set_job_dismissed(&self, meeting_id: &str, dismissed: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET dismissed = ?2 WHERE meeting_id = ?1",
+            params![meeting_id, i64::from(dismissed)],
+        )? > 0)
+    }
+
     pub fn delete_job(&self, meeting_id: &str) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM jobs WHERE meeting_id = ?1",
@@ -379,5 +394,17 @@ mod tests {
         );
         assert!(s.set_job_schedule("m1", None).unwrap());
         assert_eq!(s.get_job("m1").unwrap().unwrap().scheduled_unix_ms, None);
+    }
+
+    #[test]
+    fn job_dismissed_flag_can_be_toggled() {
+        let s = store_with_meeting();
+        assert!(!s.set_job_dismissed("m1", true).unwrap());
+        s.create_job("m1", &["asr"], "{}", 10).unwrap();
+        assert!(!s.get_job("m1").unwrap().unwrap().dismissed);
+        assert!(s.set_job_dismissed("m1", true).unwrap());
+        assert!(s.get_job("m1").unwrap().unwrap().dismissed);
+        assert!(s.set_job_dismissed("m1", false).unwrap());
+        assert!(!s.get_job("m1").unwrap().unwrap().dismissed);
     }
 }

@@ -1050,9 +1050,12 @@ impl Processing {
             if never_started {
                 let store = self.store.lock().map_err(poisoned)?;
                 store.set_job_options(meeting_id, &json, queue::now_ms())?;
+                store.set_job_dismissed(meeting_id, false)?;
             } else {
                 self.apply_llm_to_existing_job(meeting_id, &options)?;
                 self.refresh_skip_vision(meeting_id)?;
+                let store = self.store.lock().map_err(poisoned)?;
+                store.set_job_dismissed(meeting_id, false)?;
             }
             // If a previous auto-process attempt persisted a failed job, reset failed stages so
             // manual "Process now" can run it.
@@ -1242,6 +1245,8 @@ impl Processing {
             .map_err(|e| IpcError::new("internal", e.to_string()))?;
         if !created {
             self.apply_llm_to_existing_job(meeting_id, &options)?;
+            let store = self.store.lock().map_err(poisoned)?;
+            store.set_job_dismissed(meeting_id, false)?;
         }
         self.had_active_jobs.store(true, Ordering::SeqCst);
         self.emit_queue();
@@ -1455,6 +1460,7 @@ impl Processing {
         {
             let store = self.store.lock().map_err(poisoned)?;
             store.set_job_options(meeting_id, &json, queue::now_ms())?;
+            store.set_job_dismissed(meeting_id, false)?;
         }
         self.supervisor
             .retry(meeting_id)
@@ -1482,6 +1488,31 @@ impl Processing {
         if !self.has_runnable() {
             self.reset_gpu_override_on_idle();
         }
+        self.emit_queue();
+        Ok(())
+    }
+
+    /// Hide a finished or failed job from the queue list without deleting the meeting,
+    /// recording files, draft, or published data.
+    pub fn dismiss(&self, meeting_id: &str) -> IpcResult<()> {
+        let store = self.store.lock().map_err(poisoned)?;
+        let Some(job) = store.get_job(meeting_id)? else {
+            return Ok(());
+        };
+        if job.stages.iter().any(|s| s.status == StageStatus::Running) {
+            return Err(IpcError::new(
+                "busy",
+                "a running job cannot be removed from the list",
+            ));
+        }
+        if !matches!(queue::next_step(&job), Next::Finished | Next::Failed { .. }) {
+            return Err(IpcError::new(
+                "invalid_state",
+                "only finished or failed jobs can be removed from the list",
+            ));
+        }
+        store.set_job_dismissed(meeting_id, true)?;
+        drop(store);
         self.emit_queue();
         Ok(())
     }
@@ -1685,6 +1716,9 @@ impl Processing {
             let Some(job) = store.get_job(&id)? else {
                 continue;
             };
+            if job.dismissed {
+                continue;
+            }
             let meeting_details = store.get_meeting(&id)?;
             let duration_ms = meeting_details.as_ref().and_then(|d| d.meeting.duration_ms);
             let title = meeting_details
@@ -1779,16 +1813,49 @@ impl Processing {
         Ok(QueueState { jobs, gpu_override })
     }
 
-    /// Job state of one meeting, for the meeting list.
+    /// Job state of one meeting, for the meeting list (includes jobs dismissed from the queue view).
     pub fn job_states(&self) -> HashMap<String, JobState> {
-        self.queue_state()
-            .map(|q| {
-                q.jobs
-                    .into_iter()
-                    .map(|j| (j.meeting_id, j.state))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Ok(store) = self.store.lock() else {
+            return HashMap::new();
+        };
+        let now = queue::now_ms();
+        let mut states = HashMap::new();
+        let mut active_pos: u32 = 0;
+        let Ok(ids) = store.list_job_ids() else {
+            return states;
+        };
+        for id in self.order_job_ids(ids) {
+            let Ok(Some(job)) = store.get_job(&id) else {
+                continue;
+            };
+            let waiting_reason = self.supervisor.waiting_reason(&id);
+            let is_future_scheduled =
+                job.scheduled_unix_ms.is_some_and(|ts| ts > now) && !self.supervisor.is_forced(&id);
+            let state = match queue::next_step(&job) {
+                Next::Finished => JobState::Done,
+                Next::Failed { .. } => JobState::Failed,
+                Next::Run { stage } => {
+                    let running = job
+                        .stages
+                        .iter()
+                        .any(|s| s.stage == stage.as_str() && s.status == StageStatus::Running);
+                    let mut queue_position = None;
+                    if !is_future_scheduled {
+                        active_pos += 1;
+                        queue_position = Some(active_pos);
+                    }
+                    if running {
+                        JobState::Running
+                    } else if queue_position == Some(1) && waiting_reason.is_some() {
+                        JobState::Waiting
+                    } else {
+                        JobState::Queued
+                    }
+                }
+            };
+            states.insert(id, state);
+        }
+        states
     }
 
     fn emit_queue(&self) {
@@ -3592,5 +3659,138 @@ mod tests {
             ),
             "job must be queued (or waiting for the idle gate)"
         );
+    }
+
+    #[test]
+    fn dismiss_hides_finished_and_failed_jobs_persists_across_restart_and_keeps_meeting() {
+        struct NoopGate;
+        impl GpuGate for NoopGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct NoopRunner;
+        impl queue::StageRunner for NoopRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("proc-dismiss-job");
+        let db_path = dir.path().join("store.db");
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+        {
+            let store = Arc::new(Mutex::new(Store::open(&db_path).unwrap()));
+            {
+                let s = store.lock().unwrap();
+                for (id, ts) in [
+                    ("m-done", 100),
+                    ("m-failed", 200),
+                    ("m-running", 300),
+                    ("m-queued", 400),
+                ] {
+                    s.create_meeting(&store::Meeting {
+                        id: id.into(),
+                        title: format!("Meeting {id}"),
+                        started_unix_ms: ts,
+                        duration_ms: None,
+                        state: store::MeetingState::Stopped,
+                        dir: id.into(),
+                    })
+                    .unwrap();
+                    s.create_job(id, &stage_names, "{}", ts).unwrap();
+                }
+                for st in &stage_names {
+                    s.set_stage_status("m-done", st, StageStatus::Done, None, 150)
+                        .unwrap();
+                }
+                s.set_stage_status(
+                    "m-failed",
+                    stage_names[0],
+                    StageStatus::Failed,
+                    Some("worker error"),
+                    250,
+                )
+                .unwrap();
+                s.set_stage_status("m-running", stage_names[0], StageStatus::Running, None, 350)
+                    .unwrap();
+            }
+
+            let proc = Processing::new_for_test(
+                store.clone(),
+                dir.path(),
+                Arc::new(NoopRunner),
+                Arc::new(NoopGate),
+            );
+
+            // Finished job can be dismissed: disappears from queue_state, meeting and job_states stay intact.
+            proc.dismiss("m-done").unwrap();
+            let q = proc.queue_state().unwrap();
+            assert!(!q.jobs.iter().any(|j| j.meeting_id == "m-done"));
+            assert_eq!(proc.job_states().get("m-done"), Some(&JobState::Done));
+            assert!(store
+                .lock()
+                .unwrap()
+                .get_meeting("m-done")
+                .unwrap()
+                .is_some());
+
+            // Failed job can be dismissed.
+            proc.dismiss("m-failed").unwrap();
+            let q = proc.queue_state().unwrap();
+            assert!(!q.jobs.iter().any(|j| j.meeting_id == "m-failed"));
+            assert!(store
+                .lock()
+                .unwrap()
+                .get_meeting("m-failed")
+                .unwrap()
+                .is_some());
+
+            // Running job cannot be dismissed.
+            let running_err = proc.dismiss("m-running").unwrap_err();
+            assert_eq!(running_err.code, "busy");
+            assert!(proc
+                .queue_state()
+                .unwrap()
+                .jobs
+                .iter()
+                .any(|j| j.meeting_id == "m-running"));
+
+            // Queued job cannot be dismissed.
+            let queued_err = proc.dismiss("m-queued").unwrap_err();
+            assert_eq!(queued_err.code, "invalid_state");
+            assert!(proc
+                .queue_state()
+                .unwrap()
+                .jobs
+                .iter()
+                .any(|j| j.meeting_id == "m-queued"));
+        }
+
+        // Reopen the database to verify dismissed entries stay hidden after restart.
+        let reopened_store = Arc::new(Mutex::new(Store::open(&db_path).unwrap()));
+        let reopened_proc = Processing::new_for_test(
+            reopened_store.clone(),
+            dir.path(),
+            Arc::new(NoopRunner),
+            Arc::new(NoopGate),
+        );
+        let q = reopened_proc.queue_state().unwrap();
+        assert!(!q.jobs.iter().any(|j| j.meeting_id == "m-done"));
+        assert!(!q.jobs.iter().any(|j| j.meeting_id == "m-failed"));
+        assert!(q.jobs.iter().any(|j| j.meeting_id == "m-running"));
+        assert!(q.jobs.iter().any(|j| j.meeting_id == "m-queued"));
+        assert!(reopened_store
+            .lock()
+            .unwrap()
+            .get_meeting("m-done")
+            .unwrap()
+            .is_some());
+        assert!(reopened_store
+            .lock()
+            .unwrap()
+            .get_meeting("m-failed")
+            .unwrap()
+            .is_some());
     }
 }
