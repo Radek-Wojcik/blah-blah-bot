@@ -909,9 +909,7 @@ describe("QueueView", () => {
     });
     await flush(4);
 
-    expect(
-      host.querySelector('article[aria-label="Running job"] .badge-queue-pos'),
-    ).toBeNull();
+    expect(host.querySelector('article[aria-label="Running job"] .badge-queue-pos')).toBeNull();
     expect(
       host.querySelector('article[aria-label="Queued one"] .badge-queue-pos')?.textContent,
     ).toBe("#2");
@@ -938,9 +936,7 @@ describe("QueueView", () => {
     });
     await flush();
 
-    expect(
-      host.querySelector('article[aria-label="Queued one"] .badge-queue-pos'),
-    ).toBeNull();
+    expect(host.querySelector('article[aria-label="Queued one"] .badge-queue-pos')).toBeNull();
     expect(
       host.querySelector('article[aria-label="Queued two"] .badge-queue-pos')?.textContent,
     ).toBe("#2");

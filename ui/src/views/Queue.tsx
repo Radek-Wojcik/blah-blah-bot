@@ -362,8 +362,7 @@ function JobCard(props: {
   const canSchedule = job.state === "queued" || job.state === "waiting";
   const canCancel = job.state === "queued" || job.state === "waiting";
   const canDismiss = job.state === "done" || job.state === "failed";
-  const showPos =
-    props.showPositionBadge && job.state !== "running" && job.queuePosition != null;
+  const showPos = props.showPositionBadge && job.state !== "running" && job.queuePosition != null;
   // `reduce` ran (it was not skipped): there is a draft to open.
   const hasDraft = job.stages.some((s) => s.stage === "reduce" && s.status === "done" && !s.note);
 
