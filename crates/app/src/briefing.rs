@@ -950,7 +950,7 @@ mod tests {
             b.has_remote,
             "local repo with remote must report has_remote"
         );
-        assert_eq!(b.pull.as_deref(), Some("upToDate"));
+        assert_eq!(b.pull, Some("upToDate"));
         assert!(
             !b.offline,
             "pull on empty remote should not mark offline: {b:?}"
