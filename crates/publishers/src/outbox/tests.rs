@@ -90,7 +90,7 @@ fn a_commit_lands_in_the_remote_and_the_publication_is_recorded() {
     assert_eq!(result["pushed"], true);
     // The new topic of the meeting is in topics.yaml on the remote.
     assert!(lab
-        .remote_show("cycles/NOMAD/topics.yaml")
+        .remote_show("meetings/NOMAD/topics.yaml")
         .contains("Wheel size"));
 }
 
@@ -389,7 +389,11 @@ fn a_post_resumes_after_the_messages_that_are_out() {
     assert_eq!(lab.tick().done, 1);
     let posts = lab.discord.messages();
     assert_eq!(posts.len(), 1, "only the rest was sent");
-    assert_eq!(posts[0].files.len(), 1);
+    assert_eq!(
+        posts[0].files.len(),
+        2,
+        "screenshot plus report.md attached when no GitHub report URL exists"
+    );
     let result: Value = serde_json::from_str(lab.op("discord").result.as_deref().unwrap()).unwrap();
     assert_eq!(result["sent_chunks"], 2);
 }
@@ -510,7 +514,7 @@ fn a_topic_changed_on_the_remote_and_here_reports_both_versions() {
     );
     // Ours won on the remote.
     assert!(lab
-        .remote_show("cycles/NOMAD/topics.yaml")
+        .remote_show("meetings/NOMAD/topics.yaml")
         .contains("status: closed"));
 }
 
@@ -578,5 +582,93 @@ fn a_local_only_repository_plans_no_ops_and_stays_unlocked() {
         lab.github.request_count(),
         0,
         "GitHub was not asked anything"
+    );
+}
+
+#[test]
+fn discord_without_github_url_attaches_report_and_has_no_relative_links() {
+    let lab = Lab::new(LabOptions::default());
+    publish(&lab, &DISCORD);
+    lab.run_until_settled(5);
+    let posts = lab.discord.messages();
+    assert!(!posts.is_empty());
+    for post in &posts {
+        assert!(
+            !post.content.contains("](report.md)"),
+            "relative markdown link must not appear in Discord output: {}",
+            post.content
+        );
+    }
+    assert!(
+        posts[0].content.contains("Full report attached."),
+        "plain text footer expected: {}",
+        posts[0].content
+    );
+    let attached_names: Vec<&str> = posts
+        .iter()
+        .flat_map(|p| p.files.iter().map(|f| f.filename.as_str()))
+        .collect();
+    assert!(
+        attached_names.contains(&"report.md"),
+        "report.md should be attached when there is no remote URL: {attached_names:?}"
+    );
+}
+
+#[test]
+fn commit_fails_loudly_when_github_is_linked_without_git_remote() {
+    // Reproduces N-15: a project linked to GitHub whose local Git repo has no `origin` remote
+    // must fail loudly rather than reporting CommitMeeting as succeeded with `pushed: false`.
+    let lab = Lab::new(LabOptions {
+        remote: false,
+        linked: true,
+        discord: None,
+        ..LabOptions::default()
+    });
+    publish(&lab, &GITHUB);
+    lab.run_until_settled(5);
+    let commit = lab.op(COMMIT_KEY);
+    assert_eq!(
+        commit.state,
+        OpState::Failed,
+        "commit without remote must fail loudly, not report success: {commit:?}"
+    );
+    let err = commit.last_error.as_deref().unwrap_or_default();
+    assert!(
+        err.contains("no remote configured"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn discord_bot_without_github_url_attaches_report_and_has_no_relative_links() {
+    let lab = Lab::new(LabOptions {
+        discord_bot: true,
+        ..LabOptions::default()
+    });
+    publish(&lab, &DISCORD);
+    lab.run_until_settled(5);
+    let mut posts = lab.discord_bot.messages(&lab.discord_bot.channel_id());
+    for thread in lab.discord_bot.threads() {
+        posts.extend(lab.discord_bot.messages(&thread.id));
+    }
+    assert!(!posts.is_empty(), "expected Discord bot post");
+    for post in &posts {
+        assert!(
+            !post.content.contains("](report.md)"),
+            "relative markdown link must not appear in Discord bot output: {}",
+            post.content
+        );
+    }
+    assert!(
+        posts.iter().any(|p| p.content.contains("Full report attached.")),
+        "expected 'Full report attached.' note: {posts:?}"
+    );
+    let attached_names: Vec<&str> = posts
+        .iter()
+        .flat_map(|p| p.files.iter().map(|f| f.filename.as_str()))
+        .collect();
+    assert!(
+        attached_names.contains(&"report.md"),
+        "report.md should be attached in Discord bot mode: {attached_names:?}"
     );
 }

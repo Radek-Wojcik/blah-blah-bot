@@ -270,6 +270,51 @@ impl Repo {
         Ok(())
     }
 
+    /// Adds the remote `name` with `url`, or updates its address when it already exists.
+    pub fn set_remote(&self, name: &str, url: &str) -> Result<()> {
+        if let Err(why) = check_remote_url(url) {
+            return Err(CycleError::Other(format!("invalid repository URL: {why}")));
+        }
+        if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+            return Err(CycleError::Other("invalid remote name".into()));
+        }
+        let existing = git::run(Some(&self.root), ["remote", "get-url", "--", name])?;
+        if existing.ok {
+            git::run_ok(
+                Some(&self.root),
+                ["remote", "set-url", "--", name, url.trim()],
+            )?;
+        } else {
+            git::run_ok(Some(&self.root), ["remote", "add", "--", name, url.trim()])?;
+        }
+        Ok(())
+    }
+
+    /// Removes the remote `name` if it exists; does nothing if it is absent.
+    pub fn remove_remote(&self, name: &str) -> Result<()> {
+        if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+            return Err(CycleError::Other("invalid remote name".into()));
+        }
+        if git::run(Some(&self.root), ["remote", "get-url", "--", name])?.ok {
+            git::run_ok(Some(&self.root), ["remote", "remove", "--", name])?;
+        }
+        Ok(())
+    }
+
+    /// Returns the configured URL of remote `name`, or `None` when it does not exist.
+    pub fn remote_url(&self, name: &str) -> Result<Option<String>> {
+        if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+            return Err(CycleError::Other("invalid remote name".into()));
+        }
+        let out = git::run(Some(&self.root), ["remote", "get-url", "--", name])?;
+        if out.ok {
+            let trimmed = out.stdout.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -283,6 +328,21 @@ impl Repo {
             return Err(CycleError::InvalidName(id.to_string()));
         }
         Ok(self.cycles_dir().join(id))
+    }
+
+    /// `<base>/<ID>/topics.yaml`, where `<base>` is `targets.github.path` (default `meetings`).
+    pub fn topics_file(&self, id: &str) -> Result<PathBuf> {
+        let base = self
+            .load_cycle(id)
+            .ok()
+            .and_then(|c| c.targets.github.map(|g| g.path))
+            .unwrap_or_else(|| crate::cycle::DEFAULT_MEETINGS_PATH.to_string());
+        Ok(self.meetings_dir_at(&base, id)?.join("topics.yaml"))
+    }
+
+    /// Legacy `cycles/<ID>/topics.yaml` path, read as a fallback for already-published projects.
+    pub fn legacy_topics_file(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.cycle_dir(id)?.join("topics.yaml"))
     }
 
     /// `meetings/<ID>`, the folder holding one `<date>/meeting.json` per meeting.
@@ -333,6 +393,103 @@ impl Repo {
 
     fn has_remote(&self) -> Result<bool> {
         Ok(!git::run_ok(Some(&self.root), ["remote"])?.is_empty())
+    }
+
+    /// The remote to pull from for the current branch: the branch's configured remote, else
+    /// `origin`, else the first remote.
+    fn default_remote(&self, branch: Option<&str>) -> Result<Option<String>> {
+        let remotes_raw = git::run_ok(Some(&self.root), ["remote"])?;
+        let remotes: Vec<&str> = remotes_raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if remotes.is_empty() {
+            return Ok(None);
+        }
+        if let Some(b) = branch {
+            let configured =
+                git::run(Some(&self.root), ["config", "--get", &format!("branch.{b}.remote")])?;
+            let name = configured.stdout.trim();
+            if configured.ok && remotes.contains(&name) && name != "." {
+                return Ok(Some(name.to_string()));
+            }
+        }
+        if remotes.contains(&"origin") {
+            Ok(Some("origin".to_string()))
+        } else {
+            Ok(Some(remotes[0].to_string()))
+        }
+    }
+
+    fn current_branch(&self) -> Option<String> {
+        let out = git::run(Some(&self.root), ["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+        let name = out.stdout.trim();
+        (out.ok && !name.is_empty()).then(|| name.to_string())
+    }
+
+    fn has_upstream(&self) -> bool {
+        git::run(
+            Some(&self.root),
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        )
+        .map(|o| o.ok)
+        .unwrap_or(false)
+    }
+
+    /// Finds the remote branch that `branch` should track when no upstream is configured yet:
+    /// prefers `<remote>/<branch>`, then `<remote>/HEAD`'s target, then a `main`/`master`
+    /// counterpart if present. Returns `None` when the remote has no matching branch (e.g. an
+    /// empty remote).
+    fn resolve_remote_branch(&self, remote: &str, branch: &str) -> Result<Option<String>> {
+        let exact = format!("refs/remotes/{remote}/{branch}");
+        if git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &exact])?.ok {
+            return Ok(Some(branch.to_string()));
+        }
+        let head_ref = format!("refs/remotes/{remote}/HEAD");
+        let sym = git::run(Some(&self.root), ["symbolic-ref", "--short", "-q", &head_ref])?;
+        if sym.ok {
+            let trimmed = sym.stdout.trim();
+            if let Some(name) = trimmed.strip_prefix(&format!("{remote}/")) {
+                let candidate = format!("refs/remotes/{remote}/{name}");
+                if git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &candidate])?.ok {
+                    return Ok(Some(name.to_string()));
+                }
+            }
+        }
+        let fallback = match branch {
+            "main" => Some("master"),
+            "master" => Some("main"),
+            _ => None,
+        };
+        if let Some(alt) = fallback {
+            let alt_ref = format!("refs/remotes/{remote}/{alt}");
+            if git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &alt_ref])?.ok {
+                return Ok(Some(alt.to_string()));
+            }
+        }
+        let prefix = format!("{remote}/");
+        let refs_out = git::run(
+            Some(&self.root),
+            [
+                "for-each-ref",
+                "--format=%(refname:short)",
+                &format!("refs/remotes/{remote}"),
+            ],
+        )?;
+        if refs_out.ok {
+            let branches: Vec<&str> = refs_out
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .filter(|name| !name.is_empty() && *name != "HEAD")
+                .collect();
+            if branches.len() == 1 {
+                return Ok(Some(branches[0].to_string()));
+            }
+        }
+        Ok(None)
     }
 
     fn head(&self) -> Option<String> {
@@ -414,6 +571,11 @@ impl Repo {
         for cycle in cycles.flatten() {
             let dir = cycle.path();
             let mut files = vec![dir.join("cycle.yaml"), dir.join("topics.yaml")];
+            if let Some(id) = dir.file_name().and_then(|n| n.to_str()) {
+                if let Ok(topics) = self.topics_file(id) {
+                    files.push(topics);
+                }
+            }
             if let Ok(templates) = fs::read_dir(dir.join("templates")) {
                 files.extend(templates.flatten().map(|t| t.path()));
             }
@@ -446,9 +608,10 @@ impl Repo {
     /// [`PullOutcome::Failed`].
     pub fn pull_rebase(&self) -> Result<PullReport> {
         self.require_git()?;
-        if !self.has_remote()? {
+        let branch = self.current_branch();
+        let Some(remote) = self.default_remote(branch.as_deref())? else {
             return Ok(PullReport::new(PullOutcome::NoRemote, self.state()));
-        }
+        };
         let git_dir = self.git_dir()?;
         let attempt = now_unix_ms();
 
@@ -458,10 +621,31 @@ impl Repo {
             .iter()
             .map(ToString::to_string)
             .collect();
-        fetch.extend(["fetch", "--quiet"].iter().map(ToString::to_string));
+        fetch.extend(["fetch", "--quiet", &remote].iter().map(ToString::to_string));
         let fetched = git::run(Some(&self.root), &fetch)?;
         if !fetched.ok {
             return self.record_failure(fetched.message(), attempt);
+        }
+
+        // For manually attached remotes without `<remote>/HEAD` and no upstream yet, ask the
+        // remote for its default branch before taking the repository lock (best-effort).
+        if branch.is_some() && !self.has_upstream() {
+            let head_ref = format!("refs/remotes/{remote}/HEAD");
+            let has_remote_head = git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &head_ref])
+                .map(|o| o.ok)
+                .unwrap_or(false);
+            if !has_remote_head {
+                let mut set_head: Vec<String> = FETCH_TIMEOUT_CONFIG
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                set_head.extend(
+                    ["remote", "set-head", &remote, "--auto"]
+                        .iter()
+                        .map(ToString::to_string),
+                );
+                let _ = git::run(Some(&self.root), &set_head);
+            }
         }
 
         // The local part under the lock: nothing else writes the working tree meanwhile.
@@ -477,60 +661,112 @@ impl Repo {
         if !self.tracked_changes()?.is_empty() {
             return Ok(PullReport::new(PullOutcome::SkippedDirty, self.state()));
         }
+
         let before = self.head();
         let valid_before = self.valid_cycle_ids();
-        let mut args: Vec<String> = Vec::new();
-        // Rebasing creates commits and needs an identity; supply a neutral one only when
-        // the user has none configured.
-        if !git::run(Some(&self.root), ["config", "--get", "user.email"])?.ok {
+
+        // Defensively configure upstream when missing (e.g. a local repo whose first push
+        // did not set tracking, an unborn local repo attached to a non-empty remote, or a
+        // main/master branch name mismatch). If the remote truly has no branch yet (empty
+        // remote), treat the fetch as up to date instead of failing with "no upstream
+        // configured".
+        let mut checked_out_initial = false;
+        if let Some(ref b) = branch {
+            if !self.has_upstream() {
+                let Some(remote_branch) = self.resolve_remote_branch(&remote, b)? else {
+                    let mut state = self.state();
+                    state.last_pull_attempt_unix_ms = Some(attempt);
+                    state.last_pull_ok_unix_ms = Some(attempt);
+                    state.last_pull_error = None;
+                    self.write_state(&state);
+                    return Ok(PullReport::new(PullOutcome::UpToDate, state));
+                };
+                let tracking = format!("{remote}/{remote_branch}");
+                if before.is_none() {
+                    let out = git::run(
+                        Some(&self.root),
+                        ["checkout", "--quiet", "-B", b, "--track", &tracking],
+                    )?;
+                    if !out.ok {
+                        return self.record_failure(out.message(), attempt);
+                    }
+                    checked_out_initial = true;
+                } else if !git::run(
+                    Some(&self.root),
+                    ["branch", "--set-upstream-to", &tracking, b],
+                )?
+                .ok
+                {
+                    git::run_ok(
+                        Some(&self.root),
+                        ["config", &format!("branch.{b}.remote"), &remote],
+                    )?;
+                    git::run_ok(
+                        Some(&self.root),
+                        [
+                            "config",
+                            &format!("branch.{b}.merge"),
+                            &format!("refs/heads/{remote_branch}"),
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        if !checked_out_initial {
+            let mut args: Vec<String> = Vec::new();
+            // Rebasing creates commits and needs an identity; supply a neutral one only when
+            // the user has none configured.
+            if !git::run(Some(&self.root), ["config", "--get", "user.email"])?.ok {
+                args.extend(
+                    [
+                        "-c",
+                        "user.name=Blah Blah Bot",
+                        "-c",
+                        "user.email=noreply@localhost.invalid",
+                    ]
+                    .iter()
+                    .map(ToString::to_string),
+                );
+            }
             args.extend(
-                [
-                    "-c",
-                    "user.name=Blah Blah Bot",
-                    "-c",
-                    "user.email=noreply@localhost.invalid",
-                ]
-                .iter()
-                .map(ToString::to_string),
+                ["rebase", "--no-autostash", "--quiet", "@{upstream}"]
+                    .iter()
+                    .map(ToString::to_string),
             );
-        }
-        args.extend(
-            ["rebase", "--no-autostash", "--quiet", "@{upstream}"]
-                .iter()
-                .map(ToString::to_string),
-        );
-        let out = git::run(Some(&self.root), &args)?;
+            let out = git::run(Some(&self.root), &args)?;
 
-        // Our own pull started any rebase that is in progress now (none was before).
-        let stuck_rebase = rebase_in_progress(&git_dir);
-        let unmerged = self.unmerged_paths();
-        if stuck_rebase || unmerged || !out.ok {
-            if stuck_rebase {
-                let _ = git::run(Some(&self.root), ["rebase", "--abort"]);
-            } else if unmerged {
-                let _ = git::run(Some(&self.root), ["reset", "--merge"]);
+            // Our own pull started any rebase that is in progress now (none was before).
+            let stuck_rebase = rebase_in_progress(&git_dir);
+            let unmerged = self.unmerged_paths();
+            if stuck_rebase || unmerged || !out.ok {
+                if stuck_rebase {
+                    let _ = git::run(Some(&self.root), ["rebase", "--abort"]);
+                } else if unmerged {
+                    let _ = git::run(Some(&self.root), ["reset", "--merge"]);
+                }
+                let message = if out.ok {
+                    "the update left conflicts in the working tree and was undone".to_string()
+                } else {
+                    out.message()
+                };
+                return self.record_failure(message, attempt);
             }
-            let message = if out.ok {
-                "the update left conflicts in the working tree and was undone".to_string()
-            } else {
-                out.message()
-            };
-            return self.record_failure(message, attempt);
-        }
 
-        let marked = self.files_with_conflict_markers();
-        if !marked.is_empty() {
-            // The tree was clean before the pull, so going back loses nothing.
-            if let Some(head) = &before {
-                let _ = git::run(Some(&self.root), ["reset", "--hard", "--quiet", head]);
+            let marked = self.files_with_conflict_markers();
+            if !marked.is_empty() {
+                // The tree was clean before the pull, so going back loses nothing.
+                if let Some(head) = &before {
+                    let _ = git::run(Some(&self.root), ["reset", "--hard", "--quiet", head]);
+                }
+                return self.record_failure(
+                    format!(
+                        "the update brought conflict markers into {} and was undone",
+                        marked.join(", ")
+                    ),
+                    attempt,
+                );
             }
-            return self.record_failure(
-                format!(
-                    "the update brought conflict markers into {} and was undone",
-                    marked.join(", ")
-                ),
-                attempt,
-            );
         }
 
         let mut state = self.state();
@@ -710,8 +946,14 @@ impl Repo {
         }
         let yaml = cycle.to_yaml()?;
         template::create_default_template(&templates_dir)?;
-        let topics_file = dir.join("topics.yaml");
-        if !topics_file.exists() {
+        let base = cycle
+            .targets
+            .github
+            .as_ref()
+            .map_or(crate::cycle::DEFAULT_MEETINGS_PATH, |g| g.path.as_str());
+        let topics_file = self.meetings_dir_at(base, &cycle.id)?.join("topics.yaml");
+        let legacy_topics_file = dir.join("topics.yaml");
+        if !topics_file.exists() && !legacy_topics_file.exists() {
             write_atomic(&topics_file, topics::topics_to_yaml(&[])?.as_bytes())?;
         }
         write_atomic(&dir.join("cycle.yaml"), yaml.as_bytes())
@@ -719,28 +961,36 @@ impl Repo {
 
     // ----- Topics -----
 
-    /// The topics of a cycle; a missing file is an empty list.
+    /// The topics of a cycle; reads `<base>/<ID>/topics.yaml` first, falling back to legacy
+    /// `cycles/<ID>/topics.yaml` for already-published projects. A missing file is an empty list.
     pub fn load_topics(&self, id: &str) -> Result<Vec<Topic>> {
-        let file = self.cycle_dir(id)?.join("topics.yaml");
-        let text = match fs::read_to_string(&file) {
+        let primary = self.topics_file(id)?;
+        let text = match fs::read_to_string(&primary) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(CycleError::io(&file, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = self.legacy_topics_file(id)?;
+                match fs::read_to_string(&legacy) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(CycleError::io(&legacy, e)),
+                }
+            }
+            Err(e) => return Err(CycleError::io(&primary, e)),
         };
         topics::parse_topics(&text)
             .map_err(|issues| CycleError::invalid(format!("topics of {id}"), issues))
     }
 
+    /// Writes topics to `<base>/<ID>/topics.yaml`. Never moves or deletes a legacy
+    /// `cycles/<ID>/topics.yaml`.
     pub fn save_topics(&self, id: &str, list: &[Topic]) -> Result<()> {
         let _guard = self.lock();
         let dir = self.cycle_dir(id)?;
         if !dir.is_dir() {
             return Err(CycleError::CycleNotFound(id.to_string()));
         }
-        write_atomic(
-            &dir.join("topics.yaml"),
-            topics::topics_to_yaml(list)?.as_bytes(),
-        )
+        let target = self.topics_file(id)?;
+        write_atomic(&target, topics::topics_to_yaml(list)?.as_bytes())
     }
 
     // ----- Templates -----
@@ -903,8 +1153,14 @@ mod tests {
         let dir = repo.cycle_dir("NOMAD").unwrap();
         assert!(dir.join("cycle.yaml").is_file());
         assert_eq!(
-            fs::read_to_string(dir.join("topics.yaml")).unwrap().trim(),
+            fs::read_to_string(repo.topics_file("NOMAD").unwrap())
+                .unwrap()
+                .trim(),
             "[]"
+        );
+        assert!(
+            !dir.join("topics.yaml").exists(),
+            "new projects must not write topics.yaml under cycles/"
         );
         assert_eq!(
             fs::read_to_string(dir.join("templates").join("default.md")).unwrap(),
@@ -1356,5 +1612,197 @@ mod tests {
         let mut s = RepoStatus::default();
         parse_branch_line("feature", &mut s);
         assert_eq!(s.branch.as_deref(), Some("feature"));
+    }
+
+    #[test]
+    fn pull_rebase_defensively_sets_upstream_and_handles_empty_remote() {
+        let tmp = test_tmp::TestDir::new("repo-upstream");
+        let bare = tmp.path().join("remote.git");
+        fs::create_dir(&bare).unwrap();
+        g(&bare, &["init", "--bare", "--quiet"]);
+        g(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        // 1. Local repo linked to an empty remote: pull must not fail with "no upstream".
+        let local_path = tmp.path().join("local");
+        let repo = Repo::init_local(&local_path).unwrap();
+        repo.set_remote("origin", &bare.to_string_lossy()).unwrap();
+        let report = repo.pull_rebase().unwrap();
+        assert_eq!(report.outcome, PullOutcome::UpToDate, "{report:?}");
+        assert!(report.state.last_pull_error.is_none());
+        assert!(report.state.last_pull_ok_unix_ms.is_some());
+
+        // 2. Push a commit without `-u` (simulating an existing repo whose upstream was unset),
+        // then add a second commit on the remote from a colleague and pull.
+        fs::write(local_path.join("a.txt"), "one\n").unwrap();
+        g(&local_path, &["add", "a.txt"]);
+        g(&local_path, &["commit", "--quiet", "-m", "first"]);
+        g(
+            &local_path,
+            &["push", "--quiet", "origin", "main:refs/heads/main"],
+        );
+        assert!(
+            !repo.has_upstream(),
+            "precondition: upstream is not configured yet"
+        );
+
+        let colleague = tmp.path().join("colleague");
+        g(
+            tmp.path(),
+            &[
+                "clone",
+                "--quiet",
+                &bare.to_string_lossy(),
+                &colleague.to_string_lossy(),
+            ],
+        );
+        fs::write(colleague.join("b.txt"), "two\n").unwrap();
+        g(&colleague, &["add", "b.txt"]);
+        g(&colleague, &["commit", "--quiet", "-m", "second"]);
+        g(&colleague, &["push", "--quiet", "origin", "main"]);
+
+        let report = repo.pull_rebase().unwrap();
+        assert_eq!(report.outcome, PullOutcome::Updated, "{report:?}");
+        assert!(report.state.last_pull_error.is_none());
+        assert!(repo.has_upstream(), "upstream was configured defensively");
+        assert!(local_path.join("b.txt").is_file());
+    }
+
+    #[test]
+    fn pull_rebase_handles_unborn_local_on_non_empty_remote_and_branch_mismatch() {
+        let tmp = test_tmp::TestDir::new("repo-unborn-mismatch");
+
+        // 1. Unborn local repo (no commits yet) attached to a non-empty remote (README on main).
+        let bare_main = tmp.path().join("remote-main.git");
+        fs::create_dir(&bare_main).unwrap();
+        g(&bare_main, &["init", "--bare", "--quiet"]);
+        g(&bare_main, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let seed = tmp.path().join("seed-main");
+        g(
+            tmp.path(),
+            &[
+                "clone",
+                "--quiet",
+                &bare_main.to_string_lossy(),
+                &seed.to_string_lossy(),
+            ],
+        );
+        g(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        fs::write(seed.join("README.md"), "# Remote\n").unwrap();
+        g(&seed, &["add", "README.md"]);
+        g(&seed, &["commit", "--quiet", "-m", "init readme"]);
+        g(&seed, &["push", "--quiet", "origin", "main"]);
+
+        let unborn_path = tmp.path().join("unborn-local");
+        let unborn = Repo::init_local(&unborn_path).unwrap();
+        assert!(unborn.head().is_none());
+        unborn
+            .set_remote("origin", &bare_main.to_string_lossy())
+            .unwrap();
+        let report = unborn.pull_rebase().unwrap();
+        assert_eq!(report.outcome, PullOutcome::Updated, "{report:?}");
+        assert!(unborn.head().is_some());
+        assert!(unborn.has_upstream());
+        assert!(unborn_path.join("README.md").is_file());
+
+        // 2. Local repo on `main` attached to a remote whose branch is `master`.
+        let bare_master = tmp.path().join("remote-master.git");
+        fs::create_dir(&bare_master).unwrap();
+        g(&bare_master, &["init", "--bare", "--quiet"]);
+        g(&bare_master, &["symbolic-ref", "HEAD", "refs/heads/master"]);
+        let seed_m = tmp.path().join("seed-master");
+        g(
+            tmp.path(),
+            &[
+                "clone",
+                "--quiet",
+                &bare_master.to_string_lossy(),
+                &seed_m.to_string_lossy(),
+            ],
+        );
+        g(&seed_m, &["symbolic-ref", "HEAD", "refs/heads/master"]);
+        fs::write(seed_m.join("master.txt"), "from master\n").unwrap();
+        g(&seed_m, &["add", "master.txt"]);
+        g(&seed_m, &["commit", "--quiet", "-m", "init master"]);
+        g(&seed_m, &["push", "--quiet", "origin", "master"]);
+
+        let mismatch_path = tmp.path().join("mismatch-local");
+        let mismatch = Repo::init_local(&mismatch_path).unwrap();
+        mismatch
+            .set_remote("origin", &bare_master.to_string_lossy())
+            .unwrap();
+        let report = mismatch.pull_rebase().unwrap();
+        assert_eq!(report.outcome, PullOutcome::Updated, "{report:?}");
+        assert!(mismatch.has_upstream());
+        assert!(mismatch_path.join("master.txt").is_file());
+    }
+
+    #[test]
+    fn load_topics_reads_legacy_cycles_path_without_moving_or_deleting_it() {
+        let tmp = test_tmp::TestDir::new("repo-legacy-topics");
+        let repo = Repo::init_local(tmp.path().join("repo")).unwrap();
+        repo.create_cycle(&cycle("NOMAD")).unwrap();
+        let new_path = repo.topics_file("NOMAD").unwrap();
+        fs::remove_file(&new_path).unwrap();
+        let legacy_path = repo.legacy_topics_file("NOMAD").unwrap();
+        let legacy_yaml =
+            "- id: t-legacy\n  text: Legacy topic\n  status: open\n  opened_in: \"2026-11-01\"\n";
+        fs::write(&legacy_path, legacy_yaml).unwrap();
+
+        let loaded = repo.load_topics("NOMAD").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "t-legacy");
+        assert!(legacy_path.is_file(), "legacy file is not deleted on read");
+        assert!(!new_path.exists(), "read does not move legacy file");
+
+        let mut updated = loaded;
+        updated.push(Topic {
+            id: "t-new".into(),
+            text: "New topic".into(),
+            status: TopicStatus::Open,
+            opened_in: "2026-11-28".into(),
+            closed_in: None,
+        });
+        repo.save_topics("NOMAD", &updated).unwrap();
+        assert!(new_path.is_file());
+        assert!(legacy_path.is_file(), "legacy file must not be deleted on save");
+        let reloaded = repo.load_topics("NOMAD").unwrap();
+        assert_eq!(reloaded.len(), 2);
+    }
+
+    #[test]
+    fn pull_rebase_handles_manually_attached_custom_default_branch() {
+        let tmp = test_tmp::TestDir::new("repo-custom-default-branch");
+        let bare = tmp.path().join("bare-trunk.git");
+        fs::create_dir_all(&bare).unwrap();
+        g(&bare, &["init", "--bare", "--quiet"]);
+        g(&bare, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        g(&seed, &["init", "--quiet"]);
+        g(&seed, &["config", "user.name", "Test"]);
+        g(&seed, &["config", "user.email", "t@example.com"]);
+        g(&seed, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        g(&seed, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        fs::write(seed.join("trunk.txt"), "from trunk\n").unwrap();
+        g(&seed, &["add", "trunk.txt"]);
+        g(&seed, &["commit", "--quiet", "-m", "init trunk"]);
+        g(&seed, &["push", "--quiet", "origin", "trunk"]);
+        g(&seed, &["checkout", "--quiet", "-b", "feature"]);
+        fs::write(seed.join("feature.txt"), "from feature\n").unwrap();
+        g(&seed, &["add", "feature.txt"]);
+        g(&seed, &["commit", "--quiet", "-m", "init feature"]);
+        g(&seed, &["push", "--quiet", "origin", "feature"]);
+
+        let local_path = tmp.path().join("local-main");
+        let local = Repo::init_local(&local_path).unwrap();
+        local
+            .set_remote("origin", &bare.to_string_lossy())
+            .unwrap();
+        let report = local.pull_rebase().unwrap();
+        assert_eq!(report.outcome, PullOutcome::Updated, "{report:?}");
+        assert!(local.has_upstream());
+        assert!(local_path.join("trunk.txt").is_file());
+        assert!(!local_path.join("feature.txt").exists());
     }
 }

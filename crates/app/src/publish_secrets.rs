@@ -1132,6 +1132,60 @@ pub fn set_github_repo(
         .iter_mut()
         .find(|r| r.id == repo_id)
         .ok_or_else(|| IpcError::new("not_found", "this project repository is not registered"))?;
+    let github_clone_url = |api_base: &str, full_name: &str| {
+        format!("{}/{full_name}.git", publishers::addr::web_base(api_base))
+    };
+    let effective_api = api.as_deref().unwrap_or(github::DEFAULT_API);
+    if let Some(ref full_name) = repo {
+        // Real HTTPS GitHub / Enterprise endpoints: ensure the local Git repo has `origin`
+        // pointing at the attached repository so publishing actually pushes to it. Loopback
+        // `http://` addresses (used by local mock servers in tests) are excluded because they
+        // do not speak the Git smart-HTTP protocol.
+        if effective_api.starts_with("https://") {
+            let clone_url = github_clone_url(effective_api, full_name);
+            let git = match Repo::open(&setting.path) {
+                Ok(repo) if repo.is_git_repo() => repo,
+                Ok(_) if setting.kind == crate::settings::RepoKind::Local => {
+                    Repo::init_local(&setting.path)
+                        .map_err(|e| IpcError::new("git_failed", e.to_string()))?
+                }
+                Ok(_) => {
+                    return Err(IpcError::new(
+                        "git_failed",
+                        "the registered project folder is not a Git repository",
+                    ));
+                }
+                Err(e) => return Err(IpcError::new("git_failed", e.to_string())),
+            };
+            let actual_remote = git.remote_url("origin").ok().flatten();
+            let target_key = publishers::addr::remote_key(&clone_url);
+            let same_repo = actual_remote
+                .as_deref()
+                .and_then(publishers::addr::remote_key)
+                .is_some_and(|k| Some(k) == target_key);
+            if !same_repo {
+                git.set_remote("origin", &clone_url)
+                    .map_err(|e| IpcError::new("git_failed", e.to_string()))?;
+                setting.remote = Some(clone_url);
+            } else if setting.remote.as_deref().and_then(publishers::addr::remote_key) != target_key
+            {
+                setting.remote = actual_remote;
+            }
+        }
+    } else if setting.kind == crate::settings::RepoKind::Local {
+        if let Some(prev_repo) = setting.github_repo.as_deref() {
+            let prev_api = setting.github_api.as_deref().unwrap_or(github::DEFAULT_API);
+            let prev_url = github_clone_url(prev_api, prev_repo);
+            if setting.remote.as_deref() == Some(prev_url.as_str()) {
+                if let Ok(git) = Repo::open(&setting.path) {
+                    if git.is_git_repo() {
+                        let _ = git.remove_remote("origin");
+                    }
+                }
+                setting.remote = None;
+            }
+        }
+    }
     setting.github_repo = repo;
     setting.github_api = api.filter(|a| a != github::DEFAULT_API);
     Ok(setting.clone())
@@ -1386,6 +1440,15 @@ mod tests {
         .unwrap();
         assert_eq!(set.github_repo.as_deref(), Some(REPO));
         assert_eq!(
+            set.remote.as_deref(),
+            Some("https://github.com/owner/rover.git"),
+            "attaching a GitHub repo configures the git origin remote"
+        );
+        assert!(
+            Repo::open(&set.path).unwrap().status().unwrap().has_remote,
+            "local git repo now has origin remote"
+        );
+        assert_eq!(
             set.github_api, None,
             "the public API is the default and is not stored"
         );
@@ -1406,6 +1469,93 @@ mod tests {
         );
         let cleared = set_github_repo(repos, &id, Some(""), None).unwrap();
         assert_eq!((cleared.github_repo, cleared.github_api), (None, None));
+        assert_eq!(cleared.remote, None);
+    }
+
+    #[test]
+    fn set_github_repo_inits_local_git_updates_clone_and_preserves_non_github_remote() {
+        // 1. Plain local folder without .git gets initialized and origin configured.
+        let mut lab = Lab::new();
+        let plain_dir = lab.dir.path().join("plain-local");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let plain_id = "plain".to_string();
+        lab.settings.cycle_repos.push(CycleRepoSetting {
+            id: plain_id.clone(),
+            path: plain_dir.to_string_lossy().into_owned(),
+            remote: None,
+            kind: RepoKind::Local,
+            github_repo: None,
+            github_api: None,
+        });
+        let linked = set_github_repo(
+            &mut lab.settings.cycle_repos,
+            &plain_id,
+            Some("owner/plain"),
+            None,
+        )
+        .unwrap();
+        assert!(Repo::open(&plain_dir).unwrap().is_git_repo());
+        assert_eq!(
+            linked.remote.as_deref(),
+            Some("https://github.com/owner/plain.git")
+        );
+
+        // 2. RepoKind::Clone re-pointed to another GitHub repo updates origin and setting.remote.
+        let clone_dir = lab.dir.path().join("cloned");
+        let clone_repo = Repo::init_local(&clone_dir).unwrap();
+        clone_repo
+            .set_remote("origin", "https://github.com/owner/old.git")
+            .unwrap();
+        let clone_id = "cloned".to_string();
+        lab.settings.cycle_repos.push(CycleRepoSetting {
+            id: clone_id.clone(),
+            path: clone_dir.to_string_lossy().into_owned(),
+            remote: Some("https://github.com/owner/old.git".into()),
+            kind: RepoKind::Clone,
+            github_repo: Some("owner/old".into()),
+            github_api: None,
+        });
+        let repointed = set_github_repo(
+            &mut lab.settings.cycle_repos,
+            &clone_id,
+            Some("owner/new"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            repointed.remote.as_deref(),
+            Some("https://github.com/owner/new.git")
+        );
+
+        // 3. Unlinking a local repo with a non-GitHub origin preserves that origin.
+        let gitlab_dir = lab.dir.path().join("gitlab-local");
+        let gitlab_repo = Repo::init_local(&gitlab_dir).unwrap();
+        gitlab_repo
+            .set_remote("origin", "https://gitlab.example/team/repo.git")
+            .unwrap();
+        let gitlab_id = "gitlab".to_string();
+        lab.settings.cycle_repos.push(CycleRepoSetting {
+            id: gitlab_id.clone(),
+            path: gitlab_dir.to_string_lossy().into_owned(),
+            remote: Some("https://gitlab.example/team/repo.git".into()),
+            kind: RepoKind::Local,
+            github_repo: None,
+            github_api: None,
+        });
+        let unlinked =
+            set_github_repo(&mut lab.settings.cycle_repos, &gitlab_id, None, None).unwrap();
+        assert_eq!(
+            unlinked.remote.as_deref(),
+            Some("https://gitlab.example/team/repo.git")
+        );
+        assert!(
+            Repo::open(&gitlab_dir)
+                .unwrap()
+                .status()
+                .unwrap()
+                .has_remote,
+            "non-GitHub origin must not be removed on unlink"
+        );
     }
 
     #[test]
@@ -1939,6 +2089,75 @@ mod tests {
             .unwrap_err()
             .code,
             "invalid"
+        );
+    }
+
+    #[test]
+    fn set_github_repo_updates_origin_when_host_or_git_remote_differs() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let id = lab.settings.cycle_repos[0].id.clone();
+
+        // Start with a non-GitHub remote that shares the same `owner/rover` suffix.
+        lab.repo()
+            .set_remote("origin", "https://gitlab.com/owner/rover.git")
+            .unwrap();
+        lab.settings.cycle_repos[0].remote =
+            Some("https://gitlab.com/owner/rover.git".to_string());
+
+        // Attaching GitHub.com `owner/rover` must replace the non-GitHub origin.
+        let updated = set_github_repo(
+            &mut lab.settings.cycle_repos,
+            &id,
+            Some(REPO),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            updated.remote.as_deref(),
+            Some("https://github.com/owner/rover.git")
+        );
+        assert_eq!(
+            lab.repo().remote_url("origin").unwrap().as_deref(),
+            Some("https://github.com/owner/rover.git")
+        );
+
+        // Switching to a GHE instance with the same `owner/rover` must also update origin.
+        let ghe = set_github_repo(
+            &mut lab.settings.cycle_repos,
+            &id,
+            Some(REPO),
+            Some("https://ghe.example.com/api/v3"),
+        )
+        .unwrap();
+        assert_eq!(
+            ghe.remote.as_deref(),
+            Some("https://ghe.example.com/owner/rover.git")
+        );
+        assert_eq!(
+            lab.repo().remote_url("origin").unwrap().as_deref(),
+            Some("https://ghe.example.com/owner/rover.git")
+        );
+
+        // An SSH remote on the same host and repo is preserved.
+        lab.repo()
+            .set_remote("origin", "git@github.com:owner/rover.git")
+            .unwrap();
+        lab.settings.cycle_repos[0].remote = Some("git@github.com:owner/rover.git".to_string());
+        let ssh_kept = set_github_repo(
+            &mut lab.settings.cycle_repos,
+            &id,
+            Some(REPO),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ssh_kept.remote.as_deref(),
+            Some("git@github.com:owner/rover.git")
+        );
+        assert_eq!(
+            lab.repo().remote_url("origin").unwrap().as_deref(),
+            Some("git@github.com:owner/rover.git")
         );
     }
 }

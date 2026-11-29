@@ -1068,6 +1068,164 @@ impl Publishing {
         apply_local_completions(&mut dto, &completions);
         Ok(dto)
     }
+
+    /// Queues a `SetIssueState` outbox operation to close (when `done == true`) or reopen
+    /// (when `done == false`) the GitHub issue backing `task_key`, when the project is linked
+    /// to GitHub with issue sync enabled. Returns `true` if an operation was queued.
+    pub fn sync_task_done(
+        &self,
+        cycle_id: &str,
+        task_key: &str,
+        done: bool,
+    ) -> IpcResult<bool> {
+        let Some(located) = cycles::locate(&self.env.repos(), cycle_id)? else {
+            return Ok(false);
+        };
+        if github_identity(&located.setting).is_err() {
+            return Ok(false);
+        }
+        let issues_enabled = located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.targets.github.as_ref())
+            .is_none_or(|g| g.issues);
+        if !issues_enabled {
+            return Ok(false);
+        }
+        let cache = located
+            .repo
+            .issue_cache_path(cycle_id)
+            .map(|p| IssueCache::load(&p))
+            .unwrap_or_default();
+
+        let issue_number = cycle_store::issue_number(task_key).or_else(|| {
+            let (folder, item_id) = task_key.split_once('/')?;
+            let meetings_dir = match located
+                .entry
+                .cycle
+                .as_ref()
+                .and_then(|c| c.targets.github.as_ref())
+            {
+                Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id).ok()?,
+                None => located.repo.meetings_dir(cycle_id).ok()?,
+            };
+            let text = std::fs::read_to_string(meetings_dir.join(folder).join("meeting.json"))
+                .ok()?;
+            let draft = Draft::from_json_str(&text).ok()?;
+            cache
+                .links
+                .iter()
+                .find(|l| l.meeting == draft.meeting_id && l.item == item_id)
+                .map(|l| l.number)
+        });
+        let Some(number) = issue_number else {
+            return Ok(false);
+        };
+
+        let meeting_id = self.with_store(|s| {
+            if let Some(link) = cache.links.iter().find(|l| l.number == number) {
+                if s.get_meeting(&link.meeting)?.is_some() {
+                    return Ok(Some(link.meeting.clone()));
+                }
+            }
+            for op in s.list_ops(None)? {
+                if op.kind == OutboxKind::CreateIssue {
+                    let same_cycle = serde_json::from_str::<Value>(&op.payload)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("cycle")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .as_deref()
+                        == Some(cycle_id);
+                    let matched = same_cycle
+                        && op
+                            .result
+                            .as_deref()
+                            .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                            .and_then(|v| v.get("number").and_then(Value::as_u64))
+                            == Some(number);
+                    if matched && s.get_meeting(&op.meeting_id)?.is_some() {
+                        return Ok(Some(op.meeting_id));
+                    }
+                }
+            }
+            Ok(None)
+        })?;
+        let Some(meeting_id) = meeting_id else {
+            return Err(IpcError::new(
+                "not_found",
+                format!("GitHub issue #{number} is not linked to any local meeting"),
+            ));
+        };
+
+        let now = self.env.now_ms();
+        let action = if done { "close" } else { "reopen" };
+        let prefix = format!("task-status:{number}:");
+        let inserted = self.with_store_ipc(|s| {
+            let matching: Vec<_> = s
+                .list_ops(Some(&meeting_id))?
+                .into_iter()
+                .filter(|o| {
+                    o.kind == OutboxKind::SetIssueState && o.op_key.starts_with(&prefix)
+                })
+                .collect();
+            let last_active = matching
+                .iter()
+                .filter(|o| o.state != OpState::Cancelled)
+                .max_by_key(|o| o.id);
+            if let Some(prev) = last_active {
+                if prev.op_key.ends_with(&format!(":{action}")) {
+                    return Ok(false);
+                }
+            }
+            let prev_seq = matching
+                .iter()
+                .filter_map(|o| {
+                    o.op_key
+                        .strip_prefix(&prefix)
+                        .and_then(|rest| rest.split(':').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .max()
+                .unwrap_or(0);
+            let seq = prev_seq + 1;
+            let payload = publishers::plan::StatusPayload {
+                cycle: cycle_id.to_string(),
+                date: format_utc_date(now.max(0) as u64),
+                proposal_id: format!("task-{number}-{seq}-{action}"),
+                number,
+                open: !done,
+                reason: if done {
+                    "Marked done in Blah Blah Bot".to_string()
+                } else {
+                    "Reopened in Blah Blah Bot".to_string()
+                },
+                quote: None,
+                time_ms: None,
+                anchor: None,
+            };
+            let payload_json = serde_json::to_string(&payload)
+                .map_err(|e| IpcError::new("internal", format!("status payload: {e}")))?;
+            let new_op = store::NewOp {
+                meeting_id: meeting_id.clone(),
+                target: OutboxTarget::Issues,
+                kind: OutboxKind::SetIssueState,
+                op_key: format!("task-status:{number}:{seq}:{action}"),
+                payload: payload_json,
+                after_op_key: last_active.map(|o| o.op_key.clone()),
+            };
+            let (_, inserted) = s.enqueue_op(&new_op, now)?;
+            Ok(inserted)
+        })?;
+        if inserted {
+            self.env.outbox_changed();
+            self.wake();
+        }
+        Ok(inserted)
+    }
 }
 
 /// Moves the open issues the user ticked off in the application (kept in

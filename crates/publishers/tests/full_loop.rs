@@ -98,7 +98,7 @@ fn a_demo_meeting_reaches_the_repository_the_issues_and_the_channel() {
         "meetings/NOMAD/2026-11-13/report.md",
         "meetings/NOMAD/2026-11-13/transcript.md",
         "meetings/NOMAD/2026-11-13/img/0001-00-12-41.png",
-        "cycles/NOMAD/topics.yaml",
+        "meetings/NOMAD/topics.yaml",
         "cycles/NOMAD/cycle.yaml",
     ] {
         assert!(paths.contains(&want.to_string()), "{want} in {paths:?}");
@@ -110,7 +110,7 @@ fn a_demo_meeting_reaches_the_repository_the_issues_and_the_channel() {
     assert!(lab
         .remote_show("meetings/NOMAD/2026-11-13/report.md")
         .contains("Design the mount"));
-    let topics = cycle_store::parse_topics(&lab.remote_show("cycles/NOMAD/topics.yaml")).unwrap();
+    let topics = cycle_store::parse_topics(&lab.remote_show("meetings/NOMAD/topics.yaml")).unwrap();
     let by_id = |id: &str| topics.iter().find(|t| t.id == id).cloned();
     assert_eq!(
         by_id("t-2").unwrap().status,

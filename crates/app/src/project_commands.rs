@@ -312,8 +312,22 @@ where
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("projects").join(id));
             fs::create_dir_all(&repo_dir)?;
-            Repo::init_local(&repo_dir)?;
-            register_or_update_repo(settings, id, &repo_dir, None, RepoKind::Local, github_repo)
+            let repo = Repo::init_local(&repo_dir)?;
+            let remote = if let Some(parsed) = github_repo
+                .as_deref()
+                .and_then(publishers::github::RepoRef::parse)
+            {
+                let url = format!(
+                    "{}/{}.git",
+                    publishers::addr::web_base(publishers::github::DEFAULT_API),
+                    parsed.full_name()
+                );
+                repo.set_remote("origin", &url)?;
+                Some(url)
+            } else {
+                None
+            };
+            register_or_update_repo(settings, id, &repo_dir, remote, RepoKind::Local, github_repo)
         }
         "existing" => {
             let remote = req

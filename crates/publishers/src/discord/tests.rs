@@ -77,6 +77,7 @@ fn spec<'a>(d: &'a Draft, people: &'a [Participant], report_link: &'a str) -> Te
         title: "Weekly sync",
         report_link,
         issue_links: "",
+        report_attached: !is_absolute_http_url(report_link),
     }
 }
 
@@ -854,6 +855,19 @@ fn a_short_meeting_is_not_touched_and_a_link_that_cannot_fit_falls_back_to_split
     assert!(!text.contains(SHORTENED_NOTE));
     assert_eq!(fit_in_one_message(&text, MAX_CONTENT_UNITS), text);
 
+    // Relative report link (or empty link) is replaced with plain text, never `[Full report](report.md)`.
+    for bad in ["report.md", "./report.md", ""] {
+        let rendered = render_text(&spec(&d, &people, bad)).unwrap();
+        assert!(
+            !rendered.contains("](report.md)") && !rendered.contains("](./report.md)") && !rendered.contains("]()"),
+            "relative link leaked for {bad:?}: {rendered}"
+        );
+        assert!(
+            rendered.contains(REPORT_ATTACHED_NOTE),
+            "expected plain-text note for {bad:?}: {rendered}"
+        );
+    }
+
     // A report address longer than half a message cannot be kept next to a cut: the text is
     // left whole, and the splitting of the plan still keeps every message within the limit.
     let long_link = format!("https://example.test/{}", "a".repeat(1500));
@@ -1077,4 +1091,28 @@ fn a_redirect_is_refused_and_not_followed() {
     .unwrap_err();
     assert_eq!(err.error.kind, ErrorKind::Redirect);
     assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn sanitize_relative_links_handles_parentheses_and_unattached_report() {
+    let d = draft(json!([]), "Short summary.");
+    let people = Vec::new();
+    let mut s = spec(&d, &people, "report(1).md");
+    s.report_attached = false;
+    let out = render_text(&s).unwrap();
+    assert!(!out.contains("](report(1).md)"), "{out}");
+    assert!(
+        !out.contains(REPORT_ATTACHED_NOTE),
+        "must not claim report is attached when report_attached is false: {out}"
+    );
+    let sanitized = sanitize_relative_links("See [Doc](notes(2).md) and [Full report](report.md)", false);
+    assert_eq!(sanitized, "See Doc and Full report");
+    let sanitized_attached =
+        sanitize_relative_links("See [Doc](notes(2).md) and [Full report](report.md)", true);
+    assert_eq!(sanitized_attached, "See Doc and Full report attached.");
+    // Closing bracket inside the candidate label is not a Markdown link and must stay intact.
+    assert_eq!(
+        sanitize_relative_links("[tag] note ](something)", true),
+        "[tag] note ](something)"
+    );
 }

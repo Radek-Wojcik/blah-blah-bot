@@ -73,12 +73,79 @@ pub struct TextSpec<'a> {
     /// Lines that link the issues made from the meeting (`Issues:` and a list), already safe
     /// to post; empty when there are none. They follow the template.
     pub issue_links: &'a str,
+    /// Whether `report.md` is actually attached to the Discord message(s); controls whether a
+    /// relative `[Full report](...)` link becomes `"Full report attached."` or plain `"Full report"`.
+    pub report_attached: bool,
 }
 
 /// Shown where the short message was cut.
 const SHORTENED_NOTE: &str = "_(shortened, the rest is in the full report)_";
 /// Starts the paragraph of the built-in template that links the report.
 const REPORT_LINK_PARAGRAPH: &str = "[Full report](";
+/// Plain-text footer used when no remote URL is available and the report is attached instead.
+pub const REPORT_ATTACHED_NOTE: &str = "Full report attached.";
+
+/// Whether `url` is an absolute `http://` or `https://` URL usable as a Discord link.
+pub fn is_absolute_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+/// Replaces relative or empty Markdown links `[label](target)` so Discord never displays raw
+/// relative paths like `[Full report](report.md)`. Absolute `http://`/`https://` links are
+/// kept intact. Balanced parentheses inside `target` (e.g. `report(1).md`) are handled.
+fn sanitize_relative_links(text: &str, report_attached: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_bracket = &rest[open_bracket + 1..];
+        let Some(close_bracket) = after_bracket.find("](") else {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        };
+        let label = &after_bracket[..close_bracket];
+        if label.contains('\n') || label.contains('[') || label.contains(']') {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        }
+        let after_paren = &after_bracket[close_bracket + 2..];
+        let mut depth = 0usize;
+        let mut close_paren = None;
+        for (idx, ch) in after_paren.char_indices() {
+            match ch {
+                '\n' => break,
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        close_paren = Some(idx);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(close_paren) = close_paren else {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        };
+        let target = &after_paren[..close_paren];
+        if is_absolute_http_url(target) {
+            out.push_str(&rest[open_bracket..open_bracket + 1 + close_bracket + 2 + close_paren + 1]);
+        } else if label.trim().eq_ignore_ascii_case("Full report") && report_attached {
+            out.push_str(REPORT_ATTACHED_NOTE);
+        } else {
+            out.push_str(label);
+        }
+        rest = &after_paren[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
 
 /// The text of the message, before it is split.
 ///
@@ -89,10 +156,15 @@ const REPORT_LINK_PARAGRAPH: &str = "[Full report](";
 /// template of the cycle is the cycle's own choice and is not cut here; it is split into
 /// messages instead (see [`build_plan`]).
 pub fn render_text(spec: &TextSpec<'_>) -> Result<String, Vec<ValidationIssue>> {
+    let report_link = if is_absolute_http_url(spec.report_link) {
+        spec.report_link.trim().to_string()
+    } else {
+        String::new()
+    };
     let opts = RenderOptions {
         title: spec.title.to_string(),
         variant: Variant::Chat,
-        report_link: spec.report_link.to_string(),
+        report_link,
         discord_mentions: true,
         ..RenderOptions::default()
     };
@@ -102,7 +174,7 @@ pub fn render_text(spec: &TextSpec<'_>) -> Result<String, Vec<ValidationIssue>> 
         spec.template_body.unwrap_or(SHORT_TEMPLATE_TEXT),
         &opts,
     )?;
-    let mut text = rendered;
+    let mut text = sanitize_relative_links(&rendered, spec.report_attached);
     let links = spec.issue_links.trim();
     if !links.is_empty() {
         text = format!("{}\n\n{links}", text.trim_end());
@@ -119,7 +191,10 @@ pub fn fit_in_one_message(text: &str, limit: usize) -> String {
     if content_units(text) <= limit {
         return text.to_string();
     }
-    let Some(at) = text.rfind(&format!("\n\n{REPORT_LINK_PARAGRAPH}")) else {
+    let Some(at) = text
+        .rfind(&format!("\n\n{REPORT_LINK_PARAGRAPH}"))
+        .or_else(|| text.rfind(&format!("\n\n{REPORT_ATTACHED_NOTE}")))
+    else {
         return text.to_string();
     };
     let head = &text[..at];
@@ -324,6 +399,7 @@ impl Attachment {
             Some("jpg" | "jpeg") => "image/jpeg",
             Some("gif") => "image/gif",
             Some("webp") => "image/webp",
+            Some("md" | "markdown") => "text/markdown; charset=utf-8",
             _ => "application/octet-stream",
         }
     }

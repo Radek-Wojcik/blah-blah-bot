@@ -286,7 +286,7 @@ fn link_remote(
         .map_err(|e| e.message)?
         .ok_or_else(|| "the new project was not found".to_string())?;
     let git = Repo::open(&located.setting.path).map_err(|e| e.to_string())?;
-    git.add_remote("origin", &repo.clone_url)
+    git.set_remote("origin", &repo.clone_url)
         .map_err(|e| e.to_string())?;
     if let Some(entry) = settings
         .cycle_repos

@@ -399,8 +399,8 @@ export function ProjectDetailView({
   }, [backend, cycleId]);
 
   const loadBriefing = useCallback(
-    (forcePull: boolean) => {
-      setError(null);
+    (forcePull: boolean, preserveError = false) => {
+      if (!preserveError) setError(null);
       setRefreshing(true);
       const run = forcePull
         ? backend.getBriefing(cycleId, true)
@@ -451,13 +451,18 @@ export function ProjectDetailView({
 
   const toggleTaskDone = useCallback(
     (taskKey: string, nextDone: boolean) => {
+      setError(null);
+      let hadError = false;
       void backend
         .setTaskDone(cycleId, taskKey, nextDone)
-        .then(() => {
-          loadBriefing(false);
-          reloadTasks();
+        .catch((e) => {
+          hadError = true;
+          setError(errorMessage(e));
         })
-        .catch((e) => setError(errorMessage(e)));
+        .finally(() => {
+          loadBriefing(false, hadError);
+          reloadTasks();
+        });
     },
     [backend, cycleId, loadBriefing, reloadTasks],
   );

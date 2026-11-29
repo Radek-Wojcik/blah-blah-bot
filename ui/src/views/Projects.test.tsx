@@ -197,6 +197,229 @@ describe("ProjectsView and ProjectWizard", () => {
     );
     expect(onOpenProject).toHaveBeenCalledWith("LUNAR-SCOUT");
   });
+
+  it("refreshes online project cards on outbox events without hammering offline projects", async () => {
+    let outboxListener: (() => void) | null = null;
+    let cyclesListener: (() => void) | null = null;
+    let openCount = 3;
+
+    const base = createMockBackend({ clockRate: 0 });
+    const cycles = [
+      {
+        id: "ONLINE",
+        name: "Online project",
+        participants: [],
+        participantsCount: 0,
+        defaultMode: "fixed" as const,
+        repoId: "r1",
+        repoPath: "/tmp/online",
+        valid: true,
+        issues: [],
+        stateAsOf: "2026-11-12",
+        offline: false,
+      },
+      {
+        id: "OFFLINE",
+        name: "Offline project",
+        participants: [],
+        participantsCount: 0,
+        defaultMode: "fixed" as const,
+        repoId: "r2",
+        repoPath: "/tmp/offline",
+        valid: true,
+        issues: [],
+        stateAsOf: "2026-11-12",
+        offline: true,
+      },
+    ];
+    const makeBriefing = (cycleId: string, offline: boolean, count: number) => ({
+      cycleId,
+      cycleName: cycleId === "ONLINE" ? "Online project" : "Offline project",
+      today: "2026-11-12",
+      openCount: count,
+      overdueCount: 0,
+      groups: [],
+      done: [],
+      topics: [],
+      hasRemote: true,
+      stateAsOf: "2026-11-12",
+      offline,
+      fromCache: offline,
+      pull: null,
+      error: offline ? "network down" : null,
+      warnings: [],
+    });
+
+    const getBriefing = vi.fn(async (cycleId: string, refresh: boolean) => {
+      if (cycleId === "ONLINE") {
+        if (refresh) openCount = 5;
+        return makeBriefing("ONLINE", false, openCount);
+      }
+      return makeBriefing("OFFLINE", true, 1);
+    });
+
+    const backend: Backend = {
+      ...base,
+      listCycles: async () => cycles,
+      listMeetings: async () => [],
+      getBriefing,
+      onOutboxChanged: async (cb) => {
+        outboxListener = () => cb({ ops: [], offline: [], nowUnixMs: 0 });
+        return () => {
+          outboxListener = null;
+        };
+      },
+      onCyclesChanged: async (cb) => {
+        cyclesListener = cb;
+        return () => {
+          cyclesListener = null;
+        };
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    // Initial mount: ONLINE already has stateAsOf and is not offline -> no refresh=true yet.
+    // OFFLINE gets one initial refresh=true attempt.
+    expect(getBriefing.mock.calls.filter(([id, r]) => id === "ONLINE" && r === true).length).toBe(
+      0,
+    );
+    expect(getBriefing.mock.calls.filter(([id, r]) => id === "OFFLINE" && r === true).length).toBe(
+      1,
+    );
+    expect(host.textContent).toContain("3 open tasks");
+
+    // Outbox finishes publishing new issues: ONLINE refreshes (refresh=true) and updates card;
+    // OFFLINE is NOT hammered again with refresh=true.
+    await act(async () => {
+      outboxListener?.();
+    });
+    await flush();
+
+    expect(getBriefing.mock.calls.filter(([id, r]) => id === "ONLINE" && r === true).length).toBe(
+      1,
+    );
+    expect(getBriefing.mock.calls.filter(([id, r]) => id === "OFFLINE" && r === true).length).toBe(
+      1,
+    );
+    expect(host.textContent).toContain("5 open tasks");
+
+    // Subsequent cycles event does not trigger another refresh=true on OFFLINE either.
+    await act(async () => {
+      cyclesListener?.();
+    });
+    await flush();
+
+    expect(getBriefing.mock.calls.filter(([id, r]) => id === "OFFLINE" && r === true).length).toBe(
+      1,
+    );
+  });
+
+  it("does not lose outbox refresh=true when a concurrent cycles event cancels the in-flight effect", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    let outboxListener: (() => void) | null = null;
+    let cyclesListener: (() => void) | null = null;
+    let openCount = 3;
+    let holdNextCached = false;
+    let releaseHeldCached: () => void = () => {};
+
+    const makeCycles = () => [
+      {
+        id: "ONLINE",
+        name: "Online project",
+        participants: [],
+        participantsCount: 0,
+        defaultMode: "fixed" as const,
+        repoId: "r-online",
+        repoPath: "/tmp/online",
+        valid: true,
+        issues: [],
+        stateAsOf: "2026-11-12",
+        offline: false,
+      },
+    ];
+    const makeBriefing = (count: number) => ({
+      cycleId: "ONLINE",
+      cycleName: "Online project",
+      today: "2026-11-12",
+      openCount: count,
+      overdueCount: 0,
+      groups: [],
+      done: [],
+      topics: [],
+      hasRemote: true,
+      stateAsOf: "2026-11-12",
+      offline: false,
+      fromCache: false,
+      pull: null,
+      error: null,
+      warnings: [],
+    });
+
+    const getBriefing = vi.fn(async (_cycleId: string, refresh: boolean) => {
+      if (!refresh && holdNextCached) {
+        holdNextCached = false;
+        await new Promise<void>((resolve) => {
+          releaseHeldCached = resolve;
+        });
+      }
+      if (refresh) openCount = 7;
+      return makeBriefing(openCount);
+    });
+
+    const backend: Backend = {
+      ...base,
+      listCycles: async () => makeCycles(),
+      listMeetings: async () => [],
+      getBriefing,
+      onOutboxChanged: async (cb) => {
+        outboxListener = () => cb({ ops: [], offline: [], nowUnixMs: 0 });
+        return () => {
+          outboxListener = null;
+        };
+      },
+      onCyclesChanged: async (cb) => {
+        cyclesListener = cb;
+        return () => {
+          cyclesListener = null;
+        };
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(host.textContent).toContain("3 open tasks");
+
+    // Trigger outbox change while holding its cached getBriefing(false) in flight,
+    // then fire a concurrent cycles event that cancels the first effect before it finishes.
+    holdNextCached = true;
+    await act(async () => {
+      outboxListener?.();
+    });
+    await act(async () => {
+      cyclesListener?.();
+    });
+    releaseHeldCached();
+    await flush();
+
+    expect(getBriefing.mock.calls.filter(([id, r]) => id === "ONLINE" && r === true).length).toBe(
+      1,
+    );
+    expect(host.textContent).toContain("7 open tasks");
+  });
 });
 
 describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () => {
@@ -695,6 +918,38 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     expect(setDoneSpy).toHaveBeenCalledTimes(1);
+    const doneList = host.querySelector('ul[aria-label="Done tasks"]')!;
+    expect(doneList.querySelectorAll("li").length).toBeGreaterThan(0);
+  });
+
+  it("shows an error and still refreshes tasks when setTaskDone fails to sync with GitHub", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const origSetTaskDone = backend.setTaskDone.bind(backend);
+    vi.spyOn(backend, "setTaskDone").mockImplementation(async (c, k, d) => {
+      await origSetTaskDone(c, k, d);
+      throw {
+        code: "not_found",
+        message: "Saved locally, but could not update GitHub: GitHub issue #9 is not linked",
+      };
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const openList = host.querySelector('ul[aria-label="Top action items"]')!;
+    const firstCheckbox = openList.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => {
+      firstCheckbox.click();
+    });
+    await flush();
+
+    expect(host.textContent).toContain("could not update GitHub");
     const doneList = host.querySelector('ul[aria-label="Done tasks"]')!;
     expect(doneList.querySelectorAll("li").length).toBeGreaterThan(0);
   });
