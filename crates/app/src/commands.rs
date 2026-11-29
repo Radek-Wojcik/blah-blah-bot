@@ -239,3 +239,177 @@ pub fn save_last_sources(state: State<'_, AppState>, keys: Vec<String>) -> IpcRe
         Ok(s.last_source_keys.clone())
     })
 }
+
+/// Validates that `raw` is a clean `http://` or `https://` URL with a non-empty host and no
+/// whitespace, control characters, quotes, or backslashes. Rejects `file:`, `javascript:`, `data:`,
+/// `ms-settings:`, UNC paths, malformed IPv6 literals, etc. Returns the normalized URL string.
+pub(crate) fn validate_external_url(raw: &str) -> IpcResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::new("invalid_url", "URL cannot be empty"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+    {
+        return Err(IpcError::new(
+            "invalid_url",
+            "URL contains forbidden characters",
+        ));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(IpcError::new(
+            "invalid_url",
+            "only http and https links can be opened",
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(IpcError::new(
+            "invalid_url",
+            "only http and https links can be opened",
+        ));
+    }
+    if rest.is_empty() || rest.starts_with(['/', '?', '#', '\\']) {
+        return Err(IpcError::new(
+            "invalid_url",
+            "URL is missing a valid host name",
+        ));
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|_| IpcError::new("invalid_url", "URL is malformed"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(IpcError::new(
+            "invalid_url",
+            "only http and https links can be opened",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(IpcError::new(
+            "invalid_url",
+            "URL is missing a valid host name",
+        ));
+    };
+    if host.is_empty() || host.starts_with('.') {
+        return Err(IpcError::new(
+            "invalid_url",
+            "URL is missing a valid host name",
+        ));
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+#[cfg(windows)]
+fn launch_external_url(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `op` and `target` are NUL-terminated UTF-16 buffers valid for the duration of the call.
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("could not open the link in the browser (code {ret})"))
+    }
+}
+
+#[cfg(not(windows))]
+fn launch_external_url(url: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open the link in the browser: {e}"))
+}
+
+/// Opens an `http://` or `https://` URL in the user's default browser.
+#[tauri::command]
+pub fn open_external_url(url: String) -> IpcResult<()> {
+    let safe = validate_external_url(&url)?;
+    launch_external_url(&safe).map_err(|msg| IpcError::new("open_failed", msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_url;
+
+    #[test]
+    fn validate_external_url_allows_http_and_https() {
+        assert_eq!(
+            validate_external_url("https://github.com/settings/tokens?type=beta").unwrap(),
+            "https://github.com/settings/tokens?type=beta"
+        );
+        assert_eq!(
+            validate_external_url("  http://localhost:8080/path#frag  ").unwrap(),
+            "http://localhost:8080/path#frag"
+        );
+        assert_eq!(
+            validate_external_url("HTTPS://discord.com/developers/applications").unwrap(),
+            "https://discord.com/developers/applications"
+        );
+        assert_eq!(
+            validate_external_url("https://[::1]:8443/ok").unwrap(),
+            "https://[::1]:8443/ok"
+        );
+    }
+
+    #[test]
+    fn validate_external_url_rejects_disallowed_schemes_and_malformed_inputs() {
+        for bad in [
+            "",
+            "   ",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "mailto:user@example.com",
+            "ms-settings:display",
+            "ftp://example.com/file",
+            "transcript.md",
+            "\\\\server\\share\\file",
+            "http://\\\\server\\share",
+            "http://\\host\\share",
+            "https://example.com/a\\b",
+            "https://example.com/\"quote\"",
+            "https://example.com/?a=\"b\"",
+            "https://[]",
+            "https://[::1",
+            "https://.example.com/path",
+            "https://",
+            "https:///no-host",
+            "https://example.com/has space",
+            "https://example.com/has\nnewline",
+            "https://example.com/c1\u{0085}control",
+        ] {
+            let err = validate_external_url(bad).expect_err(&format!("expected {bad:?} to fail"));
+            assert_eq!(err.code, "invalid_url", "bad input: {bad:?}");
+        }
+    }
+}

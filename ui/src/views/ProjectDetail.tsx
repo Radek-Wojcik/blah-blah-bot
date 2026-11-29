@@ -9,6 +9,7 @@ import type { Briefing, BriefingTask, CycleDetails, CycleTask, MeetingSummary } 
 import { canProcess, jobStateLabel } from "../processing";
 import { taskCounts, tasksAsOf } from "../publish";
 import { CycleTasksView } from "./CycleTasks";
+import { ExternalLink } from "./ExternalLink";
 import { ImportMeetingModal } from "./ImportMeetingModal";
 import { Modal } from "./Modal";
 import { ProjectSettingsModal } from "./ProjectSettingsModal";
@@ -170,15 +171,13 @@ export function MeetingRowCard(props: {
 
       <div className="card-actions" style={{ marginTop: 0 }}>
         {safeUrl && (
-          <a
+          <ExternalLink
             className="btn btn-small"
             href={safeUrl}
-            target="_blank"
-            rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
           >
             View on GitHub
-          </a>
+          </ExternalLink>
         )}
         <button className="btn btn-small" type="button" onClick={() => onOpen(m.id)}>
           Open
@@ -296,14 +295,9 @@ function TaskRow({
         </span>
       </div>
       {safeUrl && (
-        <a
-          className="btn btn-small btn-ghost"
-          href={safeUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
+        <ExternalLink className="btn btn-small btn-ghost" href={safeUrl}>
           Issue
-        </a>
+        </ExternalLink>
       )}
     </li>
   );
@@ -345,14 +339,9 @@ function CycleIssueRow({
         )}
       </div>
       {safeUrl && (
-        <a
-          className="btn btn-small btn-ghost"
-          href={safeUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
+        <ExternalLink className="btn btn-small btn-ghost" href={safeUrl}>
           Issue
-        </a>
+        </ExternalLink>
       )}
     </li>
   );

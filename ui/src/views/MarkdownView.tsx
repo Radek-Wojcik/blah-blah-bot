@@ -1,47 +1,66 @@
 import { Fragment, type ReactNode, useMemo } from "react";
 import { type Block, type Inline, parseMarkdown } from "../markdown";
+import { ExternalLink } from "./ExternalLink";
 
-function inline(nodes: Inline[]): ReactNode {
+function isTranscriptTarget(target: string): boolean {
+  const clean = target.trim().replace(/\\/g, "/").toLowerCase();
+  return clean === "transcript.md" || clean.endsWith("/transcript.md");
+}
+
+function inline(nodes: Inline[], onOpenTranscript?: () => void): ReactNode {
   return nodes.map((n, i) => {
     switch (n.kind) {
       case "text":
         return <Fragment key={i}>{n.text}</Fragment>;
       case "bold":
-        return <strong key={i}>{inline(n.children)}</strong>;
+        return <strong key={i}>{inline(n.children, onOpenTranscript)}</strong>;
       case "italic":
-        return <em key={i}>{inline(n.children)}</em>;
+        return <em key={i}>{inline(n.children, onOpenTranscript)}</em>;
       case "code":
         return <code key={i}>{n.text}</code>;
       case "link":
         return (
-          <a key={i} href={n.href} target="_blank" rel="noreferrer noopener">
-            {inline(n.children)}
-          </a>
+          <ExternalLink key={i} href={n.href}>
+            {inline(n.children, onOpenTranscript)}
+          </ExternalLink>
         );
       case "ref":
+        if (onOpenTranscript && isTranscriptTarget(n.target)) {
+          return (
+            <button
+              key={i}
+              type="button"
+              className="md-ref md-ref-btn"
+              title="Open full transcript"
+              onClick={onOpenTranscript}
+            >
+              {inline(n.children, onOpenTranscript)}
+            </button>
+          );
+        }
         return (
           <span key={i} className="md-ref" title={`Link to ${n.target}`}>
-            {inline(n.children)}
+            {inline(n.children, onOpenTranscript)}
           </span>
         );
     }
   });
 }
 
-function block(b: Block, i: number): ReactNode {
+function block(b: Block, i: number, onOpenTranscript?: () => void): ReactNode {
   switch (b.kind) {
     case "heading": {
       const Tag = `h${Math.min(6, b.level + 1)}` as "h2";
       return (
         <Tag key={i} className={`md-h md-h${b.level}`}>
-          {inline(b.children)}
+          {inline(b.children, onOpenTranscript)}
         </Tag>
       );
     }
     case "paragraph":
-      return <p key={i}>{inline(b.children)}</p>;
+      return <p key={i}>{inline(b.children, onOpenTranscript)}</p>;
     case "quote":
-      return <blockquote key={i}>{inline(b.children)}</blockquote>;
+      return <blockquote key={i}>{inline(b.children, onOpenTranscript)}</blockquote>;
     case "rule":
       return <hr key={i} />;
     case "code":
@@ -59,7 +78,7 @@ function block(b: Block, i: number): ReactNode {
               {item.checked !== null && (
                 <input type="checkbox" checked={item.checked} disabled aria-label="Task" readOnly />
               )}
-              {inline(item.children)}
+              {inline(item.children, onOpenTranscript)}
             </li>
           ))}
         </Tag>
@@ -77,6 +96,7 @@ export function MarkdownView(props: {
   source: string;
   variant: "github" | "discord";
   label: string;
+  onOpenTranscript?: () => void;
 }) {
   const blocks = useMemo(() => parseMarkdown(props.source), [props.source]);
   if (props.variant === "discord") {
@@ -89,14 +109,16 @@ export function MarkdownView(props: {
           <p className="discord-author">
             <strong>Blah Blah Bot</strong> <span className="discord-tag">APP</span>
           </p>
-          <div className="md md-discord">{blocks.map(block)}</div>
+          <div className="md md-discord">
+            {blocks.map((b, i) => block(b, i, props.onOpenTranscript))}
+          </div>
         </div>
       </div>
     );
   }
   return (
     <article className="md md-github" aria-label={props.label} tabIndex={0}>
-      {blocks.map(block)}
+      {blocks.map((b, i) => block(b, i, props.onOpenTranscript))}
     </article>
   );
 }

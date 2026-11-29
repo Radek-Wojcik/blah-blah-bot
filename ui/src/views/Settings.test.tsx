@@ -86,12 +86,12 @@ afterEach(() => {
 });
 
 describe("SettingsView", () => {
-  it("switches across all 5 tabs and renders each section cleanly", async () => {
+  it("switches across all 6 tabs and renders each section cleanly", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     await mount(backend);
 
     expect(host.querySelector(".settings-shell")).not.toBeNull();
-    expect(host.querySelectorAll('[role="tab"]').length).toBe(5);
+    expect(host.querySelectorAll('[role="tab"]').length).toBe(6);
     expect(host.textContent).toContain("Auto-detect models on disk");
 
     await clickTab("Connectors");
@@ -101,11 +101,14 @@ describe("SettingsView", () => {
     expect(host.textContent).toContain("no global Discord webhook here");
     expect(host.querySelector('input[placeholder*="discord.com/api/webhooks"]')).toBeNull();
 
+    await clickTab("When to publish");
+    expect(host.textContent).toContain("When to publish");
+    expect(host.textContent).toContain("Default for all projects");
+
     await clickTab("Preferences");
     expect(host.textContent).toContain(
       "Automatically save meeting notes & transcripts to a local folder",
     );
-    expect(host.textContent).toContain("When to publish");
     expect(host.textContent).toContain("Detection");
     expect(host.textContent).toContain("Browser extension");
 
@@ -133,14 +136,14 @@ describe("SettingsView", () => {
       helpBtn!.click();
     });
     expect(helpBtn!.getAttribute("aria-expanded")).toBe("true");
-    const card = host.querySelector(".help-popover-card");
+    const card = document.querySelector(".help-popover-card");
     expect(card).not.toBeNull();
     expect(card!.textContent).toContain("16384");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
-    expect(host.querySelector(".help-popover-card")).toBeNull();
+    expect(document.querySelector(".help-popover-card")).toBeNull();
   });
 
   it("prompts UnsavedDialog when leaving a dirty tab and supports Discard and Save", async () => {
@@ -518,7 +521,7 @@ describe("Keep audio after processing (global setting)", () => {
     await act(async () => {
       help.click();
     });
-    const text = host.querySelector(".help-popover-card")!.textContent!;
+    const text = document.querySelector(".help-popover-card")!.textContent!;
     expect(text).toContain("transcript");
     expect(text).toContain("voice sample clips");
     expect(text).toContain("report is ready");
@@ -722,6 +725,14 @@ describe("Settings cards and compact Detection panel", () => {
 
     const section = host.querySelector('section[aria-labelledby="detection-heading"]')!;
     expect(section).not.toBeNull();
+    // Watched applications list is collapsed by default and expands on click.
+    expect(section.querySelector('ul[aria-label="Watched applications"]')).toBeNull();
+    const toggle = section.querySelector<HTMLButtonElement>("button.collapsible-toggle")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => {
+      toggle.click();
+    });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     const list = section.querySelector('ul[aria-label="Watched applications"]')!;
     expect(list.textContent).not.toContain("Never ask");
 
@@ -838,5 +849,40 @@ describe("Settings cards and compact Detection panel", () => {
     });
     await flush();
     expect(downloadSpy).toHaveBeenCalledWith(["vision"]);
+  });
+
+  it("shows Detection save errors while watched-apps list is collapsed and keeps valid heading/aria-controls", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const backend: Backend = {
+      ...base,
+      saveDetectionSettings: vi.fn().mockRejectedValue(new Error("Disk full")),
+    };
+    await mount(backend, "preferences");
+
+    const toggle = host.querySelector<HTMLButtonElement>("button.collapsible-toggle")!;
+    expect(toggle.closest("h4")).not.toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.hasAttribute("aria-controls")).toBe(false);
+
+    // Trigger a save error on a top-level checkbox while the apps list is collapsed.
+    const enabledBox = Array.from(host.querySelectorAll<HTMLLabelElement>("label.check"))
+      .find((l) => l.textContent?.includes("Ask whether to record when a call starts"))!
+      .querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      enabledBox.click();
+    });
+    await flush();
+
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("Disk full");
+
+    // Expanding sets aria-controls to an existing element in the DOM.
+    await act(async () => {
+      toggle.click();
+    });
+    const controlledId = toggle.getAttribute("aria-controls");
+    expect(controlledId).toBeTruthy();
+    expect(document.getElementById(controlledId!)).not.toBeNull();
   });
 });

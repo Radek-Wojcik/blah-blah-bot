@@ -29,12 +29,24 @@ Function VerifyWritableInstDir
   writable_done:
 FunctionEnd
 
+Var /GLOBAL VerifiedInstDir
+
 !macro NSIS_HOOK_PREINSTALL
   Call VerifyWritableInstDir
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   CreateShortcut "$DESKTOP\Blah Blah Bot.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; Verify $INSTDIR is our own installation directory before uninstall deletes files.
+  StrCpy $VerifiedInstDir 0
+  ${If} $INSTDIR != ""
+    IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 +3
+      IfFileExists "$INSTDIR\uninstall.exe" 0 +2
+        StrCpy $VerifiedInstDir 1
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -44,5 +56,16 @@ FunctionEnd
     DeleteRegValue SHCTX "${MANUPRODUCTKEY}" ""
     DeleteRegKey /ifempty SHCTX "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+    ; Remove runtime leftovers (such as Python __pycache__) inside the worker folder (the only place Python writes at runtime),
+    ; then remove $INSTDIR non-recursively so shared folders like Program Files are never wiped.
+    ${If} $VerifiedInstDir = 1
+    ${AndIf} $INSTDIR != ""
+      SetOutPath "$TEMP"
+      RMDir /r /REBOOTOK "$INSTDIR\worker"
+      RMDir /REBOOTOK "$INSTDIR\schemas"
+      RMDir /REBOOTOK "$INSTDIR\bin"
+      RMDir /REBOOTOK "$INSTDIR\resources"
+      RMDir /REBOOTOK "$INSTDIR"
+    ${EndIf}
   ${EndIf}
 !macroend

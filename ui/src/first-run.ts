@@ -1,8 +1,7 @@
 import type { SetupItem, SetupPathCheck, SetupStatus } from "./ipc/types";
 
 /** The steps of the first-run wizard, in order. */
-export type StepId =
-  "welcome" | "env" | "models" | "llama" | "llm" | "vision" | "summary" | "cycle";
+export type StepId = "welcome" | "env" | "models" | "llama" | "llm" | "vision" | "summary";
 
 export const STEPS: ReadonlyArray<{ id: StepId; title: string }> = [
   { id: "welcome", title: "Welcome" },
@@ -12,7 +11,6 @@ export const STEPS: ReadonlyArray<{ id: StepId; title: string }> = [
   { id: "llm", title: "Language model" },
   { id: "vision", title: "Screenshot analysis" },
   { id: "summary", title: "Summary" },
-  { id: "cycle", title: "First project" },
 ];
 
 /** The step that fixes the setup item with this key, or null for a key the wizard does not know. */
@@ -66,7 +64,7 @@ export function stepItems(status: SetupStatus | null, step: StepId): SetupItem[]
 
 export type StepState = "ok" | "todo" | "working" | "none";
 
-/** `none`: the step has no item (welcome, summary, cycle). */
+/** `none`: the step has no item (welcome, summary). */
 export function stepState(status: SetupStatus | null, step: StepId): StepState {
   const items = stepItems(status, step);
   if (items.length === 0) return "none";
@@ -157,9 +155,9 @@ export function fileName(path: string): string {
 /** The text of the Finish button and what stands next to it. */
 export function finishState(status: SetupStatus | null): { label: string; note: string | null } {
   const list = problems(status);
-  if (list.length === 0) return { label: "Continue", note: null };
+  if (list.length === 0) return { label: "Finish", note: null };
   return {
-    label: "Continue anyway",
+    label: "Finish anyway",
     note: `Not set up yet: ${list.map((i) => itemLabel(i.key)).join(", ")}. You can finish this later. The setup can be run again from Settings, and processing will say what is missing.`,
   };
 }

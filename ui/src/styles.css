@@ -464,6 +464,8 @@ select {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  overflow-y: auto;
 }
 .brand {
   margin: 0 0 clamp(8px, 2vh, 20px);
@@ -480,6 +482,9 @@ select {
   text-shadow: 0 0 12px rgba(255, 42, 109, 0.6);
 }
 .nav {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: left;
   background: none;
   border: none;
@@ -829,6 +834,8 @@ select {
 .glitch {
   position: relative;
   display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
 }
 .glitch::before,
 .glitch::after {
@@ -1490,6 +1497,7 @@ body.overlay-body::after {
 .modal {
   width: min(100%, 420px);
   max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
   display: flex;
   flex-direction: column;
 }
@@ -1499,7 +1507,8 @@ body.overlay-body::after {
   flex: 1 1 auto;
   min-height: 0;
   height: auto;
-  max-height: 100%;
+  max-height: calc(100vh - 2rem - 2px);
+  max-height: calc(100dvh - 2rem - 2px);
   overflow: hidden;
 }
 .modal-content {
@@ -1524,6 +1533,7 @@ body.overlay-body::after {
   background: linear-gradient(to bottom, transparent, var(--panel) 24%);
 }
 .modal-title {
+  flex: 0 0 auto;
   margin: 0 0 8px;
   font-size: 1.1em;
   letter-spacing: 0.08em;
@@ -1750,7 +1760,8 @@ textarea {
 }
 /* Dialogs that do not use the Modal component keep the body scrollable inside the viewport. */
 .modal > .panel-body {
-  max-height: calc(100vh - 2 * var(--gap));
+  max-height: calc(100vh - 2rem - 2px);
+  max-height: calc(100dvh - 2rem - 2px);
   overflow-y: auto;
 }
 .modal-wide {
@@ -1837,6 +1848,8 @@ textarea {
   text-transform: uppercase;
 }
 .backend-choice {
+  min-width: 0;
+  max-width: 100%;
   border: 1px dashed var(--line);
   margin: 0 0 14px;
   padding: 8px 10px;
@@ -1856,6 +1869,8 @@ textarea {
 }
 .backend-choice .pick-row {
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Cycles list */
@@ -2003,8 +2018,20 @@ textarea {
   letter-spacing: 0.15em;
   text-transform: uppercase;
 }
-.form .check {
+.form label.check {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
   margin-left: 0;
+}
+.form label.check input {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .form textarea {
   font-size: 1rem;
@@ -2796,6 +2823,15 @@ textarea {
   color: var(--cyan);
   text-decoration: underline dotted;
 }
+.md-ref-btn {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
 .md a {
   color: var(--cyan);
 }
@@ -2944,6 +2980,25 @@ textarea {
   flex: 1 1 100%;
   flex-direction: column;
   gap: 6px;
+}
+.rule-choice .rule-inherit {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: flex-start;
+  align-self: flex-start;
+  gap: 8px;
+  margin-left: 0;
+  text-transform: none;
+  letter-spacing: normal;
+  line-height: 1.4;
+}
+.rule-choice .rule-inherit input {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  margin-top: 2px;
 }
 .rule-options {
   list-style: none;
@@ -3352,11 +3407,13 @@ textarea {
 }
 
 .help-popover-card {
-  position: absolute;
-  z-index: 60;
-  top: calc(100% + 6px);
-  left: 0;
-  width: clamp(240px, 28vw, 340px);
+  position: fixed;
+  z-index: 90;
+  width: clamp(220px, 28vw, 340px);
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overflow-wrap: break-word;
   padding: 10px 12px;
   border: 1px solid var(--cyan);
   background: var(--panel);
@@ -3491,6 +3548,17 @@ textarea {
 
 .english-dt-select:hover {
   border-color: var(--cyan);
+}
+
+.english-dt-select option {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.english-dt-select option:disabled {
+  background: var(--panel-2);
+  color: var(--text);
+  font-weight: 600;
 }
 
 .english-dt-sep {
@@ -3671,8 +3739,51 @@ textarea {
 .discord-invite-box {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   margin-top: 8px;
+}
+.discord-invite-box label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.78em;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+}
+.discord-invite-box input {
+  width: 100%;
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 0.5em 0.6em;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 1.15em;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.discord-invite-box input:hover {
+  border-color: var(--cyan);
+}
+.discord-invite-box small {
+  letter-spacing: normal;
+  text-transform: none;
+  line-height: 1.45;
+}
+.github-permissions {
+  margin: 12px 0 16px;
+  line-height: 1.5;
+}
+.github-permissions p {
+  margin: 0 0 6px;
+}
+.github-permissions ul {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .perm-list {
   list-style: none;
@@ -3738,4 +3849,49 @@ textarea {
 }
 .notion-plan {
   margin: 8px 0;
+}
+
+/* Collapsible lists in Settings (per-project publishing rules, watched detection apps). */
+.collapsible-section {
+  margin-top: 12px;
+}
+.collapsible-heading {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+}
+.collapsible-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0.55em 0.8em;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 0.82em;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    color 0.15s;
+}
+.collapsible-toggle:hover,
+.collapsible-toggle:focus-visible {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+.collapsible-toggle:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.collapsible-chevron {
+  font-family: var(--font-mono);
+  color: var(--cyan);
+}
+.collapsible-body {
+  margin-top: 10px;
 }

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ExternalLink } from "./ExternalLink";
 import { formatClock, matchPercent } from "../draft";
 import type {
   CycleTasks,
@@ -117,9 +118,9 @@ function ProposalCard(props: {
           {p.status === "done" ? "Done" : "Reopen"}
         </span>
         {href ? (
-          <a className="proposal-target" href={href} target="_blank" rel="noreferrer noopener">
+          <ExternalLink className="proposal-target" href={href}>
             {p.target}
-          </a>
+          </ExternalLink>
         ) : (
           <span className="proposal-target">{p.target}</span>
         )}

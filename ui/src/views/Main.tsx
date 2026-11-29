@@ -30,6 +30,7 @@ import { SettingsView } from "./Settings";
 const SETTINGS_TABS = new Set<SettingsTab>([
   "models",
   "connectors",
+  "publishing",
   "preferences",
   "processing",
   "voices",

@@ -268,8 +268,27 @@ class InstallerMetadata(unittest.TestCase):
         self.assertIn("Function VerifyWritableInstDir", hooks)
         self.assertIn("!macro NSIS_HOOK_PREINSTALL", hooks)
         self.assertIn("Call VerifyWritableInstDir", hooks)
+        self.assertIn("Var /GLOBAL VerifiedInstDir", hooks)
+        self.assertIn("!macro NSIS_HOOK_PREUNINSTALL", hooks)
+        pre_uninst = hooks.split("NSIS_HOOK_PREUNINSTALL")[1].split("!macroend")[0]
+        self.assertIn('IfFileExists "$INSTDIR\\${MAINBINARYNAME}.exe"', pre_uninst)
+        self.assertIn('IfFileExists "$INSTDIR\\uninstall.exe"', pre_uninst)
+        self.assertIn("StrCpy $VerifiedInstDir 1", pre_uninst)
         self.assertIn("!macro NSIS_HOOK_POSTUNINSTALL", hooks)
-        self.assertIn("${If} $UpdateMode <> 1", hooks.split("NSIS_HOOK_POSTUNINSTALL")[1])
+        post_uninst = hooks.split("NSIS_HOOK_POSTUNINSTALL")[1]
+        self.assertIn("${If} $UpdateMode <> 1", post_uninst)
+        self.assertIn("${If} $VerifiedInstDir = 1", post_uninst)
+        self.assertIn('${AndIf} $INSTDIR != ""', post_uninst)
+        # Never recursively remove $INSTDIR itself (protects shared folders like Program Files).
+        self.assertIsNone(
+            re.search(r'RMDir\s+(?:/REBOOTOK\s+)?/r(?:\s+/REBOOTOK)?\s+"?\$INSTDIR"?(?:\s|$)', post_uninst, re.I),
+            "hooks.nsh must not run RMDir /r on $INSTDIR itself",
+        )
+        self.assertIn('RMDir /r /REBOOTOK "$INSTDIR\worker"', post_uninst)
+        for subdir in ("schemas", "bin", "resources"):
+            self.assertIn(f'RMDir /REBOOTOK "$INSTDIR\{subdir}"', post_uninst)
+            self.assertNotIn(f'RMDir /r /REBOOTOK "$INSTDIR\{subdir}"', post_uninst)
+        self.assertIn('RMDir /REBOOTOK "$INSTDIR"', post_uninst)
         self.assertIn('DeleteRegValue SHCTX "${MANUPRODUCTKEY}" ""', hooks)
         self.assertIn('DeleteRegKey /ifempty SHCTX "${MANUPRODUCTKEY}"', hooks)
         self.assertIn('DeleteRegKey /ifempty SHCTX "${MANUKEY}"', hooks)

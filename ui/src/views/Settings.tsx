@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BackButton } from "../components/BackButton";
 import { UnsavedDialog } from "../components/UnsavedDialog";
+import { type SettingsTab } from "../navigation";
 import { AiModelsTab } from "./settings/AiModelsTab";
 import { ConnectorsTab } from "./settings/ConnectorsTab";
 import { PreferencesTab } from "./settings/PreferencesTab";
 import { ProcessingTab } from "./settings/ProcessingTab";
+import { PublishingTab } from "./settings/PublishingTab";
 import { VoiceProfiles } from "./VoiceProfiles";
 
-export type SettingsTab = "models" | "connectors" | "preferences" | "processing" | "voices";
+export type { SettingsTab };
 
 export interface SettingsTabHandle {
   save: () => Promise<boolean>;
@@ -22,6 +24,7 @@ export interface EditableTabProps {
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "models", label: "AI Models" },
   { id: "connectors", label: "Connectors" },
+  { id: "publishing", label: "When to publish" },
   { id: "preferences", label: "Preferences" },
   { id: "processing", label: "Processing" },
   { id: "voices", label: "Voice Profiles" },
@@ -202,6 +205,7 @@ export function SettingsView(props: SettingsViewProps = {}) {
           {tab === "connectors" && (
             <ConnectorsTab onDirtyChange={setDirty} registerHandle={registerHandle} />
           )}
+          {tab === "publishing" && <PublishingTab />}
           {tab === "preferences" && (
             <PreferencesTab onDirtyChange={setDirty} registerHandle={registerHandle} />
           )}

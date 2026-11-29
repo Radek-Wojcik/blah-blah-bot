@@ -1,4 +1,5 @@
 import { GITHUB_PERMISSIONS, GITHUB_TOKEN_PAGE } from "../tokenPages";
+import { ExternalLink } from "./ExternalLink";
 
 /**
  * Whether the message of a failed repository creation is about the saved token (rejected, or
@@ -24,9 +25,7 @@ export function GithubFixHelp() {
       </ul>
       {GITHUB_TOKEN_PAGE && (
         <p>
-          <a href={GITHUB_TOKEN_PAGE} target="_blank" rel="noreferrer noopener">
-            Open the GitHub token page
-          </a>
+          <ExternalLink href={GITHUB_TOKEN_PAGE}>Open the GitHub token page</ExternalLink>
         </p>
       )}
       <p>Then open the project and link or create its repository again.</p>

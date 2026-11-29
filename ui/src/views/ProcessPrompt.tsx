@@ -117,7 +117,31 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
   }
 
   return (
-    <Modal title="Process now or later?" onClose={() => setPending(null)}>
+    <Modal
+      title="Process now or later?"
+      onClose={() => setPending(null)}
+      footer={
+        <div className="actions">
+          {error && setupStep && props.onOpenSetup && (
+            <button
+              className="btn"
+              onClick={() => {
+                props.onOpenSetup?.(setupStep, error);
+                setPending(null);
+              }}
+            >
+              Open setup
+            </button>
+          )}
+          <button className="btn btn-ghost" onClick={() => setPending(null)}>
+            Later
+          </button>
+          <button className="btn btn-record" autoFocus onClick={now}>
+            Process now
+          </button>
+        </div>
+      }
+    >
       <p className="modal-text">
         The recording is saved. Processing creates the transcript and can use the GPU for a while.
       </p>
@@ -127,25 +151,6 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
           {error}
         </p>
       )}
-      <div className="actions">
-        {error && setupStep && props.onOpenSetup && (
-          <button
-            className="btn"
-            onClick={() => {
-              props.onOpenSetup?.(setupStep, error);
-              setPending(null);
-            }}
-          >
-            Open setup
-          </button>
-        )}
-        <button className="btn btn-ghost" onClick={() => setPending(null)}>
-          Later
-        </button>
-        <button className="btn btn-record" autoFocus onClick={now}>
-          Process now
-        </button>
-      </div>
     </Modal>
   );
 }

@@ -572,32 +572,8 @@ fn is_gguf_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
-/// True when `vl` appears as a token, as in `Qwen3-VL-8B`, `Qwen3VL-8B`, `qwen2.5vl-7b`.
-fn has_vl_token(name_lower: &str) -> bool {
-    let bytes = name_lower.as_bytes();
-    let mut from = 0;
-    while let Some(pos) = name_lower[from..].find("vl") {
-        let start = from + pos;
-        let end = start + 2;
-        let before_ok = start > 0 && {
-            let b = bytes[start - 1];
-            b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
-        };
-        let after_ok = end >= bytes.len() || matches!(bytes[end], b'-' | b'_' | b'.');
-        if before_ok && after_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
-}
-
 fn is_vision_model_name(name_lower: &str) -> bool {
-    has_vl_token(name_lower)
-        || name_lower.contains("vision")
-        || name_lower.contains("llava")
-        || name_lower.contains("pixtral")
-        || name_lower.contains("minicpm-v")
+    crate::setup::is_vision_model_name(name_lower)
 }
 
 fn scan_models_in_dir(

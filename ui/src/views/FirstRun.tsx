@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
-import { newCycleError } from "../cycles";
 import {
   STATE_TEXT,
   STEPS,
@@ -18,7 +17,7 @@ import {
   stepItems,
   stepState,
 } from "../first-run";
-import { errorMessage, useCycles } from "../hooks";
+import { errorMessage } from "../hooks";
 import type { Backend } from "../ipc/backend";
 import type {
   GgufFile,
@@ -369,8 +368,8 @@ export function FirstRun(props: {
   };
   const at = STEPS.findIndex((s) => s.id === step);
   const title = STEPS[at].title;
-  const last = step === "cycle";
-  const summary = step === "summary" ? finishState(status) : null;
+  const last = step === "summary";
+  const summary = last ? finishState(status) : null;
 
   return (
     <div className="setup">
@@ -435,7 +434,6 @@ export function FirstRun(props: {
             {step === "llm" && <LlmStep ctx={ctx} />}
             {step === "vision" && <VisionStep ctx={ctx} />}
             {step === "summary" && <SummaryStep ctx={ctx} />}
-            {step === "cycle" && <CycleStep ctx={ctx} onFinish={finish} />}
             {error && (
               <p className="error" role="alert">
                 {error}
@@ -454,13 +452,17 @@ export function FirstRun(props: {
               >
                 Back
               </button>
-              {!last && (
+              {last ? (
+                <button type="button" className="btn btn-record" onClick={finish}>
+                  {summary ? summary.label : "Finish"}
+                </button>
+              ) : (
                 <button
                   type="button"
                   className="btn btn-record"
                   onClick={() => go(STEPS[at + 1].id)}
                 >
-                  {summary ? summary.label : "Next"}
+                  Next
                 </button>
               )}
             </div>
@@ -832,7 +834,7 @@ function LlamaStep({ ctx }: { ctx: Ctx }) {
       <ItemNote item={item} />
       {current !== "" && (
         <p className="setup-help">
-          In use: <code>{current}</code>
+          In use: <code title={current}>{current}</code>
         </p>
       )}
       <SetupTaskPanel
@@ -865,7 +867,9 @@ function LlamaStep({ ctx }: { ctx: Ctx }) {
                   setProblem(null);
                 }}
               />
-              <span className="pick-label">{c}</span>
+              <span className="pick-label" title={c}>
+                {c}
+              </span>
             </label>
           ))
         )}
@@ -890,6 +894,7 @@ function LlamaStep({ ctx }: { ctx: Ctx }) {
           Path of llama-server.exe
           <input
             value={path}
+            title={path || undefined}
             spellCheck={false}
             aria-invalid={problem !== null}
             onChange={(e) => {
@@ -963,7 +968,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
       <ItemNote item={item} />
       {current !== "" && (
         <p className="setup-help">
-          In use: <code>{current}</code>
+          In use: <code title={current}>{current}</code>
         </p>
       )}
       <SetupTaskPanel
@@ -1033,6 +1038,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
           Path of the model file (.gguf)
           <input
             value={path}
+            title={path || undefined}
             spellCheck={false}
             aria-invalid={problem !== null}
             onChange={(e) => {
@@ -1185,71 +1191,6 @@ function SummaryStep({ ctx }: { ctx: Ctx }) {
           Everything needed is ready.
         </p>
       )}
-    </>
-  );
-}
-
-function CycleStep({ ctx, onFinish }: { ctx: Ctx; onFinish: () => void }) {
-  const { backend, act } = ctx;
-  const { cycles, reload } = useCycles();
-  const [id, setId] = useState("");
-  const [name, setName] = useState("");
-  const [created, setCreated] = useState<string | null>(null);
-  const problem = newCycleError(id, name);
-  const existing = cycles?.length ?? 0;
-  return (
-    <>
-      <p>
-        A project is a series of meetings that share participants and a report format. Every
-        recording belongs to one. You can create the first one now, or later on the Projects page.
-      </p>
-      {existing > 0 && created === null && (
-        <p className="setup-note" role="status">
-          {existing === 1
-            ? "There is already 1 project."
-            : `There are already ${existing} projects.`}{" "}
-          You do not need to create another one.
-        </p>
-      )}
-      {created !== null ? (
-        <p className="setup-note" role="status">
-          Project {created} was created.
-        </p>
-      ) : (
-        <form
-          className="form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (problem) return;
-            void act(
-              backend.createCycle(id.trim(), name.trim()).then((d) => {
-                setCreated(d.cycle.id);
-                reload();
-              }),
-            );
-          }}
-        >
-          <label>
-            Project id
-            <input value={id} spellCheck={false} onChange={(e) => setId(e.target.value)} />
-            <small>Letters, digits, - and _, for example WEEKLY.</small>
-          </label>
-          <label>
-            Project name
-            <input value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <div className="actions">
-            <button type="submit" className="btn btn-small" disabled={problem !== null}>
-              Create first project
-            </button>
-          </div>
-        </form>
-      )}
-      <div className="actions">
-        <button type="button" className="btn btn-record" onClick={onFinish}>
-          {created !== null || existing > 0 ? "Finish" : "Skip and finish"}
-        </button>
-      </div>
     </>
   );
 }

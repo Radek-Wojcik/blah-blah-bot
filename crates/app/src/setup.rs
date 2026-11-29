@@ -351,6 +351,44 @@ fn is_projector_name(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mmproj"))
 }
 
+/// True when `vl` appears as a token, as in `Qwen3-VL-8B`, `Qwen3VL-8B`, `Qwen3VL2B`, `qwen2.5vl-7b`, `vl-8b`.
+pub fn has_vl_token(name_lower: &str) -> bool {
+    let bytes = name_lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = name_lower[from..].find("vl") {
+        let start = from + pos;
+        let end = start + 2;
+        let before_ok = start == 0 || {
+            let b = bytes[start - 1];
+            b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
+        };
+        let after_ok = end >= bytes.len() || {
+            let b = bytes[end];
+            b.is_ascii_digit() || b == b'-' || b == b'_' || b == b'.'
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// True when a GGUF file name belongs to a vision/multimodal model rather than a text-only LLM.
+pub fn is_vision_model_name(name_lower: &str) -> bool {
+    has_vl_token(name_lower)
+        || name_lower.contains("internvl")
+        || name_lower.contains("vision")
+        || name_lower.contains("llava")
+        || name_lower.contains("pixtral")
+        || name_lower.contains("minicpm-v")
+}
+
+fn is_vision_model_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| is_vision_model_name(&n.to_string_lossy().to_ascii_lowercase()))
+}
+
 /// Checks the paths of `new` that differ from `current`: a stored path that went stale (a
 /// moved file) must not stop the user from saving something unrelated. Empty means default.
 pub fn validate_settings_paths(
@@ -592,10 +630,22 @@ pub fn probe_llama_version(path: &Path, timeout: Duration) -> Result<String, Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GgufKind {
-    /// A language model.
+    /// A text language model.
     Llm,
+    /// A vision model (used for screenshot analysis, not the text-only language model picker).
+    Vision,
     /// The projector of a vision model (`mmproj-*`).
     Mmproj,
+}
+
+impl GgufKind {
+    fn sort_rank(self) -> u8 {
+        match self {
+            Self::Llm => 0,
+            Self::Vision => 1,
+            Self::Mmproj => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -611,8 +661,14 @@ const GGUF_MAX_DEPTH: usize = 5;
 const GGUF_MAX_VISITED: usize = 5000;
 const GGUF_MAX_RESULTS: usize = 200;
 
-fn scan_one(dir: &Path, depth: usize, visited: &mut usize, out: &mut Vec<GgufFile>) {
-    if depth > GGUF_MAX_DEPTH || *visited >= GGUF_MAX_VISITED {
+fn scan_one(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    max_visited: usize,
+    out: &mut Vec<GgufFile>,
+) {
+    if depth > GGUF_MAX_DEPTH || *visited >= max_visited {
         return;
     }
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -622,7 +678,7 @@ fn scan_one(dir: &Path, depth: usize, visited: &mut usize, out: &mut Vec<GgufFil
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         *visited += 1;
-        if *visited >= GGUF_MAX_VISITED || out.len() >= GGUF_MAX_RESULTS {
+        if *visited >= max_visited || out.len() >= GGUF_MAX_RESULTS {
             return;
         }
         let path = entry.path();
@@ -630,7 +686,11 @@ fn scan_one(dir: &Path, depth: usize, visited: &mut usize, out: &mut Vec<GgufFil
             continue;
         };
         if ft.is_dir() {
-            scan_one(&path, depth + 1, visited, out);
+            let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if dir_name == "blobs" || dir_name == "refs" {
+                continue;
+            }
+            scan_one(&path, depth + 1, visited, max_visited, out);
         } else if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
@@ -640,34 +700,39 @@ fn scan_one(dir: &Path, depth: usize, visited: &mut usize, out: &mut Vec<GgufFil
                 continue;
             };
             if meta.is_file() && is_gguf(&path) {
+                let kind = if is_projector_name(&path) {
+                    GgufKind::Mmproj
+                } else if is_vision_model_path(&path) {
+                    GgufKind::Vision
+                } else {
+                    GgufKind::Llm
+                };
                 out.push(GgufFile {
                     path: path.to_string_lossy().into_owned(),
                     size: meta.len(),
-                    kind: if is_projector_name(&path) {
-                        GgufKind::Mmproj
-                    } else {
-                        GgufKind::Llm
-                    },
+                    kind,
                 });
             }
         }
     }
 }
 
-/// The GGUF files below `dirs` (a few levels deep, directory links are not followed),
-/// language models first. A file that does not start with the GGUF marker is left out.
-pub fn find_gguf(dirs: &[PathBuf]) -> Vec<GgufFile> {
+fn find_gguf_with_limit(dirs: &[PathBuf], max_visited: usize) -> Vec<GgufFile> {
     let mut out = Vec::new();
-    let mut visited = 0;
     for dir in dirs {
-        scan_one(dir, 0, &mut visited, &mut out);
+        let mut visited = 0;
+        scan_one(dir, 0, &mut visited, max_visited, &mut out);
     }
     let mut seen = HashSet::new();
     out.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
-    out.sort_by(|a, b| {
-        (a.kind == GgufKind::Mmproj, &a.path).cmp(&(b.kind == GgufKind::Mmproj, &b.path))
-    });
+    out.sort_by(|a, b| (a.kind.sort_rank(), &a.path).cmp(&(b.kind.sort_rank(), &b.path)));
     out
+}
+
+/// The GGUF files below `dirs` (a few levels deep, directory links are not followed),
+/// language models first. A file that does not start with the GGUF marker is left out.
+pub fn find_gguf(dirs: &[PathBuf]) -> Vec<GgufFile> {
+    find_gguf_with_limit(dirs, GGUF_MAX_VISITED)
 }
 
 /// The folders where language models usually are: the models folder of the settings, the
@@ -1393,6 +1458,7 @@ fn uv_sync_command(uv: &Path, worker_dir: &Path, env_dir: &Path, cache_dir: &Pat
         .arg(worker_dir)
         .env("UV_PROJECT_ENVIRONMENT", env_dir)
         .env("UV_CACHE_DIR", cache_dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1851,9 +1917,16 @@ mod tests {
     #[test]
     fn gguf_files_are_found_classified_and_checked() {
         let d = scratch("scan");
-        fake_gguf(d.path(), "gemma-4-12b-q4_k_m.gguf");
+        fake_gguf(d.path(), "gemma-4-12b-it-Q4_K_M.gguf");
+        fake_gguf(d.path(), "qwen2.5-7b-instruct-q4_k_m.gguf");
         fake_gguf(&d.path().join("sub/deeper"), "other-model.GGUF");
+        fake_gguf(d.path(), "Qwen3VL-8B-Instruct-Q4_K_M.gguf");
+        fake_gguf(d.path(), "Qwen3VL2B-Q4_K_M.gguf");
+        fake_gguf(d.path(), "InternVL2-8B-Q4_K_M.gguf");
+        fake_gguf(d.path(), "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf");
         fake_gguf(d.path(), "mmproj-Qwen3VL-F16.gguf");
+        // Hugging Face cache `blobs` directory should be skipped.
+        fake_gguf(&d.path().join("blobs"), "ignored-blob.gguf");
         fs::write(d.path().join("broken.gguf"), "not gguf").unwrap();
         fs::write(d.path().join("readme.txt"), "x").unwrap();
         let found = find_gguf(&[d.path().to_path_buf(), d.path().to_path_buf()]);
@@ -1870,18 +1943,42 @@ mod tests {
                 )
             })
             .collect();
-        // Language models first, the projector last, the broken file and the text file out,
+        // Text language models first, vision models next, projector last; broken/text/blobs out;
         // and a folder given twice lists its files once.
         assert_eq!(
             names,
             vec![
-                ("gemma-4-12b-q4_k_m.gguf".to_string(), GgufKind::Llm),
+                ("gemma-4-12b-it-Q4_K_M.gguf".to_string(), GgufKind::Llm),
+                ("qwen2.5-7b-instruct-q4_k_m.gguf".to_string(), GgufKind::Llm),
                 ("other-model.GGUF".to_string(), GgufKind::Llm),
+                ("InternVL2-8B-Q4_K_M.gguf".to_string(), GgufKind::Vision),
+                (
+                    "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf".to_string(),
+                    GgufKind::Vision
+                ),
+                ("Qwen3VL-8B-Instruct-Q4_K_M.gguf".to_string(), GgufKind::Vision),
+                ("Qwen3VL2B-Q4_K_M.gguf".to_string(), GgufKind::Vision),
                 ("mmproj-Qwen3VL-F16.gguf".to_string(), GgufKind::Mmproj),
             ]
         );
         assert!(found.iter().all(|f| f.size > 0));
         assert!(find_gguf(&[d.path().join("missing")]).is_empty());
+    }
+
+    #[test]
+    fn find_gguf_resets_visited_budget_per_root_directory() {
+        let d = scratch("visited-reset");
+        let noisy = d.path().join("noisy");
+        let models = d.path().join("models");
+        fs::create_dir_all(&noisy).unwrap();
+        for i in 0..6 {
+            fs::write(noisy.join(format!("file-{i}.txt")), "x").unwrap();
+        }
+        fake_gguf(&models, "gemma-4-12b-it-Q4_K_M.gguf");
+
+        let found = find_gguf_with_limit(&[noisy, models], 3);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("gemma-4-12b-it-Q4_K_M.gguf"));
     }
 
     #[test]
@@ -2351,6 +2448,7 @@ mod tests {
             Some("C:/local/worker-venv")
         );
         assert_eq!(env_of("UV_CACHE_DIR").as_deref(), Some("C:/local/uv-cache"));
+        assert_eq!(env_of("PYTHONDONTWRITEBYTECODE").as_deref(), Some("1"));
     }
 
     #[test]
