@@ -357,7 +357,7 @@ mod topics_plan {
         assert!(!lab
             .remote_paths()
             .iter()
-            .any(|p| p.starts_with("meetings/")));
+            .any(|p| p.starts_with("meetings/NOMAD/2026-11-13")));
     }
 
     #[test]

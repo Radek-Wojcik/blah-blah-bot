@@ -275,8 +275,8 @@ pub(crate) fn validate_external_url(raw: &str) -> IpcResult<String> {
             "URL is missing a valid host name",
         ));
     }
-    let parsed = tauri::Url::parse(trimmed)
-        .map_err(|_| IpcError::new("invalid_url", "URL is malformed"))?;
+    let parsed =
+        tauri::Url::parse(trimmed).map_err(|_| IpcError::new("invalid_url", "URL is malformed"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(IpcError::new(
             "invalid_url",
@@ -332,7 +332,9 @@ fn launch_external_url(url: &str) -> Result<(), String> {
     if ret > 32 {
         Ok(())
     } else {
-        Err(format!("could not open the link in the browser (code {ret})"))
+        Err(format!(
+            "could not open the link in the browser (code {ret})"
+        ))
     }
 }
 
