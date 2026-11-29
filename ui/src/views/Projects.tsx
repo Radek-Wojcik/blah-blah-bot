@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { plural, summaryLine } from "../briefing";
 import { type StepId, stepForError } from "../first-run";
@@ -26,14 +26,35 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
   const recording = useRecordingState();
 
   const [briefings, setBriefings] = useState<Record<string, Briefing>>({});
+  const [outboxTick, setOutboxTick] = useState(0);
+  const initialRefreshedRef = useRef<Set<string>>(new Set());
+  const prevOutboxTickRef = useRef(0);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const { cycleMap, resolved } = useMeetingCycles(meetings);
 
   useEffect(() => {
+    let cancelled = false;
+    let off: (() => void) | undefined;
+    void backend
+      .onOutboxChanged(() => {
+        if (!cancelled) setOutboxTick((n) => n + 1);
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else off = u;
+      });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [backend]);
+
+  useEffect(() => {
     if (!cycles || cycles.length === 0) return;
     let cancelled = false;
+    const outboxChanged = outboxTick !== prevOutboxTickRef.current;
     void Promise.all(
       cycles.map(async (c): Promise<[string, Briefing] | null> => {
         try {
@@ -46,15 +67,50 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
     ).then((entries) => {
       if (cancelled) return;
       const next: Record<string, Briefing> = {};
+      const toRefresh: string[] = [];
       for (const entry of entries) {
-        if (entry) next[entry[0]] = entry[1];
+        if (!entry) continue;
+        const [id, b] = entry;
+        next[id] = b;
+        if (!b.hasRemote) continue;
+        const needsInitial =
+          !initialRefreshedRef.current.has(id) && (b.stateAsOf === null || b.offline);
+        const needsOutboxRefresh = outboxChanged && !b.offline;
+        if (needsInitial || needsOutboxRefresh) {
+          if (needsInitial) initialRefreshedRef.current.add(id);
+          toRefresh.push(id);
+        }
       }
       setBriefings(next);
+      if (toRefresh.length > 0) {
+        void Promise.all(
+          toRefresh.map(async (id): Promise<[string, Briefing] | null> => {
+            try {
+              const fresh = await backend.getBriefing(id, true);
+              return [id, fresh];
+            } catch {
+              return null;
+            }
+          }),
+        ).then((refreshed) => {
+          if (cancelled) return;
+          prevOutboxTickRef.current = outboxTick;
+          setBriefings((prev) => {
+            const merged = { ...prev };
+            for (const item of refreshed) {
+              if (item) merged[item[0]] = item[1];
+            }
+            return merged;
+          });
+        });
+      } else {
+        prevOutboxTickRef.current = outboxTick;
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [backend, cycles]);
+  }, [backend, cycles, outboxTick]);
 
   const standaloneMeetings = useMemo(
     () => (resolved ? meetings.filter((m) => cycleMap[m.id] === null) : []),

@@ -47,7 +47,7 @@ fetch -> tip of the remote branch -> read-tree into a temporary index
 - After the push the local branch is moved to the new commit with `git merge --ff-only`, after setting aside only those files the commit also contains where the working copy is byte-identical. Unrelated uncommitted files stay where they are. When the branch cannot be moved (unpushed local commits, a conflicting dirty file) the commit is still pushed and the interface says the clone is behind; the next pull brings it up to date.
 - A repository without a remote receives a local commit and no push, and creates no issues.
 - Credentials: the machine's Git credential helper, as for clone and pull. If a GitHub token is stored for the host and the remote is under that host, the token is handed to Git through the **environment** (`GIT_CONFIG_COUNT` and an `http.<base>.extraheader`), never on the command line (needs Git 2.31 or newer). Git's output is scrubbed of the token.
-- Only the meeting folder and `topics.yaml` are committed. Other edits of the cycle (`cycle.yaml`, templates) stay in the working tree for the user to commit; the application does not stage them.
+- Only the meeting folder (`<path>/<ID>/<date>/...`) and `<path>/<ID>/topics.yaml` (default `meetings/<ID>/topics.yaml`) are committed, so published repositories never create a user-facing `cycles/` directory. When reading existing topics from the remote or local history, legacy `cycles/<ID>/topics.yaml` is still read as a fallback without automatically moving or deleting it. Other edits of the cycle (`cycle.yaml`, templates) stay in the working tree for the user to commit; the application does not stage them.
 
 ### Topics: last write wins per topic
 

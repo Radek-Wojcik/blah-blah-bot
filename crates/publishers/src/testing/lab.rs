@@ -596,7 +596,7 @@ impl Lab {
 
     /// A colleague pushes a new `topics.yaml` of the cycle.
     pub fn colleagues_push_topics(&self, yaml: &str) {
-        self.colleague_pushes("topics", &[("cycles/NOMAD/topics.yaml", yaml)]);
+        self.colleague_pushes("topics", &[("meetings/NOMAD/topics.yaml", yaml)]);
     }
 
     /// The remote disappears (renamed), as when the network is gone for Git.
