@@ -772,7 +772,15 @@ mod tests {
             &settings_models.to_string_lossy(),
             &env,
         );
-        assert_eq!(dirs, vec![downloads.clone(), env_models, settings_models, user_models.clone()]);
+        assert_eq!(
+            dirs,
+            vec![
+                downloads.clone(),
+                env_models,
+                settings_models,
+                user_models.clone()
+            ]
+        );
 
         // Duplicate BBB_MODELS_DIR equal to downloads is not added twice.
         let deduped = default_model_dirs(

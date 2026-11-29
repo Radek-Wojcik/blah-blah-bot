@@ -2,6 +2,7 @@ import type { PickFileRequest, PickFolderRequest, SaveFileRequest } from "./pick
 import type {
   AddRepoRequest,
   AnswerOutcome,
+  AutoProcessFailedEvent,
   Briefing,
   BridgeStatus,
   CloudPreview,
@@ -523,6 +524,8 @@ export interface Backend {
   onRecordingLevels(cb: (levels: RecordingLevels) => void): Promise<Unsubscribe>;
   onMeetingsChanged(cb: () => void): Promise<Unsubscribe>;
   onQueueChanged(cb: (state: QueueState) => void): Promise<Unsubscribe>;
+  /** Payload: details when automatic post-recording processing could not start. */
+  onAutoProcessFailed(cb: (event: AutoProcessFailedEvent) => void): Promise<Unsubscribe>;
   onModelsProgress(cb: (progress: ModelsProgress) => void): Promise<Unsubscribe>;
   onSetupProgress(cb: (progress: SetupProgress) => void): Promise<Unsubscribe>;
   onModelsChanged(cb: () => void): Promise<Unsubscribe>;

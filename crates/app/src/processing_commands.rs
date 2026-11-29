@@ -7,7 +7,7 @@ use queue::worker::JobOptions;
 use serde::{Deserialize, Serialize};
 use store::LlmKind;
 use tauri::ipc::Response;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::ipc::{IpcError, IpcResult};
 use crate::llm::{self, CloudPreview};
@@ -169,9 +169,18 @@ pub fn schedule_job(
 }
 
 #[tauri::command]
-pub fn retry_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &id))?;
-    state.processing().retry(&id)
+pub async fn retry_job(app: AppHandle, id: String) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let id_for_ready = id.clone();
+        state.processing().retry_with(
+            &id,
+            |name| secrets::get(name).is_some(),
+            |job| crate::setup_commands::ensure_ready(state.inner(), &id_for_ready, job),
+        )
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]

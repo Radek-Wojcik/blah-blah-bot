@@ -440,6 +440,12 @@ export interface SegmentEdit {
 }
 
 export type ProcessAfterRecording = "ask" | "now" | "later";
+
+export interface AutoProcessFailedEvent {
+  meetingId: string;
+  code: string;
+  message: string;
+}
 /**
  * What happens to the source audio after a meeting was processed. `keepDays` is only read from
  * settings that an older version saved; the backend treats it as `keep` and it is never written.
