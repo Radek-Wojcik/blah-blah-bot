@@ -6,6 +6,7 @@ import { isoDateUtc, noteFileName, useSaveNote } from "../note-export";
 import type { MeetingDetails } from "../ipc/types";
 import { jobStateLabel } from "../processing";
 import { DraftEditor } from "./DraftEditor";
+import { ExternalLink } from "./ExternalLink";
 import { isSafeHttpUrl } from "./ProjectDetail";
 import { SpeakersView } from "./Speakers";
 import { TranscriptView } from "./Transcript";
@@ -104,14 +105,9 @@ export function MeetingDetailView({
 
         <span className="head-actions">
           {safeReportUrl && (
-            <a
-              className="btn btn-small"
-              href={safeReportUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
+            <ExternalLink className="btn btn-small" href={safeReportUrl}>
               View on GitHub
-            </a>
+            </ExternalLink>
           )}
           <button
             type="button"

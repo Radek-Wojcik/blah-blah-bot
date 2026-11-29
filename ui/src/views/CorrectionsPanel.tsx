@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useBackend } from "../backend-context";
+import { ExternalLink } from "./ExternalLink";
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type { Correction, CorrectionStep, Corrections, DraftItem, PublishPlan } from "../ipc/types";
@@ -375,19 +376,9 @@ function CorrectionRow(props: {
         )}
         {(() => {
           const href = safeHttpUrl(c.url);
-          return (
-            href && (
-              <a href={href} target="_blank" rel="noreferrer noopener">
-                {c.fileName ?? "correction"}
-              </a>
-            )
-          );
+          return href && <ExternalLink href={href}>{c.fileName ?? "correction"}</ExternalLink>;
         })()}
-        {threadHref && (
-          <a href={threadHref} target="_blank" rel="noreferrer noopener">
-            Discord thread
-          </a>
-        )}
+        {threadHref && <ExternalLink href={threadHref}>Discord thread</ExternalLink>}
       </div>
       <p className="correction-text">{c.text}</p>
       {line && (

@@ -3,6 +3,7 @@ import { useBackend } from "../../backend-context";
 import { errorMessage } from "../../hooks";
 import type { GithubDeviceStart } from "../../ipc/types";
 import { safeHttpsUrl } from "../../publish";
+import { ExternalLink } from "../ExternalLink";
 
 /** Slack added to GitHub's interval so a timer that fires a hair early never costs a whole round. */
 const POLL_MARGIN_MS = 250;
@@ -244,9 +245,9 @@ export function GithubConnect(props: {
             <strong>{phase.start.userCode}</strong>
           </p>
           {page ? (
-            <a className="btn btn-small" href={page} target="_blank" rel="noreferrer noopener">
+            <ExternalLink className="btn btn-small" href={page}>
               Open github.com/login/device
-            </a>
+            </ExternalLink>
           ) : (
             <p className="error" role="alert">
               GitHub did not name a safe page to open.

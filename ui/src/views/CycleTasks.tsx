@@ -3,6 +3,7 @@ import { useBackend } from "../backend-context";
 import { errorMessage, useCycleFacts } from "../hooks";
 import type { CycleTask } from "../ipc/types";
 import { safeHttpUrl, taskCounts, tasksAsOf } from "../publish";
+import { ExternalLink } from "./ExternalLink";
 
 /**
  * The tasks of a project as its GitHub issues stand: open ones, and done ones (an issue that is
@@ -85,13 +86,7 @@ function TaskRow({ task, done }: { task: CycleTask; done: boolean }) {
       <span className={done ? "badge badge-job-done" : "badge badge-job-running"}>
         {done ? "Done" : "Open"}
       </span>
-      {href ? (
-        <a href={href} target="_blank" rel="noreferrer noopener">
-          #{task.number}
-        </a>
-      ) : (
-        <span>#{task.number}</span>
-      )}
+      {href ? <ExternalLink href={href}>#{task.number}</ExternalLink> : <span>#{task.number}</span>}
       <span className="task-title">{task.title}</span>
       {task.assignee && <span className="chip">{task.assignee}</span>}
     </li>

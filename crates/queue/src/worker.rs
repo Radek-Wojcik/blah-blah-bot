@@ -349,6 +349,7 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
         .env_remove("HUGGING_FACE_HUB_TOKEN")
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -466,6 +467,7 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
     cmd.args(["sync", "--frozen", "--project"])
         .arg(&cfg.worker_dir)
         .env("UV_PROJECT_ENVIRONMENT", &cfg.env_dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1366,6 +1368,29 @@ mod tests {
             with_store_confirmation(&JobOptions::default(), Some(&ok)),
             JobOptions::default()
         );
+    }
+
+    #[test]
+    fn worker_commands_disable_python_bytecode_writes() {
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: "worker".into(),
+            env_dir: "env".into(),
+            uv_cache_dir: None,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            llm_api_key: None,
+            step_timeout: Duration::from_secs(10),
+        };
+        let has_no_bytecode = |cmd: &Command| {
+            cmd.get_envs().any(|(k, v)| {
+                k == std::ffi::OsStr::new("PYTHONDONTWRITEBYTECODE")
+                    && v == Some(std::ffi::OsStr::new("1"))
+            })
+        };
+        assert!(has_no_bytecode(&command_with(&cfg, None, &["run"])));
+        assert!(has_no_bytecode(&ensure_environment_command(&cfg)));
     }
 
     #[test]

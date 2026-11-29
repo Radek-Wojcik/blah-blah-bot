@@ -231,6 +231,7 @@ pub fn run() {
             commands::resume_hotkeys,
             commands::hotkey_status,
             commands::save_last_sources,
+            commands::open_external_url,
             browser::bridge_status,
             browser::start_pairing,
             browser::cancel_pairing,
