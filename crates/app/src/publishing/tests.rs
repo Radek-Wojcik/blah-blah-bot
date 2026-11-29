@@ -1825,6 +1825,7 @@ fn sync_task_done_does_not_cross_match_create_issue_from_another_cycle() {
             item_id: "t1".into(),
             title: "Nomad task".into(),
             assignee: None,
+            assignees: Vec::new(),
             due: None,
             time_ms: None,
             quote: None,
