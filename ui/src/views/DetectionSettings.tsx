@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useBackend } from "../backend-context";
 import {
   SENSITIVITIES,
@@ -21,6 +21,8 @@ export function DetectionSettingsView() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [appsOpen, setAppsOpen] = useState(false);
+  const appsListId = useId();
 
   useEffect(() => {
     let alive = true;
@@ -100,105 +102,120 @@ export function DetectionSettingsView() {
               )}
             </div>
 
-            <div>
-              <h4 className="field-head" style={{ marginTop: 4 }}>
-                Applications that count as calls
-              </h4>
-              <p className="person-meta" style={{ margin: "0 0 8px" }}>
-                A program on this list that uses the microphone is taken as a call. Browsers are
-                never detected this way; Google Meet comes from the extension.
-              </p>
-              <ul className="detect-apps" aria-label="Watched applications">
-                {settings.knownApps.map((a) => {
-                  const off = settings.optedOut.includes(a);
-                  return (
-                    <li key={a} className="detect-app-row">
-                      <span className="detect-app-name">{appLabel(a)}</span>
-                      <span className="detect-app-state person-meta">
-                        {a}.exe · {off ? "switched off" : "watching"}
-                      </span>
-                      <span className="detect-app-actions">
-                        {off ? (
-                          <button
-                            type="button"
-                            className="btn btn-small"
-                            aria-label={`Ask again for ${appLabel(a)}`}
-                            onClick={() =>
-                              save({
-                                ...settings,
-                                optedOut: settings.optedOut.filter((x) => x !== a),
-                              })
-                            }
-                          >
-                            Ask again
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-small btn-ghost"
-                            aria-label={`Turn off ${appLabel(a)}`}
-                            onClick={() =>
-                              save({ ...settings, optedOut: [...settings.optedOut, a] })
-                            }
-                          >
-                            Turn off
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={`Remove ${appLabel(a)}`}
-                          title={`Remove ${appLabel(a)}`}
-                          onClick={() =>
-                            save({
-                              ...settings,
-                              knownApps: settings.knownApps.filter((x) => x !== a),
-                            })
-                          }
-                        >
-                          ×
-                        </button>
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-              <form
-                className="detect-add-row"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (draft.trim() === "" || problem) return;
-                  save({ ...settings, knownApps: withApp(settings.knownApps, draft) });
-                  setDraft("");
-                }}
-              >
-                <label className="detect-add-field">
-                  <span>Add a program</span>
-                  <input
-                    value={draft}
-                    placeholder="for example webex"
-                    onChange={(e) => setDraft(e.target.value)}
-                  />
-                </label>
+            <div className="collapsible-section">
+              <h4 className="collapsible-heading">
                 <button
-                  className="btn btn-small"
-                  type="submit"
-                  disabled={draft.trim() === "" || problem !== null}
+                  type="button"
+                  className="collapsible-toggle"
+                  aria-expanded={appsOpen}
+                  aria-controls={appsOpen ? appsListId : undefined}
+                  onClick={() => setAppsOpen((open) => !open)}
                 >
-                  Add
+                  <span className="collapsible-chevron" aria-hidden="true">
+                    {appsOpen ? "▾" : "▸"}
+                  </span>
+                  <span>Applications that count as calls ({settings.knownApps.length})</span>
                 </button>
-              </form>
-              {problem && (
-                <p className="error" role="alert" style={{ marginTop: 6 }}>
-                  {problem}
-                </p>
-              )}
-              {message && (
-                <p className="error" role="alert" style={{ marginTop: 6 }}>
-                  {message}
-                </p>
+              </h4>
+              {appsOpen && (
+                <div id={appsListId} className="collapsible-body">
+                  <p className="person-meta" style={{ margin: "0 0 8px" }}>
+                    A program on this list that uses the microphone is taken as a call. Browsers are
+                    never detected this way; Google Meet comes from the extension.
+                  </p>
+                  <ul className="detect-apps" aria-label="Watched applications">
+                    {settings.knownApps.map((a) => {
+                      const off = settings.optedOut.includes(a);
+                      return (
+                        <li key={a} className="detect-app-row">
+                          <span className="detect-app-name">{appLabel(a)}</span>
+                          <span className="detect-app-state person-meta">
+                            {a}.exe · {off ? "switched off" : "watching"}
+                          </span>
+                          <span className="detect-app-actions">
+                            {off ? (
+                              <button
+                                type="button"
+                                className="btn btn-small"
+                                aria-label={`Ask again for ${appLabel(a)}`}
+                                onClick={() =>
+                                  save({
+                                    ...settings,
+                                    optedOut: settings.optedOut.filter((x) => x !== a),
+                                  })
+                                }
+                              >
+                                Ask again
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-small btn-ghost"
+                                aria-label={`Turn off ${appLabel(a)}`}
+                                onClick={() =>
+                                  save({ ...settings, optedOut: [...settings.optedOut, a] })
+                                }
+                              >
+                                Turn off
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`Remove ${appLabel(a)}`}
+                              title={`Remove ${appLabel(a)}`}
+                              onClick={() =>
+                                save({
+                                  ...settings,
+                                  knownApps: settings.knownApps.filter((x) => x !== a),
+                                })
+                              }
+                            >
+                              ×
+                            </button>
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <form
+                    className="detect-add-row"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (draft.trim() === "" || problem) return;
+                      save({ ...settings, knownApps: withApp(settings.knownApps, draft) });
+                      setDraft("");
+                    }}
+                  >
+                    <label className="detect-add-field">
+                      <span>Add a program</span>
+                      <input
+                        value={draft}
+                        placeholder="for example webex"
+                        onChange={(e) => setDraft(e.target.value)}
+                      />
+                    </label>
+                    <button
+                      className="btn btn-small"
+                      type="submit"
+                      disabled={draft.trim() === "" || problem !== null}
+                    >
+                      Add
+                    </button>
+                  </form>
+                  {problem && (
+                    <p className="error" role="alert" style={{ marginTop: 6 }}>
+                      {problem}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
+            {message && (
+              <p className="error" role="alert" style={{ marginTop: 6 }}>
+                {message}
+              </p>
+            )}
           </div>
         </div>
       </div>

@@ -60,7 +60,7 @@ describe("readiness of the steps", () => {
     expect(status.ready).toBe(true);
     expect(bannerText(status)).toBeNull();
     expect(firstOpenStep(status)).toBe("summary");
-    expect(finishState(status)).toEqual({ label: "Continue", note: null });
+    expect(finishState(status)).toEqual({ label: "Finish", note: null });
     expect(stepState(status, "llama")).toBe("ok");
     expect(stepState(status, "welcome")).toBe("none");
   });
@@ -74,7 +74,7 @@ describe("readiness of the steps", () => {
       "Setup is incomplete: llama-server. Processing stops until this is fixed.",
     );
     const finish = finishState(status);
-    expect(finish.label).toBe("Continue anyway");
+    expect(finish.label).toBe("Finish anyway");
     expect(finish.note).toContain("llama-server");
   });
 

@@ -229,38 +229,34 @@ describe("first-run wizard", () => {
     await until(() => text().includes("The screenshot model is not downloaded."), "on again");
   });
 
-  it("summarizes a complete setup", async () => {
-    await show(backendFor("ready"), { initialStep: "summary" });
+  it("summarizes a complete setup and ends at step 7 of 7 without a First project step", async () => {
+    const backend = backendFor("ready");
+    const onClose = vi.fn();
+    await show(backend, { initialStep: "summary", onClose });
+    expect(host.querySelectorAll(".setup-steps li")).toHaveLength(7);
+    expect(text()).toContain("step 7 of 7");
+    expect(text()).not.toContain("First project");
     expect(host.querySelectorAll(".setup-item")).toHaveLength(7);
     expect(text()).toContain("Everything needed is ready.");
     expect(button(/^Fix /)).toBeUndefined();
-    expect(button("Continue")).toBeDefined();
+    expect(button("Finish")).toBeDefined();
+    expect((await backend.getProcessingSettings()).firstRunDone).toBe(false);
+    await click("Finish");
+    await until(() => onClose.mock.calls.length > 0, "closed");
+    expect((await backend.getProcessingSettings()).firstRunDone).toBe(true);
   });
 
   it("lists what is missing on the summary and leads to the fix, without blocking", async () => {
-    await show(backendFor("no-vision"), { initialStep: "summary" });
-    expect(button("Continue anyway")).toBeDefined();
+    const backend = backendFor("no-vision");
+    const onClose = vi.fn();
+    await show(backend, { initialStep: "summary", onClose });
+    expect(button("Finish anyway")).toBeDefined();
     expect(text()).toContain("Not set up yet: Screenshot analysis.");
     await click("Fix Screenshot analysis");
     expect(heading()).toBe("Screenshot analysis");
     await click("Next");
     expect(heading()).toBe("Summary");
-    await click("Continue anyway");
-    expect(heading()).toBe("First project");
-  });
-
-  it("creates the first cycle and finishes by marking the setup as done", async () => {
-    const backend = backendFor("ready");
-    const onClose = vi.fn();
-    await show(backend, { initialStep: "cycle", onClose });
-    expect(button("Create first project")?.disabled).toBe(true);
-    await type(labelled("Project id"), "WEEKLY");
-    await type(labelled("Project name"), "Weekly sync");
-    await click("Create first project");
-    await until(() => text().includes("Project WEEKLY was created."), "project created");
-    expect((await backend.listCycles()).some((c) => c.id === "WEEKLY")).toBe(true);
-    expect((await backend.getProcessingSettings()).firstRunDone).toBe(false);
-    await click("Finish");
+    await click("Finish anyway");
     await until(() => onClose.mock.calls.length > 0, "closed");
     expect((await backend.getProcessingSettings()).firstRunDone).toBe(true);
   });

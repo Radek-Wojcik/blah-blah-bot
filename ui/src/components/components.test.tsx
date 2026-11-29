@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import { createMockBackend } from "../ipc/mock";
-import { HelpPopover } from "./HelpPopover";
+import { computePopoverPosition, HelpPopover } from "./HelpPopover";
 import { RecorderPanel } from "./RecorderPanel";
 import { UnsavedDialog } from "./UnsavedDialog";
 import { WaveformEq } from "./WaveformEq";
@@ -43,32 +43,152 @@ describe("HelpPopover", () => {
     const btn = host.querySelector("button.help-popover-btn") as HTMLButtonElement;
     expect(btn.getAttribute("aria-label")).toBe("Help: GPU Threshold");
     expect(btn.getAttribute("aria-expanded")).toBe("false");
-    expect(host.querySelector(".help-popover-card")).toBeNull();
+    expect(document.querySelector(".help-popover-card")).toBeNull();
 
     await act(async () => {
       btn.click();
     });
     expect(btn.getAttribute("aria-expanded")).toBe("true");
-    const card = host.querySelector(".help-popover-card") as HTMLElement;
+    const card = document.querySelector(".help-popover-card") as HTMLElement;
     expect(card).not.toBeNull();
+    // Rendered in a document.body portal so overflow:hidden / clip-path tiles do not clip it.
+    expect(card.parentElement).toBe(document.body);
     expect(card.textContent).toContain("GPU Threshold");
     expect(card.textContent).toContain("40% max utilization");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
-    expect(host.querySelector(".help-popover-card")).toBeNull();
+    expect(document.querySelector(".help-popover-card")).toBeNull();
 
     await act(async () => {
       btn.click();
     });
-    expect(host.querySelector(".help-popover-card")).not.toBeNull();
+    expect(document.querySelector(".help-popover-card")).not.toBeNull();
 
     const outside = host.querySelector("button.outside") as HTMLButtonElement;
     await act(async () => {
       outside.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
-    expect(host.querySelector(".help-popover-card")).toBeNull();
+    expect(document.querySelector(".help-popover-card")).toBeNull();
+  });
+
+  it("flips left/up near viewport edges and clamps maxWidth at narrow viewports", () => {
+    // Near the right edge of a 1280px window: flips left so it stays inside the viewport.
+    const rightEdge = computePopoverPosition(
+      { left: 1240, top: 100, right: 1262, bottom: 122, width: 22, height: 22 },
+      { width: 300, height: 140 },
+      { width: 1280, height: 800 },
+    );
+    expect(rightEdge.flippedX).toBe(true);
+    expect(rightEdge.left + 300).toBeLessThanOrEqual(1280 - 8);
+    expect(rightEdge.left).toBeGreaterThanOrEqual(8);
+
+    // Near the bottom edge: flips above the trigger.
+    const bottomEdge = computePopoverPosition(
+      { left: 100, top: 560, right: 122, bottom: 582, width: 22, height: 22 },
+      { width: 280, height: 140 },
+      { width: 800, height: 600 },
+    );
+    expect(bottomEdge.flippedY).toBe(true);
+    expect(bottomEdge.top + 140).toBeLessThanOrEqual(560);
+    expect(bottomEdge.top).toBeGreaterThanOrEqual(8);
+
+    // Narrow 320px viewport: maxWidth shrinks to viewport - 16px and stays clamped.
+    const narrow = computePopoverPosition(
+      { left: 280, top: 80, right: 302, bottom: 102, width: 22, height: 22 },
+      { width: 320, height: 120 },
+      { width: 320, height: 600 },
+    );
+    expect(narrow.maxWidth).toBe(304);
+    expect(narrow.left).toBe(8);
+    expect(narrow.left + narrow.maxWidth).toBeLessThanOrEqual(320 - 8);
+
+    // Short viewport with a tall card: maxHeight is bounded by available room so it never overlaps its trigger.
+    const shortVp = computePopoverPosition(
+      { left: 100, top: 190, right: 122, bottom: 210, width: 22, height: 20 },
+      { width: 280, height: 320 },
+      { width: 800, height: 400 },
+    );
+    expect(shortVp.maxHeight).toBeLessThanOrEqual(176);
+    expect(shortVp.top).toBeGreaterThanOrEqual(210 + 6);
+    expect(shortVp.top + shortVp.maxHeight).toBeLessThanOrEqual(400 - 8);
+  });
+
+  it("portals into an enclosing modal backdrop and stops Escape from closing the modal", async () => {
+    const onModalEscape = vi.fn();
+    const modalListener = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onModalEscape();
+    };
+    window.addEventListener("keydown", modalListener);
+    try {
+      await act(async () => {
+        root.render(
+          <div className="modal-backdrop">
+            <div role="dialog" aria-modal="true">
+              <HelpPopover title="Modal help" text="Explains a modal field." />
+            </div>
+          </div>,
+        );
+      });
+
+      const backdrop = host.querySelector(".modal-backdrop") as HTMLElement;
+      const btn = host.querySelector("button.help-popover-btn") as HTMLButtonElement;
+      await act(async () => {
+        btn.click();
+      });
+
+      const card = document.querySelector(".help-popover-card") as HTMLElement;
+      expect(card).not.toBeNull();
+      expect(card.parentElement).toBe(backdrop);
+      expect(btn.getAttribute("aria-describedby")).toBe(card.id);
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      });
+      expect(document.querySelector(".help-popover-card")).toBeNull();
+      expect(onModalEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", modalListener);
+    }
+  });
+
+  it("closes when the trigger scrolls outside the viewport", async () => {
+    await act(async () => {
+      root.render(<HelpPopover title="Scroll help" text="Closes when scrolled away." />);
+    });
+    const btn = host.querySelector("button.help-popover-btn") as HTMLButtonElement;
+    vi.spyOn(btn, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 122,
+      bottom: 122,
+      width: 22,
+      height: 22,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    });
+    await act(async () => {
+      btn.click();
+    });
+    expect(document.querySelector(".help-popover-card")).not.toBeNull();
+
+    vi.spyOn(btn, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: -40,
+      right: 122,
+      bottom: -18,
+      width: 22,
+      height: 22,
+      x: 100,
+      y: -40,
+      toJSON: () => ({}),
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(document.querySelector(".help-popover-card")).toBeNull();
   });
 });
 

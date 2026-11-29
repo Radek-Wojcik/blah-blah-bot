@@ -389,11 +389,9 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
             tokenEpoch={githubEpoch}
             onChanged={load}
           />
-          <div className="person-meta" data-testid="github-permissions">
-            <p style={{ margin: "8px 0 4px" }}>
-              Or paste a fine-grained token. It needs these repository permissions:
-            </p>
-            <ul style={{ margin: 0, paddingLeft: 20 }}>
+          <div className="person-meta github-permissions" data-testid="github-permissions">
+            <p>Or paste a fine-grained token. It needs these repository permissions:</p>
+            <ul>
               {GITHUB_PERMISSIONS.map((p) => (
                 <li key={p}>{p}</li>
               ))}
