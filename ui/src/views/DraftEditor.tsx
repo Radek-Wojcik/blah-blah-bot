@@ -231,8 +231,25 @@ export function DraftEditor(props: {
     void apply(backend.setReportMode(meetingId, mode, template, meetingType));
   };
 
-  const addItem = (type: ItemType, text: string, sectionId: string | null) =>
-    apply(backend.addDraftItem(meetingId, { type, text, section: sectionId }));
+  const addItem = (
+    type: ItemType,
+    text: string,
+    sectionId: string | null,
+    assignment?: { assignees?: string[]; assignEveryone?: boolean },
+  ) =>
+    apply(
+      backend.addDraftItem(meetingId, {
+        type,
+        text,
+        section: sectionId,
+        ...(type === "task" && assignment
+          ? {
+              assignees: assignment.assignees,
+              assignEveryone: assignment.assignEveryone,
+            }
+          : {}),
+      }),
+    );
 
   const dropOn = (column: DraftColumn, over: DraftItem | null) => {
     const moving = draft.items.find((i) => i.id === dragId);
@@ -436,7 +453,7 @@ export function DraftEditor(props: {
                 onMove={(id, sectionId) =>
                   void apply(backend.moveDraftItem(meetingId, id, sectionId))
                 }
-                onAdd={(type, text) => addItem(type, text, col.id)}
+                onAdd={(type, text, assignment) => addItem(type, text, col.id, assignment)}
                 onToggleSource={(id) => setSourceOf((cur) => (cur === id ? null : id))}
                 onJump={(ms) => onOpenTranscript(ms)}
                 onDragStart={setDragId}
@@ -450,7 +467,8 @@ export function DraftEditor(props: {
             <AddItemForm
               label="Add an item"
               types={ITEM_TYPES}
-              onAdd={(type, text) => addItem(type, text, null)}
+              people={people}
+              onAdd={(type, text, assignment) => addItem(type, text, null, assignment)}
             />
           )}
         </>
@@ -507,11 +525,21 @@ function SectionColumn(props: {
   transcriptPresent: boolean;
   onUpdate: (
     id: string,
-    patch: { text?: string; assignee?: string | null; due?: string | null },
+    patch: {
+      text?: string;
+      assignee?: string | null;
+      assignees?: string[];
+      assignEveryone?: boolean;
+      due?: string | null;
+    },
   ) => Promise<boolean>;
   onDelete: (id: string) => void;
   onMove: (id: string, sectionId: string) => void;
-  onAdd: (type: ItemType, text: string) => Promise<boolean>;
+  onAdd: (
+    type: ItemType,
+    text: string,
+    assignment?: { assignees?: string[]; assignEveryone?: boolean },
+  ) => Promise<boolean>;
   onToggleSource: (id: string) => void;
   onJump: (ms: number) => void;
   onDragStart: (id: string) => void;
@@ -577,6 +605,7 @@ function SectionColumn(props: {
         <AddItemForm
           label={`Add item to ${column.title}`}
           types={column.type ? [column.type] : ITEM_TYPES}
+          people={props.people}
           onAdd={props.onAdd}
           compact
         />
@@ -607,6 +636,8 @@ function ItemCard(props: {
   onUpdate: (patch: {
     text?: string;
     assignee?: string | null;
+    assignees?: string[];
+    assignEveryone?: boolean;
     due?: string | null;
   }) => Promise<boolean>;
   onDelete: () => void;
@@ -765,29 +796,27 @@ function ItemCard(props: {
       {item.type === "task" && (
         <div className="item-fields">
           <div className="item-field">
-            <label>
-              Assignee
+            <div className="item-field-group">
+              <span className="item-field-label">Assignee</span>
               <span className="field-with-mark">
-                <select
-                  aria-label={`Assignee of: ${item.text}`}
-                  value={item.assignee ?? ""}
+                <AssigneePicker
+                  ariaLabel={`Assignee of: ${item.text}`}
+                  people={people}
+                  assignees={
+                    item.assignees && item.assignees.length > 0
+                      ? item.assignees
+                      : item.assignee
+                        ? [item.assignee]
+                        : []
+                  }
+                  assignEveryone={Boolean(item.assignEveryone)}
                   disabled={locked}
-                  onChange={(e) => void props.onUpdate({ assignee: e.target.value || null })}
-                >
-                  <option value="">Unassigned</option>
-                  {item.assignee !== null && !people.some((p) => p.id === item.assignee) && (
-                    <option value={item.assignee}>{item.assignee}</option>
-                  )}
-                  {people.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(next) => void props.onUpdate(next)}
+                />
                 <Mark level={item.certainty.assignee} />
               </span>
-            </label>
-            {item.assignee === null && item.assigneeName && (
+            </div>
+            {item.assignee === null && !item.assignEveryone && item.assigneeName && (
               <span className="assignee-unlisted">
                 <span>{item.assigneeName} (not in project people)</span>
                 <button
@@ -952,10 +981,204 @@ function DueField(props: {
   );
 }
 
+/** Compact, scalable multi-assignee selector with an "Everyone" toggle and optional search. */
+function AssigneePicker(props: {
+  ariaLabel: string;
+  people: DraftView["participants"];
+  assignees: string[];
+  assignEveryone: boolean;
+  disabled?: boolean;
+  onChange: (next: { assignees: string[]; assignEveryone: boolean }) => void;
+}) {
+  const { ariaLabel, people, assignees, assignEveryone, disabled, onChange } = props;
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setQuery("");
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        setQuery("");
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const nameById = new Map(people.map((p) => [p.id, p.name]));
+  const summary = (() => {
+    if (assignEveryone) return "Everyone";
+    if (assignees.length === 0) return "Unassigned";
+    const names = assignees.map((id) => nameById.get(id) ?? id);
+    if (names.length <= 2) return names.join(", ");
+    return `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+  })();
+
+  const trimmed = query.trim().toLowerCase();
+  const visiblePeople = trimmed
+    ? people.filter((p) => p.name.toLowerCase().includes(trimmed))
+    : people;
+  const extraIds = assignees.filter((id) => !nameById.has(id));
+
+  return (
+    <div
+      className="assignee-picker"
+      ref={rootRef}
+      style={{ position: "relative", display: "inline-block" }}
+    >
+      <button
+        type="button"
+        className="btn btn-small btn-ghost assignee-picker-trigger"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        disabled={disabled}
+        onClick={() => {
+          setOpen((v) => {
+            if (v) setQuery("");
+            return !v;
+          });
+        }}
+      >
+        <span>{summary}</span>
+        <span aria-hidden="true" style={{ marginLeft: 4 }}>
+          ▾
+        </span>
+      </button>
+
+      {open && !disabled && (
+        <div
+          className="assignee-picker-popover"
+          role="dialog"
+          aria-label={`Select assignees (${ariaLabel})`}
+          style={{
+            position: "absolute",
+            zIndex: 20,
+            top: "100%",
+            left: 0,
+            marginTop: 4,
+            minWidth: 200,
+            maxWidth: 280,
+            padding: 8,
+            borderRadius: 6,
+            background: "var(--surface-2, #1f232b)",
+            border: "1px solid var(--border, #333a47)",
+            boxShadow: "0 6px 18px rgba(0,0,0,0.35)",
+          }}
+        >
+          {people.length > 6 && (
+            <input
+              type="search"
+              aria-label="Filter assignees"
+              placeholder="Filter people…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              style={{ width: "100%", marginBottom: 6 }}
+            />
+          )}
+          <div
+            style={{
+              maxHeight: 200,
+              overflowY: "auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={assignEveryone}
+                onChange={() =>
+                  onChange(
+                    assignEveryone
+                      ? { assignees: [], assignEveryone: false }
+                      : { assignees: [], assignEveryone: true },
+                  )
+                }
+              />
+              <span>Everyone</span>
+            </label>
+            {visiblePeople.map((p) => {
+              const checked = !assignEveryone && assignees.includes(p.id);
+              return (
+                <label
+                  key={p.id}
+                  style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => {
+                      const next = checked
+                        ? assignees.filter((id) => id !== p.id)
+                        : [...assignees, p.id];
+                      onChange({ assignees: next, assignEveryone: false });
+                    }}
+                  />
+                  <span>{p.name}</span>
+                </label>
+              );
+            })}
+            {extraIds.map((id) => (
+              <label
+                key={id}
+                style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
+              >
+                <input
+                  type="checkbox"
+                  checked={!assignEveryone}
+                  onChange={() =>
+                    onChange({
+                      assignees: assignees.filter((x) => x !== id),
+                      assignEveryone: false,
+                    })
+                  }
+                />
+                <span>{id}</span>
+              </label>
+            ))}
+          </div>
+          {(assignEveryone || assignees.length > 0) && (
+            <div
+              style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--border, #333a47)" }}
+            >
+              <button
+                type="button"
+                className="btn btn-small btn-ghost"
+                onClick={() => onChange({ assignees: [], assignEveryone: false })}
+              >
+                Unassigned
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AddItemForm(props: {
   label: string;
   types: ItemType[];
-  onAdd: (type: ItemType, text: string) => Promise<boolean>;
+  people: DraftView["participants"];
+  onAdd: (
+    type: ItemType,
+    text: string,
+    assignment?: { assignees?: string[]; assignEveryone?: boolean },
+  ) => Promise<boolean>;
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -963,6 +1186,8 @@ function AddItemForm(props: {
     props.types.includes("task") ? "task" : props.types[0],
   );
   const [text, setText] = useState("");
+  const [assignees, setAssignees] = useState<string[]>([]);
+  const [assignEveryone, setAssignEveryone] = useState(false);
   if (!open) {
     return (
       <button
@@ -976,9 +1201,15 @@ function AddItemForm(props: {
   }
   const submit = () => {
     if (text.trim() === "") return;
-    void props.onAdd(type, text).then((ok) => {
+    const assignment =
+      type === "task" && (assignEveryone || assignees.length > 0)
+        ? { assignees, assignEveryone }
+        : undefined;
+    void props.onAdd(type, text, assignment).then((ok) => {
       if (ok) {
         setText("");
+        setAssignees([]);
+        setAssignEveryone(false);
         setOpen(false);
       }
     });
@@ -1012,6 +1243,18 @@ function AddItemForm(props: {
         autoFocus
         onChange={(e) => setText(e.target.value)}
       />
+      {type === "task" && props.people.length > 0 && (
+        <AssigneePicker
+          ariaLabel="Assignee of the new task"
+          people={props.people}
+          assignees={assignees}
+          assignEveryone={assignEveryone}
+          onChange={(next) => {
+            setAssignees(next.assignees);
+            setAssignEveryone(next.assignEveryone);
+          }}
+        />
+      )}
       <button className="btn btn-small" type="submit" disabled={text.trim() === ""}>
         Add
       </button>

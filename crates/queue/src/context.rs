@@ -295,6 +295,17 @@ pub fn write_named_transcript(
     meeting_id: &str,
     meeting_dir: &Path,
 ) -> Result<bool, RunError> {
+    let voices = store.list_meeting_voices(meeting_id).map_err(err)?;
+    let participants = store.list_participants().map_err(err)?;
+    write_named_transcript_from(meeting_dir, &voices, &participants)
+}
+
+/// Pure-I/O variant of [`write_named_transcript`] that does not hold the database lock.
+pub fn write_named_transcript_from(
+    meeting_dir: &Path,
+    voices: &[store::VoiceRow],
+    participants: &[store::ParticipantInfo],
+) -> Result<bool, RunError> {
     let raw_path = meeting_dir.join("work").join("transcript.json");
     let bytes = match fs::read(&raw_path) {
         Ok(b) => b,
@@ -302,14 +313,12 @@ pub fn write_named_transcript(
         Err(e) => return Err(err(e)),
     };
     let mut raw: RawTranscript = serde_json::from_slice(&bytes).map_err(err)?;
-    let voices = store.list_meeting_voices(meeting_id).map_err(err)?;
-    let participants = store.list_participants().map_err(err)?;
-    let names = speaker_names(&voices, &participants);
+    let names = speaker_names(voices, participants);
 
     // Reuse the label rules of the transcript view (names, merged voices) and copy the
     // resulting labels back: only `label` changes, never an id.
     let mut view = compose(&raw, &Edits::default());
-    apply_names(&mut view, &voices, &names);
+    apply_names(&mut view, voices, &names);
     let labels: HashMap<&str, &str> = view
         .speakers
         .iter()
@@ -636,6 +645,7 @@ mod tests {
                     matched_participant: None,
                     assigned_participant: None,
                     confirmed: false,
+                    auto_confirmed: false,
                     merged_into: None,
                 }],
             )
@@ -687,6 +697,7 @@ mod tests {
                     matched_participant: None,
                     assigned_participant: None,
                     confirmed: false,
+                    auto_confirmed: false,
                     merged_into: None,
                 }],
             )

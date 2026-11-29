@@ -411,6 +411,7 @@ mod tests {
                 item_id: item.into(),
                 title: format!("Task {item}"),
                 assignee: assignee.map(String::from),
+                assignees: Vec::new(),
                 due: None,
                 meeting_date: "2026-11-06".into(),
                 report_url: None,

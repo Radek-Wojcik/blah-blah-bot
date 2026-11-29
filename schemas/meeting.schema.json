@@ -33,6 +33,10 @@
       "type": "string",
       "description": "Concise 3 to 8 word title derived from the summary or top decision/topic (at most 70 characters)."
     },
+    "short_title_edited": {
+      "type": "boolean",
+      "description": "When true, short_title was edited by hand and must not be overwritten on speaker rename."
+    },
     "key_screenshots": {
       "type": "array",
       "description": "Selected distinct, high-information screenshot filenames from the meeting.",
@@ -49,6 +53,15 @@
           "type": { "enum": ["task", "decision", "topic", "note", "idea", "budget"] },
           "text": { "type": "string", "minLength": 1 },
           "assignee": { "type": ["string", "null"] },
+          "assignees": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Full list of participant ids when multiple people are assigned."
+          },
+          "assign_everyone": {
+            "type": "boolean",
+            "description": "When true, the item is assigned to everyone in the project."
+          },
           "assignee_name": { "type": ["string", "null"], "minLength": 1, "description": "Spoken name of a named person not in Participants, or null" },
           "due": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
           "certainty": {

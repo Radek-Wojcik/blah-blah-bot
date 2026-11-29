@@ -419,6 +419,11 @@ function JobCard(props: {
         {job.state === "waiting" && job.waitingReason && (
           <p className="waiting">Waiting: {job.waitingReason}</p>
         )}
+        {job.state === "queued" && job.queuePosition != null && job.queuePosition >= 2 && (
+          <p className="person-meta" style={{ marginBottom: 10 }}>
+            Queued, position {job.queuePosition}
+          </p>
+        )}
         {job.scheduledUnixMs != null && (
           <p className="person-meta" style={{ marginBottom: 10 }}>
             Scheduled for {formatScheduledLabel(job.scheduledUnixMs)}

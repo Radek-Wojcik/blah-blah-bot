@@ -338,6 +338,21 @@ fn empty_of(kind: &PropertyType) -> Option<Value> {
     })
 }
 
+/// Display names for all assignees of `task`, deduplicated and in order.
+fn assignee_names_of(task: &TaskRecord) -> Vec<String> {
+    if task.assign_everyone {
+        return vec!["Everyone".to_string()];
+    }
+    let mut names: Vec<String> = Vec::new();
+    for a in task.assignees.iter().chain(task.assignee.iter()) {
+        let trimmed = a.name.trim();
+        if !trimmed.is_empty() && !names.iter().any(|n| n == trimmed) {
+            names.push(trimmed.to_string());
+        }
+    }
+    names
+}
+
 /// What a field holds for `task`; `None` when the task has nothing for it.
 fn text_of(
     field: Field,
@@ -348,7 +363,10 @@ fn text_of(
     match field {
         Field::Title => Some(task.title.clone()),
         Field::Key => Some(task.key.text()),
-        Field::Assignee => task.assignee.as_ref().map(|a| a.name.clone()),
+        Field::Assignee => {
+            let names = assignee_names_of(task);
+            (!names.is_empty()).then(|| names.join(", "))
+        }
         Field::Due => task.due.clone(),
         Field::Status => map.status_value.clone(),
         Field::Cycle => Some(task.cycle_name.clone()),
@@ -386,10 +404,25 @@ pub fn property_values(
         let Some(kind) = schema.get(name) else {
             continue;
         };
-        let value = match text_of(field, kind, map, task) {
-            Some(text) => value_of(kind, &text),
-            None if create => continue,
-            None => empty_of(kind),
+        let value = if field == Field::Assignee && *kind == PropertyType::MultiSelect {
+            let options: Vec<Value> = assignee_names_of(task)
+                .iter()
+                .filter_map(|n| option_name(n).map(|opt| json!({"name": opt})))
+                .collect();
+            if options.is_empty() {
+                if create {
+                    continue;
+                }
+                empty_of(kind)
+            } else {
+                Some(json!({"multi_select": options}))
+            }
+        } else {
+            match text_of(field, kind, map, task) {
+                Some(text) => value_of(kind, &text),
+                None if create => continue,
+                None => empty_of(kind),
+            }
         };
         if let Some(value) = value {
             out.insert(name.to_string(), value);

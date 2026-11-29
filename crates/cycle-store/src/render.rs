@@ -208,21 +208,31 @@ fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> S
     } else {
         "?"
     };
+    if item.assign_everyone {
+        return format!("Everyone{mark}");
+    }
+    let effective = item.effective_assignees();
+    if !effective.is_empty() {
+        let labels: Vec<String> = effective
+            .iter()
+            .map(|id| {
+                let person = participants.iter().find(|p| p.id == *id);
+                if let Some(mention) = person.filter(|_| discord).and_then(discord_mention) {
+                    return mention;
+                }
+                let name = person.map_or(*id, |p| p.name.as_str());
+                format!("@{name}")
+            })
+            .collect();
+        return format!("{}{mark}", labels.join(", "));
+    }
     let outside = item
         .assignee_name
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty());
-    match (&item.assignee, outside) {
-        (Some(id), _) => {
-            let person = participants.iter().find(|p| &p.id == id);
-            if let Some(mention) = person.filter(|_| discord).and_then(discord_mention) {
-                return format!("{mention}{mark}");
-            }
-            let name = person.map_or(id.as_str(), |p| p.name.as_str());
-            format!("@{name}{mark}")
-        }
-        (None, Some(name)) => {
+    match outside {
+        Some(name) => {
             let safe_name = if discord {
                 defuse_discord_mentions(name)
             } else {
@@ -230,7 +240,7 @@ fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> S
             };
             format!("@{safe_name}{mark}")
         }
-        (None, None) => "@?".to_string(),
+        None => "@?".to_string(),
     }
 }
 
@@ -1198,5 +1208,43 @@ mod tests {
         let a = render(&d, &people(), DEFAULT_TEMPLATE_TEXT, &opts()).unwrap();
         let b = render(&d, &people(), DEFAULT_TEMPLATE_TEXT, &opts()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn multi_assignee_and_everyone_render_in_markdown_and_discord() {
+        let mut multi = task(
+            "t1",
+            "Pair on the mount",
+            Some("alex"),
+            None,
+            Stated,
+            Unknown,
+        );
+        multi.assignees = vec!["alex".into(), "sam".into()];
+        let mut everyone = task("t2", "Review release notes", None, None, Stated, Unknown);
+        everyone.assign_everyone = true;
+        let d = draft(vec![multi, everyone]);
+
+        let mut participants = people();
+        participants[0].discord = Some(crate::DiscordRef {
+            user_id: Some("111111111111111111".into()),
+            role_id: None,
+        });
+        let md = render(&d, &participants, "{tasks}", &opts()).unwrap();
+        assert!(md.contains("@Alex Example, @Sam Sample"), "{md}");
+        assert!(md.contains("(Everyone, due ?)"), "{md}");
+
+        let discord_opts = RenderOptions {
+            variant: Variant::Chat,
+            discord_mentions: true,
+            ..opts()
+        };
+        let chat = render(&d, &participants, "{tasks}", &discord_opts).unwrap();
+        assert!(
+            chat.contains("<@111111111111111111>, @Sam Sample"),
+            "{chat}"
+        );
+        assert!(chat.contains("(Everyone, due ?)"), "{chat}");
+        assert!(!chat.contains("@everyone"), "{chat}");
     }
 }
