@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
   filterSpeakerOptions,
@@ -120,8 +120,21 @@ describe("SpeakerPicker", () => {
       trigger.click();
     });
 
-    // Check ARIA roles inside listbox.
-    const listbox = document.querySelector('[role="listbox"]')!;
+    // Check ARIA roles and relationships (dialog trigger -> dialog -> search + listbox).
+    expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const popover = document.querySelector<HTMLElement>(".speaker-picker-popover")!;
+    expect(popover.getAttribute("role")).toBe("dialog");
+    expect(popover.getAttribute("aria-label")).toBe("Choose speaker for Speaker 1");
+    expect(trigger.getAttribute("aria-controls")).toBe(popover.id);
+
+    const searchInput = document.querySelector<HTMLInputElement>(".speaker-picker-search")!;
+    const listbox = document.querySelector<HTMLElement>('[role="listbox"]')!;
+    expect(searchInput.getAttribute("aria-controls")).toBe(listbox.id);
+    expect(searchInput.getAttribute("aria-activedescendant")).toBeTruthy();
+    expect(listbox.getAttribute("aria-activedescendant")).toBe(
+      searchInput.getAttribute("aria-activedescendant"),
+    );
     expect(listbox.querySelectorAll('[role="group"]').length).toBeGreaterThan(0);
     for (const ul of listbox.querySelectorAll("ul")) {
       expect(ul.getAttribute("role")).toBe("none");
@@ -191,13 +204,64 @@ describe("SpeakerPicker", () => {
     host.remove();
   });
 
-  it("portals into the nearest .modal-backdrop when inside a modal and flips up near viewport bottom", () => {
+  it("portals into .modal-backdrop, clamps within viewport, flips X/Y, focuses searchbox with preventScroll, and closes on scroll-out", () => {
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop";
     const host = document.createElement("div");
     backdrop.appendChild(host);
     document.body.appendChild(backdrop);
     const root = createRoot(host);
+
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 800, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+
+    let triggerRect = {
+      left: 650,
+      top: 550,
+      right: 780,
+      bottom: 580,
+      width: 130,
+      height: 30,
+      x: 650,
+      y: 550,
+      toJSON: () => ({}),
+    };
+    const popoverRect = {
+      left: 0,
+      top: 0,
+      right: 320,
+      bottom: 240,
+      width: 320,
+      height: 240,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("speaker-picker-trigger")) {
+          return triggerRect as DOMRect;
+        }
+        if (this.classList.contains("speaker-picker-popover")) {
+          return popoverRect as DOMRect;
+        }
+        return origGetRect.call(this);
+      });
+
+    const origFocus = HTMLElement.prototype.focus;
+    const focusCalls: Array<{ el: HTMLElement; options?: FocusOptions }> = [];
+    vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+      this: HTMLElement,
+      options?: FocusOptions,
+    ) {
+      focusCalls.push({ el: this, options });
+      return origFocus.call(this, options);
+    });
 
     act(() => {
       root.render(
@@ -216,31 +280,177 @@ describe("SpeakerPicker", () => {
     });
 
     const trigger = host.querySelector<HTMLButtonElement>(".speaker-picker-trigger")!;
-    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
-      left: 100,
-      top: window.innerHeight - 40,
-      right: 320,
-      bottom: window.innerHeight - 10,
-      width: 220,
-      height: 30,
-      x: 100,
-      y: window.innerHeight - 40,
-      toJSON: () => ({}),
-    });
-
     act(() => {
       trigger.click();
     });
 
     const popover = document.querySelector<HTMLElement>(".speaker-picker-popover")!;
+    const searchInput = document.querySelector<HTMLInputElement>(".speaker-picker-search")!;
     expect(popover).not.toBeNull();
     expect(popover.parentElement).toBe(backdrop);
+    expect(popover.dataset.flippedX).toBe("true");
     expect(popover.dataset.flippedY).toBe("true");
+
+    const left = Number.parseFloat(popover.style.left);
+    const top = Number.parseFloat(popover.style.top);
+    expect(left).toBeGreaterThanOrEqual(8);
+    expect(left + popoverRect.width).toBeLessThanOrEqual(window.innerWidth - 8);
+    expect(top).toBeGreaterThanOrEqual(8);
+    expect(top + popoverRect.height).toBeLessThanOrEqual(window.innerHeight - 8);
     expect(popover.style.maxWidth).toBeTruthy();
     expect(popover.style.maxHeight).toBeTruthy();
 
+    // Search input receives explicit focus with preventScroll after positioning.
+    expect(document.activeElement).toBe(searchInput);
+    expect(focusCalls.some((c) => c.el === searchInput && c.options?.preventScroll === true)).toBe(
+      true,
+    );
+
+    // Internal scroll inside .speaker-picker-list is ignored (does not reposition).
+    const rectCallsBeforeInternalScroll = rectSpy.mock.calls.length;
+    const list = popover.querySelector<HTMLElement>(".speaker-picker-list")!;
+    act(() => {
+      list.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    expect(rectSpy.mock.calls.length).toBe(rectCallsBeforeInternalScroll);
+    expect(document.querySelector(".speaker-picker-popover")).not.toBeNull();
+
+    // Scrolling the trigger out of the viewport closes the popover.
+    triggerRect = {
+      ...triggerRect,
+      top: -50,
+      bottom: -20,
+      y: -50,
+    };
+    act(() => {
+      window.dispatchEvent(new Event("scroll"));
+    });
+    expect(document.querySelector(".speaker-picker-popover")).toBeNull();
+
+    Object.defineProperty(window, "innerWidth", { value: origInnerWidth, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
     act(() => root.unmount());
     backdrop.remove();
     vi.restoreAllMocks();
+  });
+
+  it("supports keyboard navigation (ArrowDown/ArrowUp/Home/End/Enter) without submitting a form, and captures Escape before parent modal", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const onSelect = vi.fn();
+    const onSubmit = vi.fn((e: FormEvent) => e.preventDefault());
+
+    act(() => {
+      root.render(
+        <form onSubmit={onSubmit}>
+          <SpeakerPicker
+            voiceLabel="Speaker 1"
+            currentProjectId="NOMAD"
+            options={makeOptions(5)}
+            selectedId={null}
+            selectedLabel={null}
+            skipped={false}
+            onSelect={onSelect}
+            onCreateNew={vi.fn()}
+            onSkip={vi.fn()}
+          />
+        </form>,
+      );
+    });
+
+    // Register a parent modal Escape handler on document BEFORE opening the picker.
+    const parentEscape = vi.fn();
+    const onParentKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") parentEscape();
+    };
+    document.addEventListener("keydown", onParentKeyDown);
+
+    const trigger = host.querySelector<HTMLButtonElement>(".speaker-picker-trigger")!;
+    act(() => {
+      trigger.click();
+    });
+
+    const search = document.querySelector<HTMLInputElement>(".speaker-picker-search")!;
+    const options = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+    expect(options.length).toBe(5);
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    // ArrowDown moves to index 1, ArrowUp moves back to index 0, End moves to last, Home moves to first.
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[1].id);
+    expect(options[1].classList.contains("is-highlighted")).toBe(true);
+
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[4].id);
+
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+    act(() => {
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(search.getAttribute("aria-activedescendant")).toBe(options[1].id);
+
+    // Enter selects the active option, closes picker, returns focus to trigger, and does not submit form.
+    const enterEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      search.dispatchEvent(enterEvent);
+    });
+    expect(enterEvent.defaultPrevented).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".speaker-picker-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Reopen, filter to 0 results, press Enter -> still prevents default and does not submit form.
+    act(() => {
+      trigger.click();
+    });
+    const search2 = document.querySelector<HTMLInputElement>(".speaker-picker-search")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(search2, "zzzz-no-match");
+      search2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const emptyEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      search2.dispatchEvent(emptyEnter);
+    });
+    expect(emptyEnter.defaultPrevented).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Escape in capture phase closes picker and stops propagation before parentEscape fires.
+    act(() => {
+      search2.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector(".speaker-picker-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(parentEscape).not.toHaveBeenCalled();
+
+    document.removeEventListener("keydown", onParentKeyDown);
+    act(() => root.unmount());
+    host.remove();
   });
 });

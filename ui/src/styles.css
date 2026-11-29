@@ -3884,6 +3884,7 @@ textarea {
 }
 .speaker-picker-search {
   width: 100%;
+  flex-shrink: 0;
 }
 .speaker-picker-list {
   flex: 1 1 auto;
@@ -3918,8 +3919,13 @@ textarea {
   text-align: left;
 }
 .speaker-picker-item:hover,
-.speaker-picker-item.is-active {
+.speaker-picker-item.is-active,
+.speaker-picker-item.is-highlighted {
   background: rgba(255, 255, 255, 0.08);
+}
+.speaker-picker-item.is-highlighted {
+  outline: 1px solid rgba(56, 189, 248, 0.55);
+  outline-offset: -1px;
 }
 .speaker-picker-badges {
   display: inline-flex;
@@ -3936,11 +3942,13 @@ textarea {
 }
 .speaker-picker-more {
   width: 100%;
+  flex-shrink: 0;
 }
 .speaker-picker-footer {
   display: flex;
   justify-content: space-between;
   gap: 6px;
+  flex-shrink: 0;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   padding-top: 6px;
 }

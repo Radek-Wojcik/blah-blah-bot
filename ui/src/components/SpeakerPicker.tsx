@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { computePopoverPosition, type PopoverPlacement } from "./HelpPopover";
 
@@ -106,18 +115,24 @@ export function SpeakerPicker(props: {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(SPEAKER_PICKER_PAGE_SIZE);
+  const [activeIndex, setActiveIndex] = useState(0);
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
   const [portalTarget, setPortalTarget] = useState<Element | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const focusedOnOpenRef = useRef(false);
   const baseId = useId();
   const popoverId = `${baseId}-popover`;
+  const listboxId = `${baseId}-listbox`;
 
   const closePicker = useCallback((returnFocus = false) => {
     setOpen(false);
     setQuery("");
     setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
+    setActiveIndex(0);
+    setPortalTarget(null);
     if (returnFocus) {
       triggerRef.current?.focus();
     }
@@ -150,10 +165,17 @@ export function SpeakerPicker(props: {
   }, [closePicker]);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open) {
+      focusedOnOpenRef.current = false;
+      return;
+    }
     reposition();
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && popoverRef.current?.contains(e.target)) return;
+      reposition();
+    };
     window.addEventListener("resize", reposition);
-    window.addEventListener("scroll", reposition, true);
+    window.addEventListener("scroll", onScroll, true);
     let observer: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined" && popoverRef.current) {
       observer = new ResizeObserver(reposition);
@@ -161,10 +183,16 @@ export function SpeakerPicker(props: {
     }
     return () => {
       window.removeEventListener("resize", reposition);
-      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("scroll", onScroll, true);
       observer?.disconnect();
     };
   }, [open, reposition]);
+
+  useLayoutEffect(() => {
+    if (!open || !placement || focusedOnOpenRef.current) return;
+    focusedOnOpenRef.current = true;
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, [open, placement]);
 
   useEffect(() => {
     if (!open) return;
@@ -176,21 +204,77 @@ export function SpeakerPicker(props: {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         closePicker(true);
       }
     };
     document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open, closePicker]);
 
   const filtered = useMemo(() => filterSpeakerOptions(options, query), [options, query]);
   const visible = filtered.slice(0, visibleCount);
   const remaining = Math.max(0, filtered.length - visible.length);
+
+  const effectiveActiveIndex =
+    visible.length === 0 ? -1 : Math.max(0, Math.min(activeIndex, visible.length - 1));
+  const activeOptionId =
+    effectiveActiveIndex >= 0 ? `${baseId}-opt-${effectiveActiveIndex}` : undefined;
+
+  const optionIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    visible.forEach((opt, idx) => map.set(opt.id, idx));
+    return map;
+  }, [visible]);
+
+  const moveActive = useCallback(
+    (nextIndex: number) => {
+      if (visible.length === 0) return;
+      const clamped = Math.max(0, Math.min(nextIndex, visible.length - 1));
+      setActiveIndex(clamped);
+      const el = document.getElementById(`${baseId}-opt-${clamped}`);
+      el?.scrollIntoView?.({ block: "nearest" });
+    },
+    [baseId, visible.length],
+  );
+
+  const handleNavigationKeyDown = useCallback(
+    (e: ReactKeyboardEvent) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (visible.length > 0) {
+          moveActive((effectiveActiveIndex + 1) % visible.length);
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (visible.length > 0) {
+          moveActive((effectiveActiveIndex - 1 + visible.length) % visible.length);
+        }
+      } else if (e.key === "Home") {
+        if (visible.length > 0) {
+          e.preventDefault();
+          moveActive(0);
+        }
+      } else if (e.key === "End") {
+        if (visible.length > 0) {
+          e.preventDefault();
+          moveActive(visible.length - 1);
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (effectiveActiveIndex >= 0 && visible[effectiveActiveIndex]) {
+          onSelect(visible[effectiveActiveIndex].id);
+          closePicker(true);
+        }
+      }
+    },
+    [closePicker, effectiveActiveIndex, moveActive, onSelect, visible],
+  );
 
   const currentGroup = visible.filter((o) => o.inCurrentProject);
   const otherGroup = visible.filter((o) => !o.inCurrentProject && o.projects.length > 0);
@@ -199,14 +283,29 @@ export function SpeakerPicker(props: {
   const buttonText = skipped ? "Not a person / skip" : selectedLabel || "Choose a name…";
 
   const renderRow = (opt: SpeakerOption) => {
-    const active = opt.id === selectedId && !skipped;
+    const idx = optionIndexById.get(opt.id) ?? -1;
+    const optionId = idx >= 0 ? `${baseId}-opt-${idx}` : undefined;
+    const selected = opt.id === selectedId && !skipped;
+    const highlighted = idx >= 0 && idx === effectiveActiveIndex;
+    const classNames = [
+      "speaker-picker-item",
+      selected ? "is-active" : "",
+      highlighted ? "is-highlighted" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     return (
       <li key={opt.id} role="none">
         <button
+          id={optionId}
           type="button"
           role="option"
-          aria-selected={active}
-          className={active ? "speaker-picker-item is-active" : "speaker-picker-item"}
+          aria-selected={selected}
+          className={classNames}
+          onMouseEnter={() => {
+            if (idx >= 0) setActiveIndex(idx);
+          }}
+          onKeyDown={handleNavigationKeyDown}
           onClick={() => {
             onSelect(opt.id);
             closePicker(true);
@@ -237,6 +336,8 @@ export function SpeakerPicker(props: {
     <div
       id={popoverId}
       ref={popoverRef}
+      role="dialog"
+      aria-label={`Choose speaker for ${voiceLabel}`}
       className="speaker-picker-popover"
       data-flipped-x={placement?.flippedX ? "true" : undefined}
       data-flipped-y={placement?.flippedY ? "true" : undefined}
@@ -257,22 +358,28 @@ export function SpeakerPicker(props: {
       }
     >
       <input
+        ref={searchInputRef}
         type="search"
         className="voice-input speaker-picker-search"
         aria-label={`Search speakers for ${voiceLabel}`}
+        aria-controls={listboxId}
+        aria-activedescendant={activeOptionId}
         placeholder="Search by first or last name…"
-        autoFocus
         value={query}
         onChange={(e) => {
           setQuery(e.target.value);
           setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
+          setActiveIndex(0);
         }}
+        onKeyDown={handleNavigationKeyDown}
       />
 
       <div
+        id={listboxId}
         className="speaker-picker-list"
         role="listbox"
         aria-label={`Speaker options for ${voiceLabel}`}
+        aria-activedescendant={activeOptionId}
       >
         {visible.length === 0 ? (
           <p className="speaker-picker-empty" role="presentation">
@@ -364,11 +471,20 @@ export function SpeakerPicker(props: {
         aria-label={`Name for ${voiceLabel}`}
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
         onClick={(e) => {
           if (open) {
             closePicker(true);
           } else {
+            const initialVisible = filterSpeakerOptions(options, "").slice(
+              0,
+              SPEAKER_PICKER_PAGE_SIZE,
+            );
+            const selectedIdx =
+              selectedId && !skipped
+                ? initialVisible.findIndex((opt) => opt.id === selectedId)
+                : -1;
+            setActiveIndex(selectedIdx >= 0 ? selectedIdx : 0);
             setPlacement(null);
             setPortalTarget(e.currentTarget.closest(".modal-backdrop") ?? document.body);
             setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
