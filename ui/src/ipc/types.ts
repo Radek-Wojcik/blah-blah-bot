@@ -364,6 +364,8 @@ export interface JobView {
   progress: number;
   /** Human-readable reason while the state is `waiting`. */
   waitingReason: string | null;
+  /** 1-based position in the serial queue for active unscheduled jobs (1 = head). */
+  queuePosition?: number | null;
   /** In execution order. */
   stages: StageView[];
   /** Optional future timestamp (Unix ms) when this job is scheduled to run. */
@@ -958,8 +960,12 @@ export interface DraftItem {
   id: string;
   type: ItemType;
   text: string;
-  /** A participant id of the cycle. */
+  /** Primary participant id of the cycle (backward compatible). */
   assignee: string | null;
+  /** All assigned participant ids when multiple people are assigned. */
+  assignees?: string[];
+  /** When true, the item is assigned to everyone in the project. */
+  assignEveryone?: boolean;
   /** Spoken name of a named person not in the cycle's participants. */
   assigneeName: string | null;
   /** `YYYY-MM-DD`. */
@@ -1037,6 +1043,8 @@ export interface DraftView {
 export interface DraftItemPatch {
   text?: string;
   assignee?: string | null;
+  assignees?: string[];
+  assignEveryone?: boolean;
   due?: string | null;
 }
 
@@ -1044,6 +1052,8 @@ export interface NewDraftItem {
   type: ItemType;
   text: string;
   assignee?: string | null;
+  assignees?: string[];
+  assignEveryone?: boolean;
   due?: string | null;
   section?: string | null;
 }

@@ -337,6 +337,18 @@ fn ensure_ux_schema(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !has_column(conn, "meetings", "title_edited")? {
+        conn.execute(
+            "ALTER TABLE meetings ADD COLUMN title_edited INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(conn, "meetings", "title_auto")? {
+        conn.execute(
+            "ALTER TABLE meetings ADD COLUMN title_auto INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS project_prefs (
             cycle_id TEXT PRIMARY KEY,
@@ -1066,5 +1078,38 @@ mod tests {
         ensure_integrations_schema(&s.conn).unwrap();
         assert_eq!(count(&s, "external_refs"), 0);
         assert_eq!(count(&s, "outbox"), 3);
+    }
+
+    #[test]
+    fn existing_v8_database_without_meeting_title_flag_columns_gains_them_on_open() {
+        let dir = crate::test_tmp::TestDir::new("store-v8-title-flags");
+        let path = dir.join("legacy-v8.db");
+        {
+            // Build a v8 database whose `meetings` table predates `title_edited` and `title_auto`.
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in MIGRATIONS {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", LATEST).unwrap();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_unix_ms, state, dir)
+                 VALUES ('m1', 'Legacy Weekly', 100, 'stopped', 'm1')",
+                [],
+            )
+            .unwrap();
+            assert!(!has_column(&conn, "meetings", "title_edited").unwrap());
+            assert!(!has_column(&conn, "meetings", "title_auto").unwrap());
+        }
+
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST);
+        assert!(has_column(&s.conn, "meetings", "title_edited").unwrap());
+        assert!(has_column(&s.conn, "meetings", "title_auto").unwrap());
+        assert_eq!(s.meeting_title_flags("m1").unwrap(), (false, false));
+        assert_eq!(
+            s.get_meeting("m1").unwrap().unwrap().meeting.title,
+            "Legacy Weekly"
+        );
     }
 }

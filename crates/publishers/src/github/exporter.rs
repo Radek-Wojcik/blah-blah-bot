@@ -64,12 +64,29 @@ fn number_of(id: &str) -> Result<u64, HttpError> {
 
 /// What an issue is made of, from the task.
 fn spec_of(task: &TaskRecord) -> IssueSpec {
+    let mut assignees: Vec<String> = Vec::new();
+    if let Some(login) = task.assignee.as_ref().and_then(|a| a.github.as_deref()) {
+        let trimmed = login.trim();
+        if !trimmed.is_empty() {
+            assignees.push(trimmed.to_string());
+        }
+    }
+    for a in &task.assignees {
+        if let Some(login) = a.github.as_deref() {
+            let trimmed = login.trim();
+            if !trimmed.is_empty() && !assignees.iter().any(|l| l.eq_ignore_ascii_case(trimmed)) {
+                assignees.push(trimmed.to_string());
+            }
+        }
+    }
+    let primary = assignees.first().cloned();
     IssueSpec {
         cycle_id: task.key.cycle.clone(),
         meeting_id: task.key.meeting.clone(),
         item_id: task.key.item.clone(),
         title: task.title.clone(),
-        assignee: task.assignee.as_ref().and_then(|a| a.github.clone()),
+        assignee: primary,
+        assignees,
         due: task.due.clone(),
         meeting_date: task.meeting_date.clone(),
         report_url: task.report_url.clone(),

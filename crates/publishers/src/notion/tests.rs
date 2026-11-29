@@ -1080,3 +1080,82 @@ fn notion_offline_is_an_offline_error() {
     fake.go_online();
     api.current_user().unwrap();
 }
+
+#[test]
+fn notion_mapping_handles_multiple_assignees_and_everyone() {
+    let c = cycle(Some(PublishMode::OnApproval), None);
+    let mut multi = task("i-multi", "Pair task", Some("alex"), None);
+    multi.assignees = vec!["alex".into(), "sam".into()];
+    let mut everyone = task("i-all", "Team task", None, None);
+    everyone.assign_everyone = true;
+    let d = draft(MEETING, vec![multi.clone(), everyone.clone()], vec![]);
+
+    let r_multi = TaskRecord::from_item(&c, &d, &multi, MEETING);
+    let r_all = TaskRecord::from_item(&c, &d, &everyone, MEETING);
+    let map = full_map();
+
+    // MultiSelect emits one option per assignee.
+    let multi_schema = schema(&[
+        ("Name", "title"),
+        ("BBB key", "rich_text"),
+        ("Assignee", "multi_select"),
+        ("Due", "date"),
+        ("Status", "status"),
+        ("Meeting", "url"),
+        ("Cycle", "select"),
+    ]);
+    let props_multi = property_values(&map, &multi_schema, &r_multi, true).unwrap();
+    assert_eq!(
+        props_multi["Assignee"],
+        serde_json::json!({"multi_select": [{"name": "Alex Example"}, {"name": "Sam Sample"}]})
+    );
+    let props_all = property_values(&map, &multi_schema, &r_all, true).unwrap();
+    assert_eq!(
+        props_all["Assignee"],
+        serde_json::json!({"multi_select": [{"name": "Everyone"}]})
+    );
+
+    // RichText joins all names with a comma.
+    let text_schema = schema(&[
+        ("Name", "title"),
+        ("BBB key", "rich_text"),
+        ("Assignee", "rich_text"),
+        ("Due", "date"),
+        ("Status", "status"),
+        ("Meeting", "url"),
+        ("Cycle", "select"),
+    ]);
+    let props_text = property_values(&map, &text_schema, &r_multi, true).unwrap();
+    assert_eq!(
+        props_text["Assignee"]["rich_text"][0]["text"]["content"],
+        "Alex Example, Sam Sample"
+    );
+
+    // Select strips commas so Notion API accepts the option name.
+    let props_sel = property_values(&map, &default_schema(), &r_multi, true).unwrap();
+    let sel_name = props_sel["Assignee"]["select"]["name"].as_str().unwrap();
+    assert!(
+        !sel_name.contains(','),
+        "select option must not contain comma: {sel_name}"
+    );
+    assert!(sel_name.contains("Alex Example") && sel_name.contains("Sam Sample"));
+
+    // When both `assignee` and `assignees` are populated with distinct people, neither is dropped.
+    let mut r_both = r_multi.clone();
+    r_both.assignee = Some(crate::export::Assignee {
+        participant_id: "kate".into(),
+        name: "Kate Extra".into(),
+        github: None,
+    });
+    let props_both = property_values(&map, &multi_schema, &r_both, true).unwrap();
+    assert_eq!(
+        props_both["Assignee"],
+        serde_json::json!({
+            "multi_select": [
+                {"name": "Alex Example"},
+                {"name": "Sam Sample"},
+                {"name": "Kate Extra"}
+            ]
+        })
+    );
+}

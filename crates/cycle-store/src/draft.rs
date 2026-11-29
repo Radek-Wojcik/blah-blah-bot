@@ -89,14 +89,24 @@ pub struct Source {
     pub match_score: f64,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     #[serde(rename = "type")]
     pub item_type: ItemType,
     pub text: String,
-    /// Participant id.
+    /// Primary participant id (kept for backward compatibility with single-assignee readers).
     pub assignee: Option<String>,
+    /// Full list of participant ids when multiple people are assigned (omitted when single/none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignees: Vec<String>,
+    /// When true, the item is assigned to everyone in the project.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assign_everyone: bool,
     /// Spoken name of a named person not in `cycle.yaml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_name: Option<String>,
@@ -110,6 +120,31 @@ pub struct Item {
     /// `None` for items added by hand.
     pub source: Option<Source>,
     pub edited: bool,
+}
+
+impl Item {
+    /// All assigned participant ids in order, deduplicated. Falls back to `assignee` when
+    /// `assignees` is empty.
+    pub fn effective_assignees(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for id in &self.assignees {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        if let Some(primary) = self
+            .assignee
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !out.contains(&primary) {
+                out.insert(0, primary);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +217,13 @@ pub struct Draft {
     pub meeting_type: Option<String>,
     pub sections: Vec<Section>,
     pub summary: String,
+    /// Concise 3 to 8 word title derived from the summary or top decision/topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_title: Option<String>,
+    /// True when the user edited `short_title` by hand; false means it was auto-generated
+    /// and may be updated when speakers are named or renamed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_title_edited: bool,
     pub items: Vec<Item>,
     /// Left out of the file while empty, so a draft without proposals keeps the exact bytes
     /// it had before proposals existed.
@@ -231,6 +273,8 @@ pub(crate) mod fixtures {
             item_type: t,
             text: text.into(),
             assignee: None,
+            assignees: Vec::new(),
+            assign_everyone: false,
             assignee_name: None,
             due: None,
             certainty: Certainty {
@@ -268,6 +312,8 @@ pub(crate) mod fixtures {
             meeting_type: None,
             sections: vec![],
             summary: "We agreed on the mount.".into(),
+            short_title: None,
+            short_title_edited: false,
             items,
             status_proposals: vec![],
             warnings: vec![],
@@ -390,5 +436,52 @@ mod tests {
             issues.iter().any(|i| i.path == "items[0].type"),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn legacy_draft_without_multi_assignee_or_short_title_deserializes() {
+        let legacy = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m-legacy",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "en",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Legacy summary.",
+            "items": [{
+                "id": "i1",
+                "type": "task",
+                "text": "Ship widget",
+                "assignee": "alex",
+                "due": null,
+                "certainty": {"assignee": "stated", "due": "unknown"},
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            }],
+            "warnings": []
+        });
+        let parsed = Draft::from_value(&legacy).unwrap();
+        assert_eq!(parsed.short_title, None);
+        assert!(!parsed.short_title_edited);
+        assert_eq!(parsed.items[0].assignee.as_deref(), Some("alex"));
+        assert!(parsed.items[0].assignees.is_empty());
+        assert!(!parsed.items[0].assign_everyone);
+        assert_eq!(parsed.items[0].effective_assignees(), vec!["alex"]);
+    }
+
+    #[test]
+    fn draft_with_short_title_and_short_title_edited_validates_against_schema() {
+        let mut d = draft(vec![]);
+        d.short_title = Some("Sprint Review".into());
+        d.short_title_edited = true;
+        let value = d.to_value();
+        let round_trip = Draft::from_value(&value).unwrap();
+        assert_eq!(round_trip.short_title.as_deref(), Some("Sprint Review"));
+        assert!(round_trip.short_title_edited);
     }
 }

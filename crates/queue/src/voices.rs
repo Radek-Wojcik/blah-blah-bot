@@ -195,6 +195,7 @@ pub fn run_speaker_id(
                 matched_participant: None,
                 assigned_participant: None,
                 confirmed: false,
+                auto_confirmed: false,
                 merged_into: None,
             });
         }
@@ -255,6 +256,8 @@ pub fn run_speaker_id(
                 row.score = Some(*score);
                 row.matched_participant = Some(participant_id.clone());
                 row.assigned_participant = Some(participant_id.clone());
+                row.confirmed = true;
+                row.auto_confirmed = true;
             }
             Some(Decision::Suggest {
                 participant_id,
@@ -998,6 +1001,194 @@ pub fn apply_names(
     }
 }
 
+/// Effective display name for each detected voice of a meeting (following `merged_into`
+/// chains, falling back to the transcript's `"Speaker N"` label when available, and finally
+/// to the voice's raw `label`).
+pub fn voice_display_names(
+    voices: &[VoiceRow],
+    participants: &[ParticipantInfo],
+    meeting_dir: Option<&Path>,
+) -> HashMap<String, String> {
+    let names = speaker_names(voices, participants);
+    let transcript_labels: HashMap<String, String> = meeting_dir
+        .and_then(|dir| TranscriptFiles::new(dir).load_raw().ok())
+        .map(|raw| raw.speakers.into_iter().map(|s| (s.id, s.label)).collect())
+        .unwrap_or_default();
+    let by_id: HashMap<&str, &VoiceRow> = voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+    let mut out = HashMap::with_capacity(voices.len());
+    for v in voices {
+        let mut target = v;
+        let mut hops = 0;
+        while let Some(into) = target.merged_into.as_deref() {
+            hops += 1;
+            if hops > voices.len() {
+                break;
+            }
+            match by_id.get(into) {
+                Some(next) => target = next,
+                None => break,
+            }
+        }
+        let display = names
+            .get(&target.voice_id)
+            .cloned()
+            .or_else(|| transcript_labels.get(&target.voice_id).cloned())
+            .unwrap_or_else(|| target.label.clone());
+        out.insert(v.voice_id.clone(), display);
+    }
+    out
+}
+
+/// Computes `(old_name, new_name)` pairs for every voice whose effective display name changed,
+/// skipping `old_name` when another voice in the same meeting still carries that name.
+pub fn diff_voice_display_names(
+    before: &HashMap<String, String>,
+    after: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (id, old) in before {
+        if let Some(new) = after.get(id) {
+            if old != new
+                && !after.values().any(|still| still == old)
+                && !out.iter().any(|(o, n)| o == old && n == new)
+            {
+                out.push((old.clone(), new.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Database snapshot needed to sync speaker names on disk without holding the store mutex.
+pub struct SpeakerSyncSnapshot {
+    pub meeting_id: String,
+    pub meeting_dir: PathBuf,
+    pub title: String,
+    pub title_edited: bool,
+    pub title_auto: bool,
+    pub voices: Vec<VoiceRow>,
+    pub participants: Vec<ParticipantInfo>,
+}
+
+/// Collects the database snapshot for [`apply_speaker_sync_files`].
+pub fn collect_speaker_sync_snapshot(
+    store: &Store,
+    meeting_id: &str,
+    meeting_root: &Path,
+) -> Result<Option<SpeakerSyncSnapshot>, RunError> {
+    let Some(details) = store.get_meeting(meeting_id).map_err(err)? else {
+        return Ok(None);
+    };
+    let (title_edited, title_auto) = store.meeting_title_flags(meeting_id).map_err(err)?;
+    let meeting_dir = meeting_root.join(&details.meeting.dir);
+    let voices = store.list_meeting_voices(meeting_id).map_err(err)?;
+    let participants = store.list_participants().map_err(err)?;
+    Ok(Some(SpeakerSyncSnapshot {
+        meeting_id: meeting_id.to_string(),
+        meeting_dir,
+        title: details.meeting.title,
+        title_edited,
+        title_auto,
+        voices,
+        participants,
+    }))
+}
+
+/// Runs all filesystem work for syncing speaker names (named transcript + `draft.json`)
+/// outside the database lock. Returns `(changed, new_meeting_title)` where `new_meeting_title`
+/// is `Some` when the meeting's auto-generated title in SQLite should be updated.
+pub fn apply_speaker_sync_files(
+    snap: &SpeakerSyncSnapshot,
+    extra_replacements: &[(String, String)],
+) -> Result<(bool, Option<String>), RunError> {
+    let names = speaker_names(&snap.voices, &snap.participants);
+
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    if let Ok(raw) = TranscriptFiles::new(&snap.meeting_dir).load_raw() {
+        let mut view = crate::transcript::compose(&raw, &crate::transcript::Edits::default());
+        apply_names(&mut view, &snap.voices, &names);
+        for (orig, updated) in raw.speakers.iter().zip(view.speakers.iter()) {
+            if orig.label != updated.label {
+                replacements.push((orig.label.clone(), updated.label.clone()));
+            }
+        }
+        if let Err(e) = crate::context::write_named_transcript_from(
+            &snap.meeting_dir,
+            &snap.voices,
+            &snap.participants,
+        ) {
+            tracing::warn!(
+                meeting = %snap.meeting_id,
+                error = %e,
+                "failed to write named transcript"
+            );
+        }
+    }
+    for v in &snap.voices {
+        if let Some(name) = names.get(&v.voice_id) {
+            if v.label != *name {
+                replacements.push((v.label.clone(), name.clone()));
+            }
+        }
+    }
+    replacements.extend(extra_replacements.iter().cloned());
+    if replacements.is_empty() {
+        return Ok((false, None));
+    }
+
+    let draft_files = crate::draft::DraftFiles::new(&snap.meeting_dir);
+    let draft_short_title_edited = draft_files.exists()
+        && draft_files
+            .load()
+            .ok()
+            .is_some_and(|d| d.short_title_edited);
+
+    let mut changed = false;
+    let mut new_title: Option<String> = None;
+    if !snap.title_edited
+        && !draft_short_title_edited
+        && (snap.title_auto || crate::draft::is_auto_generated_title(&snap.title))
+    {
+        let updated_title = crate::draft::substitute_speaker_labels(&snap.title, &replacements);
+        if updated_title != snap.title {
+            new_title = Some(updated_title);
+            changed = true;
+        }
+    }
+
+    if draft_files.exists()
+        && draft_files
+            .refresh_speaker_names(&replacements, !snap.title_edited)
+            .map_err(err)?
+    {
+        changed = true;
+    }
+
+    Ok((changed, new_title))
+}
+
+/// After speakers are named, confirmed, merged, or renamed: refreshes `work/transcript.named.json`
+/// and substitutes generic speaker labels (`"Speaker 1"`, `"Speaker 2"`, ...) — plus any explicit
+/// `(old_name, new_name)` pairs in `extra_replacements` — in the meeting's stored description
+/// (`work/draft.json` `summary`) and auto-generated title (`work/draft.json` `short_title` when
+/// `!short_title_edited` and auto-generated `meetings.title`). Never overwrites a title the user
+/// edited by hand.
+pub fn sync_meeting_speaker_names(
+    store: &Store,
+    meeting_id: &str,
+    meeting_root: &Path,
+    extra_replacements: &[(String, String)],
+) -> Result<bool, RunError> {
+    let Some(snap) = collect_speaker_sync_snapshot(store, meeting_id, meeting_root)? else {
+        return Ok(false);
+    };
+    let (changed, new_title) = apply_speaker_sync_files(&snap, extra_replacements)?;
+    if let Some(title) = new_title {
+        store.rename_meeting_auto(meeting_id, &title).map_err(err)?;
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,6 +1234,7 @@ mod tests {
             matched_participant: None,
             assigned_participant: None,
             confirmed: false,
+            auto_confirmed: false,
             merged_into: None,
         }
     }
@@ -1194,7 +1386,7 @@ mod tests {
         let unknown = voices.iter().find(|v| v.label == "SPEAKER_01").unwrap();
         assert_eq!(known.decision, VoiceDecision::Auto);
         assert_eq!(known.assigned_participant.as_deref(), Some("ola"));
-        assert!(!known.confirmed);
+        assert!(known.confirmed);
         assert_eq!(unknown.decision, VoiceDecision::Unknown);
         assert_eq!(unknown.assigned_participant, None);
         assert_eq!(known.speech_ms, 10_000);
@@ -1763,5 +1955,398 @@ mod tests {
         let a = after.iter().find(|v| v.voice_id == "t:A").unwrap();
         assert!(!a.confirmed);
         assert_eq!(a.assigned_participant, None);
+    }
+
+    #[test]
+    fn run_speaker_id_auto_approves_at_075_and_suggests_at_0749() {
+        let s = setup();
+        s.put_sample(
+            "ola",
+            &SampleRow {
+                source_key: "old/0".into(),
+                embedding: vec![1.0, 0.0],
+                speech_ms: 20_000,
+            },
+            1,
+        )
+        .unwrap();
+        s.upsert_track(
+            "m",
+            &Track {
+                name: "t".into(),
+                source: "system".into(),
+                pid: None,
+                offset_ms: 0.0,
+                ended: true,
+                end_offset_ms: None,
+                total_samples: None,
+            },
+        )
+        .unwrap();
+
+        let dir = tempdir("auto-approve-boundary");
+        let work = dir.join("work").join("diarize");
+        fs::create_dir_all(&work).unwrap();
+
+        // 0.749 -> proposal only (Suggested, unconfirmed, no assigned participant).
+        let y_below = (1.0f64 - 0.749f64 * 0.749f64).sqrt() as f32;
+        fs::write(
+            work.join("t.json"),
+            serde_json::json!({
+                "track": "t",
+                "speakers": ["SPEAKER_00"],
+                "turns": [{"start_ms": 0, "end_ms": 10000, "speaker": "SPEAKER_00"}],
+                "embeddings": [[0.749f32, y_below]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        run_speaker_id(&s, "m", &dir, &VoiceSettings::default()).unwrap();
+        let below = &s.list_meeting_voices("m").unwrap()[0];
+        assert_eq!(below.decision, VoiceDecision::Suggested);
+        assert!(!below.confirmed);
+        assert_eq!(below.assigned_participant, None);
+        assert_eq!(below.matched_participant.as_deref(), Some("ola"));
+
+        // 0.75 -> auto-approved without asking (Auto, confirmed = true, assigned_participant = ola).
+        let y_exact = (7.0f64).sqrt() as f32;
+        fs::write(
+            work.join("t.json"),
+            serde_json::json!({
+                "track": "t",
+                "speakers": ["SPEAKER_00"],
+                "turns": [{"start_ms": 0, "end_ms": 10000, "speaker": "SPEAKER_00"}],
+                "embeddings": [[3.0f32, y_exact]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        run_speaker_id(&s, "m", &dir, &VoiceSettings::default()).unwrap();
+        let at = &s.list_meeting_voices("m").unwrap()[0];
+        assert_eq!(at.decision, VoiceDecision::Auto);
+        assert!(at.confirmed);
+        assert_eq!(at.assigned_participant.as_deref(), Some("ola"));
+    }
+
+    #[test]
+    fn sync_meeting_speaker_names_updates_auto_title_and_summary_but_keeps_hand_edited_title() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sync-names");
+
+        // 1) Auto-generated title + draft short_title & summary containing Speaker 1 / Speaker 2.
+        let m1_dir = root.join("m1");
+        fs::create_dir_all(m1_dir.join("work")).unwrap();
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "Speaker 1 and Speaker 2 sync".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        s.create_participant("ola", "Ola", 1).unwrap();
+        s.create_participant("jan", "Jan", 1).unwrap();
+        s.put_meeting_voices(
+            "m1",
+            &[
+                voice("t:A", vec![1.0, 0.0], 10_000),
+                voice("t:B", vec![0.0, 1.0], 10_000),
+            ],
+        )
+        .unwrap();
+        fs::write(
+            m1_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "en",
+                "speakers": [
+                    {"id": "t:A", "label": "Speaker 1", "kind": "voice", "track": "t"},
+                    {"id": "t:B", "label": "Speaker 2", "kind": "voice", "track": "t"}
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let draft_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m1",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "en",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Speaker 1 and Speaker 2 discussed Speaker 10.",
+            "short_title": "Speaker 1 and Speaker 2 review",
+            "items": [],
+            "warnings": []
+        })
+        .to_string();
+        fs::write(m1_dir.join("work").join("draft.json"), &draft_json).unwrap();
+        fs::write(
+            m1_dir.join("work").join("draft.base.sha256"),
+            crate::draft::sha256_hex(draft_json.as_bytes()),
+        )
+        .unwrap();
+
+        assign_voice(&s, "m1", "t:A", Some("ola"), 2).unwrap();
+        assign_voice(&s, "m1", "t:B", Some("jan"), 2).unwrap();
+        assert!(sync_meeting_speaker_names(&s, "m1", &root, &[]).unwrap());
+
+        // Auto-generated meetings.title ("Speaker 1 and Speaker 2 sync") AND draft short_title
+        // & summary are all updated.
+        let m1 = s.get_meeting("m1").unwrap().unwrap();
+        assert_eq!(m1.meeting.title, "Ola and Jan sync");
+        assert_eq!(s.meeting_title_flags("m1").unwrap(), (false, true));
+        let df1 = crate::draft::DraftFiles::new(&m1_dir);
+        let d1 = df1.load().unwrap();
+        assert_eq!(d1.short_title.as_deref(), Some("Ola and Jan review"));
+        assert_eq!(d1.summary, "Ola and Jan discussed Speaker 10.");
+        assert!(!df1.has_user_edits().unwrap());
+
+        // Subsequent rename of Ola -> Aleksandra still updates auto-generated meetings.title,
+        // short_title & summary (via the stored title_auto flag).
+        assert!(sync_meeting_speaker_names(
+            &s,
+            "m1",
+            &root,
+            &[("Ola".into(), "Aleksandra".into())]
+        )
+        .unwrap());
+        let m1_renamed = s.get_meeting("m1").unwrap().unwrap();
+        assert_eq!(m1_renamed.meeting.title, "Aleksandra and Jan sync");
+        let d1_renamed = df1.load().unwrap();
+        assert_eq!(
+            d1_renamed.short_title.as_deref(),
+            Some("Aleksandra and Jan review")
+        );
+        assert_eq!(
+            d1_renamed.summary,
+            "Aleksandra and Jan discussed Speaker 10."
+        );
+
+        // 2) Hand-edited title / short_title (even containing "Speaker 1") must never be
+        // overwritten, while description still updates.
+        let m2_dir = root.join("m2");
+        fs::create_dir_all(m2_dir.join("work")).unwrap();
+        s.create_meeting(&Meeting {
+            id: "m2".into(),
+            title: "Speaker 1 custom title".into(),
+            started_unix_ms: 2,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "m2".into(),
+        })
+        .unwrap();
+        s.set_meeting_title_edited("m2", true).unwrap();
+        s.put_meeting_voices("m2", &[voice("t:A", vec![1.0, 0.0], 10_000)])
+            .unwrap();
+        fs::write(
+            m2_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m2",
+                "language": "en",
+                "speakers": [
+                    {"id": "t:A", "label": "Speaker 1", "kind": "voice", "track": "t"}
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let draft2_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m2",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "en",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Speaker 1 agreed to ship.",
+            "short_title": "Speaker 1 Q4 Launch Review",
+            "short_title_edited": true,
+            "items": [],
+            "warnings": []
+        })
+        .to_string();
+        fs::write(m2_dir.join("work").join("draft.json"), &draft2_json).unwrap();
+        assign_voice(&s, "m2", "t:A", Some("ola"), 3).unwrap();
+        assert!(sync_meeting_speaker_names(&s, "m2", &root, &[]).unwrap());
+
+        let m2 = s.get_meeting("m2").unwrap().unwrap();
+        assert_eq!(m2.meeting.title, "Speaker 1 custom title");
+        let d2 = crate::draft::DraftFiles::new(&m2_dir).load().unwrap();
+        assert_eq!(
+            d2.short_title.as_deref(),
+            Some("Speaker 1 Q4 Launch Review")
+        );
+        assert_eq!(d2.summary, "Ola agreed to ship.");
+    }
+
+    #[test]
+    fn voice_display_names_uses_transcript_speaker_label_for_unnamed_voices() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("display-names-unnamed");
+        let m_dir = root.join("m1");
+        fs::create_dir_all(m_dir.join("work")).unwrap();
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "Meeting 2026-11-13 14:00".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        s.create_participant("ola", "Ola", 1).unwrap();
+        let mut v = voice("discord:SPEAKER_00", vec![1.0, 0.0], 10_000);
+        v.label = "SPEAKER_00".into();
+        s.put_meeting_voices("m1", &[v]).unwrap();
+        fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "en",
+                "speakers": [
+                    {"id": "discord:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "discord"}
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Unnamed voice resolves to transcript's "Speaker 1", NOT raw "SPEAKER_00".
+        let voices_before = s.list_meeting_voices("m1").unwrap();
+        let participants = s.list_participants().unwrap();
+        let unnamed = voice_display_names(&voices_before, &participants, Some(&m_dir));
+        assert_eq!(
+            unnamed.get("discord:SPEAKER_00").map(String::as_str),
+            Some("Speaker 1")
+        );
+
+        // Assign -> Ola, then unassign (None): diff must revert "Ola" -> "Speaker 1".
+        assign_voice(&s, "m1", "discord:SPEAKER_00", Some("ola"), 2).unwrap();
+        let named = voice_display_names(
+            &s.list_meeting_voices("m1").unwrap(),
+            &participants,
+            Some(&m_dir),
+        );
+        assert_eq!(
+            named.get("discord:SPEAKER_00").map(String::as_str),
+            Some("Ola")
+        );
+
+        assign_voice(&s, "m1", "discord:SPEAKER_00", None, 3).unwrap();
+        let reverted = voice_display_names(
+            &s.list_meeting_voices("m1").unwrap(),
+            &participants,
+            Some(&m_dir),
+        );
+        assert_eq!(
+            diff_voice_display_names(&named, &reverted),
+            vec![("Ola".to_string(), "Speaker 1".to_string())]
+        );
+    }
+
+    #[test]
+    fn title_edited_in_store_protects_draft_short_title_even_when_short_title_edited_is_false() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("title-edited-blocks-draft-short-title");
+        let m_dir = root.join("m1");
+        fs::create_dir_all(m_dir.join("work")).unwrap();
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "Meeting 2026-11-13 14:00".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        // User renamed the meeting in SQLite (or gave a custom title at recording start).
+        s.rename_meeting("m1", "Speaker 1 custom title").unwrap();
+        s.create_participant("ola", "Ola", 1).unwrap();
+        s.put_meeting_voices("m1", &[voice("t:A", vec![1.0, 0.0], 10_000)])
+            .unwrap();
+        fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "en",
+                "speakers": [
+                    {"id": "t:A", "label": "Speaker 1", "kind": "voice", "track": "t"}
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // draft.json has short_title_edited: false (LLM-generated draft).
+        let draft_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m1",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "en",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Speaker 1 agreed to ship.",
+            "short_title": "Speaker 1 roadmap",
+            "short_title_edited": false,
+            "items": [],
+            "warnings": []
+        })
+        .to_string();
+        fs::write(m_dir.join("work").join("draft.json"), &draft_json).unwrap();
+
+        assign_voice(&s, "m1", "t:A", Some("ola"), 2).unwrap();
+        assert!(sync_meeting_speaker_names(&s, "m1", &root, &[]).unwrap());
+
+        let m = s.get_meeting("m1").unwrap().unwrap();
+        assert_eq!(m.meeting.title, "Speaker 1 custom title");
+        let d = crate::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(
+            d.short_title.as_deref(),
+            Some("Speaker 1 roadmap"),
+            "hand-edited meeting title must also prevent overwriting draft.short_title"
+        );
+        assert_eq!(d.summary, "Ola agreed to ship.");
+    }
+
+    #[test]
+    fn diff_voice_display_names_skips_name_still_used_by_another_voice() {
+        // Two merged voices both resolved to "Ola"; unmerging t:B reverts t:B to "Speaker 2"
+        // while t:A remains "Ola" — must NOT emit ("Ola", "Speaker 2").
+        let before = HashMap::from([
+            ("t:A".to_string(), "Ola".to_string()),
+            ("t:B".to_string(), "Ola".to_string()),
+        ]);
+        let after_unmerge = HashMap::from([
+            ("t:A".to_string(), "Ola".to_string()),
+            ("t:B".to_string(), "Speaker 2".to_string()),
+        ]);
+        assert!(diff_voice_display_names(&before, &after_unmerge).is_empty());
+
+        // Renaming participant "Ola" -> "Aleksandra" changes both voices; emits a single pair.
+        let after_rename = HashMap::from([
+            ("t:A".to_string(), "Aleksandra".to_string()),
+            ("t:B".to_string(), "Aleksandra".to_string()),
+        ]);
+        assert_eq!(
+            diff_voice_display_names(&before, &after_rename),
+            vec![("Ola".to_string(), "Aleksandra".to_string())]
+        );
     }
 }

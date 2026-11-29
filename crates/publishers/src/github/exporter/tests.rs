@@ -52,6 +52,7 @@ fn dispatcher_spec(id: &str) -> IssueSpec {
         item_id: id.into(),
         title: "Order the battery".into(),
         assignee: Some("alex-gh".into()),
+        assignees: Vec::new(),
         due: Some("2026-11-20".into()),
         meeting_date: "2026-11-13".into(),
         report_url: Some(
@@ -203,4 +204,31 @@ fn a_pull_request_is_not_an_issue_of_an_item() {
     let repo = repo();
     let exporter = GithubIssues::new(&github, &repo);
     assert_eq!(exporter.get(&number.to_string()).unwrap(), None);
+}
+
+#[test]
+fn exporter_forwards_multiple_assignees_and_everyone() {
+    let gh = fake();
+    let github = api(&gh);
+    let repo = repo();
+    let exporter = GithubIssues::new(&github, &repo);
+
+    let c = cycle(Some(PublishMode::OnApproval), None);
+    let mut multi = task("i-multi", "Pair task", Some("alex"), None);
+    multi.assignees = vec!["alex".into(), "sam".into()];
+    let mut everyone = task("i-all", "Team task", None, None);
+    everyone.assign_everyone = true;
+    let d = draft(MEETING, vec![multi.clone(), everyone.clone()], vec![]);
+
+    let r_multi = TaskRecord::from_item(&c, &d, &multi, MEETING);
+    let r_all = TaskRecord::from_item(&c, &d, &everyone, MEETING);
+
+    let created_multi = exporter.create(&r_multi).unwrap();
+    let created_all = exporter.create(&r_all).unwrap();
+
+    let issue_multi = gh.issue(REPO, created_multi.id.parse().unwrap()).unwrap();
+    assert_eq!(issue_multi.assignees, vec!["alex-gh", "sam-gh"]);
+
+    let issue_all = gh.issue(REPO, created_all.id.parse().unwrap()).unwrap();
+    assert_eq!(issue_all.assignees, vec!["alex-gh", "sam-gh"]);
 }

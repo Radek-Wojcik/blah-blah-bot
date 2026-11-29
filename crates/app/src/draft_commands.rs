@@ -81,6 +81,10 @@ pub struct ItemDto {
     pub item_type: ItemType,
     pub text: String,
     pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub assign_everyone: bool,
     pub assignee_name: Option<String>,
     pub due: Option<String>,
     pub certainty: Certainty,
@@ -97,6 +101,12 @@ impl From<&Item> for ItemDto {
             item_type: i.item_type,
             text: i.text.clone(),
             assignee: i.assignee.clone(),
+            assignees: i
+                .effective_assignees()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            assign_everyone: i.assign_everyone,
             assignee_name: i.assignee_name.clone(),
             due: i.due.clone(),
             certainty: i.certainty,
@@ -239,6 +249,10 @@ pub struct ItemPatchDto {
     pub text: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub assignee: Option<Option<String>>,
+    #[serde(default)]
+    pub assignees: Option<Vec<String>>,
+    #[serde(default)]
+    pub assign_everyone: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     pub due: Option<Option<String>>,
 }
@@ -251,6 +265,10 @@ pub struct NewItemDto {
     pub text: String,
     #[serde(default)]
     pub assignee: Option<String>,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub assign_everyone: bool,
     #[serde(default)]
     pub due: Option<String>,
     #[serde(default)]
@@ -427,6 +445,8 @@ pub fn update_item(
     let patch = ItemPatch {
         text: patch.text,
         assignee: patch.assignee,
+        assignees: patch.assignees,
+        assign_everyone: patch.assign_everyone,
         due: patch.due,
     };
     edit(repos, meeting_dir, |d| ops::update_item(d, item_id, &patch))
@@ -465,6 +485,11 @@ pub fn update_item_checked(
     if let Some(Some(who)) = &patch.assignee {
         check_assignee(repos, meeting_dir, Some(who))?;
     }
+    if let Some(list) = &patch.assignees {
+        for who in list {
+            check_assignee(repos, meeting_dir, Some(who))?;
+        }
+    }
     update_item(repos, meeting_dir, item_id, patch)
 }
 
@@ -496,6 +521,9 @@ pub fn add_item(
     item: NewItemDto,
 ) -> IpcResult<DraftView> {
     check_assignee(repos, meeting_dir, item.assignee.as_deref())?;
+    for who in &item.assignees {
+        check_assignee(repos, meeting_dir, Some(who))?;
+    }
     edit(repos, meeting_dir, |d| {
         ops::add_item(
             d,
@@ -503,6 +531,8 @@ pub fn add_item(
                 item_type: item.item_type,
                 text: item.text,
                 assignee: item.assignee,
+                assignees: item.assignees,
+                assign_everyone: item.assign_everyone,
                 due: item.due,
                 section: item.section,
             },
@@ -1083,6 +1113,7 @@ mod tests {
                 text: Some("  Prepare the mount  ".into()),
                 assignee: Some(Some("sam".into())),
                 due: Some(None),
+                ..ItemPatchDto::default()
             },
         )
         .unwrap();
@@ -1176,6 +1207,8 @@ mod tests {
                 item_type: ItemType::Task,
                 text: "Order the battery".into(),
                 assignee: Some("alex".into()),
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: Some("2026-12-01".into()),
                 section: Some("hardware".into()),
             },
@@ -1192,6 +1225,8 @@ mod tests {
             item_type: ItemType::Note,
             text: "x".into(),
             assignee: None,
+            assignees: Vec::new(),
+            assign_everyone: false,
             due: None,
             section: None,
         };
@@ -1493,5 +1528,83 @@ mod tests {
             "draft_invalid"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"version":1}"#);
+    }
+
+    #[test]
+    fn update_item_checked_and_add_item_validate_multi_assignees_and_allow_everyone() {
+        let (lab, dir) = lab_with_draft();
+        let item_id = load_view(lab.repos(), &dir).unwrap().draft.items[0]
+            .id
+            .clone();
+
+        // Unknown second assignee is rejected on update_item_checked.
+        let err = update_item_checked(
+            lab.repos(),
+            &dir,
+            &item_id,
+            ItemPatchDto {
+                assignees: Some(vec!["alex".into(), "ghost".into()]),
+                ..ItemPatchDto::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+
+        // Valid multi-assignee update succeeds.
+        let view = update_item_checked(
+            lab.repos(),
+            &dir,
+            &item_id,
+            ItemPatchDto {
+                assignees: Some(vec!["alex".into(), "sam".into()]),
+                assign_everyone: Some(false),
+                ..ItemPatchDto::default()
+            },
+        )
+        .unwrap();
+        let updated = view.draft.items.iter().find(|i| i.id == item_id).unwrap();
+        assert_eq!(updated.assignee.as_deref(), Some("alex"));
+        assert_eq!(updated.assignees, vec!["alex", "sam"]);
+        assert!(!updated.assign_everyone);
+
+        // Unknown assignee in add_item is rejected.
+        let err = add_item(
+            lab.repos(),
+            &dir,
+            NewItemDto {
+                item_type: ItemType::Task,
+                text: "Check telemetry".into(),
+                assignee: None,
+                assignees: vec!["ghost".into()],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+
+        // Adding a task assigned to everyone succeeds.
+        let view = add_item(
+            lab.repos(),
+            &dir,
+            NewItemDto {
+                item_type: ItemType::Task,
+                text: "Team retro".into(),
+                assignee: None,
+                assignees: vec![],
+                assign_everyone: true,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let added = view
+            .draft
+            .items
+            .iter()
+            .find(|i| i.text == "Team retro")
+            .unwrap();
+        assert!(added.assign_everyone);
     }
 }

@@ -3305,6 +3305,7 @@ targets:
                     matched_participant: None,
                     assigned_participant: None,
                     confirmed: false,
+                    auto_confirmed: false,
                     merged_into: None,
                 }],
             )

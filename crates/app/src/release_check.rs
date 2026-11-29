@@ -123,6 +123,7 @@ fn an_issue_is_created_once_closed_with_a_comment_and_read_back() {
         item_id: "i1".into(),
         title: "Release check of Blah Blah Bot (safe to ignore)".into(),
         assignee: None,
+        assignees: Vec::new(),
         due: Some("2026-12-31".into()),
         meeting_date: "2026-01-01".into(),
         report_url: None,

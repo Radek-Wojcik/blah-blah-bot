@@ -268,10 +268,9 @@ impl Recorder {
         let dir: PathBuf = root.join(&id);
         let mut session = Session::start(&dir, SEGMENT_SECONDS, self.backend.clone())
             .map_err(|e| IpcError::new("io", e.to_string()))?;
-        let title = req
-            .title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| default_title(started));
+        let user_title = req.title.filter(|t| !t.trim().is_empty());
+        let title_edited = user_title.is_some();
+        let title = user_title.unwrap_or_else(|| default_title(started));
         self.with_store(|s| {
             s.create_meeting(&Meeting {
                 id: id.clone(),
@@ -281,6 +280,9 @@ impl Recorder {
                 state: MeetingState::Recording,
                 dir: id.clone(),
             })?;
+            if title_edited {
+                s.set_meeting_title_edited(&id, true)?;
+            }
             s.set_report_settings(&id, &report).map(|_| ())
         })?;
         for spec in specs {
@@ -538,5 +540,81 @@ mod tests {
         assert!(levels.rms >= 0.0 && levels.rms <= 1.0);
         recorder.stop().unwrap();
         assert_eq!(recorder.levels(), None);
+    }
+
+    #[test]
+    fn custom_recording_title_marks_title_edited_and_blocks_auto_rename() {
+        use recorder::session::ToneBackend;
+        let root = test_tmp::TestDir::new("recording-custom-title");
+
+        let custom_store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let custom_recorder = Recorder::new(custom_store.clone(), Arc::new(ToneBackend), true);
+        let custom_req = StartRecordingRequest {
+            title: Some("Speaker 1 Custom Standup".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        custom_recorder
+            .start(
+                &root.path().join("custom"),
+                custom_req,
+                ReportSettings::default(),
+            )
+            .unwrap();
+        let custom_id = custom_recorder.stop().unwrap();
+
+        let default_store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let default_recorder = Recorder::new(default_store.clone(), Arc::new(ToneBackend), true);
+        let default_req = StartRecordingRequest {
+            title: Some("   ".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        default_recorder
+            .start(
+                &root.path().join("default"),
+                default_req,
+                ReportSettings::default(),
+            )
+            .unwrap();
+        let default_id = default_recorder.stop().unwrap();
+
+        let custom_guard = custom_store.lock().unwrap();
+        assert_eq!(
+            custom_guard.meeting_title_flags(&custom_id).unwrap(),
+            (true, false)
+        );
+        custom_guard
+            .rename_meeting_auto(&custom_id, "Ola Custom Standup")
+            .unwrap();
+        assert_eq!(
+            custom_guard
+                .get_meeting(&custom_id)
+                .unwrap()
+                .unwrap()
+                .meeting
+                .title,
+            "Speaker 1 Custom Standup"
+        );
+
+        let default_guard = default_store.lock().unwrap();
+        assert_eq!(
+            default_guard.meeting_title_flags(&default_id).unwrap(),
+            (false, false)
+        );
+        default_guard
+            .rename_meeting_auto(&default_id, "Ola Standup")
+            .unwrap();
+        assert_eq!(
+            default_guard
+                .get_meeting(&default_id)
+                .unwrap()
+                .unwrap()
+                .meeting
+                .title,
+            "Ola Standup"
+        );
     }
 }

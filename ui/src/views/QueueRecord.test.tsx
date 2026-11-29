@@ -624,4 +624,49 @@ describe("QueueView", () => {
     expect(host.querySelector(".modal-content")?.textContent).toContain("Dialog body");
     expect(host.querySelector(".modal-footer")?.textContent).toContain("Confirm");
   });
+
+  it("displays Waiting reason on head job and Queued, position 2 on following job", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    vi.spyOn(backend, "queueState").mockResolvedValue({
+      jobs: [
+        {
+          meetingId: "m-head",
+          title: "Head meeting",
+          state: "waiting",
+          progress: 0.1,
+          waitingReason: "Waiting for the GPU to stay idle (4 of 5 s)",
+          queuePosition: 1,
+          scheduledUnixMs: null,
+          etaSeconds: null,
+          finishedUnixMs: null,
+          stages: [],
+        },
+        {
+          meetingId: "m-next",
+          title: "Second meeting",
+          state: "queued",
+          progress: 0,
+          waitingReason: null,
+          queuePosition: 2,
+          scheduledUnixMs: null,
+          etaSeconds: null,
+          finishedUnixMs: null,
+          stages: [],
+        },
+      ],
+      gpuOverride: null,
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Waiting: Waiting for the GPU to stay idle (4 of 5 s)");
+    expect(host.textContent).toContain("Queued, position 2");
+  });
 });

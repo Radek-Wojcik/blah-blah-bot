@@ -179,6 +179,153 @@ impl DraftFiles {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Substitutes speaker labels (e.g. `"Speaker 1"` -> `"Alice"`) in the draft's stored
+    /// `summary` (description) and, when `update_short_title` is true, in `short_title`.
+    /// Preserves the untouched-draft hash when the draft had no user edits beforehand.
+    /// Returns `Ok(true)` if the draft changed and was saved.
+    pub fn refresh_speaker_names(
+        &self,
+        replacements: &[(String, String)],
+        update_short_title: bool,
+    ) -> Result<bool, DraftError> {
+        if replacements.is_empty() || !self.exists() {
+            return Ok(false);
+        }
+        let had_edits = self.has_user_edits()?;
+        let mut draft = self.load()?;
+        let mut changed = false;
+
+        let new_summary = substitute_speaker_labels(&draft.summary, replacements);
+        if new_summary != draft.summary {
+            draft.summary = new_summary;
+            changed = true;
+        }
+        if update_short_title && !draft.short_title_edited {
+            if let Some(st) = draft.short_title.as_deref() {
+                let new_st = substitute_speaker_labels(st, replacements);
+                if new_st != st {
+                    draft.short_title = Some(new_st);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.save(&draft)?;
+        if !had_edits && self.base_path().is_file() {
+            let bytes = fs::read(self.path())?;
+            write_bytes(&self.base_path(), sha256_hex(&bytes).as_bytes())?;
+        }
+        Ok(true)
+    }
+}
+
+/// Replaces whole-token occurrences of each `(from, to)` pair in `text` in a single
+/// left-to-right pass, longest `from` first, so `"Speaker 10"` is matched before `"Speaker 1"`
+/// and overlapping replacements (e.g. `("Alice", "Bob")` and `("Bob", "Charlie")`) never
+/// cause double substitution.
+pub fn substitute_speaker_labels(text: &str, replacements: &[(String, String)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = replacements
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .filter(|(a, b)| !a.is_empty() && a != b)
+        .collect();
+    if pairs.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    pairs.sort_by_key(|pair| std::cmp::Reverse(pair.0.len()));
+
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let boundary_before = prev_char.is_none_or(|c| !is_word(c));
+        let mut matched: Option<(&str, &str)> = None;
+        if boundary_before {
+            for &(from, to) in &pairs {
+                if let Some(tail) = rest.strip_prefix(from) {
+                    let after = tail.chars().next();
+                    if after.is_none_or(|c| !is_word(c)) {
+                        matched = Some((from, to));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((from, to)) = matched {
+            out.push_str(to);
+            prev_char = from.chars().next_back();
+            pos += from.len();
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            prev_char = Some(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Whether a stored meeting title looks auto-generated: empty, a default timestamp title
+/// (`Meeting YYYY-MM-DD HH:MM` / `Spotkanie YYYY-MM-DD HH:MM`), or a title containing a generic
+/// speaker label (`Speaker <N>` / `Mówca <N>`). Hand-edited titles are protected separately by
+/// the stored `title_edited` / `short_title_edited` flags.
+pub fn is_auto_generated_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    for prefix in ["Meeting ", "Spotkanie "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            // YYYY-MM-DD HH:MM (16 bytes)
+            let b = rest.as_bytes();
+            if b.len() == 16
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[10] == b' '
+                && b[13] == b':'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13) || c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    contains_generic_speaker_label(trimmed)
+}
+
+fn contains_generic_speaker_label(text: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    for label in ["Speaker ", "Mówca "] {
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(label) {
+            let start = offset + rel;
+            let before_ok = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word(c));
+            let after_prefix = &text[start + label.len()..];
+            let digits = after_prefix
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let after_ok = after_prefix[digits..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word(c));
+            if before_ok && digits > 0 && after_ok {
+                return true;
+            }
+            offset = start + label.len();
+        }
+    }
+    false
 }
 
 fn read_draft(path: &Path) -> Result<Draft, DraftError> {
@@ -235,11 +382,33 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// edited. This is only one of the signs of user edits; see [`DraftFiles::has_user_edits`]
 /// for the whole check.
 pub fn has_edited_items(draft: &Draft) -> bool {
-    draft.items.iter().any(|i| i.edited)
+    draft.short_title_edited
+        || draft.items.iter().any(|i| i.edited)
         || draft
             .status_proposals
             .iter()
             .any(|p| p.edited || p.decision != Decision::Proposed)
+}
+
+/// Sets or clears the draft's `short_title` as a user edit, marking `short_title_edited = true`
+/// so subsequent speaker name syncs never overwrite the user's title.
+pub fn set_short_title(draft: &mut Draft, title: Option<String>) -> Result<(), DraftError> {
+    match title {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(DraftError::Invalid(
+                    "the meeting title cannot be empty".into(),
+                ));
+            }
+            draft.short_title = Some(trimmed.to_string());
+        }
+        None => {
+            draft.short_title = None;
+        }
+    }
+    draft.short_title_edited = true;
+    Ok(())
 }
 
 // ----- item operations -------------------------------------------------------------------
@@ -250,6 +419,10 @@ pub fn has_edited_items(draft: &Draft) -> bool {
 pub struct ItemPatch {
     pub text: Option<String>,
     pub assignee: Option<Option<String>>,
+    /// Full list of participant ids when setting multiple assignees (or clearing with empty vec).
+    pub assignees: Option<Vec<String>>,
+    /// When `Some(true)`, assigns the item to everyone in the project.
+    pub assign_everyone: Option<bool>,
     pub due: Option<Option<String>>,
 }
 
@@ -306,15 +479,53 @@ pub fn update_item(draft: &mut Draft, id: &str, patch: &ItemPatch) -> Result<(),
             ));
         }
     }
+    if let Some(list) = &patch.assignees {
+        if list.iter().any(|w| w.trim().is_empty()) {
+            return Err(DraftError::Invalid(
+                "an assignee cannot be an empty id".into(),
+            ));
+        }
+    }
     let item = &mut draft.items[index];
     let mut touched = false;
     if let Some(text) = &patch.text {
         item.text = text.trim().to_string();
         touched = true;
     }
-    if let Some(assignee) = &patch.assignee {
-        item.assignee = assignee.clone();
+    if patch.assign_everyone == Some(true) {
+        item.assign_everyone = true;
+        item.assignee = None;
+        item.assignees.clear();
         item.assignee_name = None;
+        item.certainty.assignee = CertaintyLevel::Stated;
+        touched = true;
+    } else if let Some(list) = &patch.assignees {
+        let mut deduped: Vec<String> = Vec::new();
+        for id in list {
+            let trimmed = id.trim().to_string();
+            if !deduped.contains(&trimmed) {
+                deduped.push(trimmed);
+            }
+        }
+        item.assign_everyone = false;
+        item.assignee = deduped.first().cloned();
+        item.assignees = if deduped.len() > 1 {
+            deduped
+        } else {
+            Vec::new()
+        };
+        item.assignee_name = None;
+        item.certainty.assignee = decided(&item.assignee);
+        touched = true;
+    } else if let Some(assignee) = &patch.assignee {
+        item.assign_everyone = false;
+        item.assignee = assignee.clone();
+        item.assignees.clear();
+        item.assignee_name = None;
+        item.certainty.assignee = decided(&item.assignee);
+        touched = true;
+    } else if patch.assign_everyone == Some(false) {
+        item.assign_everyone = false;
         item.certainty.assignee = decided(&item.assignee);
         touched = true;
     }
@@ -375,6 +586,8 @@ pub struct NewItem {
     pub item_type: ItemType,
     pub text: String,
     pub assignee: Option<String>,
+    pub assignees: Vec<String>,
+    pub assign_everyone: bool,
     pub due: Option<String>,
     pub section: Option<String>,
 }
@@ -386,6 +599,18 @@ pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
         return Err(DraftError::Invalid(
             "the text of an item cannot be empty".into(),
         ));
+    }
+    if new.assignees.iter().any(|w| w.trim().is_empty()) {
+        return Err(DraftError::Invalid(
+            "an assignee cannot be an empty id".into(),
+        ));
+    }
+    if let Some(who) = &new.assignee {
+        if who.trim().is_empty() {
+            return Err(DraftError::Invalid(
+                "the assignee cannot be an empty id".into(),
+            ));
+        }
     }
     if let Some(due) = &new.due {
         if !is_iso_date(due) {
@@ -399,15 +624,46 @@ pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
         .map(|n| format!("u{n:03}"))
         .find(|id| !draft.items.iter().any(|i| &i.id == id))
         .expect("an unused id exists");
+    let (assignee, assignees, assign_everyone) = if new.assign_everyone {
+        (None, Vec::new(), true)
+    } else if !new.assignees.is_empty() {
+        let mut deduped: Vec<String> = Vec::new();
+        for who in new.assignees.into_iter().chain(new.assignee) {
+            let t = who.trim().to_string();
+            if !deduped.contains(&t) {
+                deduped.push(t);
+            }
+        }
+        let primary = deduped.first().cloned();
+        let multi = if deduped.len() > 1 {
+            deduped
+        } else {
+            Vec::new()
+        };
+        (primary, multi, false)
+    } else {
+        (
+            new.assignee.map(|w| w.trim().to_string()),
+            Vec::new(),
+            false,
+        )
+    };
+    let assignee_certainty = if assign_everyone || assignee.is_some() {
+        CertaintyLevel::Stated
+    } else {
+        CertaintyLevel::Unknown
+    };
     draft.items.push(Item {
         id: id.clone(),
         item_type: new.item_type,
         text: new.text.trim().to_string(),
         certainty: Certainty {
-            assignee: decided(&new.assignee),
+            assignee: assignee_certainty,
             due: decided(&new.due),
         },
-        assignee: new.assignee,
+        assignee,
+        assignees,
+        assign_everyone,
         assignee_name: None,
         due: new.due,
         section: new.section,
@@ -823,6 +1079,8 @@ mod tests {
                 item_type: ItemType::Task,
                 text: " Order the battery ".into(),
                 assignee: Some("alex".into()),
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: None,
                 section: Some("hardware".into()),
             },
@@ -841,6 +1099,8 @@ mod tests {
                 item_type: ItemType::Note,
                 text: "x".into(),
                 assignee: None,
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: None,
                 section: None,
             },
@@ -854,6 +1114,8 @@ mod tests {
                     item_type: ItemType::Note,
                     text: "x".into(),
                     assignee: None,
+                    assignees: Vec::new(),
+                    assign_everyone: false,
                     due: None,
                     section: Some("ghost".into()),
                 }
@@ -953,6 +1215,8 @@ mod tests {
                 item_type: ItemType::Budget,
                 text: "Budget for tests".into(),
                 assignee: None,
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: None,
                 section: None,
             },
@@ -993,6 +1257,8 @@ mod tests {
                         item_type: ItemType::Note,
                         text: "Remember the cables".into(),
                         assignee: None,
+                        assignees: Vec::new(),
+                        assign_everyone: false,
                         due: None,
                         section: None,
                     },
@@ -1418,6 +1684,135 @@ mod tests {
                 "{bad:?}"
             );
         }
+        assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+    }
+
+    #[test]
+    fn substitute_speaker_labels_is_single_pass_without_double_substitution() {
+        let out = substitute_speaker_labels(
+            "Alice met Bob and Speaker 10 and Speaker 1.",
+            &[
+                ("Alice".into(), "Bob".into()),
+                ("Bob".into(), "Charlie".into()),
+                ("Speaker 1".into(), "Ola".into()),
+            ],
+        );
+        assert_eq!(out, "Bob met Charlie and Speaker 10 and Ola.");
+    }
+
+    #[test]
+    fn is_auto_generated_title_recognizes_timestamps_and_speaker_labels() {
+        assert!(is_auto_generated_title(""));
+        assert!(is_auto_generated_title("Meeting 2026-11-13 14:25"));
+        assert!(is_auto_generated_title("Spotkanie 2026-11-13 14:25"));
+        assert!(is_auto_generated_title("Speaker 1 onboarding"));
+        assert!(is_auto_generated_title("Speaker 1 and Speaker 2 sync"));
+        assert!(is_auto_generated_title("Mówca 2 review"));
+        assert!(!is_auto_generated_title("Q4 Launch Review"));
+        assert!(!is_auto_generated_title("MySpeaker 1 review"));
+    }
+
+    #[test]
+    fn set_short_title_marks_edited_and_blocks_speaker_sync_overwrite() {
+        let mut d = draft();
+        d.short_title = Some("Speaker 1 roadmap".into());
+        set_short_title(&mut d, Some("Speaker 1 custom roadmap".into())).unwrap();
+        assert_eq!(d.short_title.as_deref(), Some("Speaker 1 custom roadmap"));
+        assert!(d.short_title_edited);
+        assert!(has_edited_items(&d));
+
+        let dir = crate::test_util::TestDir::new("short-title-edited");
+        let files = DraftFiles::new(&dir);
+        files.save(&d).unwrap();
+        files
+            .refresh_speaker_names(&[("Speaker 1".into(), "Ola".into())], true)
+            .unwrap();
+        let after = files.load().unwrap();
+        assert_eq!(
+            after.short_title.as_deref(),
+            Some("Speaker 1 custom roadmap")
+        );
+    }
+
+    #[test]
+    fn ops_add_item_merges_assignee_and_assignees_when_both_provided() {
+        let mut d = draft();
+        let id = add_item(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "Joint review".into(),
+                assignee: Some("kate".into()),
+                assignees: vec!["alex".into(), "sam".into()],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let item = d.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(item.assignee.as_deref(), Some("alex"));
+        assert_eq!(item.assignees, vec!["alex", "sam", "kate"]);
+    }
+
+    #[test]
+    fn ops_update_item_and_add_item_support_multi_assignee_and_everyone() {
+        let mut d = draft();
+        let added_id = add_item(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "Pair review".into(),
+                assignee: None,
+                assignees: vec!["alex".into(), "sam".into(), "alex".into()],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let added = d.items.iter().find(|i| i.id == added_id).unwrap();
+        assert_eq!(added.assignee.as_deref(), Some("alex"));
+        assert_eq!(added.assignees, vec!["alex", "sam"]);
+        assert!(!added.assign_everyone);
+        assert_eq!(added.certainty.assignee, CertaintyLevel::Stated);
+
+        // Toggle assign_everyone on the added item.
+        update_item(
+            &mut d,
+            &added_id,
+            &ItemPatch {
+                assign_everyone: Some(true),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        let updated = d.items.iter().find(|i| i.id == added_id).unwrap();
+        assert!(updated.assign_everyone);
+        assert_eq!(updated.assignee, None);
+        assert!(updated.assignees.is_empty());
+        assert_eq!(updated.certainty.assignee, CertaintyLevel::Stated);
+
+        // Add an item with assign_everyone: true directly.
+        let everyone_id = add_item(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "All-hands prep".into(),
+                assignee: Some("alex".into()),
+                assignees: vec!["alex".into()],
+                assign_everyone: true,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let ev = d.items.iter().find(|i| i.id == everyone_id).unwrap();
+        assert!(ev.assign_everyone);
+        assert_eq!(ev.assignee, None);
+        assert!(ev.assignees.is_empty());
+
+        // Validate resulting document against schemas/meeting.schema.json.
         assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
     }
 }

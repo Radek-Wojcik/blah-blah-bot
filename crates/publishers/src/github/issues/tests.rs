@@ -35,6 +35,7 @@ fn spec(item: &str) -> IssueSpec {
         item_id: item.into(),
         title: "Order the battery".into(),
         assignee: Some("alex-example".into()),
+        assignees: Vec::new(),
         due: Some("2026-11-20".into()),
         meeting_date: "2026-11-13".into(),
         report_url: Some(
@@ -514,6 +515,23 @@ fn the_number_of_a_created_issue_is_reported_at_once_and_found_again_without_a_l
 }
 
 #[test]
+fn publish_issue_assigns_all_mapped_github_logins() {
+    let gh = fake();
+    let github = api(&gh);
+    let mut s = spec("i-multi");
+    s.assignee = Some("alex-example".into());
+    s.assignees = vec!["alex-example".into(), "sam-example".into()];
+    let out = github.publish_issue(&repo(), &s, false).unwrap();
+    assert!(out.created);
+    let issues = gh.issues(REPO);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(
+        issues[0].assignees,
+        vec!["alex-example".to_string(), "sam-example".to_string()]
+    );
+}
+
+#[test]
 fn rate_limits_and_refusals_are_classified() {
     let gh = fake();
     let github = api(&gh);
@@ -908,4 +926,36 @@ fn offline_is_reported_as_such() {
         .publish_issue(&repo(), &spec("i3"), false)
         .unwrap_err();
     assert!(err.is_offline());
+}
+
+#[test]
+fn partial_silent_drop_and_trimmed_logins_are_handled() {
+    let gh = fake();
+    gh.restrict_assignees(REPO, &["alex-gh"]);
+    let github = api(&gh);
+
+    let mut s = spec("i-partial");
+    s.assignee = Some("  alex-gh  ".into());
+    s.assignees = vec!["alex-gh".into(), "  outsider-gh ".into()];
+    let out = github.publish_issue(&repo(), &s, false).unwrap();
+
+    // FakeGithub assigns collaborators (alex-gh) and silently drops non-collaborators (outsider-gh).
+    let issue = gh.issue(REPO, out.number).unwrap();
+    assert_eq!(issue.assignees, vec!["alex-gh"]);
+    assert_eq!(out.assigned.as_deref(), Some("alex-gh"));
+    assert!(
+        out.assignee_dropped,
+        "partial silent drop of outsider-gh must be reported"
+    );
+
+    // Check that the POST body sent trimmed, deduplicated logins.
+    let post = gh
+        .requests_to("POST", "/repos/owner/rover/issues")
+        .pop()
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(
+        body["assignees"],
+        serde_json::json!(["alex-gh", "outsider-gh"])
+    );
 }
