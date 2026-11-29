@@ -2933,7 +2933,10 @@ mod tests {
         let q = proc.queue_state().unwrap();
         assert_eq!(q.jobs.len(), 1);
         assert_eq!(q.jobs[0].meeting_id, meeting_id);
-        assert_eq!(q.jobs[0].state, JobState::Queued);
+        assert!(
+            matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
+            "job must be queued (or waiting for the idle gate)"
+        );
     }
 
     #[test]
@@ -3071,7 +3074,10 @@ mod tests {
         // Manual process afterwards clears the persisted failure and queues the job.
         proc.process("m-err", JobOptions::default()).unwrap();
         let q = proc.queue_state().unwrap();
-        assert_eq!(q.jobs[0].state, JobState::Queued);
+        assert!(
+            matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
+            "job must be queued (or waiting for the idle gate)"
+        );
 
         // Invalid meeting state (e.g. still Recording) is surfaced visibly without creating a job.
         {
@@ -3285,6 +3291,12 @@ mod tests {
         )
         .expect("retry should succeed once ready");
         assert_eq!(ready_seen_model.as_deref(), Some("qwen-local"));
-        assert_eq!(proc.queue_state().unwrap().jobs[0].state, JobState::Queued);
+        assert!(
+            matches!(
+                proc.queue_state().unwrap().jobs[0].state,
+                JobState::Queued | JobState::Waiting
+            ),
+            "job must be queued (or waiting for the idle gate)"
+        );
     }
 }
