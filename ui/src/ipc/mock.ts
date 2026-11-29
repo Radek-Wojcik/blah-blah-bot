@@ -404,6 +404,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     // A finished demo job reports when it finished, like the real queue does.
     finishedUnixMs: j.state === "done" ? Date.now() : null,
   }));
+  const dismissedJobs = new Set<string>();
   let gpuOverride: QueueGpuOverride | null = null;
   const transcripts = new Map<string, TranscriptData>([["m5", demoTranscript("m5")]]);
   const lock: { is: (meetingId: string) => boolean } = { is: () => false };
@@ -658,10 +659,29 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     levelsListeners.forEach((l) => l.cb(levels));
   };
   const emitMeetings = () => meetingListeners.forEach((l) => l.cb());
-  const queueSnapshot = (): QueueState => ({
-    jobs: structuredClone(jobs),
-    gpuOverride: structuredClone(gpuOverride),
-  });
+  const queueSnapshot = (): QueueState => {
+    const now = Date.now();
+    let activePos = 0;
+    const visible = jobs
+      .filter((j) => !dismissedJobs.has(j.meetingId))
+      .map((j) => {
+        const clone = structuredClone(j);
+        const isActive =
+          clone.state === "running" || clone.state === "waiting" || clone.state === "queued";
+        const isFutureScheduled = clone.scheduledUnixMs != null && clone.scheduledUnixMs > now;
+        if (isActive && !isFutureScheduled) {
+          activePos += 1;
+          clone.queuePosition = activePos;
+        } else {
+          clone.queuePosition = null;
+        }
+        return clone;
+      });
+    return {
+      jobs: visible,
+      gpuOverride: structuredClone(gpuOverride),
+    };
+  };
   const emitQueue = () => queueListeners.forEach((l) => l.cb(queueSnapshot()));
 
   const withJob = (m: MeetingSummary): MeetingSummary => ({
@@ -1073,6 +1093,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       const existing = jobs.find((j) => j.meetingId === id);
       if (existing && options?.llm) {
         // A backend chosen now for a job that exists reruns what was skipped or failed.
+        dismissedJobs.delete(id);
         applyLlmToJob(id, plan);
         emitQueue();
         emitMeetings();
@@ -1080,6 +1101,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       }
       if (existing && existing.state !== "done" && existing.state !== "failed")
         fail("already_queued", "This meeting is already queued");
+      dismissedJobs.delete(id);
       plans.set(id, plan);
       const fresh: JobView = {
         meetingId: id,
@@ -1103,6 +1125,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       const j = jobs.find((x) => x.meetingId === id);
       if (!j) fail("internal", "Job not found");
       if (j.state !== "failed") fail("internal", "Only a failed job can be retried");
+      dismissedJobs.delete(id);
       patchJob(id, (x) => ({
         ...x,
         state: "queued",
@@ -1119,6 +1142,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       if (!j) fail("internal", "Job not found");
       if (j.state === "running") fail("job_running", "A running job cannot be cancelled");
       preSchedule.delete(id);
+      dismissedJobs.delete(id);
       jobs = jobs.filter((x) => x.meetingId !== id);
       const at = driven.indexOf(id);
       if (at >= 0) driven.splice(at, 1);
@@ -1126,6 +1150,15 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         gpuOverride = null;
       emitQueue();
       emitMeetings();
+    },
+    dismissJob: async (id) => {
+      const j = jobs.find((x) => x.meetingId === id);
+      if (!j) return;
+      if (j.state === "running") fail("busy", "A running job cannot be removed from the list");
+      if (j.state !== "done" && j.state !== "failed")
+        fail("invalid_state", "Only finished or failed jobs can be removed from the list");
+      dismissedJobs.add(id);
+      emitQueue();
     },
     getTranscript: async (id) => {
       const t = transcripts.get(id);
@@ -1594,6 +1627,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       const m = meetings.find((x) => x.id === meetingId);
       if (!m) fail("not_found", "Meeting not found");
       preSchedule.delete(meetingId);
+      dismissedJobs.delete(meetingId);
       if (!plans.has(meetingId)) {
         plans.set(meetingId, planLlm(meetingId, undefined));
       }

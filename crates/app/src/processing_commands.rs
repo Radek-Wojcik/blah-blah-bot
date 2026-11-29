@@ -189,6 +189,11 @@ pub fn cancel_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
 }
 
 #[tauri::command]
+pub fn dismiss_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
+    state.processing().dismiss(&id)
+}
+
+#[tauri::command]
 pub fn get_transcript(state: State<'_, AppState>, id: String) -> IpcResult<TranscriptData> {
     let dir = meeting_dir(&state, &id)?;
     let files = TranscriptFiles::new(&dir);

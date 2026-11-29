@@ -113,6 +113,7 @@ export function QueueView(props: { onOpenDraft?: (meetingId: string) => void }) 
   const visibleJobs = showFinished
     ? allJobs
     : allJobs.filter((j) => !isFinishedBeforeToday(j, now));
+  const showPositionBadge = allJobs.filter((j) => j.queuePosition != null).length >= 2;
 
   return (
     <>
@@ -153,9 +154,11 @@ export function QueueView(props: { onOpenDraft?: (meetingId: string) => void }) 
                 <li key={job.meetingId}>
                   <JobCard
                     job={job}
+                    showPositionBadge={showPositionBadge}
                     onOpenDraft={props.onOpenDraft && (() => props.onOpenDraft?.(job.meetingId))}
                     onRetry={() => void act(backend.retryJob(job.meetingId))}
                     onCancel={() => void act(backend.cancelJob(job.meetingId))}
+                    onDismiss={() => void act(backend.dismissJob(job.meetingId))}
                     onForceProcess={() => void act(backend.forceProcess(job.meetingId))}
                     onSchedule={(unixMs) => act(backend.scheduleJob(job.meetingId, unixMs))}
                   />
@@ -343,8 +346,10 @@ function GpuOverridePanel(props: {
 
 function JobCard(props: {
   job: JobView;
+  showPositionBadge: boolean;
   onRetry: () => void;
   onCancel: () => void;
+  onDismiss: () => void;
   onForceProcess: () => void;
   onSchedule: (unixMs: number | null) => Promise<boolean>;
   onOpenDraft?: () => void;
@@ -355,6 +360,9 @@ function JobCard(props: {
   const failed = job.stages.some((s) => s.status === "failed");
   const canForce = job.state === "queued" || job.state === "waiting";
   const canSchedule = job.state === "queued" || job.state === "waiting";
+  const canCancel = job.state === "queued" || job.state === "waiting";
+  const canDismiss = job.state === "done" || job.state === "failed";
+  const showPos = props.showPositionBadge && job.state !== "running" && job.queuePosition != null;
   // `reduce` ran (it was not skipped): there is a draft to open.
   const hasDraft = job.stages.some((s) => s.stage === "reduce" && s.status === "done" && !s.note);
 
@@ -390,10 +398,35 @@ function JobCard(props: {
   return (
     <article className={`panel job job-${job.state}`} aria-label={job.title}>
       <div className="panel-body">
-        <h3 className="card-title">
-          {job.title}{" "}
-          <span className={`badge badge-job-${job.state}`}>{jobStateLabel(job.state)}</span>
-        </h3>
+        <div className="job-card-head">
+          <h3 className="card-title">
+            {job.title}{" "}
+            <span className={`badge badge-job-${job.state}`}>{jobStateLabel(job.state)}</span>
+            {showPos && (
+              <>
+                {" "}
+                <span
+                  className="badge badge-queue-pos"
+                  aria-label={`Queue position ${job.queuePosition}`}
+                  title={`Queue position ${job.queuePosition}`}
+                >
+                  #{job.queuePosition}
+                </span>
+              </>
+            )}
+          </h3>
+          {canDismiss && (
+            <button
+              type="button"
+              className="job-dismiss-btn"
+              aria-label="Remove from list"
+              title="Remove from list"
+              onClick={props.onDismiss}
+            >
+              ×
+            </button>
+          )}
+        </div>
         <div className="progress-row">
           <div
             className="progress"
@@ -507,7 +540,7 @@ function JobCard(props: {
               Retry
             </button>
           )}
-          {job.state !== "running" && (
+          {canCancel && (
             <button type="button" className="btn btn-small btn-ghost" onClick={props.onCancel}>
               Cancel
             </button>

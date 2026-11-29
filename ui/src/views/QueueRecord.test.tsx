@@ -788,5 +788,157 @@ describe("QueueView", () => {
 
     expect(host.textContent).toContain("Waiting: Waiting for the GPU to stay idle (4 of 5 s)");
     expect(host.textContent).toContain("Queued, position 2");
+    const headCard = host.querySelector('article[aria-label="Head meeting"]')!;
+    const nextCard = host.querySelector('article[aria-label="Second meeting"]')!;
+    expect(headCard.querySelector(".badge-queue-pos")?.textContent).toBe("#1");
+    expect(nextCard.querySelector(".badge-queue-pos")?.textContent).toBe("#2");
+  });
+
+  it("shows remove button only on done and failed jobs and calls dismissJob", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const dismissSpy = vi.spyOn(backend, "dismissJob");
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    const runningCard = host.querySelector('article[aria-label="Thruster review"]')!;
+    const waitingCard = host.querySelector('article[aria-label="Budget check-in"]')!;
+    const failedCard = host.querySelector('article[aria-label="Ground station planning"]')!;
+    const doneCard = host.querySelector('article[aria-label="ORBIT weekly sync"]')!;
+
+    expect(runningCard.querySelector('button[aria-label="Remove from list"]')).toBeNull();
+    expect(waitingCard.querySelector('button[aria-label="Remove from list"]')).toBeNull();
+
+    const failedBtn = failedCard.querySelector(
+      'button[aria-label="Remove from list"]',
+    ) as HTMLButtonElement;
+    const doneBtn = doneCard.querySelector(
+      'button[aria-label="Remove from list"]',
+    ) as HTMLButtonElement;
+    expect(failedBtn).not.toBeNull();
+    expect(failedBtn.getAttribute("title")).toBe("Remove from list");
+    expect(doneBtn).not.toBeNull();
+    expect(doneBtn.getAttribute("title")).toBe("Remove from list");
+
+    await act(async () => {
+      doneBtn.click();
+    });
+    await flush(4);
+
+    expect(dismissSpy).toHaveBeenCalledWith("m5");
+    expect(host.querySelector('article[aria-label="ORBIT weekly sync"]')).toBeNull();
+
+    await act(async () => {
+      failedBtn.click();
+    });
+    await flush(4);
+
+    expect(dismissSpy).toHaveBeenCalledWith("m2");
+    expect(host.querySelector('article[aria-label="Ground station planning"]')).toBeNull();
+
+    // Underlying meetings remain untouched in the backend.
+    const meetings = await backend.listMeetings();
+    expect(meetings.some((m) => m.id === "m5")).toBe(true);
+    expect(meetings.some((m) => m.id === "m2")).toBe(true);
+  });
+
+  it("omits position badge on running job and updates waiting badges live when head finishes", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    let queueListener: ((s: QueueState) => void) | null = null;
+    vi.spyOn(backend, "onQueueChanged").mockImplementation((cb) => {
+      queueListener = cb;
+      return Promise.resolve(() => {
+        queueListener = null;
+      });
+    });
+    const initial: QueueState = {
+      gpuOverride: null,
+      jobs: [
+        {
+          meetingId: "m1",
+          title: "Running job",
+          state: "running",
+          progress: 0.5,
+          waitingReason: null,
+          queuePosition: 1,
+          scheduledUnixMs: null,
+          etaSeconds: 20,
+          finishedUnixMs: null,
+          stages: [],
+        },
+        {
+          meetingId: "m2",
+          title: "Queued one",
+          state: "queued",
+          progress: 0,
+          waitingReason: null,
+          queuePosition: 2,
+          scheduledUnixMs: null,
+          etaSeconds: null,
+          finishedUnixMs: null,
+          stages: [],
+        },
+        {
+          meetingId: "m3",
+          title: "Queued two",
+          state: "queued",
+          progress: 0,
+          waitingReason: null,
+          queuePosition: 3,
+          scheduledUnixMs: null,
+          etaSeconds: null,
+          finishedUnixMs: null,
+          stages: [],
+        },
+      ],
+    };
+    vi.spyOn(backend, "queueState").mockResolvedValue(initial);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(4);
+
+    expect(host.querySelector('article[aria-label="Running job"] .badge-queue-pos')).toBeNull();
+    expect(
+      host.querySelector('article[aria-label="Queued one"] .badge-queue-pos')?.textContent,
+    ).toBe("#2");
+    expect(
+      host.querySelector('article[aria-label="Queued two"] .badge-queue-pos')?.textContent,
+    ).toBe("#3");
+
+    // Head finishes: Queued one becomes running (unnumbered), Queued two moves to #2.
+    await act(async () => {
+      queueListener?.({
+        gpuOverride: null,
+        jobs: [
+          {
+            ...initial.jobs[0],
+            state: "done",
+            progress: 1,
+            queuePosition: null,
+            finishedUnixMs: Date.now(),
+          },
+          { ...initial.jobs[1], state: "running", progress: 0.1, queuePosition: 1 },
+          { ...initial.jobs[2], state: "queued", progress: 0, queuePosition: 2 },
+        ],
+      });
+    });
+    await flush();
+
+    expect(host.querySelector('article[aria-label="Queued one"] .badge-queue-pos')).toBeNull();
+    expect(
+      host.querySelector('article[aria-label="Queued two"] .badge-queue-pos')?.textContent,
+    ).toBe("#2");
   });
 });
