@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { errorMessage, useRecordingState } from "../hooks";
-import { type StepId, stepForError } from "../first-run";
+import { type StepId, stepForCode, stepForError } from "../first-run";
 import type { LlmKind } from "../ipc/types";
 import { Modal } from "./Modal";
 import {
@@ -30,6 +30,7 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
   const backend = useBackend();
   const recording = useRecordingState();
   const [pending, setPending] = useState<string | null>(null);
+  const [autoFailed, setAutoFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pick, setPick] = useState<LlmKind | null>(null);
   const [cloud, setCloud] = useState(false);
@@ -49,6 +50,7 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
     let cancelled = false;
     void backend.getProcessingSettings().then((s) => {
       if (!cancelled && s.processAfterRecording === "ask") {
+        setAutoFailed(false);
         setError(null);
         setSetupStep(null);
         setPick(null);
@@ -61,14 +63,42 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
     };
   }, [backend, recording.status, recording.meetingId]);
 
-  // Another window answered "now": the meeting has a job, nothing left to ask.
+  // Surface automatic post-recording enqueue failures instead of dropping them silently.
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    void backend
+      .onAutoProcessFailed((evt) => {
+        if (cancelled) return;
+        setAutoFailed(true);
+        setCloud(false);
+        setPick(null);
+        setError(evt.message);
+        setSetupStep(stepForCode(evt.code));
+        setPending(evt.meetingId);
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else off = u;
+      });
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [backend]);
+
+  // Another window answered "now": the meeting has an active/queued job, nothing left to ask.
+  // A persisted "failed" job from an automatic-enqueue error must NOT dismiss this prompt.
   useEffect(() => {
     if (pending === null) return;
     let off: (() => void) | undefined;
     let cancelled = false;
     void backend
       .onQueueChanged((q) => {
-        if (q.jobs.some((j) => j.meetingId === pending)) setPending(null);
+        if (q.jobs.some((j) => j.meetingId === pending && j.state !== "failed")) {
+          setAutoFailed(false);
+          setPending(null);
+        }
       })
       .then((u) => {
         if (cancelled) u();
@@ -83,11 +113,13 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
   if (pending === null) return null;
 
   const run = (options?: Parameters<typeof backend.processMeeting>[1]) => {
+    setAutoFailed(false);
     setError(null);
     setSetupStep(null);
     backend
       .processMeeting(pending, options)
       .then(() => {
+        setAutoFailed(false);
         setCloud(false);
         setPending(null);
       })
@@ -118,8 +150,11 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
 
   return (
     <Modal
-      title="Process now or later?"
-      onClose={() => setPending(null)}
+      title={autoFailed ? "Automatic processing could not start" : "Process now or later?"}
+      onClose={() => {
+        setAutoFailed(false);
+        setPending(null);
+      }}
       footer={
         <div className="actions">
           {error && setupStep && props.onOpenSetup && (
@@ -127,13 +162,20 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
               className="btn"
               onClick={() => {
                 props.onOpenSetup?.(setupStep, error);
+                setAutoFailed(false);
                 setPending(null);
               }}
             >
               Open setup
             </button>
           )}
-          <button className="btn btn-ghost" onClick={() => setPending(null)}>
+          <button
+            className="btn btn-ghost"
+            onClick={() => {
+              setAutoFailed(false);
+              setPending(null);
+            }}
+          >
             Later
           </button>
           <button className="btn btn-record" autoFocus onClick={now}>
@@ -143,7 +185,9 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
       }
     >
       <p className="modal-text">
-        The recording is saved. Processing creates the transcript and can use the GPU for a while.
+        {autoFailed
+          ? "The recording is saved, but automatic processing could not be queued."
+          : "The recording is saved. Processing creates the transcript and can use the GPU for a while."}
       </p>
       {llm && <BackendChoice settings={llm} value={kind} onChange={setPick} />}
       {error && (

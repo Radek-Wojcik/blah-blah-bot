@@ -32,6 +32,7 @@ import {
 import { validateVoiceSettings } from "../speakers";
 import type {
   ActiveSource,
+  AutoProcessFailedEvent,
   CloudPreview,
   CycleDto,
   DetectedModels,
@@ -544,6 +545,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   let currentJob: string | null = null;
   let jobTimer: ReturnType<typeof setInterval> | null = null;
   const queueListeners = new Set<{ cb: (s: QueueState) => void }>();
+  const autoProcessFailedListeners = new Set<{ cb: (e: AutoProcessFailedEvent) => void }>();
   const progressListeners = new Set<{ cb: (p: ModelsProgress) => void }>();
   const modelsListeners = new Set<{ cb: () => void }>();
   const setupListeners = new Set<{ cb: (p: SetupProgress) => void }>();
@@ -967,8 +969,51 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         ...meetings,
       ];
       state = { status: "idle", meetingId: null, elapsedMs: 0, sources: [], screenshotCount: 0 };
+      let failedEvt: AutoProcessFailedEvent | null = null;
+      if (
+        processing.processAfterRecording === "now" &&
+        cycleOf(stoppedId) !== null &&
+        !jobs.some((j) => j.meetingId === stoppedId)
+      ) {
+        try {
+          await backend.processMeeting(stoppedId);
+        } catch (err) {
+          const code =
+            typeof err === "object" && err !== null && "code" in err
+              ? String((err as { code: unknown }).code)
+              : "internal";
+          const message =
+            typeof err === "object" && err !== null && "message" in err
+              ? String((err as { message: unknown }).message)
+              : String(err);
+          if (!jobs.some((j) => j.meetingId === stoppedId)) {
+            const stoppedMeeting = meetings.find((m) => m.id === stoppedId);
+            const stages = stageViews();
+            stages[0] = { ...stages[0], status: "failed", error: message };
+            jobs = [
+              ...jobs,
+              {
+                meetingId: stoppedId,
+                title: stoppedMeeting?.title ?? "Untitled meeting",
+                state: "failed",
+                progress: 0,
+                waitingReason: null,
+                stages,
+                scheduledUnixMs: null,
+                etaSeconds: null,
+              },
+            ];
+            emitQueue();
+          }
+          failedEvt = { meetingId: stoppedId, code, message };
+        }
+      }
       emit();
       emitMeetings();
+      if (failedEvt) {
+        const evt = failedEvt;
+        autoProcessFailedListeners.forEach((l) => l.cb(evt));
+      }
     },
     addSource: async (id) => {
       if (state.sources.some((s) => s.id === id && s.status === "recording"))
@@ -1033,8 +1078,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         emitMeetings();
         return;
       }
-      if (existing && existing.state !== "done")
-        fail("already_queued", "This meeting is already queued or has a failed job");
+      if (existing && existing.state !== "done" && existing.state !== "failed")
+        fail("already_queued", "This meeting is already queued");
       plans.set(id, plan);
       const fresh: JobView = {
         meetingId: id,
@@ -2178,6 +2223,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     },
     onMeetingsChanged: (cb) => subscribe(meetingListeners, cb),
     onQueueChanged: (cb) => subscribe(queueListeners, cb),
+    onAutoProcessFailed: (cb) => subscribe(autoProcessFailedListeners, cb),
     onModelsProgress: (cb) => subscribe(progressListeners, cb),
     onModelsChanged: (cb) => subscribe(modelsListeners, cb),
     onSetupProgress: (cb) => subscribe(setupListeners, cb),

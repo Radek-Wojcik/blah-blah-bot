@@ -225,6 +225,7 @@ export function createTauriBackend(): Backend {
     onRecordingLevels: (cb) => listen("recording-levels", (e) => cb(e.payload as never)),
     onMeetingsChanged: (cb) => listen("meetings-changed", () => cb()),
     onQueueChanged: (cb) => listen("queue-changed", (e) => cb(e.payload as never)),
+    onAutoProcessFailed: (cb) => listen("auto-process-failed", (e) => cb(e.payload as never)),
     onModelsProgress: (cb) => listen("models-progress", (e) => cb(e.payload as never)),
     onSetupProgress: (cb) => listen("setup-progress", (e) => cb(e.payload as never)),
     onModelsChanged: (cb) => listen("models-changed", () => cb()),

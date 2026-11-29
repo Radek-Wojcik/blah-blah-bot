@@ -1,11 +1,16 @@
 //! IPC commands exposed to the UI.
 
-use tauri::{AppHandle, Emitter, State};
+use std::sync::Arc;
+
+use queue::worker::JobOptions;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::cycles;
 use crate::hotkeys;
 use crate::ipc::{self, IpcError, IpcResult, MeetingDetails, MeetingSummary};
 use crate::overlay;
+use crate::processing::Processing;
 use crate::recording_dto::{RecordingLevelsDto, RecordingState, SourceInfo, StartRecordingRequest};
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -13,6 +18,15 @@ use crate::state::AppState;
 pub const EVENT_STATE: &str = "recording-state";
 pub const EVENT_LEVELS: &str = "recording-levels";
 pub const EVENT_MEETINGS: &str = "meetings-changed";
+pub const EVENT_AUTO_PROCESS_FAILED: &str = "auto-process-failed";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoProcessFailedDto {
+    pub meeting_id: String,
+    pub code: String,
+    pub message: String,
+}
 
 pub fn emit_state(app: &AppHandle, state: &RecordingState) {
     if let Err(e) = app.emit(EVENT_STATE, state) {
@@ -29,6 +43,12 @@ pub fn emit_levels(app: &AppHandle, levels: &RecordingLevelsDto) {
 pub fn emit_meetings_changed(app: &AppHandle) {
     if let Err(e) = app.emit(EVENT_MEETINGS, ()) {
         tracing::warn!(error = %e, "could not emit meetings change");
+    }
+}
+
+pub fn emit_auto_process_failed(app: &AppHandle, payload: &AutoProcessFailedDto) {
+    if let Err(e) = app.emit(EVENT_AUTO_PROCESS_FAILED, payload) {
+        tracing::warn!(error = %e, "could not emit automatic processing failure");
     }
 }
 
@@ -142,14 +162,97 @@ pub fn start_recording(
     Ok(())
 }
 
-#[tauri::command]
-pub fn stop_recording(app: AppHandle, state: State<'_, AppState>) -> IpcResult<()> {
-    state.recorder.stop()?;
+/// Outcome of automatic post-stop processing during [`finish_recording_stop_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StopAutoProcessOutcome {
+    Skipped,
+    Enqueued,
+    Failed(AutoProcessFailedDto),
+}
+
+/// Core stop-finalization logic shared by IPC `stop_recording`, global hotkey `on_record_hotkey`,
+/// and integration tests.
+///
+/// Runs automatic processing synchronously **before** emitting idle state and meetings-changed
+/// so a manual Process click cannot race with auto-enqueue, and any persisted failure is already
+/// visible in Queue/Meetings on the very first refresh.
+pub(crate) fn finish_recording_stop_with<FKey, FReady, FEmitState, FEmitMeetings, FEmitFailed>(
+    processing: &Arc<Processing>,
+    meeting_id: String,
+    key_present: FKey,
+    check_ready: FReady,
+    mut on_idle: FEmitState,
+    mut on_meetings_changed: FEmitMeetings,
+    mut on_auto_process_failed: FEmitFailed,
+) -> StopAutoProcessOutcome
+where
+    FKey: Fn(&str) -> bool,
+    FReady: FnOnce(&JobOptions) -> IpcResult<()>,
+    FEmitState: FnMut(&RecordingState),
+    FEmitMeetings: FnMut(),
+    FEmitFailed: FnMut(&AutoProcessFailedDto),
+{
+    let outcome = match processing.auto_process_after_stop(&meeting_id, key_present, check_ready) {
+        Ok(true) => {
+            tracing::info!(
+                meeting = %meeting_id,
+                "automatically enqueued recording for processing"
+            );
+            StopAutoProcessOutcome::Enqueued
+        }
+        Ok(false) => StopAutoProcessOutcome::Skipped,
+        Err(e) => {
+            tracing::warn!(
+                meeting = %meeting_id,
+                code = %e.code,
+                error = %e.message,
+                "automatic processing after recording failed"
+            );
+            StopAutoProcessOutcome::Failed(AutoProcessFailedDto {
+                meeting_id,
+                code: e.code.to_string(),
+                message: e.message,
+            })
+        }
+    };
+    on_idle(&RecordingState::idle());
+    on_meetings_changed();
+    if let StopAutoProcessOutcome::Failed(ref dto) = outcome {
+        on_auto_process_failed(dto);
+    }
+    outcome
+}
+
+/// Finalize a stopped recording across every stop path (main UI, tray widget, global hotkey):
+/// sync the browser bridge, cancel any screenshot overlay, enqueue automatic processing when
+/// `process_after_recording == ProcessAfter::Now`, and then emit idle state + meetings refresh.
+pub(crate) fn finish_recording_stop(app: &AppHandle, state: &AppState, meeting_id: String) {
     state.browser().sync_recording(None);
-    overlay::cancel(&app);
-    emit_state(&app, &RecordingState::idle());
-    emit_meetings_changed(&app);
-    Ok(())
+    overlay::cancel(app);
+    let id_for_ready = meeting_id.clone();
+    finish_recording_stop_with(
+        state.processing(),
+        meeting_id,
+        |name| crate::secrets::get(name).is_some(),
+        |job| crate::setup_commands::ensure_ready(state, &id_for_ready, job),
+        |s| emit_state(app, s),
+        || emit_meetings_changed(app),
+        |dto| emit_auto_process_failed(app, dto),
+    );
+}
+
+/// Async with `spawn_blocking` so recorder stop and readiness probing for automatic post-stop
+/// processing never block the UI thread or the Tokio async worker pool.
+#[tauri::command]
+pub async fn stop_recording(app: AppHandle) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let meeting_id = state.recorder.stop()?;
+        finish_recording_stop(&app, state.inner(), meeting_id);
+        Ok(())
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]
@@ -361,7 +464,7 @@ pub fn open_external_url(url: String) -> IpcResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_external_url;
+    use super::*;
 
     #[test]
     fn validate_external_url_allows_http_and_https() {
@@ -413,5 +516,215 @@ mod tests {
             let err = validate_external_url(bad).expect_err(&format!("expected {bad:?} to fail"));
             assert_eq!(err.code, "invalid_url", "bad input: {bad:?}");
         }
+    }
+
+    struct StubRunner;
+    impl queue::StageRunner for StubRunner {
+        fn run(&self, _meeting_id: &str, _stage: queue::Stage) -> Result<(), queue::RunError> {
+            Ok(())
+        }
+    }
+
+    struct AlwaysBusyGate;
+    impl queue::GpuGate for AlwaysBusyGate {
+        fn check(&self, _stage: queue::Stage) -> queue::GateDecision {
+            queue::GateDecision::Wait("GPU busy (test)".into())
+        }
+    }
+
+    fn setup_stop_test(
+        name: &str,
+        process_after: crate::processing::ProcessAfter,
+    ) -> (
+        test_tmp::TestDir,
+        Arc<std::sync::Mutex<store::Store>>,
+        crate::recording::Recorder,
+        Arc<Processing>,
+    ) {
+        let dir = test_tmp::TestDir::new(name);
+        let store = Arc::new(std::sync::Mutex::new(
+            store::Store::open_in_memory().unwrap(),
+        ));
+        let recorder = crate::recording::Recorder::new(
+            store.clone(),
+            Arc::new(recorder::session::ToneBackend),
+            true,
+        );
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(StubRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        proc.modify_settings(|s| s.process_after_recording = process_after)
+            .unwrap();
+        (dir, store, recorder, proc)
+    }
+
+    #[test]
+    fn finish_recording_stop_enqueues_before_idle_and_meetings_events() {
+        use super::{finish_recording_stop_with, StopAutoProcessOutcome};
+        use crate::processing::{JobState, ProcessAfter};
+
+        let (dir, _store, recorder, proc) = setup_stop_test("stop-order", ProcessAfter::Now);
+        let req = StartRecordingRequest {
+            title: Some("Auto stop".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        let report = store::ReportSettings {
+            cycle_id: Some("NOMAD".into()),
+            report_mode: Some("fixed".into()),
+            report_template: None,
+            meeting_type: None,
+            output_language: None,
+        };
+        recorder.start(dir.path(), req, report).unwrap();
+        let meeting_id = recorder.stop().unwrap();
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut queue_len_at_idle = 0usize;
+        let mut queue_len_at_meetings = 0usize;
+        let outcome = finish_recording_stop_with(
+            &proc,
+            meeting_id.clone(),
+            |_| false,
+            |_| Ok(()),
+            |s| {
+                assert_eq!(s.status, crate::recording_dto::RecordingStatus::Idle);
+                queue_len_at_idle = proc.queue_state().unwrap().jobs.len();
+                events.borrow_mut().push("idle");
+            },
+            || {
+                queue_len_at_meetings = proc.queue_state().unwrap().jobs.len();
+                events.borrow_mut().push("meetings");
+            },
+            |_| events.borrow_mut().push("failed"),
+        );
+
+        assert_eq!(outcome, StopAutoProcessOutcome::Enqueued);
+        assert_eq!(*events.borrow(), vec!["idle", "meetings"]);
+        assert_eq!(
+            queue_len_at_idle, 1,
+            "job must already be queued before idle is emitted"
+        );
+        assert_eq!(
+            queue_len_at_meetings, 1,
+            "job must already be queued before meetings-changed is emitted"
+        );
+        let q = proc.queue_state().unwrap();
+        assert_eq!(q.jobs[0].meeting_id, meeting_id);
+        // The background driver may already have moved the job to Waiting (idle-GPU gate)
+        // on a slow machine; either way it is in the queue and not failed.
+        assert!(
+            matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
+            "unexpected state {:?}",
+            q.jobs[0].state
+        );
+    }
+
+    #[test]
+    fn finish_recording_stop_persists_failure_before_events_and_notifies() {
+        use super::{finish_recording_stop_with, StopAutoProcessOutcome};
+        use crate::processing::{JobState, ProcessAfter};
+
+        let (dir, _store, recorder, proc) = setup_stop_test("stop-fail", ProcessAfter::Now);
+        let req = StartRecordingRequest {
+            title: Some("Fail stop".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        let report = store::ReportSettings {
+            cycle_id: Some("NOMAD".into()),
+            report_mode: Some("fixed".into()),
+            report_template: None,
+            meeting_type: None,
+            output_language: None,
+        };
+        recorder.start(dir.path(), req, report).unwrap();
+        let meeting_id = recorder.stop().unwrap();
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut failed_state_at_meetings = None;
+        let mut emitted_fail = None;
+        let outcome = finish_recording_stop_with(
+            &proc,
+            meeting_id.clone(),
+            |_| false,
+            |_| {
+                Err(IpcError::new(
+                    "setup_worker_env",
+                    "Worker environment is missing.",
+                ))
+            },
+            |_| events.borrow_mut().push("idle"),
+            || {
+                failed_state_at_meetings = proc
+                    .queue_state()
+                    .unwrap()
+                    .jobs
+                    .into_iter()
+                    .find(|j| j.meeting_id == meeting_id)
+                    .map(|j| j.state);
+                events.borrow_mut().push("meetings");
+            },
+            |dto| {
+                emitted_fail = Some(dto.clone());
+                events.borrow_mut().push("failed");
+            },
+        );
+
+        assert!(matches!(outcome, StopAutoProcessOutcome::Failed(_)));
+        assert_eq!(*events.borrow(), vec!["idle", "meetings", "failed"]);
+        assert_eq!(
+            failed_state_at_meetings,
+            Some(JobState::Failed),
+            "failed job must be persisted before meetings-changed so hidden windows see it later"
+        );
+        let dto = emitted_fail.expect("auto-process-failed callback should fire");
+        assert_eq!(dto.meeting_id, meeting_id);
+        assert_eq!(dto.code, "setup_worker_env");
+    }
+
+    #[test]
+    fn finish_recording_stop_is_idempotent_when_job_already_exists() {
+        use crate::processing::ProcessAfter;
+
+        let (dir, _store, recorder, proc) = setup_stop_test("stop-idem", ProcessAfter::Now);
+        let req = StartRecordingRequest {
+            title: Some("Idem stop".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        let report = store::ReportSettings {
+            cycle_id: Some("NOMAD".into()),
+            report_mode: Some("fixed".into()),
+            report_template: None,
+            meeting_type: None,
+            output_language: None,
+        };
+        recorder.start(dir.path(), req, report).unwrap();
+        let meeting_id = recorder.stop().unwrap();
+
+        // Simulate a manual Process already having enqueued the meeting.
+        proc.process(&meeting_id, JobOptions::default()).unwrap();
+
+        let mut failed_called = false;
+        let outcome = finish_recording_stop_with(
+            &proc,
+            meeting_id.clone(),
+            |_| false,
+            |_| Err(IpcError::new("setup_worker_env", "should not be called")),
+            |_| {},
+            || {},
+            |_| failed_called = true,
+        );
+
+        assert_eq!(outcome, StopAutoProcessOutcome::Skipped);
+        assert!(!failed_called);
+        assert_eq!(proc.queue_state().unwrap().jobs.len(), 1);
     }
 }

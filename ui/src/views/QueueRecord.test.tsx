@@ -270,6 +270,126 @@ describe("Widget", () => {
   });
 });
 
+describe("Automatic post-stop processing", () => {
+  it("auto-enqueues on stop when processAfterRecording is 'now' without opening the ask modal", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const proc = await backend.getProcessingSettings();
+    await backend.saveProcessingSettings({ ...proc, processAfterRecording: "now" });
+    const beforeJobs = (await backend.queueState()).jobs.map((j) => j.meetingId);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecordView />
+          <ProcessPrompt />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    await act(async () => {
+      (host.querySelector("button.btn-record") as HTMLButtonElement).click();
+    });
+    await flush(4);
+
+    await act(async () => {
+      (host.querySelector("button.btn-stop") as HTMLButtonElement).click();
+    });
+    await flush(6);
+
+    const afterJobs = (await backend.queueState()).jobs;
+    const added = afterJobs.filter((j) => !beforeJobs.includes(j.meetingId));
+    expect(added).toHaveLength(1);
+    expect(added[0].state).toBe("queued");
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("shows a visible alert and Open setup button when automatic processing fails after stop", async () => {
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    const proc = await backend.getProcessingSettings();
+    await backend.saveProcessingSettings({ ...proc, processAfterRecording: "now" });
+    const beforeJobs = (await backend.queueState()).jobs.map((j) => j.meetingId);
+    const onOpenSetup = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecordView />
+          <ProcessPrompt onOpenSetup={onOpenSetup} />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    await act(async () => {
+      (host.querySelector("button.btn-record") as HTMLButtonElement).click();
+    });
+    await flush(4);
+
+    await act(async () => {
+      (host.querySelector("button.btn-stop") as HTMLButtonElement).click();
+    });
+    await flush(6);
+
+    // Persisted failed job exists in the queue and does NOT dismiss ProcessPrompt.
+    const added = (await backend.queueState()).jobs.filter(
+      (j) => !beforeJobs.includes(j.meetingId),
+    );
+    expect(added).toHaveLength(1);
+    expect(added[0].state).toBe("failed");
+
+    const dialog = host.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("Automatic processing could not start");
+    const alert = dialog?.querySelector('[role="alert"]');
+    expect(alert?.textContent?.trim().length).toBeGreaterThan(0);
+
+    const openSetupBtn = Array.from(dialog?.querySelectorAll("button") ?? []).find((b) =>
+      b.textContent?.includes("Open setup"),
+    ) as HTMLButtonElement | undefined;
+    expect(openSetupBtn).toBeDefined();
+    await act(async () => {
+      openSetupBtn!.click();
+    });
+    expect(onOpenSetup).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces persisted automatic processing failure in QueueView even when no window was open on stop", async () => {
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    const proc = await backend.getProcessingSettings();
+    await backend.saveProcessingSettings({ ...proc, processAfterRecording: "now" });
+    const beforeJobs = (await backend.queueState()).jobs.map((j) => j.meetingId);
+
+    // Record and stop with no UI mounted (simulating global hotkey while main window is hidden).
+    await backend.startRecording({
+      sourceIds: ["mic:default"],
+      report: { cycleId: "NOMAD", mode: "fixed" },
+    });
+    await backend.stopRecording();
+
+    const added = (await backend.queueState()).jobs.filter(
+      (j) => !beforeJobs.includes(j.meetingId),
+    );
+    expect(added).toHaveLength(1);
+    expect(added[0].state).toBe("failed");
+
+    // Later the user opens QueueView: the failed job and error message are visible.
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    expect(host.textContent).toContain("Untitled meeting");
+    expect(host.textContent).toContain("Failed");
+    expect(added[0].stages[0].error).toBeTruthy();
+    expect(host.textContent).toContain(added[0].stages[0].error!);
+  });
+});
+
 describe("QueueView", () => {
   it("formats ETA values cleanly", () => {
     expect(formatEta(null)).toBeNull();
