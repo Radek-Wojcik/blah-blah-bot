@@ -10,7 +10,7 @@ Stage 4 turns a processed transcript into an editable draft report. It adds the 
 
 ### Cycle repository
 
-- A *cycle repository* is a Git repository with the layout of `docs/CYCLES.md`: `cycles/<ID>/cycle.yaml`, `cycles/<ID>/topics.yaml`, `cycles/<ID>/templates/*.md`, and later `meetings/<ID>/<date>/...`.
+- A *cycle repository* is a Git repository with the layout of `docs/CYCLES.md`: `cycles/<ID>/cycle.yaml`, `cycles/<ID>/templates/*.md`, and published artifacts under `meetings/<ID>/` (`meetings/<ID>/topics.yaml` and `meetings/<ID>/<date>/...`). Legacy `cycles/<ID>/topics.yaml` is still read as a fallback for already-published repositories and is never moved or deleted automatically.
 - `cycle-store` (crate `cycle-store`) owns the local clone or the local-only repository, parses and validates the files against `schemas/cycle.schema.json` and `schemas/topics.schema.json`, runs the `git` CLI as a subprocess, and keeps an offline cache with the date of the last successful pull.
 - A cycle can be created without a remote: the application then initializes a local repository. Edits made in the application are written to the working tree and not committed (committing and pushing is Stage 5).
 - The cycle's participants replace the Stage 3 local participant list: `cycle.yaml` is the list, and voice profiles are keyed by the participant id within the cycle.

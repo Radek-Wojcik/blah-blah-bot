@@ -518,6 +518,19 @@ impl Github {
         number: u64,
         spec: &StatusSpec,
     ) -> Result<StatusOutcome, HttpError> {
+        self.set_issue_status_with_issue(repo, number, spec)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Same as [`Self::set_issue_status`], also returning the parsed [`cycle_store::OpenIssue`]
+    /// from the GitHub response so callers can refresh their local issue cache without an extra
+    /// HTTP round-trip.
+    pub fn set_issue_status_with_issue(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        spec: &StatusSpec,
+    ) -> Result<(StatusOutcome, Option<cycle_store::OpenIssue>), HttpError> {
         let marker = StatusMarker {
             meeting: spec.meeting_id.clone(),
             proposal: spec.proposal_id.clone(),
@@ -530,14 +543,22 @@ impl Github {
         let current = self.send_json(Request::get(issue_url.clone()))?;
         let is_open = current.get("state").and_then(Value::as_str) != Some("closed");
         let changed = is_open != spec.open;
-        if changed {
+        let latest = if changed {
             let body = if spec.open {
                 json!({"state": "open", "state_reason": "reopened"})
             } else {
                 json!({"state": "closed", "state_reason": "completed"})
             };
-            self.send_json(Request::patch_json(issue_url, &body))?;
-        }
+            self.send_json(Request::patch_json(issue_url, &body))?
+        } else {
+            current
+        };
+        let issue = parse_issue_record(&latest).map(|r| cycle_store::OpenIssue {
+            number: r.number,
+            title: r.title,
+            assignee: r.assignee,
+            url: r.url,
+        });
 
         let commented = self.comment_once(
             repo,
@@ -545,7 +566,7 @@ impl Github {
             &format!("{}\n\n{marker_comment}\n", spec.comment_text()),
             |body| StatusMarker::parse(body).is_some_and(|m| m == marker),
         )?;
-        Ok(StatusOutcome { changed, commented })
+        Ok((StatusOutcome { changed, commented }, issue))
     }
 
     /// Posts `text` as a comment on issue `number` unless a comment that `is_ours` accepts is

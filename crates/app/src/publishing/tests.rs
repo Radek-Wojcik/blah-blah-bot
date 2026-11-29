@@ -1508,3 +1508,440 @@ fn local_folder_auto_export_stays_independent_of_unconfigured_github() {
     assert!(exported_path.is_file());
     assert!(ensure_draft_unlocked(&rig.store.lock().unwrap(), MEETING).is_ok());
 }
+
+#[test]
+fn ticking_task_done_and_unticking_propagates_to_github_issue_via_outbox() {
+    let gh = publishers::testing::FakeGithub::start();
+    gh.add_repo(REPO, Visibility::Private);
+    gh.require_token(TOKEN);
+    let issue_num = gh.add_issue(REPO, "Design the mount", &["cycle:NOMAD"]);
+
+    let mut lab = Lab::new();
+    lab.make_cycle("NOMAD");
+    let id = lab.settings.cycle_repos[0].id.clone();
+    set_github_repo(
+        &mut lab.settings.cycle_repos,
+        &id,
+        Some(REPO),
+        Some(&gh.api_base()),
+    )
+    .unwrap();
+    // Link the issue to MEETING in the issue cache (as CreateIssue / issue sync does).
+    let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
+    let cache = cycle_store::IssueCache {
+        repo: REPO.into(),
+        label: "cycle:NOMAD".into(),
+        fetched_unix_ms: Some(1),
+        issues: vec![cycle_store::OpenIssue {
+            number: issue_num,
+            title: "Design the mount".into(),
+            assignee: None,
+            url: None,
+        }],
+        closed: Vec::new(),
+        links: vec![cycle_store::IssueLink {
+            number: issue_num,
+            meeting: MEETING.into(),
+            item: "t1".into(),
+            open: true,
+        }],
+    };
+    cache.save(&cache_path).unwrap();
+
+    let rig = Rig::new(
+        lab.dir.path().join("recordings"),
+        lab.repos().to_vec(),
+        None,
+    );
+    crate::publish_secrets::set_github_token(rig.secrets.as_ref(), Some(&gh.api_base()), TOKEN)
+        .unwrap();
+
+    // Tick the task done -> queues deterministic SetIssueState(open = false).
+    assert!(rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{issue_num}"), true)
+        .unwrap());
+    // Repeated click with the same desired state is idempotent (no duplicate op).
+    assert!(!rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{issue_num}"), true)
+        .unwrap());
+    // Untick immediately (same millisecond, before close runs) -> queues reopen chained after close.
+    assert!(rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{issue_num}"), false)
+        .unwrap());
+
+    let ops: Vec<_> = rig
+        .ops()
+        .into_iter()
+        .filter(|o| o.kind == OutboxKind::SetIssueState)
+        .collect();
+    assert_eq!(ops.len(), 2, "expected 1 close + 1 reopen: {ops:?}");
+    assert_eq!(ops[0].op_key, format!("task-status:{issue_num}:1:close"));
+    assert_eq!(ops[0].after_id, None);
+    assert_eq!(ops[1].op_key, format!("task-status:{issue_num}:2:reopen"));
+    assert_eq!(ops[1].after_id, Some(ops[0].id));
+
+    // One tick drains close first, then the chained reopen in strict order.
+    assert_eq!(rig.tick().done, 2);
+    let issues = gh.issues(REPO);
+    assert!(
+        issues[0].open,
+        "issue should be reopened after close -> reopen"
+    );
+    assert_eq!(
+        issues[0].comments.len(),
+        2,
+        "expected 1 close comment + 1 reopen comment: {:?}",
+        issues[0].comments
+    );
+    assert!(
+        issues[0].comments[0].body.contains("Marked done"),
+        "{:?}",
+        issues[0].comments[0]
+    );
+    assert!(
+        issues[0].comments[1].body.contains("Reopened"),
+        "{:?}",
+        issues[0].comments[1]
+    );
+
+    // Cache reflects the reopened issue in `cache.issues`.
+    let updated_cache = cycle_store::IssueCache::load(&cache_path);
+    assert!(
+        updated_cache.issues.iter().any(|i| i.number == issue_num),
+        "reopened issue must be restored in cache.issues: {updated_cache:?}"
+    );
+    assert!(!updated_cache.closed.contains(&issue_num));
+
+    // Ticking done again chains seq=3 after seq=2 and closes the issue + removes from cache.issues.
+    assert!(rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{issue_num}"), true)
+        .unwrap());
+    assert_eq!(rig.tick().done, 1);
+    assert!(!gh.issues(REPO)[0].open, "issue should be closed on seq=3");
+    let closed_cache = cycle_store::IssueCache::load(&cache_path);
+    assert!(!closed_cache.issues.iter().any(|i| i.number == issue_num));
+    assert!(closed_cache.closed.contains(&issue_num));
+}
+
+#[test]
+fn sync_task_done_resolves_folder_item_key_and_errors_without_meeting_link() {
+    let gh = publishers::testing::FakeGithub::start();
+    gh.add_repo(REPO, Visibility::Private);
+    gh.require_token(TOKEN);
+    let linked_num = gh.add_issue(REPO, "Linked task", &["cycle:NOMAD"]);
+    let unlinked_num = gh.add_issue(REPO, "Unlinked task", &["cycle:NOMAD"]);
+
+    let mut lab = Lab::new();
+    lab.make_cycle("NOMAD");
+    let id = lab.settings.cycle_repos[0].id.clone();
+    set_github_repo(
+        &mut lab.settings.cycle_repos,
+        &id,
+        Some(REPO),
+        Some(&gh.api_base()),
+    )
+    .unwrap();
+
+    // Write a published meeting.json for folder `2026-11-13` with meeting_id = MEETING.
+    let folder_dir = lab.repo().meetings_dir("NOMAD").unwrap().join("2026-11-13");
+    std::fs::create_dir_all(&folder_dir).unwrap();
+    std::fs::write(
+        folder_dir.join("meeting.json"),
+        serde_json::to_string_pretty(&draft()).unwrap(),
+    )
+    .unwrap();
+
+    let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
+    let cache = cycle_store::IssueCache {
+        repo: REPO.into(),
+        label: "cycle:NOMAD".into(),
+        fetched_unix_ms: Some(1),
+        issues: Vec::new(),
+        closed: Vec::new(),
+        links: vec![cycle_store::IssueLink {
+            number: linked_num,
+            meeting: MEETING.into(),
+            item: "t1".into(),
+            open: true,
+        }],
+    };
+    cache.save(&cache_path).unwrap();
+
+    let rig = Rig::new(
+        lab.dir.path().join("recordings"),
+        lab.repos().to_vec(),
+        None,
+    );
+    crate::publish_secrets::set_github_token(rig.secrets.as_ref(), Some(&gh.api_base()), TOKEN)
+        .unwrap();
+
+    // `<folder>/<item_id>` resolves via meeting.json + cache.links.
+    assert!(rig
+        .publishing
+        .sync_task_done("NOMAD", "2026-11-13/t1", true)
+        .unwrap());
+    assert_eq!(rig.tick().done, 1);
+    assert!(
+        !gh.issues(REPO)
+            .iter()
+            .find(|i| i.number == linked_num)
+            .unwrap()
+            .open
+    );
+
+    // Unlinked issue MUST return an error (never fall back to meetings.first() or Ok(false)).
+    let err = rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{unlinked_num}"), true)
+        .unwrap_err();
+    assert_eq!(err.code, "not_found", "{err:?}");
+
+    // Also returns an error when the meetings table is completely empty.
+    rig.store.lock().unwrap().delete_meeting(MEETING).unwrap();
+    let err = rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{unlinked_num}"), true)
+        .unwrap_err();
+    assert_eq!(err.code, "not_found", "{err:?}");
+}
+
+#[test]
+fn attached_empty_bare_remote_receives_first_commit_and_sets_upstream() {
+    // Reproduces N-15 (with a local bare repo as remote, no network):
+    // a local project repo with no commits yet has an empty bare remote attached;
+    // publishing pushes the meeting to the bare remote and sets upstream tracking on main.
+    let lab = Lab::new();
+    lab.make_cycle("NOMAD");
+    let bare = lab.dir.path().join("attached-empty.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare"]);
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let bare_url = bare.to_string_lossy().to_string();
+
+    lab.repo().set_remote("origin", &bare_url).unwrap();
+    let mut repos = lab.repos().to_vec();
+    repos[0].remote = Some(bare_url);
+
+    let rig = Rig::new(lab.dir.path().join("recordings"), repos, None);
+    let key = rig
+        .publishing
+        .env
+        .context("NOMAD")
+        .unwrap()
+        .repo_key()
+        .unwrap();
+    rig.store
+        .lock()
+        .unwrap()
+        .confirm_repo(&key, "unknown", 1)
+        .unwrap();
+    rig.save_draft(&draft());
+
+    let res = rig.publishing.publish(MEETING, &["github".into()]).unwrap();
+    assert_eq!(res.queued, 1);
+    assert_eq!(rig.tick().done, 1);
+
+    let ops = rig.ops();
+    let commit = ops
+        .iter()
+        .find(|o| o.kind == OutboxKind::CommitMeeting)
+        .unwrap();
+    assert_eq!(commit.state, OpState::Done);
+    assert!(commit
+        .result
+        .as_deref()
+        .unwrap()
+        .contains("\"pushed\":true"));
+
+    // The bare remote actually received the commit on refs/heads/main.
+    let remote_files = git(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        remote_files.contains("meetings/NOMAD/2026-11-13/report.md"),
+        "bare remote missing report.md: {remote_files}"
+    );
+    assert!(
+        remote_files.contains("meetings/NOMAD/2026-11-13/meeting.json"),
+        "bare remote missing meeting.json: {remote_files}"
+    );
+    assert!(
+        !remote_files.contains("cycles/"),
+        "bare remote must not contain cycles/: {remote_files}"
+    );
+
+    // Local main now has upstream tracking configured so pull_rebase succeeds.
+    let pull = lab.repo().pull_rebase().unwrap();
+    assert_eq!(pull.outcome, cycle_store::PullOutcome::UpToDate, "{pull:?}");
+    assert!(pull.state.last_pull_error.is_none());
+}
+
+#[test]
+fn sync_task_done_does_not_cross_match_create_issue_from_another_cycle() {
+    let gh = publishers::testing::FakeGithub::start();
+    gh.add_repo(REPO, Visibility::Private);
+    gh.add_repo("owner/orion", Visibility::Private);
+    gh.require_token(TOKEN);
+    let nomad_issue = gh.add_issue(REPO, "Nomad task", &["cycle:NOMAD"]);
+    let orion_issue = gh.add_issue("owner/orion", "Orion task", &["cycle:ORION"]);
+    assert_eq!(nomad_issue, orion_issue);
+
+    let mut lab_a = Lab::new();
+    lab_a.make_cycle("NOMAD");
+    let id_a = lab_a.settings.cycle_repos[0].id.clone();
+    set_github_repo(
+        &mut lab_a.settings.cycle_repos,
+        &id_a,
+        Some(REPO),
+        Some(&gh.api_base()),
+    )
+    .unwrap();
+
+    let mut lab_b = Lab::new();
+    lab_b.make_cycle("ORION");
+    let id_b = lab_b.settings.cycle_repos[0].id.clone();
+    set_github_repo(
+        &mut lab_b.settings.cycle_repos,
+        &id_b,
+        Some("owner/orion"),
+        Some(&gh.api_base()),
+    )
+    .unwrap();
+
+    let mut repos = lab_a.repos().to_vec();
+    repos.extend(lab_b.repos().iter().cloned());
+    let rig = Rig::new(lab_a.dir.path().join("recordings"), repos, None);
+    crate::publish_secrets::set_github_token(rig.secrets.as_ref(), Some(&gh.api_base()), TOKEN)
+        .unwrap();
+
+    // Record a completed CreateIssue op for NOMAD with issue #1 (same number as ORION's #1).
+    {
+        let s = rig.store.lock().unwrap();
+        let payload = serde_json::to_string(&publishers::plan::IssuePayload {
+            cycle: "NOMAD".into(),
+            date: "2026-11-13".into(),
+            item_id: "t1".into(),
+            title: "Nomad task".into(),
+            assignee: None,
+            due: None,
+            time_ms: None,
+            quote: None,
+            anchor: None,
+        })
+        .unwrap();
+        let (op, _) = s
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: MEETING.into(),
+                    target: OutboxTarget::Issues,
+                    kind: OutboxKind::CreateIssue,
+                    op_key: "issue:t1".into(),
+                    payload,
+                    after_op_key: None,
+                },
+                1,
+            )
+            .unwrap();
+        let _ = s.claim_next_op(2, &[]).unwrap();
+        s.complete_op(
+            op.id,
+            &format!("{{\"number\":{nomad_issue},\"url\":\"https://example/1\"}}"),
+            3,
+        )
+        .unwrap();
+    }
+
+    // Ticking ORION's unlinked #1 must NOT match NOMAD's CreateIssue #1.
+    let err = rig
+        .publishing
+        .sync_task_done("ORION", &format!("#{orion_issue}"), true)
+        .unwrap_err();
+    assert_eq!(err.code, "not_found", "{err:?}");
+    assert!(
+        rig.ops()
+            .iter()
+            .all(|o| o.kind != OutboxKind::SetIssueState),
+        "must not enqueue SetIssueState on another cycle's meeting"
+    );
+}
+
+#[test]
+fn sync_task_done_advances_seq_after_cancelled_op() {
+    let gh = publishers::testing::FakeGithub::start();
+    gh.add_repo(REPO, Visibility::Private);
+    gh.require_token(TOKEN);
+    let issue_num = gh.add_issue(REPO, "Tracked task", &["cycle:NOMAD"]);
+
+    let mut lab = Lab::new();
+    lab.make_cycle("NOMAD");
+    let id = lab.settings.cycle_repos[0].id.clone();
+    set_github_repo(
+        &mut lab.settings.cycle_repos,
+        &id,
+        Some(REPO),
+        Some(&gh.api_base()),
+    )
+    .unwrap();
+
+    let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
+    let cache = cycle_store::IssueCache {
+        repo: REPO.into(),
+        label: "cycle:NOMAD".into(),
+        fetched_unix_ms: Some(1),
+        issues: Vec::new(),
+        closed: Vec::new(),
+        links: vec![cycle_store::IssueLink {
+            number: issue_num,
+            meeting: MEETING.into(),
+            item: "t1".into(),
+            open: true,
+        }],
+    };
+    cache.save(&cache_path).unwrap();
+
+    let rig = Rig::new(
+        lab.dir.path().join("recordings"),
+        lab.repos().to_vec(),
+        None,
+    );
+    crate::publish_secrets::set_github_token(rig.secrets.as_ref(), Some(&gh.api_base()), TOKEN)
+        .unwrap();
+
+    // First attempt queues task-status:<n>:1:close.
+    assert!(rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{issue_num}"), true)
+        .unwrap());
+    let first_op = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.kind == OutboxKind::SetIssueState)
+        .unwrap();
+    assert_eq!(first_op.op_key, format!("task-status:{issue_num}:1:close"));
+
+    // Cancel the first op; re-ticking must advance seq to 2 instead of colliding on key 1.
+    rig.store
+        .lock()
+        .unwrap()
+        .cancel_op(first_op.id, 10)
+        .unwrap();
+    assert!(rig
+        .publishing
+        .sync_task_done("NOMAD", &format!("#{issue_num}"), true)
+        .unwrap());
+    assert!(rig
+        .ops()
+        .iter()
+        .any(|o| o.op_key == format!("task-status:{issue_num}:2:close")));
+
+    assert_eq!(rig.tick().done, 1);
+    assert!(
+        !gh.issues(REPO)
+            .iter()
+            .find(|i| i.number == issue_num)
+            .unwrap()
+            .open
+    );
+}
