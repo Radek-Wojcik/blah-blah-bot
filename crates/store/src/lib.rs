@@ -202,12 +202,47 @@ impl Store {
         Ok(())
     }
 
+    /// User-initiated meeting rename: marks the title as hand-edited so speaker sync
+    /// never overwrites it.
     pub fn rename_meeting(&self, id: &str, title: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE meetings SET title = ?2 WHERE id = ?1",
+            "UPDATE meetings SET title = ?2, title_edited = 1, title_auto = 0 WHERE id = ?1",
             params![id, title],
         )?;
         Ok(())
+    }
+
+    /// Automatic title update (e.g. speaker name substitution): only applies when the title
+    /// was not hand-edited by the user, and marks `title_auto = 1` so subsequent renames
+    /// continue updating the substituted names.
+    pub fn rename_meeting_auto(&self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET title = ?2, title_auto = 1 WHERE id = ?1 AND title_edited = 0",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Marks whether a meeting's title was authored or edited by the user.
+    pub fn set_meeting_title_edited(&self, id: &str, edited: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET title_edited = ?2, title_auto = CASE WHEN ?2 = 1 THEN 0 ELSE title_auto END WHERE id = ?1",
+            params![id, i32::from(edited)],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `(title_edited, title_auto)` flags for a meeting.
+    pub fn meeting_title_flags(&self, id: &str) -> Result<(bool, bool)> {
+        let row: Option<(i32, i32)> = self
+            .conn
+            .query_row(
+                "SELECT title_edited, title_auto FROM meetings WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map_or((false, false), |(e, a)| (e != 0, a != 0)))
     }
 
     /// Insert or update a track.
@@ -631,5 +666,35 @@ mod tests {
         let rec = s.list_meetings_in_state(MeetingState::Recoverable).unwrap();
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].id, "crashed");
+    }
+
+    #[test]
+    fn rename_meeting_marks_edited_and_blocks_rename_meeting_auto() {
+        let s = Store::open_in_memory().unwrap();
+        s.create_meeting(&meeting("m", 1)).unwrap();
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (false, false));
+
+        // Auto rename updates an unedited title and sets title_auto = true.
+        s.rename_meeting_auto("m", "Ola and Jan sync").unwrap();
+        assert_eq!(
+            s.get_meeting("m").unwrap().unwrap().meeting.title,
+            "Ola and Jan sync"
+        );
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (false, true));
+
+        // User rename marks title_edited = true, clears title_auto, and blocks future auto renames.
+        s.rename_meeting("m", "Custom Roadmap").unwrap();
+        assert_eq!(
+            s.get_meeting("m").unwrap().unwrap().meeting.title,
+            "Custom Roadmap"
+        );
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (true, false));
+
+        s.rename_meeting_auto("m", "Should Not Overwrite").unwrap();
+        assert_eq!(
+            s.get_meeting("m").unwrap().unwrap().meeting.title,
+            "Custom Roadmap"
+        );
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (true, false));
     }
 }

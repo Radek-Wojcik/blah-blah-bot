@@ -294,6 +294,11 @@ impl Supervisor {
         self.waiting.lock().ok()?.get(meeting_id).cloned()
     }
 
+    /// Clear any recorded waiting reason for a job (used when a job is queued behind the head).
+    pub fn clear_waiting(&self, meeting_id: &str) {
+        self.set_waiting(meeting_id, None);
+    }
+
     fn set_waiting(&self, meeting_id: &str, reason: Option<String>) {
         if let Ok(mut w) = self.waiting.lock() {
             match reason {

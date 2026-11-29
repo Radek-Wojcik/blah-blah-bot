@@ -171,6 +171,7 @@ mod tests {
                 item_id: item.into(),
                 title: format!("Task {item}"),
                 assignee: None,
+                assignees: Vec::new(),
                 due: None,
                 meeting_date: "2026-11-13".into(),
                 report_url: None,

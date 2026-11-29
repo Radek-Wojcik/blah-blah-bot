@@ -135,8 +135,10 @@ pub struct IssueSpec {
     pub meeting_id: String,
     pub item_id: String,
     pub title: String,
-    /// The GitHub login of the assignee.
+    /// Primary GitHub login of the assignee.
     pub assignee: Option<String>,
+    /// Additional or full list of GitHub logins to assign to the issue.
+    pub assignees: Vec<String>,
     /// `YYYY-MM-DD`.
     pub due: Option<String>,
     /// `YYYY-MM-DD`, the day of the meeting.
@@ -425,15 +427,32 @@ impl Github {
             "body": issue_body(spec, due_line)?,
             "labels": [label],
         });
+        let mut requested_logins: Vec<String> = Vec::new();
         if let Some(login) = &spec.assignee {
-            body["assignees"] = json!([login]);
+            let trimmed = login.trim();
+            if !trimmed.is_empty() {
+                requested_logins.push(trimmed.to_string());
+            }
+        }
+        for login in &spec.assignees {
+            let trimmed = login.trim();
+            if !trimmed.is_empty()
+                && !requested_logins
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                requested_logins.push(trimmed.to_string());
+            }
+        }
+        if !requested_logins.is_empty() {
+            body["assignees"] = json!(requested_logins);
         }
         let url = format!("{}/issues", self.repo_path(repo));
         let created = match self.send_json(Request::post_json(url.clone(), &body)) {
             // A login that does not exist is refused with 422 (one that exists but cannot be
             // assigned is dropped silently): the issue is worth more than its assignee, so
             // it is made without one and the outcome says so.
-            Err(e) if e.status == Some(422) && spec.assignee.is_some() => {
+            Err(e) if e.status == Some(422) && !requested_logins.is_empty() => {
                 if let Some(fields) = body.as_object_mut() {
                     fields.remove("assignees");
                 }
@@ -451,13 +470,22 @@ impl Github {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let assigned = created
+        let returned_logins: Vec<String> = created
             .get("assignees")
             .and_then(Value::as_array)
-            .and_then(|list| list.first())
-            .and_then(login_of)
-            .map(String::from);
-        let assignee_dropped = spec.assignee.is_some() && assigned.is_none();
+            .map(|list| {
+                list.iter()
+                    .filter_map(login_of)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let assigned = returned_logins.first().cloned();
+        let assignee_dropped = requested_logins.iter().any(|req| {
+            !returned_logins
+                .iter()
+                .any(|got| got.eq_ignore_ascii_case(req))
+        });
 
         let due = match (&spec.due, field) {
             (None, _) => DueOutcome::NotRequested,

@@ -349,9 +349,30 @@ export function updateItem(draft: Draft, id: string, patch: DraftItemPatch): voi
     it.text = patch.text.trim();
     touched = true;
   }
-  if (patch.assignee !== undefined) {
-    it.assignee = patch.assignee;
+  if (patch.assignEveryone === true) {
+    it.assignEveryone = true;
+    it.assignee = null;
+    it.assignees = [];
     it.assigneeName = null;
+    it.certainty.assignee = "stated";
+    touched = true;
+  } else if (patch.assignees !== undefined) {
+    const deduped = [...new Set(patch.assignees.map((s) => s.trim()).filter(Boolean))];
+    it.assignEveryone = false;
+    it.assignee = deduped[0] ?? null;
+    it.assignees = deduped;
+    it.assigneeName = null;
+    it.certainty.assignee = decided(it.assignee);
+    touched = true;
+  } else if (patch.assignee !== undefined) {
+    it.assignEveryone = false;
+    it.assignee = patch.assignee;
+    it.assignees = patch.assignee ? [patch.assignee] : [];
+    it.assigneeName = null;
+    it.certainty.assignee = decided(it.assignee);
+    touched = true;
+  } else if (patch.assignEveryone === false) {
+    it.assignEveryone = false;
     it.certainty.assignee = decided(it.assignee);
     touched = true;
   }
@@ -391,16 +412,33 @@ export function addItem(draft: Draft, n: NewDraftItem): string {
   let k = 1;
   while (draft.items.some((i) => i.id === `u${String(k).padStart(3, "0")}`)) k += 1;
   const id = `u${String(k).padStart(3, "0")}`;
-  const assignee = n.assignee ?? null;
+  const assignEveryone = Boolean(n.assignEveryone);
+  const rawList = [
+    ...(n.assignees ?? []),
+    ...(n.assignee ? [n.assignee] : []),
+  ];
+  const assignees: string[] = [];
+  if (!assignEveryone) {
+    for (const raw of rawList) {
+      const trimmed = raw.trim();
+      if (trimmed && !assignees.includes(trimmed)) assignees.push(trimmed);
+    }
+  }
+  const assignee = assignEveryone ? null : (assignees[0] ?? null);
   const due = n.due ?? null;
   draft.items.push({
     id,
     type: n.type,
     text: n.text.trim(),
     assignee,
+    assignees: assignees.length > 0 ? assignees : undefined,
+    assignEveryone: assignEveryone || undefined,
     assigneeName: null,
     due,
-    certainty: { assignee: decided(assignee), due: decided(due) },
+    certainty: {
+      assignee: assignEveryone || assignee !== null ? "stated" : "unknown",
+      due: decided(due),
+    },
     section: n.section ?? null,
     relatesTo: null,
     source: null,

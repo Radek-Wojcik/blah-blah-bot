@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
+import { SpeakerPicker, type SpeakerOption } from "../components/SpeakerPicker";
 import { formatDuration } from "../format";
 import { errorMessage } from "../hooks";
-import type { ParticipantView, VoiceView, VoicesData } from "../ipc/types";
+import type { GlobalVoiceProfile, ParticipantView, VoiceView, VoicesData } from "../ipc/types";
 import {
   type VoiceGroup,
   groupVoices,
@@ -12,8 +13,6 @@ import {
   voiceState,
 } from "../speakers";
 
-const NEW = "__new";
-const SKIP = "__skip";
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const EMPTY_MAP: ReadonlyMap<string, string | null> = new Map();
 
@@ -90,6 +89,7 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
   const { meetingId, onOpenTranscript } = props;
   const backend = useBackend();
   const [data, setData] = useState<VoicesData | null>(null);
+  const [allProfiles, setAllProfiles] = useState<GlobalVoiceProfile[]>([]);
   const [meetingMeta, setMeetingMeta] = useState<{
     forMeeting: string;
     title: string;
@@ -150,6 +150,12 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
         });
       })
       .catch(() => undefined);
+    backend
+      .listAllVoiceProfiles()
+      .then((profiles) => {
+        if (!cancelled) setAllProfiles(profiles);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -197,6 +203,37 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
 
   const groups = useMemo(() => groupVoices(activeData?.voices ?? []), [activeData]);
   const progress = namingProgress(activeData?.voices ?? []);
+  const speakerOptions = useMemo<SpeakerOption[]>(() => {
+    const byId = new Map<string, SpeakerOption>();
+    const currentIds = new Set((activeData?.participants ?? []).map((p) => p.id));
+    for (const p of allProfiles) {
+      const inCurrent =
+        currentIds.has(p.id) || (!!cycleId && p.projects.includes(cycleId));
+      byId.set(p.id, {
+        id: p.id,
+        name: p.name,
+        projects: p.projects,
+        inCurrentProject: inCurrent,
+      });
+    }
+    for (const p of activeData?.participants ?? []) {
+      const existing = byId.get(p.id);
+      if (existing) {
+        existing.inCurrentProject = true;
+        if (cycleId && !existing.projects.includes(cycleId)) {
+          existing.projects = [cycleId, ...existing.projects];
+        }
+      } else {
+        byId.set(p.id, {
+          id: p.id,
+          name: p.name,
+          projects: p.cycleId ? [p.cycleId] : cycleId ? [cycleId] : [],
+          inCurrentProject: true,
+        });
+      }
+    }
+    return [...byId.values()];
+  }, [activeData?.participants, allProfiles, cycleId]);
 
   return (
     <>
@@ -259,7 +296,9 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
               <li key={g.voice.voiceId}>
                 <VoiceCard
                   group={g}
+                  currentProjectId={cycleId}
                   participants={activeData.participants}
+                  speakerOptions={speakerOptions}
                   candidates={groups.map((x) => x.voice).filter((v) => v !== g.voice)}
                   rejected={rejected.has(g.voice.voiceId)}
                   acceptedUndo={acceptedUndo.has(g.voice.voiceId)}
@@ -331,7 +370,9 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
 
 function VoiceCard(props: {
   group: VoiceGroup;
+  currentProjectId: string | null;
   participants: ParticipantView[];
+  speakerOptions: readonly SpeakerOption[];
   /** The other top-level voices this one can be declared the same person as. */
   candidates: VoiceView[];
   rejected: boolean;
@@ -346,7 +387,7 @@ function VoiceCard(props: {
   onAssignNew: (name: string) => Promise<boolean>;
   onMerge: (voiceId: string, into: string | null) => Promise<boolean>;
 }) {
-  const { group, participants, candidates, rejected, acceptedUndo, playing } = props;
+  const { group, currentProjectId, participants, speakerOptions, candidates, rejected, acceptedUndo, playing } = props;
   const { voice, merged } = group;
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
@@ -354,25 +395,9 @@ function VoiceCard(props: {
   const named =
     participantName(participants, voice.assignedParticipantId) ??
     voice.assignedParticipantName ??
+    speakerOptions.find((o) => o.id === voice.assignedParticipantId)?.name ??
     null;
-  const known = participants.some((p) => p.id === voice.assignedParticipantId);
-  const assigned = voice.assignedParticipantId ?? "";
-  let selected = "";
-  if (creating) selected = NEW;
-  else if (voice.confirmed) {
-    selected = voice.assignedParticipantId ? (known || named ? assigned : "") : SKIP;
-  } else if (voice.decision === "auto" && (known || named)) {
-    selected = assigned;
-  }
-
-  const pick = (value: string) => {
-    if (value === NEW) {
-      setCreating(true);
-    } else {
-      setCreating(false);
-      void props.onAssign(value === SKIP ? null : value);
-    }
-  };
+  const skipped = voice.confirmed && !voice.assignedParticipantId;
 
   const nameOf = (v: VoiceView) => {
     const n = participantName(participants, v.assignedParticipantId) ?? v.assignedParticipantName;
@@ -463,26 +488,23 @@ function VoiceCard(props: {
         )}
 
         <div className="voice-tools">
-          <select
-            className="voice-select"
-            aria-label={`Name for ${voice.label}`}
-            value={selected}
-            onChange={(e) => pick(e.target.value)}
-          >
-            <option value="" disabled>
-              Choose a name…
-            </option>
-            {!known && voice.assignedParticipantId && named && (
-              <option value={voice.assignedParticipantId}>{named}</option>
-            )}
-            {participants.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-            <option value={NEW}>New participant…</option>
-            <option value={SKIP}>Not a person / skip</option>
-          </select>
+          <SpeakerPicker
+            voiceLabel={voice.label}
+            currentProjectId={currentProjectId}
+            options={speakerOptions}
+            selectedId={voice.assignedParticipantId ?? null}
+            selectedLabel={named}
+            skipped={skipped}
+            onSelect={(participantId) => {
+              setCreating(false);
+              void props.onAssign(participantId);
+            }}
+            onCreateNew={() => setCreating(true)}
+            onSkip={() => {
+              setCreating(false);
+              void props.onAssign(null);
+            }}
+          />
           <select
             className="voice-select"
             aria-label={`Same person as, for ${voice.label}`}

@@ -541,6 +541,30 @@ describe("draft operations", () => {
     );
   });
 
+  it("addDraftItem falls back to assignee when assignees is empty and merges both when provided", async () => {
+    const b = backend();
+    let v = await b.addDraftItem("m5", {
+      type: "task",
+      text: "Check telemetry",
+      assignee: "alex",
+      assignees: [],
+    });
+    expect(v.draft.items[v.draft.items.length - 1]).toMatchObject({
+      assignee: "alex",
+      assignees: ["alex"],
+    });
+    v = await b.addDraftItem("m5", {
+      type: "task",
+      text: "Joint review",
+      assignee: "alex",
+      assignees: ["maya"],
+    });
+    expect(v.draft.items[v.draft.items.length - 1]).toMatchObject({
+      assignee: "maya",
+      assignees: ["maya", "alex"],
+    });
+  });
+
   it("renames, adds, removes and reorders sections; a removed section orphans its items", async () => {
     const b = backend();
     const v0 = await view(b);

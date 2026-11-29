@@ -233,6 +233,63 @@ impl StageRunner for PipelineRunner {
                         &settings.meeting_root.join(&details.meeting.dir),
                     )?;
                 }
+                if stage == Stage::Reduce {
+                    let snapshot = match self.store.lock() {
+                        Ok(store) => match voices::collect_speaker_sync_snapshot(
+                            &store,
+                            meeting_id,
+                            &settings.meeting_root,
+                        ) {
+                            Ok(snap) => snap,
+                            Err(e) => {
+                                tracing::warn!(
+                                    meeting = %meeting_id,
+                                    error = %e,
+                                    "failed to collect speaker sync snapshot after reduce"
+                                );
+                                None
+                            }
+                        },
+                        Err(_) => {
+                            tracing::warn!(
+                                meeting = %meeting_id,
+                                "store lock poisoned while collecting speaker sync snapshot after reduce"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(snap) = snapshot {
+                        match voices::apply_speaker_sync_files(&snap, &[]) {
+                            Ok((_, Some(new_title))) => match self.store.lock() {
+                                Ok(store) => {
+                                    if let Err(e) =
+                                        store.rename_meeting_auto(meeting_id, &new_title)
+                                    {
+                                        tracing::warn!(
+                                            meeting = %meeting_id,
+                                            error = %e,
+                                            "failed to update meeting title after reduce"
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        meeting = %meeting_id,
+                                        "store lock poisoned while updating meeting title after reduce"
+                                    );
+                                }
+                            },
+                            Ok((_, None)) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    meeting = %meeting_id,
+                                    error = %e,
+                                    "failed to sync speaker names after reduce"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(())
             }
             None => {

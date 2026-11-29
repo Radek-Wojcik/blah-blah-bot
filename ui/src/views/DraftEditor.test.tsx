@@ -232,4 +232,106 @@ describe("DraftEditor assigneeName", () => {
     expect(btn).toBeTruthy();
     expect(btn?.disabled).toBe(true);
   });
+
+  it("supports multi-assignee and Everyone via AssigneePicker on tasks and AddItemForm", async () => {
+    const view = makeView(makeTask({ assignee: "alex", assignees: ["alex"], assigneeName: null }), {
+      participants: [
+        { id: "alex", name: "Alex Example" },
+        { id: "sam", name: "Sam Sample" },
+      ],
+    });
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const updateDraftItem = vi.spyOn(backend, "updateDraftItem").mockResolvedValue(view);
+    const addDraftItem = vi.spyOn(backend, "addDraftItem").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    // Open AssigneePicker on the existing task card and add Sam alongside Alex.
+    const picker = host.querySelector<HTMLElement>(".assignee-picker")!;
+    expect(picker.closest("label")).toBeNull();
+    const trigger = host.querySelector<HTMLButtonElement>(".assignee-picker-trigger")!;
+    expect(trigger.textContent).toContain("Alex Example");
+    act(() => {
+      trigger.click();
+    });
+    await flush();
+
+    // Clicking empty space inside the open popover must NOT synthetically click the trigger
+    // and close the popover.
+    const popover = host.querySelector<HTMLElement>(".assignee-picker-popover")!;
+    expect(popover).not.toBeNull();
+    act(() => {
+      popover.click();
+    });
+    await flush();
+    expect(host.querySelector(".assignee-picker-popover")).not.toBeNull();
+
+    const checkboxes = [...host.querySelectorAll<HTMLInputElement>('.assignee-picker-popover input[type="checkbox"]')];
+    // Order: Everyone, Alex Example, Sam Sample
+    expect(checkboxes).toHaveLength(3);
+    act(() => {
+      checkboxes[2].click();
+    });
+    await flush();
+    expect(updateDraftItem).toHaveBeenCalledWith("m1", "i001", {
+      assignees: ["alex", "sam"],
+      assignEveryone: false,
+    });
+
+    // Toggle Everyone on the existing task.
+    act(() => {
+      checkboxes[0].click();
+    });
+    await flush();
+    expect(updateDraftItem).toHaveBeenCalledWith("m1", "i001", {
+      assignees: [],
+      assignEveryone: true,
+    });
+
+    // Open AddItemForm, pick Everyone, and submit a new task.
+    const addItemBtn = host.querySelector<HTMLButtonElement>("button.add-item")!;
+    act(() => {
+      addItemBtn.click();
+    });
+    await flush();
+
+    const textInput = host.querySelector<HTMLInputElement>('input[aria-label="Text of the new item"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(textInput, "Team sync task");
+      textInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const newTaskPicker = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Assignee of the new task"]',
+    )!;
+    act(() => {
+      newTaskPicker.click();
+    });
+    await flush();
+
+    const formCheckboxes = [
+      ...host.querySelectorAll<HTMLInputElement>('form.add-form .assignee-picker-popover input[type="checkbox"]'),
+    ];
+    act(() => {
+      formCheckboxes[0].click();
+    });
+    await flush();
+
+    const form = host.querySelector<HTMLFormElement>("form.add-form")!;
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(addDraftItem).toHaveBeenCalledWith("m1", {
+      type: "task",
+      text: "Team sync task",
+      section: null,
+      assignees: [],
+      assignEveryone: true,
+    });
+  });
 });

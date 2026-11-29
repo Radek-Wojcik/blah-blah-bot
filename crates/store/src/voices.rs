@@ -98,8 +98,11 @@ pub struct VoiceRow {
     pub matched_participant: Option<String>,
     /// The participant the voice is named after: set by an automatic match or by the user.
     pub assigned_participant: Option<String>,
-    /// The user has decided about this voice (named it or left it unnamed on purpose).
+    /// True when accepted (either manually by the user or automatically at >= threshold).
     pub confirmed: bool,
+    /// True when `confirmed` came from automatic matching (stored as `confirmed = 2` in SQLite),
+    /// so a re-run of speaker recognition may overwrite it while manual confirmations (`1`) are kept.
+    pub auto_confirmed: bool,
     /// Another voice of the same meeting that this one is the same person as.
     pub merged_into: Option<String>,
 }
@@ -755,6 +758,11 @@ impl Store {
     pub fn put_meeting_voices(&self, meeting_id: &str, voices: &[VoiceRow]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for v in voices {
+            let confirmed_code: i64 = if v.confirmed {
+                if v.auto_confirmed { 2 } else { 1 }
+            } else {
+                0
+            };
             tx.execute(
                 "INSERT INTO meeting_voices
                    (meeting_id, voice_id, track, label, embedding, speech_ms, decision, score,
@@ -767,7 +775,10 @@ impl Store {
                    matched_participant = excluded.matched_participant,
                    assigned_participant = CASE WHEN meeting_voices.confirmed = 1
                        THEN meeting_voices.assigned_participant
-                       ELSE excluded.assigned_participant END",
+                       ELSE excluded.assigned_participant END,
+                   confirmed = CASE WHEN meeting_voices.confirmed = 1
+                       THEN 1
+                       ELSE excluded.confirmed END",
                 params![
                     meeting_id,
                     v.voice_id,
@@ -779,7 +790,7 @@ impl Store {
                     v.score,
                     v.matched_participant,
                     v.assigned_participant,
-                    v.confirmed,
+                    confirmed_code,
                     v.merged_into
                 ],
             )?;
@@ -808,6 +819,7 @@ impl Store {
              FROM meeting_voices WHERE meeting_id = ?1 ORDER BY track, speech_ms DESC, voice_id",
         )?;
         let rows = stmt.query_map(params![meeting_id], |r| {
+            let confirmed_code: i64 = r.get(9)?;
             Ok(VoiceRow {
                 voice_id: r.get(0)?,
                 track: r.get(1)?,
@@ -818,7 +830,8 @@ impl Store {
                 score: r.get::<_, Option<f64>>(6)?.map(|s| s as f32),
                 matched_participant: r.get(7)?,
                 assigned_participant: r.get(8)?,
-                confirmed: r.get::<_, i64>(9)? != 0,
+                confirmed: confirmed_code != 0,
+                auto_confirmed: confirmed_code == 2,
                 merged_into: r.get(10)?,
             })
         })?;
@@ -973,8 +986,67 @@ mod tests {
             matched_participant: None,
             assigned_participant: None,
             confirmed: false,
+            auto_confirmed: false,
             merged_into: None,
         }
+    }
+
+    #[test]
+    fn auto_confirmed_voice_can_be_overwritten_on_rerun_while_manual_is_preserved() {
+        let s = Store::open_in_memory().unwrap();
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "M".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        s.create_participant("p1", "Alice", 1).unwrap();
+        s.create_participant("p2", "Bob", 1).unwrap();
+
+        let mut auto_v = voice("t:auto");
+        auto_v.decision = VoiceDecision::Auto;
+        auto_v.matched_participant = Some("p1".into());
+        auto_v.assigned_participant = Some("p1".into());
+        auto_v.confirmed = true;
+        auto_v.auto_confirmed = true;
+
+        let mut manual_v = voice("t:manual");
+        manual_v.decision = VoiceDecision::Suggested;
+        manual_v.matched_participant = Some("p1".into());
+
+        s.put_meeting_voices("m1", &[auto_v, manual_v]).unwrap();
+        s.set_voice_assignment("m1", "t:manual", Some("p1")).unwrap();
+
+        // Re-run speaker recognition: both voices now match p2.
+        let mut auto_v2 = voice("t:auto");
+        auto_v2.decision = VoiceDecision::Auto;
+        auto_v2.matched_participant = Some("p2".into());
+        auto_v2.assigned_participant = Some("p2".into());
+        auto_v2.confirmed = true;
+        auto_v2.auto_confirmed = true;
+
+        let mut manual_v2 = voice("t:manual");
+        manual_v2.decision = VoiceDecision::Auto;
+        manual_v2.matched_participant = Some("p2".into());
+        manual_v2.assigned_participant = Some("p2".into());
+        manual_v2.confirmed = true;
+        manual_v2.auto_confirmed = true;
+
+        s.put_meeting_voices("m1", &[auto_v2, manual_v2]).unwrap();
+        let rows = s.list_meeting_voices("m1").unwrap();
+        let got_auto = rows.iter().find(|r| r.voice_id == "t:auto").unwrap();
+        let got_manual = rows.iter().find(|r| r.voice_id == "t:manual").unwrap();
+
+        assert_eq!(got_auto.assigned_participant.as_deref(), Some("p2"));
+        assert!(got_auto.confirmed);
+        assert!(got_auto.auto_confirmed);
+
+        assert_eq!(got_manual.assigned_participant.as_deref(), Some("p1"));
+        assert!(got_manual.confirmed);
+        assert!(!got_manual.auto_confirmed);
     }
 
     #[test]

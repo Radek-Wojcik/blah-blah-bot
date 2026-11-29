@@ -153,6 +153,8 @@ fn run_notion_check(world: &NotionWorld, log: Option<&CapturedLog>) {
             name: "Release Tester".into(),
             github: None,
         }),
+        assignees: Vec::new(),
+        assign_everyone: false,
         due: Some("2026-12-31".into()),
         report_url: None,
         transcript_url: None,

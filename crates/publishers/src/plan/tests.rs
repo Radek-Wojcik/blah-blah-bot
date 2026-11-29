@@ -683,3 +683,72 @@ fn the_global_rule_does_not_publish_to_an_unconfigured_target() {
     let plan = case.plan(Trigger::Auto, &[]);
     assert!(!keys(&plan).contains(&"commit"), "{:?}", keys(&plan));
 }
+
+#[test]
+fn multi_assignee_and_everyone_plan_all_github_users_and_notion_names() {
+    let mut c = cycle(Some(PublishMode::Auto), None);
+    c.targets.notion = Some(cycle_store::NotionTarget {
+        token: "cred:notion/nomad".into(),
+        database: "0123456789abcdef0123456789abcdef".into(),
+        data_source: None,
+        publish: Some(PublishMode::Auto),
+        properties: cycle_store::NotionProperties::default(),
+    });
+    let mut case = Case::new(c);
+    let mut multi = task("t-multi", "Pair task", Some("alex"), None);
+    multi.assignees = vec!["alex".into(), "sam".into()];
+    let mut all = task("t-all", "Team task", None, None);
+    all.assign_everyone = true;
+    case.draft = draft("m", vec![multi, all], vec![]);
+
+    let plan = case.explicit(&[PublishTarget::Github, PublishTarget::Notion]);
+    let gh_multi: IssuePayload = serde_json::from_str(
+        &plan.ops.iter().find(|o| o.op_key == "issue:t-multi").unwrap().payload,
+    )
+    .unwrap();
+    assert_eq!(gh_multi.assignee.as_deref(), Some("alex-gh"));
+    assert_eq!(gh_multi.assignees, vec!["alex-gh", "sam-gh"]);
+
+    let gh_all: IssuePayload = serde_json::from_str(
+        &plan.ops.iter().find(|o| o.op_key == "issue:t-all").unwrap().payload,
+    )
+    .unwrap();
+    assert_eq!(gh_all.assignee.as_deref(), Some("alex-gh"));
+    assert_eq!(gh_all.assignees, vec!["alex-gh", "sam-gh"]);
+
+    let notion_multi: NotionPayload = serde_json::from_str(
+        &plan.ops.iter().find(|o| o.op_key == "notion:t-multi").unwrap().payload,
+    )
+    .unwrap();
+    assert_eq!(notion_multi.assignee_id.as_deref(), Some("alex"));
+    assert_eq!(
+        notion_multi.assignee_name.as_deref(),
+        Some("Alex Example, Sam Sample")
+    );
+    assert_eq!(
+        notion_multi.assignee_names,
+        vec!["Alex Example", "Sam Sample"]
+    );
+    assert!(!notion_multi.assign_everyone);
+
+    let notion_all: NotionPayload = serde_json::from_str(
+        &plan.ops.iter().find(|o| o.op_key == "notion:t-all").unwrap().payload,
+    )
+    .unwrap();
+    assert_eq!(notion_all.assignee_id, None);
+    assert_eq!(notion_all.assignee_name.as_deref(), Some("Everyone"));
+    assert_eq!(notion_all.assignee_names, vec!["Everyone"]);
+    assert!(notion_all.assign_everyone);
+
+    // Unknown first assignee id falls back to the first valid participant id.
+    let mut mixed = task("t-mixed", "Mixed task", Some("ghost"), None);
+    mixed.assignees = vec!["ghost".into(), "sam".into()];
+    case.draft = draft("m", vec![mixed], vec![]);
+    let plan2 = case.explicit(&[PublishTarget::Notion]);
+    let notion_mixed: NotionPayload = serde_json::from_str(
+        &plan2.ops.iter().find(|o| o.op_key == "notion:t-mixed").unwrap().payload,
+    )
+    .unwrap();
+    assert_eq!(notion_mixed.assignee_id.as_deref(), Some("sam"));
+    assert_eq!(notion_mixed.assignee_names, vec!["Sam Sample"]);
+}

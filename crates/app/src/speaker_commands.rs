@@ -213,11 +213,60 @@ fn voices_data(state: &AppState, id: &str) -> IpcResult<VoicesData> {
     state.with_store_ipc(|s| voices_data_in(&repos, s, id))
 }
 
-/// After a naming decision: drop the clips of a meeting whose voices are all confirmed.
-fn after_change(state: &AppState) -> IpcResult<()> {
+struct VoiceDisplaySnapshot {
+    voices: Vec<store::VoiceRow>,
+    participants: Vec<store::ParticipantInfo>,
+}
+
+fn snapshot_display_names(store: &Store, meeting_id: &str) -> VoiceDisplaySnapshot {
+    VoiceDisplaySnapshot {
+        voices: store.list_meeting_voices(meeting_id).unwrap_or_default(),
+        participants: store.list_participants().unwrap_or_default(),
+    }
+}
+
+/// After a naming decision: sync speaker names into the meeting's stored title/description
+/// (without overwriting hand-edited titles) outside the store mutex, then drop the clips of a
+/// meeting whose voices are all confirmed.
+fn after_change(
+    state: &AppState,
+    meeting_id: &str,
+    before: &VoiceDisplaySnapshot,
+) -> IpcResult<()> {
     let root = state.recordings_root()?;
     let days = state.processing().settings()?.clip_max_days;
-    state.with_store(|s| voices::sweep_clips(s, &root, days, queue::now_ms()).map(|_| ()))
+    let snap = state.with_store(|s| {
+        Ok(voices::collect_speaker_sync_snapshot(s, meeting_id, &root)
+            .map_err(|e| tracing::warn!(meeting = %meeting_id, error = %e, "speaker sync snapshot failed"))
+            .ok()
+            .flatten())
+    })?;
+    let mut new_title: Option<String> = None;
+    if let Some(snap) = snap {
+        let before_names = voices::voice_display_names(
+            &before.voices,
+            &before.participants,
+            Some(&snap.meeting_dir),
+        );
+        let after_names = voices::voice_display_names(
+            &snap.voices,
+            &snap.participants,
+            Some(&snap.meeting_dir),
+        );
+        let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        match voices::apply_speaker_sync_files(&snap, &extra) {
+            Ok((_, title)) => new_title = title,
+            Err(e) => {
+                tracing::warn!(meeting = %meeting_id, error = %e, "speaker name sync failed");
+            }
+        }
+    }
+    state.with_store(|s| {
+        if let Some(title) = new_title.as_deref() {
+            s.rename_meeting_auto(meeting_id, title)?;
+        }
+        voices::sweep_clips(s, &root, days, queue::now_ms()).map(|_| ())
+    })
 }
 
 fn new_id() -> String {
@@ -497,13 +546,15 @@ pub fn assign_voice(
     participant_id: Option<String>,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let ok = state.with_store_ipc(|s| {
-        assign_voice_in(&repos, s, &id, &voice_id, participant_id.as_deref())
+    let (before, ok) = state.with_store_ipc(|s| {
+        let before = snapshot_display_names(s, &id);
+        let ok = assign_voice_in(&repos, s, &id, &voice_id, participant_id.as_deref())?;
+        Ok((before, ok))
     })?;
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
-    after_change(&state)?;
+    after_change(&state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -516,11 +567,15 @@ pub fn assign_voice_new(
     name: String,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let ok = state.with_store_ipc(|s| name_voice_after_new(&repos, s, &id, &voice_id, &name))?;
+    let (before, ok) = state.with_store_ipc(|s| {
+        let before = snapshot_display_names(s, &id);
+        let ok = name_voice_after_new(&repos, s, &id, &voice_id, &name)?;
+        Ok((before, ok))
+    })?;
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
-    after_change(&state)?;
+    after_change(&state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -531,15 +586,18 @@ pub fn merge_voices(
     voice_id: String,
     into: Option<String>,
 ) -> IpcResult<VoicesData> {
-    let ok = state
-        .with_store(|s| voices::merge_voice(s, &id, &voice_id, into.as_deref(), queue::now_ms()))?;
+    let (before, ok) = state.with_store(|s| {
+        let before = snapshot_display_names(s, &id);
+        let ok = voices::merge_voice(s, &id, &voice_id, into.as_deref(), queue::now_ms())?;
+        Ok((before, ok))
+    })?;
     if !ok {
         return Err(IpcError::new(
             "invalid",
             "these voices cannot be merged (unknown voice, itself, or a loop)",
         ));
     }
-    after_change(&state)?;
+    after_change(&state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -574,8 +632,12 @@ pub fn confirm_matches_in(
 #[tauri::command]
 pub fn confirm_matches(state: State<'_, AppState>, id: String) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    state.with_store_ipc(|s| confirm_matches_in(&repos, s, &id).map(|_| ()))?;
-    after_change(&state)?;
+    let before = state.with_store_ipc(|s| {
+        let before = snapshot_display_names(s, &id);
+        confirm_matches_in(&repos, s, &id)?;
+        Ok(before)
+    })?;
+    after_change(&state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -632,6 +694,34 @@ pub fn create_participant(
     Ok(created)
 }
 
+fn collect_participant_sync_snapshots(
+    store: &Store,
+    participant_id: &str,
+    root: &Path,
+) -> store::Result<Vec<voices::SpeakerSyncSnapshot>> {
+    let mut snaps = Vec::new();
+    for m in store.list_summaries()? {
+        let voices = store.list_meeting_voices(&m.meeting.id)?;
+        if voices
+            .iter()
+            .any(|v| v.assigned_participant.as_deref() == Some(participant_id))
+        {
+            match voices::collect_speaker_sync_snapshot(store, &m.meeting.id, root) {
+                Ok(Some(snap)) => snaps.push(snap),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        meeting = %m.meeting.id,
+                        error = %e,
+                        "failed to snapshot meeting for participant rename sync"
+                    );
+                }
+            }
+        }
+    }
+    Ok(snaps)
+}
+
 #[tauri::command]
 pub fn rename_participant(
     state: State<'_, AppState>,
@@ -639,7 +729,43 @@ pub fn rename_participant(
     name: String,
 ) -> IpcResult<()> {
     let repos = state.cycle_repos();
-    state.with_store_ipc(|s| rename_participant_in(&repos, s, &participant_id, &name))
+    let root = state.recordings_root()?;
+    let old_name = state.with_store_ipc(|s| {
+        let old = cycles::find_participant(s, &participant_id)?.map(|p| p.name);
+        rename_participant_in(&repos, s, &participant_id, &name)?;
+        Ok(old)
+    })?;
+    let new_name = name.trim().to_string();
+    let extra = match old_name {
+        Some(old) if old != new_name => vec![(old, new_name)],
+        _ => Vec::new(),
+    };
+    let snaps = state.with_store(|s| collect_participant_sync_snapshots(s, &participant_id, &root))?;
+    let mut title_updates: Vec<(String, String)> = Vec::new();
+    for snap in &snaps {
+        match voices::apply_speaker_sync_files(snap, &extra) {
+            Ok((_, Some(updated_title))) => {
+                title_updates.push((snap.meeting_id.clone(), updated_title));
+            }
+            Ok((_, None)) => {}
+            Err(e) => {
+                tracing::warn!(
+                    meeting = %snap.meeting_id,
+                    error = %e,
+                    "failed to sync speaker names after participant rename"
+                );
+            }
+        }
+    }
+    if !title_updates.is_empty() {
+        state.with_store(|s| {
+            for (meeting_id, title) in &title_updates {
+                s.rename_meeting_auto(meeting_id, title)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Delete a participant together with the voice profile (and remove them from `cycle.yaml`
@@ -1127,13 +1253,15 @@ pub fn undo_voice_decision(
     unlink_cycle_id: Option<String>,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let ok = state.with_store_ipc(|s| {
-        undo_voice_decision_in(&repos, s, &id, &voice_id, unlink_cycle_id.as_deref())
+    let (before, ok) = state.with_store_ipc(|s| {
+        let before = snapshot_display_names(s, &id);
+        let ok = undo_voice_decision_in(&repos, s, &id, &voice_id, unlink_cycle_id.as_deref())?;
+        Ok((before, ok))
     })?;
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
-    after_change(&state)?;
+    after_change(&state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -1155,6 +1283,7 @@ mod tests {
             matched_participant: None,
             assigned_participant: None,
             confirmed: false,
+            auto_confirmed: false,
             merged_into: None,
         }
     }
@@ -1952,5 +2081,161 @@ mod tests {
             .participants_for_cycle("NOMAD")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn rename_participant_and_voice_reassign_sync_meeting_draft_names() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let rec_root = test_tmp::TestDir::new("voice-rename-sync");
+        let m_dir = rec_root.path().join("m1");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        lab.store
+            .create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Meeting 2026-11-13 14:00".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        let p_ola = create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Ola").unwrap();
+        let p_jan = create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Jan").unwrap();
+        lab.store
+            .put_meeting_voices("m1", &[voice("discord:SPEAKER_00")])
+            .unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "en",
+                "speakers": [
+                    {"id": "discord:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "discord"}
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            m_dir.join("work").join("draft.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "cycle": "NOMAD",
+                "date": "2026-11-13",
+                "language": "en",
+                "mode": "fixed",
+                "template": null,
+                "meeting_type": null,
+                "sections": [],
+                "summary": "Speaker 1 presented the roadmap.",
+                "short_title": "Speaker 1 roadmap",
+                "items": [],
+                "warnings": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1) Assign Speaker 1 -> Ola and sync.
+        let before1 = snapshot_display_names(&lab.store, "m1");
+        assign_voice_in(
+            lab.repos(),
+            &lab.store,
+            "m1",
+            "discord:SPEAKER_00",
+            Some(&p_ola.id),
+        )
+        .unwrap();
+        let snap1 =
+            voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
+                .unwrap()
+                .unwrap();
+        let before1_names = voices::voice_display_names(
+            &before1.voices,
+            &before1.participants,
+            Some(&snap1.meeting_dir),
+        );
+        let after1 = voices::voice_display_names(
+            &snap1.voices,
+            &snap1.participants,
+            Some(&snap1.meeting_dir),
+        );
+        let extra1 = voices::diff_voice_display_names(&before1_names, &after1);
+        voices::apply_speaker_sync_files(&snap1, &extra1).unwrap();
+        let d1 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d1.short_title.as_deref(), Some("Ola roadmap"));
+        assert_eq!(d1.summary, "Ola presented the roadmap.");
+
+        // 2) Reassign voice from Ola -> Jan: diff carries ("Ola", "Jan"), updating title & summary.
+        let before2 = snapshot_display_names(&lab.store, "m1");
+        assign_voice_in(
+            lab.repos(),
+            &lab.store,
+            "m1",
+            "discord:SPEAKER_00",
+            Some(&p_jan.id),
+        )
+        .unwrap();
+        let snap2 =
+            voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
+                .unwrap()
+                .unwrap();
+        let before2_names = voices::voice_display_names(
+            &before2.voices,
+            &before2.participants,
+            Some(&snap2.meeting_dir),
+        );
+        let after2 = voices::voice_display_names(
+            &snap2.voices,
+            &snap2.participants,
+            Some(&snap2.meeting_dir),
+        );
+        let extra2 = voices::diff_voice_display_names(&before2_names, &after2);
+        assert_eq!(extra2, vec![("Ola".to_string(), "Jan".to_string())]);
+        voices::apply_speaker_sync_files(&snap2, &extra2).unwrap();
+        let d2 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d2.short_title.as_deref(), Some("Jan roadmap"));
+        assert_eq!(d2.summary, "Jan presented the roadmap.");
+
+        // 3) Rename participant Jan -> Janusz and run the rename sync path outside store lock.
+        rename_participant_in(lab.repos(), &lab.store, &p_jan.id, "Janusz").unwrap();
+        let snaps =
+            collect_participant_sync_snapshots(&lab.store, &p_jan.id, rec_root.path()).unwrap();
+        assert_eq!(snaps.len(), 1);
+        voices::apply_speaker_sync_files(&snaps[0], &[("Jan".into(), "Janusz".into())]).unwrap();
+        let d3 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d3.short_title.as_deref(), Some("Janusz roadmap"));
+        assert_eq!(d3.summary, "Janusz presented the roadmap.");
+
+        // 4) Unassign (skip / undo): reverts "Janusz" back to transcript label "Speaker 1"
+        // (never raw diarization label "SPEAKER_00").
+        let before4 = snapshot_display_names(&lab.store, "m1");
+        assign_voice_in(lab.repos(), &lab.store, "m1", "discord:SPEAKER_00", None).unwrap();
+        let snap4 =
+            voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
+                .unwrap()
+                .unwrap();
+        let before4_names = voices::voice_display_names(
+            &before4.voices,
+            &before4.participants,
+            Some(&snap4.meeting_dir),
+        );
+        let after4 = voices::voice_display_names(
+            &snap4.voices,
+            &snap4.participants,
+            Some(&snap4.meeting_dir),
+        );
+        let extra4 = voices::diff_voice_display_names(&before4_names, &after4);
+        assert_eq!(extra4, vec![("Janusz".to_string(), "Speaker 1".to_string())]);
+        voices::apply_speaker_sync_files(&snap4, &extra4).unwrap();
+        let d4 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d4.short_title.as_deref(), Some("Speaker 1 roadmap"));
+        assert_eq!(d4.summary, "Speaker 1 presented the roadmap.");
     }
 }

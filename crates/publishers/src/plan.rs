@@ -95,8 +95,11 @@ pub struct IssuePayload {
     pub date: String,
     pub item_id: String,
     pub title: String,
-    /// The GitHub login of the assignee.
+    /// Primary GitHub login of the assignee (backward compatible).
     pub assignee: Option<String>,
+    /// All mapped GitHub logins when multiple assignees or "everyone" are set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignees: Vec<String>,
     pub due: Option<String>,
     pub time_ms: Option<u64>,
     /// Only a quote that was found in the transcript.
@@ -160,6 +163,10 @@ pub struct NotionPayload {
     pub assignee_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignee_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assign_everyone: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -628,12 +635,35 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             );
         } else {
             for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
-                let assignee = item
-                    .assignee
-                    .as_deref()
-                    .and_then(|id| input.cycle.participant(id))
-                    .and_then(|p| p.github.clone());
-                if item.assignee.is_none() {
+                let github_logins: Vec<String> = if item.assign_everyone {
+                    let mut logins = Vec::new();
+                    for p in &input.cycle.participants {
+                        if let Some(gh) = p.github.as_ref() {
+                            if !logins.contains(gh) {
+                                logins.push(gh.clone());
+                            }
+                        }
+                    }
+                    logins
+                } else {
+                    let mut logins = Vec::new();
+                    for id in item.effective_assignees() {
+                        if let Some(gh) = input.cycle.participant(id).and_then(|p| p.github.as_ref())
+                        {
+                            if !logins.contains(gh) {
+                                logins.push(gh.clone());
+                            }
+                        }
+                    }
+                    logins
+                };
+                let assignee = github_logins.first().cloned();
+                let assignees = if github_logins.len() > 1 {
+                    github_logins
+                } else {
+                    Vec::new()
+                };
+                if !item.assign_everyone && item.effective_assignees().is_empty() {
                     if let Some(name) = item.assignee_name.as_deref() {
                         plan.notes.push(format!(
                             "task {} is assigned to \"{name}\" (not in project people): the GitHub issue will be created unassigned",
@@ -648,6 +678,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                     item_id: item.id.clone(),
                     title: item.text.clone(),
                     assignee: assignee.clone(),
+                    assignees,
                     due: item.due.clone(),
                     time_ms: source.map(|s| s.t_start_ms),
                     quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
@@ -716,10 +747,34 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             Some(target) if input.notion_token_set => {
                 let mut exported = 0usize;
                 for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
-                    let assignee = item
-                        .assignee
-                        .as_deref()
-                        .and_then(|id| input.cycle.participant(id));
+                    let (assignee_id, assignee_name, assignee_names) = if item.assign_everyone {
+                        (
+                            None,
+                            Some("Everyone".to_string()),
+                            vec!["Everyone".to_string()],
+                        )
+                    } else {
+                        let ids = item.effective_assignees();
+                        if ids.is_empty() {
+                            let names = item.assignee_name.clone().into_iter().collect();
+                            (None, item.assignee_name.clone(), names)
+                        } else {
+                            let resolved: Vec<(&str, String)> = ids
+                                .iter()
+                                .filter_map(|id| {
+                                    input
+                                        .cycle
+                                        .participant(id)
+                                        .map(|p| (p.id.as_str(), p.name.clone()))
+                                })
+                                .collect();
+                            let primary_id = resolved.first().map(|(id, _)| (*id).to_string());
+                            let names: Vec<String> =
+                                resolved.into_iter().map(|(_, name)| name).collect();
+                            let combined_name = (!names.is_empty()).then(|| names.join(", "));
+                            (primary_id, combined_name, names)
+                        }
+                    };
                     let source = item.source.as_ref();
                     let ref_key = notion_ref_key(&item.id);
                     let existing_url = input
@@ -733,8 +788,10 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                         date: date.clone(),
                         item_id: item.id.clone(),
                         title: item.text.clone(),
-                        assignee_id: assignee.map(|p| p.id.clone()),
-                        assignee_name: assignee.map(|p| p.name.clone()),
+                        assignee_id,
+                        assignee_name,
+                        assignee_names,
+                        assign_everyone: item.assign_everyone,
                         due: item.due.clone(),
                         time_ms: source.map(|s| s.t_start_ms),
                         quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),

@@ -32,6 +32,9 @@ pub fn normalize(v: &[f32]) -> Vec<f32> {
     v.iter().map(|x| (f64::from(*x) / norm) as f32).collect()
 }
 
+/// Default cosine similarity threshold at or above which a voice match is accepted automatically.
+pub const DEFAULT_AUTO_ACCEPT_THRESHOLD: f32 = 0.75;
+
 /// Limits that turn a similarity into an action.
 ///
 /// * `accept`: a best match at or above this is assigned automatically, provided it is also
@@ -49,7 +52,7 @@ pub struct Thresholds {
 impl Default for Thresholds {
     fn default() -> Self {
         Self {
-            accept: 0.75,
+            accept: DEFAULT_AUTO_ACCEPT_THRESHOLD,
             suggest: 0.60,
             margin: 0.10,
         }
@@ -267,6 +270,43 @@ mod tests {
         let out = assign_unique(&candidates, &profiles, &t);
         assert!(matches!(out[0].1, Decision::Auto { .. }));
         assert!(matches!(out[1].1, Decision::Suggest { .. }), "{:?}", out[1]);
+    }
+
+    #[test]
+    fn default_auto_accept_threshold_boundary_0749_vs_075() {
+        assert_eq!(DEFAULT_AUTO_ACCEPT_THRESHOLD, 0.75);
+        let t = Thresholds::default();
+        assert_eq!(t.accept, DEFAULT_AUTO_ACCEPT_THRESHOLD);
+        let profiles = [p("a", &[1.0, 0.0])];
+
+        // 0.749 is strictly below 0.75 -> stays a proposal (Suggest).
+        let y_below = (1.0f64 - 0.749f64 * 0.749f64).sqrt() as f32;
+        let emb_below = [0.749f32, y_below];
+        let score_below = cosine(&emb_below, &profiles[0].centroid);
+        assert!(
+            (score_below - 0.749).abs() < 1e-4 && score_below < 0.75,
+            "unexpected score {score_below}"
+        );
+        let below = classify(&emb_below, &profiles, &t);
+        assert!(
+            matches!(below, Decision::Suggest { ref participant_id, .. } if participant_id == "a"),
+            "0.749 should stay a proposal, got {below:?}"
+        );
+
+        // 0.75 is at the threshold -> accepted automatically (Auto).
+        // Use 7.0_f64.sqrt() as f32 with x = 3.0 -> 3 / sqrt(9 + 7) = 3 / 4 = 0.75 exact.
+        let y_exact = (7.0f64).sqrt() as f32;
+        let emb_at = [3.0f32, y_exact];
+        let score_at = cosine(&emb_at, &profiles[0].centroid);
+        assert!(
+            score_at >= 0.75 && (score_at - 0.75).abs() < 1e-6,
+            "unexpected score {score_at}"
+        );
+        let at = classify(&emb_at, &profiles, &t);
+        assert!(
+            matches!(at, Decision::Auto { ref participant_id, .. } if participant_id == "a"),
+            "0.75 should auto-accept, got {at:?}"
+        );
     }
 
     #[test]

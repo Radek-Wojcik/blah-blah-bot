@@ -92,6 +92,10 @@ pub struct TaskRecord {
     pub key: TaskKey,
     pub title: String,
     pub assignee: Option<Assignee>,
+    /// All assigned people in order (including the primary `assignee` when set).
+    pub assignees: Vec<Assignee>,
+    /// True when the task is assigned to everyone in the project.
+    pub assign_everyone: bool,
     /// `YYYY-MM-DD`.
     pub due: Option<String>,
     /// `YYYY-MM-DD`, the day of the meeting.
@@ -111,19 +115,37 @@ pub struct TaskRecord {
 
 impl TaskRecord {
     /// The record of `item`, an item of `draft` (the meeting `meeting_id` of `cycle`). The
-    /// assignee is resolved through the participants of the cycle (an id that is not a
-    /// participant gives none); a quote that was not verified against the transcript is
+    /// assignees are resolved through the participants of the cycle (an id that is not a
+    /// participant is dropped); a quote that was not verified against the transcript is
     /// dropped. The addresses are left empty.
     pub fn from_item(cycle: &Cycle, draft: &Draft, item: &Item, meeting_id: &str) -> TaskRecord {
-        let assignee = item
-            .assignee
-            .as_deref()
-            .and_then(|id| cycle.participant(id))
-            .map(|p| Assignee {
-                participant_id: p.id.clone(),
-                name: p.name.clone(),
-                github: p.github.clone(),
-            });
+        let assignees: Vec<Assignee> = if item.assign_everyone {
+            cycle
+                .participants
+                .iter()
+                .map(|p| Assignee {
+                    participant_id: p.id.clone(),
+                    name: p.name.clone(),
+                    github: p.github.clone(),
+                })
+                .collect()
+        } else {
+            item.effective_assignees()
+                .into_iter()
+                .filter_map(|id| cycle.participant(id))
+                .map(|p| Assignee {
+                    participant_id: p.id.clone(),
+                    name: p.name.clone(),
+                    github: p.github.clone(),
+                })
+                .collect()
+        };
+        let assignee = assignees.first().cloned();
+        let assignees = if assignees.len() > 1 || item.assign_everyone {
+            assignees
+        } else {
+            Vec::new()
+        };
         let source = item.source.as_ref();
         TaskRecord {
             key: TaskKey {
@@ -133,6 +155,8 @@ impl TaskRecord {
             },
             title: item.text.clone(),
             assignee,
+            assignees,
+            assign_everyone: item.assign_everyone,
             due: item.due.clone(),
             meeting_date: draft.date.clone(),
             cycle_name: cycle.name.clone(),

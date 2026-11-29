@@ -356,6 +356,9 @@ pub struct JobView {
     pub state: JobState,
     pub progress: f32,
     pub waiting_reason: Option<String>,
+    /// 1-based position in the serial processing queue for active unscheduled jobs (1 = head).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
     pub scheduled_unix_ms: Option<i64>,
     pub eta_seconds: Option<u64>,
     pub finished_unix_ms: Option<i64>,
@@ -1318,11 +1321,18 @@ impl Processing {
         }
     }
 
+    /// Shared queue ordering used by both `drive()` and `queue_state()`: forced jobs jump to
+    /// the front while preserving FIFO order within each group.
+    fn order_job_ids(&self, mut ids: Vec<String>) -> Vec<String> {
+        ids.sort_by_key(|id| !self.supervisor.is_forced(id));
+        ids
+    }
+
     fn runnable_ids(&self) -> Vec<String> {
         let Ok(store) = self.store.lock() else {
             return Vec::new();
         };
-        store
+        let ids: Vec<String> = store
             .list_job_ids()
             .unwrap_or_default()
             .into_iter()
@@ -1333,7 +1343,8 @@ impl Processing {
                     .flatten()
                     .is_some_and(|j| matches!(queue::next_step(&j), Next::Run { .. }))
             })
-            .collect()
+            .collect();
+        self.order_job_ids(ids)
     }
 
     fn has_runnable(&self) -> bool {
@@ -1357,6 +1368,79 @@ impl Processing {
             })
     }
 
+    /// Runs a single serial pass over `ids`: only the head (first non-scheduled runnable job
+    /// that can step) runs or evaluates the idle-GPU gate; later jobs wait in order. An
+    /// erroring or already-finished job is skipped so it cannot permanently block later jobs.
+    fn drive_once(&self, ids: &[String]) -> (bool, bool, Option<Duration>) {
+        let mut progressed = false;
+        let mut counting_down = false;
+        let mut earliest_schedule_wait: Option<Duration> = None;
+        let mut head_id: Option<String> = None;
+        for id in ids {
+            self.prepare_step(id);
+            let outcome = self.supervisor.step(id);
+            if let Ok(mut l) = self.live.lock() {
+                l.remove(id);
+            }
+            match outcome {
+                Ok(StepOutcome::Scheduled {
+                    scheduled_unix_ms, ..
+                }) => {
+                    let remain_ms = (scheduled_unix_ms - queue::now_ms()).max(0) as u64;
+                    let wait = Duration::from_millis(remain_ms).min(WAIT_POLL);
+                    earliest_schedule_wait = Some(match earliest_schedule_wait {
+                        Some(cur) => cur.min(wait),
+                        None => wait,
+                    });
+                    continue;
+                }
+                Ok(StepOutcome::Ran { stage }) => {
+                    head_id = Some(id.clone());
+                    progressed = true;
+                    // The draft is complete: what the cycle publishes by itself goes now.
+                    if matches!(stage, Stage::Reduce) {
+                        self.hooks.on_reduce_completed(id);
+                    }
+                    break;
+                }
+                Ok(StepOutcome::Failed { stage, error }) => {
+                    head_id = Some(id.clone());
+                    // The text can quote meeting content (an invalid answer of the model, a
+                    // traceback): the log keeps its size only; the job row has the text.
+                    tracing::error!(
+                        meeting = %id,
+                        stage = stage.as_str(),
+                        error_chars = error.chars().count(),
+                        "stage failed"
+                    );
+                    progressed = true;
+                    break;
+                }
+                Ok(StepOutcome::Waiting { countdown, .. }) => {
+                    head_id = Some(id.clone());
+                    // Only the idle countdown changes every second; other waits poll slowly.
+                    counting_down |= countdown;
+                    break;
+                }
+                Ok(_) => {
+                    // Already finished / nothing runnable for this job: continue to the next job.
+                    continue;
+                }
+                Err(e) => {
+                    // Do not let a failing head job permanently block later jobs in the queue.
+                    tracing::error!(meeting = %id, error = %e, "queue step failed; skipping to next job");
+                    continue;
+                }
+            }
+        }
+        for id in ids {
+            if head_id.as_deref() != Some(id.as_str()) {
+                self.supervisor.clear_waiting(id);
+            }
+        }
+        (progressed, counting_down, earliest_schedule_wait)
+    }
+
     fn drive(&self) {
         let mut wake_lock: Option<recorder::SystemWakeLock> = None;
         loop {
@@ -1369,51 +1453,7 @@ impl Processing {
             if wake_lock.is_none() {
                 wake_lock = Some(recorder::SystemWakeLock::acquire());
             }
-            let mut progressed = false;
-            let mut counting_down = false;
-            let mut earliest_schedule_wait: Option<Duration> = None;
-            for id in ids {
-                self.prepare_step(&id);
-                match self.supervisor.step(&id) {
-                    Ok(StepOutcome::Ran { stage }) => {
-                        progressed = true;
-                        // The draft is complete: what the cycle publishes by itself goes now.
-                        if matches!(stage, Stage::Reduce) {
-                            self.hooks.on_reduce_completed(&id);
-                        }
-                    }
-                    Ok(StepOutcome::Failed { stage, error }) => {
-                        // The text can quote meeting content (an invalid answer of the model, a
-                        // traceback): the log keeps its size only; the job row has the text.
-                        tracing::error!(
-                            meeting = %id,
-                            stage = stage.as_str(),
-                            error_chars = error.chars().count(),
-                            "stage failed"
-                        );
-                        progressed = true;
-                    }
-                    Ok(StepOutcome::Waiting { countdown, .. }) => {
-                        // Only the idle countdown changes every second; other waits poll slowly.
-                        counting_down |= countdown;
-                    }
-                    Ok(StepOutcome::Scheduled {
-                        scheduled_unix_ms, ..
-                    }) => {
-                        let remain_ms = (scheduled_unix_ms - queue::now_ms()).max(0) as u64;
-                        let wait = Duration::from_millis(remain_ms).min(WAIT_POLL);
-                        earliest_schedule_wait = Some(match earliest_schedule_wait {
-                            Some(cur) => cur.min(wait),
-                            None => wait,
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::error!(error = %e, "queue step failed"),
-                }
-                if let Ok(mut l) = self.live.lock() {
-                    l.remove(&id);
-                }
-            }
+            let (progressed, counting_down, earliest_schedule_wait) = self.drive_once(&ids);
             if !self.has_runnable() {
                 self.reset_gpu_override_on_idle();
             }
@@ -1437,7 +1477,9 @@ impl Processing {
         let live = self.live.lock().map_err(poisoned)?.clone();
         let now = queue::now_ms();
         let mut jobs = Vec::new();
-        for id in store.list_job_ids()? {
+        let mut active_pos: u32 = 0;
+        let ordered_ids = self.order_job_ids(store.list_job_ids()?);
+        for id in ordered_ids {
             let Some(job) = store.get_job(&id)? else {
                 continue;
             };
@@ -1448,6 +1490,9 @@ impl Processing {
                 .unwrap_or_else(|| id.clone());
             let live_now = live.get(&id);
             let waiting_reason = self.supervisor.waiting_reason(&id);
+            let is_future_scheduled = job.scheduled_unix_ms.is_some_and(|ts| ts > now)
+                && !self.supervisor.is_forced(&id);
+            let mut queue_position: Option<u32> = None;
             let state = match queue::next_step(&job) {
                 Next::Finished => JobState::Done,
                 Next::Failed { .. } => JobState::Failed,
@@ -1456,9 +1501,13 @@ impl Processing {
                         .stages
                         .iter()
                         .any(|s| s.stage == stage.as_str() && s.status == StageStatus::Running);
+                    if !is_future_scheduled {
+                        active_pos += 1;
+                        queue_position = Some(active_pos);
+                    }
                     if running {
                         JobState::Running
-                    } else if waiting_reason.is_some() {
+                    } else if queue_position == Some(1) && waiting_reason.is_some() {
                         JobState::Waiting
                     } else {
                         JobState::Queued
@@ -1503,6 +1552,7 @@ impl Processing {
                 } else {
                     None
                 },
+                queue_position,
                 scheduled_unix_ms: job.scheduled_unix_ms,
                 eta_seconds,
                 finished_unix_ms,
@@ -2687,5 +2737,256 @@ mod tests {
         assert!(joined.is_err());
         assert!(!flag.load(Ordering::SeqCst));
         assert!(keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn serial_queue_evaluates_idle_gate_only_on_head_and_reports_positions() {
+        struct CountingCountdownGate(std::sync::atomic::AtomicUsize);
+        impl GpuGate for CountingCountdownGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                GateDecision::Countdown("Waiting for the GPU to stay idle (4 of 5 s)".into())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("proc-serial-gate");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for (id, ts) in [("m1", 100), ("m2", 200)] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: format!("Meeting {id}"),
+                    started_unix_ms: ts,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let gate = Arc::new(CountingCountdownGate(std::sync::atomic::AtomicUsize::new(0)));
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            gate.clone(),
+        );
+        proc.supervisor.enqueue("m1", "{}").unwrap();
+        proc.supervisor.enqueue("m2", "{}").unwrap();
+
+        // Run one serial pass via drive_once(): only the head (m1) is stepped against the GPU gate.
+        let ids = proc.runnable_ids();
+        assert_eq!(ids, vec!["m1".to_string(), "m2".to_string()]);
+        let (progressed, counting_down, _) = proc.drive_once(&ids);
+        assert!(!progressed);
+        assert!(counting_down);
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1);
+
+        let qs = proc.queue_state().unwrap();
+        let j1 = qs.jobs.iter().find(|j| j.meeting_id == "m1").unwrap();
+        let j2 = qs.jobs.iter().find(|j| j.meeting_id == "m2").unwrap();
+        assert_eq!(j1.queue_position, Some(1));
+        assert_eq!(j1.state, JobState::Waiting);
+        assert_eq!(
+            j1.waiting_reason.as_deref(),
+            Some("Waiting for the GPU to stay idle (4 of 5 s)")
+        );
+        assert_eq!(j2.queue_position, Some(2));
+        assert_eq!(j2.state, JobState::Queued);
+        assert_eq!(j2.waiting_reason, None);
+    }
+
+    #[test]
+    fn forced_job_leads_queue_state_and_reports_waiting_reason() {
+        struct CountingCountdownGate(std::sync::atomic::AtomicUsize);
+        impl GpuGate for CountingCountdownGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                GateDecision::Countdown("Waiting for the GPU to stay idle (3 of 5 s)".into())
+            }
+        }
+        struct FastRunner;
+        impl queue::StageRunner for FastRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("proc-forced-head");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for (id, ts) in [("m1", 100), ("m2", 200)] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: format!("Meeting {id}"),
+                    started_unix_ms: ts,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let gate = Arc::new(CountingCountdownGate(std::sync::atomic::AtomicUsize::new(0)));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(FastRunner),
+            gate.clone(),
+        );
+        proc.supervisor.enqueue("m1", "{}").unwrap();
+        proc.supervisor.enqueue("m2", "{}").unwrap();
+
+        // Initially m1 is head and waits on the GPU gate.
+        let ids = proc.runnable_ids();
+        assert_eq!(ids, vec!["m1".to_string(), "m2".to_string()]);
+        let (progressed, counting_down, _) = proc.drive_once(&ids);
+        assert!(!progressed);
+        assert!(counting_down);
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1);
+
+        let qs_before = proc.queue_state().unwrap();
+        let j1_before = qs_before.jobs.iter().find(|j| j.meeting_id == "m1").unwrap();
+        let j2_before = qs_before.jobs.iter().find(|j| j.meeting_id == "m2").unwrap();
+        assert_eq!(j1_before.queue_position, Some(1));
+        assert_eq!(j1_before.state, JobState::Waiting);
+        assert_eq!(
+            j1_before.waiting_reason.as_deref(),
+            Some("Waiting for the GPU to stay idle (3 of 5 s)")
+        );
+        assert_eq!(j2_before.queue_position, Some(2));
+        assert_eq!(j2_before.state, JobState::Queued);
+        assert_eq!(j2_before.waiting_reason, None);
+
+        // Forcing m2 moves m2 to position 1 in both runnable_ids() and queue_state(),
+        // and demotes m1 to position 2 (Queued, no waiting_reason).
+        proc.supervisor.force_job("m2");
+        let ids = proc.runnable_ids();
+        assert_eq!(ids, vec!["m2".to_string(), "m1".to_string()]);
+
+        let qs = proc.queue_state().unwrap();
+        let j2 = qs.jobs.iter().find(|j| j.meeting_id == "m2").unwrap();
+        let j1 = qs.jobs.iter().find(|j| j.meeting_id == "m1").unwrap();
+        assert_eq!(j2.queue_position, Some(1));
+        assert_eq!(j1.queue_position, Some(2));
+        assert_eq!(j1.state, JobState::Queued);
+        assert_eq!(j1.waiting_reason, None);
+
+        // Driving once after force_job("m2") executes m2 (bypassing the GPU gate) rather than
+        // stalling behind m1.
+        let (progressed_after, counting_down_after, _) = proc.drive_once(&ids);
+        assert!(progressed_after);
+        assert!(!counting_down_after);
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drive_once_skips_non_runnable_head_and_runs_next_job() {
+        struct RecordingRunner(Mutex<Vec<(String, Stage)>>);
+        impl queue::StageRunner for RecordingRunner {
+            fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((meeting_id.to_string(), stage));
+                Ok(())
+            }
+        }
+        struct AlwaysGoGate;
+        impl GpuGate for AlwaysGoGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("proc-skip-head");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m2".into(),
+                title: "Meeting m2".into(),
+                started_unix_ms: 200,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m2".into(),
+            })
+            .unwrap();
+        }
+        let runner = Arc::new(RecordingRunner(Mutex::new(Vec::new())));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            runner.clone(),
+            Arc::new(AlwaysGoGate),
+        );
+        proc.supervisor.enqueue("m2", "{}").unwrap();
+
+        // Pass a missing/non-runnable head id ahead of m2; drive_once must not block m2.
+        let ids = vec!["missing-head".to_string(), "m2".to_string()];
+        let (progressed, _, _) = proc.drive_once(&ids);
+        assert!(progressed);
+        let calls = runner.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "m2");
+    }
+
+    #[test]
+    fn serial_queue_completes_head_job_before_starting_second_job() {
+        struct RecordingRunner(Mutex<Vec<(String, Stage)>>);
+        impl queue::StageRunner for RecordingRunner {
+            fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((meeting_id.to_string(), stage));
+                Ok(())
+            }
+        }
+        struct AlwaysGoGate;
+        impl GpuGate for AlwaysGoGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("proc-serial-order");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for (id, ts) in [("m1", 100), ("m2", 200)] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: format!("Meeting {id}"),
+                    started_unix_ms: ts,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let runner = Arc::new(RecordingRunner(Mutex::new(Vec::new())));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            runner.clone(),
+            Arc::new(AlwaysGoGate),
+        );
+        proc.supervisor.enqueue("m1", "{}").unwrap();
+        proc.supervisor.enqueue("m2", "{}").unwrap();
+
+        proc.drive();
+
+        let calls = runner.0.lock().unwrap();
+        let last_m1 = calls.iter().rposition(|(id, _)| id == "m1").unwrap();
+        let first_m2 = calls.iter().position(|(id, _)| id == "m2").unwrap();
+        assert!(
+            last_m1 < first_m2,
+            "m1 must finish all stages before m2 starts; order was: {:?}",
+            *calls
+        );
     }
 }

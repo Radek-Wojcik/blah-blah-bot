@@ -623,6 +623,7 @@ impl Dispatcher {
             item_id: p.item_id.clone(),
             title: p.title.clone(),
             assignee: p.assignee.clone(),
+            assignees: p.assignees.clone(),
             due: p.due.clone(),
             meeting_date: p.date.clone(),
             report_url,
@@ -868,14 +869,30 @@ impl Dispatcher {
             .as_ref()
             .and(report_url.as_deref())
             .and_then(addr::transcript_url);
-        let assignee = match (&p.assignee_id, &p.assignee_name) {
-            (Some(id), Some(name)) => Some(Assignee {
-                participant_id: id.clone(),
+        let assignees: Vec<Assignee> = if !p.assignee_names.is_empty() {
+            p.assignee_names
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| Assignee {
+                    participant_id: if idx == 0 {
+                        p.assignee_id.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    name: name.clone(),
+                    github: None,
+                })
+                .collect()
+        } else if let Some(name) = &p.assignee_name {
+            vec![Assignee {
+                participant_id: p.assignee_id.clone().unwrap_or_default(),
                 name: name.clone(),
                 github: None,
-            }),
-            _ => None,
+            }]
+        } else {
+            Vec::new()
         };
+        let assignee = assignees.first().cloned();
         let record = TaskRecord {
             key: TaskKey {
                 cycle: p.cycle.clone(),
@@ -884,6 +901,8 @@ impl Dispatcher {
             },
             title: p.title.clone(),
             assignee,
+            assignees,
+            assign_everyone: p.assign_everyone,
             due: p.due.clone(),
             meeting_date: p.date.clone(),
             cycle_name: p.cycle_name.clone(),
