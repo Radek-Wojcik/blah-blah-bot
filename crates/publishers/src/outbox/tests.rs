@@ -660,7 +660,9 @@ fn discord_bot_without_github_url_attaches_report_and_has_no_relative_links() {
         );
     }
     assert!(
-        posts.iter().any(|p| p.content.contains("Full report attached.")),
+        posts
+            .iter()
+            .any(|p| p.content.contains("Full report attached.")),
         "expected 'Full report attached.' note: {posts:?}"
     );
     let attached_names: Vec<&str> = posts

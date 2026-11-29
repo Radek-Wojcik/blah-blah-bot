@@ -859,7 +859,9 @@ fn a_short_meeting_is_not_touched_and_a_link_that_cannot_fit_falls_back_to_split
     for bad in ["report.md", "./report.md", ""] {
         let rendered = render_text(&spec(&d, &people, bad)).unwrap();
         assert!(
-            !rendered.contains("](report.md)") && !rendered.contains("](./report.md)") && !rendered.contains("]()"),
+            !rendered.contains("](report.md)")
+                && !rendered.contains("](./report.md)")
+                && !rendered.contains("]()"),
             "relative link leaked for {bad:?}: {rendered}"
         );
         assert!(
@@ -1105,7 +1107,8 @@ fn sanitize_relative_links_handles_parentheses_and_unattached_report() {
         !out.contains(REPORT_ATTACHED_NOTE),
         "must not claim report is attached when report_attached is false: {out}"
     );
-    let sanitized = sanitize_relative_links("See [Doc](notes(2).md) and [Full report](report.md)", false);
+    let sanitized =
+        sanitize_relative_links("See [Doc](notes(2).md) and [Full report](report.md)", false);
     assert_eq!(sanitized, "See Doc and Full report");
     let sanitized_attached =
         sanitize_relative_links("See [Doc](notes(2).md) and [Full report](report.md)", true);

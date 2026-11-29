@@ -135,7 +135,9 @@ fn sanitize_relative_links(text: &str, report_attached: bool) -> String {
         };
         let target = &after_paren[..close_paren];
         if is_absolute_http_url(target) {
-            out.push_str(&rest[open_bracket..open_bracket + 1 + close_bracket + 2 + close_paren + 1]);
+            out.push_str(
+                &rest[open_bracket..open_bracket + 1 + close_bracket + 2 + close_paren + 1],
+            );
         } else if label.trim().eq_ignore_ascii_case("Full report") && report_attached {
             out.push_str(REPORT_ATTACHED_NOTE);
         } else {

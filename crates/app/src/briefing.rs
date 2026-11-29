@@ -946,8 +946,14 @@ mod tests {
         assert_eq!(lab.settings.cycle_repos[0].kind, RepoKind::Local);
 
         let b = build_briefing(&FixedSource, lab.repos(), "NOMAD", true, NOW_MS).unwrap();
-        assert!(b.has_remote, "local repo with remote must report has_remote");
+        assert!(
+            b.has_remote,
+            "local repo with remote must report has_remote"
+        );
         assert_eq!(b.pull.as_deref(), Some("upToDate"));
-        assert!(!b.offline, "pull on empty remote should not mark offline: {b:?}");
+        assert!(
+            !b.offline,
+            "pull on empty remote should not mark offline: {b:?}"
+        );
     }
 }

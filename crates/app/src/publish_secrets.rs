@@ -1167,7 +1167,11 @@ pub fn set_github_repo(
                 git.set_remote("origin", &clone_url)
                     .map_err(|e| IpcError::new("git_failed", e.to_string()))?;
                 setting.remote = Some(clone_url);
-            } else if setting.remote.as_deref().and_then(publishers::addr::remote_key) != target_key
+            } else if setting
+                .remote
+                .as_deref()
+                .and_then(publishers::addr::remote_key)
+                != target_key
             {
                 setting.remote = actual_remote;
             }
@@ -2102,17 +2106,11 @@ mod tests {
         lab.repo()
             .set_remote("origin", "https://gitlab.com/owner/rover.git")
             .unwrap();
-        lab.settings.cycle_repos[0].remote =
-            Some("https://gitlab.com/owner/rover.git".to_string());
+        lab.settings.cycle_repos[0].remote = Some("https://gitlab.com/owner/rover.git".to_string());
 
         // Attaching GitHub.com `owner/rover` must replace the non-GitHub origin.
-        let updated = set_github_repo(
-            &mut lab.settings.cycle_repos,
-            &id,
-            Some(REPO),
-            None,
-        )
-        .unwrap();
+        let updated =
+            set_github_repo(&mut lab.settings.cycle_repos, &id, Some(REPO), None).unwrap();
         assert_eq!(
             updated.remote.as_deref(),
             Some("https://github.com/owner/rover.git")
@@ -2144,13 +2142,8 @@ mod tests {
             .set_remote("origin", "git@github.com:owner/rover.git")
             .unwrap();
         lab.settings.cycle_repos[0].remote = Some("git@github.com:owner/rover.git".to_string());
-        let ssh_kept = set_github_repo(
-            &mut lab.settings.cycle_repos,
-            &id,
-            Some(REPO),
-            None,
-        )
-        .unwrap();
+        let ssh_kept =
+            set_github_repo(&mut lab.settings.cycle_repos, &id, Some(REPO), None).unwrap();
         assert_eq!(
             ssh_kept.remote.as_deref(),
             Some("git@github.com:owner/rover.git")

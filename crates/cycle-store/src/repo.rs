@@ -408,8 +408,10 @@ impl Repo {
             return Ok(None);
         }
         if let Some(b) = branch {
-            let configured =
-                git::run(Some(&self.root), ["config", "--get", &format!("branch.{b}.remote")])?;
+            let configured = git::run(
+                Some(&self.root),
+                ["config", "--get", &format!("branch.{b}.remote")],
+            )?;
             let name = configured.stdout.trim();
             if configured.ok && remotes.contains(&name) && name != "." {
                 return Ok(Some(name.to_string()));
@@ -431,7 +433,12 @@ impl Repo {
     fn has_upstream(&self) -> bool {
         git::run(
             Some(&self.root),
-            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            [
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
         )
         .map(|o| o.ok)
         .unwrap_or(false)
@@ -447,12 +454,20 @@ impl Repo {
             return Ok(Some(branch.to_string()));
         }
         let head_ref = format!("refs/remotes/{remote}/HEAD");
-        let sym = git::run(Some(&self.root), ["symbolic-ref", "--short", "-q", &head_ref])?;
+        let sym = git::run(
+            Some(&self.root),
+            ["symbolic-ref", "--short", "-q", &head_ref],
+        )?;
         if sym.ok {
             let trimmed = sym.stdout.trim();
             if let Some(name) = trimmed.strip_prefix(&format!("{remote}/")) {
                 let candidate = format!("refs/remotes/{remote}/{name}");
-                if git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &candidate])?.ok {
+                if git::run(
+                    Some(&self.root),
+                    ["rev-parse", "--verify", "-q", &candidate],
+                )?
+                .ok
+                {
                     return Ok(Some(name.to_string()));
                 }
             }
@@ -621,7 +636,11 @@ impl Repo {
             .iter()
             .map(ToString::to_string)
             .collect();
-        fetch.extend(["fetch", "--quiet", &remote].iter().map(ToString::to_string));
+        fetch.extend(
+            ["fetch", "--quiet", &remote]
+                .iter()
+                .map(ToString::to_string),
+        );
         let fetched = git::run(Some(&self.root), &fetch)?;
         if !fetched.ok {
             return self.record_failure(fetched.message(), attempt);
@@ -631,9 +650,10 @@ impl Repo {
         // remote for its default branch before taking the repository lock (best-effort).
         if branch.is_some() && !self.has_upstream() {
             let head_ref = format!("refs/remotes/{remote}/HEAD");
-            let has_remote_head = git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &head_ref])
-                .map(|o| o.ok)
-                .unwrap_or(false);
+            let has_remote_head =
+                git::run(Some(&self.root), ["rev-parse", "--verify", "-q", &head_ref])
+                    .map(|o| o.ok)
+                    .unwrap_or(false);
             if !has_remote_head {
                 let mut set_head: Vec<String> = FETCH_TIMEOUT_CONFIG
                     .iter()
@@ -1764,7 +1784,10 @@ mod tests {
         });
         repo.save_topics("NOMAD", &updated).unwrap();
         assert!(new_path.is_file());
-        assert!(legacy_path.is_file(), "legacy file must not be deleted on save");
+        assert!(
+            legacy_path.is_file(),
+            "legacy file must not be deleted on save"
+        );
         let reloaded = repo.load_topics("NOMAD").unwrap();
         assert_eq!(reloaded.len(), 2);
     }
@@ -1796,9 +1819,7 @@ mod tests {
 
         let local_path = tmp.path().join("local-main");
         let local = Repo::init_local(&local_path).unwrap();
-        local
-            .set_remote("origin", &bare.to_string_lossy())
-            .unwrap();
+        local.set_remote("origin", &bare.to_string_lossy()).unwrap();
         let report = local.pull_rebase().unwrap();
         assert_eq!(report.outcome, PullOutcome::Updated, "{report:?}");
         assert!(local.has_upstream());

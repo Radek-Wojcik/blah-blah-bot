@@ -1024,7 +1024,11 @@ fn ensure_upstream(repo: &Repo, g: &Git, target: &Target) -> Result<(), PublishE
     {
         return Ok(());
     }
-    g.ok(&["config", &format!("branch.{}.remote", target.branch), remote])?;
+    g.ok(&[
+        "config",
+        &format!("branch.{}.remote", target.branch),
+        remote,
+    ])?;
     g.ok(&[
         "config",
         &format!("branch.{}.merge", target.branch),

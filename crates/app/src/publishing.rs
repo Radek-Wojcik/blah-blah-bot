@@ -1072,12 +1072,7 @@ impl Publishing {
     /// Queues a `SetIssueState` outbox operation to close (when `done == true`) or reopen
     /// (when `done == false`) the GitHub issue backing `task_key`, when the project is linked
     /// to GitHub with issue sync enabled. Returns `true` if an operation was queued.
-    pub fn sync_task_done(
-        &self,
-        cycle_id: &str,
-        task_key: &str,
-        done: bool,
-    ) -> IpcResult<bool> {
+    pub fn sync_task_done(&self, cycle_id: &str, task_key: &str, done: bool) -> IpcResult<bool> {
         let Some(located) = cycles::locate(&self.env.repos(), cycle_id)? else {
             return Ok(false);
         };
@@ -1110,8 +1105,8 @@ impl Publishing {
                 Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id).ok()?,
                 None => located.repo.meetings_dir(cycle_id).ok()?,
             };
-            let text = std::fs::read_to_string(meetings_dir.join(folder).join("meeting.json"))
-                .ok()?;
+            let text =
+                std::fs::read_to_string(meetings_dir.join(folder).join("meeting.json")).ok()?;
             let draft = Draft::from_json_str(&text).ok()?;
             cache
                 .links
@@ -1133,11 +1128,7 @@ impl Publishing {
                 if op.kind == OutboxKind::CreateIssue {
                     let same_cycle = serde_json::from_str::<Value>(&op.payload)
                         .ok()
-                        .and_then(|v| {
-                            v.get("cycle")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
+                        .and_then(|v| v.get("cycle").and_then(Value::as_str).map(str::to_owned))
                         .as_deref()
                         == Some(cycle_id);
                     let matched = same_cycle
@@ -1168,9 +1159,7 @@ impl Publishing {
             let matching: Vec<_> = s
                 .list_ops(Some(&meeting_id))?
                 .into_iter()
-                .filter(|o| {
-                    o.kind == OutboxKind::SetIssueState && o.op_key.starts_with(&prefix)
-                })
+                .filter(|o| o.kind == OutboxKind::SetIssueState && o.op_key.starts_with(&prefix))
                 .collect();
             let last_active = matching
                 .iter()

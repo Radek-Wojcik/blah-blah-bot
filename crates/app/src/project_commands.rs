@@ -327,7 +327,14 @@ where
             } else {
                 None
             };
-            register_or_update_repo(settings, id, &repo_dir, remote, RepoKind::Local, github_repo)
+            register_or_update_repo(
+                settings,
+                id,
+                &repo_dir,
+                remote,
+                RepoKind::Local,
+                github_repo,
+            )
         }
         "existing" => {
             let remote = req

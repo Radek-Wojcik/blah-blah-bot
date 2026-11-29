@@ -1586,15 +1586,26 @@ fn ticking_task_done_and_unticking_propagates_to_github_issue_via_outbox() {
     // One tick drains close first, then the chained reopen in strict order.
     assert_eq!(rig.tick().done, 2);
     let issues = gh.issues(REPO);
-    assert!(issues[0].open, "issue should be reopened after close -> reopen");
+    assert!(
+        issues[0].open,
+        "issue should be reopened after close -> reopen"
+    );
     assert_eq!(
         issues[0].comments.len(),
         2,
         "expected 1 close comment + 1 reopen comment: {:?}",
         issues[0].comments
     );
-    assert!(issues[0].comments[0].body.contains("Marked done"), "{:?}", issues[0].comments[0]);
-    assert!(issues[0].comments[1].body.contains("Reopened"), "{:?}", issues[0].comments[1]);
+    assert!(
+        issues[0].comments[0].body.contains("Marked done"),
+        "{:?}",
+        issues[0].comments[0]
+    );
+    assert!(
+        issues[0].comments[1].body.contains("Reopened"),
+        "{:?}",
+        issues[0].comments[1]
+    );
 
     // Cache reflects the reopened issue in `cache.issues`.
     let updated_cache = cycle_store::IssueCache::load(&cache_path);
@@ -1730,10 +1741,7 @@ fn attached_empty_bare_remote_receives_first_commit_and_sets_upstream() {
         .unwrap();
     rig.save_draft(&draft());
 
-    let res = rig
-        .publishing
-        .publish(MEETING, &["github".into()])
-        .unwrap();
+    let res = rig.publishing.publish(MEETING, &["github".into()]).unwrap();
     assert_eq!(res.queued, 1);
     assert_eq!(rig.tick().done, 1);
 
@@ -1743,7 +1751,11 @@ fn attached_empty_bare_remote_receives_first_commit_and_sets_upstream() {
         .find(|o| o.kind == OutboxKind::CommitMeeting)
         .unwrap();
     assert_eq!(commit.state, OpState::Done);
-    assert!(commit.result.as_deref().unwrap().contains("\"pushed\":true"));
+    assert!(commit
+        .result
+        .as_deref()
+        .unwrap()
+        .contains("\"pushed\":true"));
 
     // The bare remote actually received the commit on refs/heads/main.
     let remote_files = git(&bare, &["ls-tree", "-r", "--name-only", "main"]);
@@ -1910,7 +1922,11 @@ fn sync_task_done_advances_seq_after_cancelled_op() {
     assert_eq!(first_op.op_key, format!("task-status:{issue_num}:1:close"));
 
     // Cancel the first op; re-ticking must advance seq to 2 instead of colliding on key 1.
-    rig.store.lock().unwrap().cancel_op(first_op.id, 10).unwrap();
+    rig.store
+        .lock()
+        .unwrap()
+        .cancel_op(first_op.id, 10)
+        .unwrap();
     assert!(rig
         .publishing
         .sync_task_done("NOMAD", &format!("#{issue_num}"), true)

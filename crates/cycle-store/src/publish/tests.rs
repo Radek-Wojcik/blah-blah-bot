@@ -878,7 +878,12 @@ fn first_push_to_empty_bare_remote_sets_upstream_and_pull_succeeds() {
     // Upstream is now configured on main, so pull_rebase succeeds cleanly.
     let upstream = g(
         repo.root(),
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
     );
     assert_eq!(upstream, "origin/main");
 
@@ -909,7 +914,9 @@ fn publish_reads_legacy_cycles_topics_fallback_and_writes_new_path_without_delet
     // Seed remote with a legacy `cycles/NOMAD/topics.yaml` only.
     let seed = tmp.path().join("seed");
     let seed_repo = Repo::init_local(&seed).unwrap();
-    seed_repo.create_cycle(&Cycle::new("NOMAD", "Nomad")).unwrap();
+    seed_repo
+        .create_cycle(&Cycle::new("NOMAD", "Nomad"))
+        .unwrap();
     fs::remove_file(seed_repo.topics_file("NOMAD").unwrap()).unwrap();
     write(
         &seed_repo.legacy_topics_file("NOMAD").unwrap(),
@@ -938,7 +945,8 @@ fn publish_reads_legacy_cycles_topics_fallback_and_writes_new_path_without_delet
         remote_paths.contains(&"cycles/NOMAD/topics.yaml".to_string()),
         "legacy file must not be deleted automatically"
     );
-    let merged = topics::parse_topics(&g(&bare, &["show", "main:meetings/NOMAD/topics.yaml"])).unwrap();
+    let merged =
+        topics::parse_topics(&g(&bare, &["show", "main:meetings/NOMAD/topics.yaml"])).unwrap();
     let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["t-old", "t-new"]);
 }
