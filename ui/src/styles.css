@@ -3940,6 +3940,7 @@ textarea {
   gap: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   padding-top: 6px;
+}
 
 /* Collapsible lists in Settings (per-project publishing rules, watched detection apps). */
 .collapsible-section {
