@@ -320,16 +320,20 @@ test.describe("draft editor on the mock backend", () => {
   }) => {
     await page.goto(DRAFT);
     const task = "Share the budget sheet before the review.";
-    const assignee = page.getByLabel(`Assignee of: ${task}`);
-    await expect(assignee.locator("option")).toHaveText([
-      "Unassigned",
+    const assignee = page.getByRole("button", { name: `Assignee of: ${task}` });
+    await expect(assignee).toContainText("Unassigned");
+    await assignee.click();
+    const dialog = page.getByRole("dialog", { name: `Select assignees (Assignee of: ${task})` });
+    await expect(dialog.locator("label")).toHaveText([
+      "Everyone",
       "Alex Demo",
       "Jan Demo",
       "Kasia Demo",
       "Piotr Demo",
     ]);
-    await assignee.selectOption("kasia");
-    await expect(assignee).toHaveValue("kasia");
+    await dialog.getByRole("checkbox", { name: "Kasia Demo" }).check();
+    await page.keyboard.press("Escape");
+    await expect(assignee).toContainText("Kasia Demo");
     await page.getByLabel(`Due date of: ${task}`).fill("2026-12-01");
     await expect(page.getByLabel(`Due date of: ${task}`)).toHaveValue("2026-12-01");
     // Both were unknown and are now stated: no marker, and the item counts as edited.
@@ -685,11 +689,11 @@ test.describe("speakers of a project on the mock backend", () => {
   test("the header names the project and the participants are the project's", async ({ page }) => {
     await page.goto(`${MAIN}&page=speakers&meeting=m5`);
     await expect(page.getByText("Project: Nomad rover (NOMAD)")).toBeVisible();
-    const select = page
-      .getByRole("article", { name: "SPEAKER_03" })
-      .getByLabel("Name for SPEAKER_03");
-    await expect(select.locator("option", { hasText: "Piotr Demo" })).toHaveCount(1);
-    await select.selectOption({ label: "Piotr Demo" });
+    const card = page.getByRole("article", { name: "SPEAKER_03" });
+    await card.getByRole("button", { name: "Name for SPEAKER_03" }).click();
+    const piotr = page.getByRole("option", { name: /^Piotr Demo\b/ });
+    await expect(piotr).toHaveCount(1);
+    await piotr.click();
     await expect(page.getByRole("status")).toHaveText("1 of 4 voices named");
   });
 });

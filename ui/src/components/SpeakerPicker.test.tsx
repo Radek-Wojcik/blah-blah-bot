@@ -65,25 +65,30 @@ describe("SpeakerPicker", () => {
       trigger.click();
     });
 
-    expect(host.querySelectorAll('[role="option"]').length).toBe(SPEAKER_PICKER_PAGE_SIZE);
-    const moreBtn = host.querySelector<HTMLButtonElement>(".speaker-picker-more")!;
+    const popover = document.querySelector<HTMLElement>(".speaker-picker-popover")!;
+    expect(popover).not.toBeNull();
+    expect(popover.parentElement).toBe(document.body);
+    expect(host.querySelector(".speaker-picker-popover")).toBeNull();
+
+    expect(popover.querySelectorAll('[role="option"]').length).toBe(SPEAKER_PICKER_PAGE_SIZE);
+    const moreBtn = popover.querySelector<HTMLButtonElement>(".speaker-picker-more")!;
     expect(moreBtn.textContent).toContain("Show more (5 remaining)");
 
     // Project badges are rendered with deterministic colours.
-    expect(host.querySelectorAll(".speaker-project-badge").length).toBeGreaterThan(0);
+    expect(popover.querySelectorAll(".speaker-project-badge").length).toBeGreaterThan(0);
     expect(projectBadgeStyle("NOMAD")).toEqual(projectBadgeStyle("NOMAD"));
 
     act(() => {
       moreBtn.click();
     });
-    expect(host.querySelectorAll('[role="option"]').length).toBe(15);
+    expect(popover.querySelectorAll('[role="option"]').length).toBe(15);
 
     // Clicking an option invokes onSelect and closes the popover.
     act(() => {
-      host.querySelector<HTMLButtonElement>('[role="option"]')!.click();
+      popover.querySelector<HTMLButtonElement>('[role="option"]')!.click();
     });
     expect(onSelect).toHaveBeenCalledTimes(1);
-    expect(host.querySelector(".speaker-picker-popover")).toBeNull();
+    expect(document.querySelector(".speaker-picker-popover")).toBeNull();
 
     act(() => root.unmount());
     host.remove();
@@ -116,7 +121,7 @@ describe("SpeakerPicker", () => {
     });
 
     // Check ARIA roles inside listbox.
-    const listbox = host.querySelector('[role="listbox"]')!;
+    const listbox = document.querySelector('[role="listbox"]')!;
     expect(listbox.querySelectorAll('[role="group"]').length).toBeGreaterThan(0);
     for (const ul of listbox.querySelectorAll("ul")) {
       expect(ul.getAttribute("role")).toBe("none");
@@ -127,7 +132,7 @@ describe("SpeakerPicker", () => {
 
     // Type into search input and verify filtered results.
     const setSearch = (val: string) => {
-      const input = host.querySelector<HTMLInputElement>(".speaker-picker-search")!;
+      const input = document.querySelector<HTMLInputElement>(".speaker-picker-search")!;
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
       act(() => {
         setter.call(input, val);
@@ -136,44 +141,106 @@ describe("SpeakerPicker", () => {
     };
 
     setSearch("kowalski");
-    expect(host.querySelectorAll('[role="option"]').length).toBe(1);
-    expect(host.querySelector('[role="option"]')!.textContent).toContain("Jan Kowalski");
+    expect(document.querySelectorAll('[role="option"]').length).toBe(1);
+    expect(document.querySelector('[role="option"]')!.textContent).toContain("Jan Kowalski");
 
-    // Closing with Escape clears query on reopen.
+    // Clicking inside the portaled popover does not close it.
+    act(() => {
+      document
+        .querySelector(".speaker-picker-popover")!
+        .dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(document.querySelector(".speaker-picker-popover")).not.toBeNull();
+
+    // Closing with Escape clears query on reopen and returns focus to trigger.
     act(() => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
-    expect(host.querySelector(".speaker-picker-popover")).toBeNull();
+    expect(document.querySelector(".speaker-picker-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
 
     act(() => {
       trigger.click();
     });
-    expect(host.querySelector<HTMLInputElement>(".speaker-picker-search")!.value).toBe("");
-    expect(host.querySelectorAll('[role="option"]').length).toBe(SPEAKER_PICKER_PAGE_SIZE);
+    expect(document.querySelector<HTMLInputElement>(".speaker-picker-search")!.value).toBe("");
+    expect(document.querySelectorAll('[role="option"]').length).toBe(SPEAKER_PICKER_PAGE_SIZE);
 
     // Closing via toggle button also clears query.
     setSearch("nowak");
-    expect(host.querySelectorAll('[role="option"]').length).toBe(1);
+    expect(document.querySelectorAll('[role="option"]').length).toBe(1);
     act(() => {
       trigger.click();
     });
     act(() => {
       trigger.click();
     });
-    expect(host.querySelector<HTMLInputElement>(".speaker-picker-search")!.value).toBe("");
+    expect(document.querySelector<HTMLInputElement>(".speaker-picker-search")!.value).toBe("");
 
     // Closing via outside mousedown also clears query.
     setSearch("kowalski");
     act(() => {
       document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
-    expect(host.querySelector(".speaker-picker-popover")).toBeNull();
+    expect(document.querySelector(".speaker-picker-popover")).toBeNull();
     act(() => {
       trigger.click();
     });
-    expect(host.querySelector<HTMLInputElement>(".speaker-picker-search")!.value).toBe("");
+    expect(document.querySelector<HTMLInputElement>(".speaker-picker-search")!.value).toBe("");
 
     act(() => root.unmount());
     host.remove();
+  });
+
+  it("portals into the nearest .modal-backdrop when inside a modal and flips up near viewport bottom", () => {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    const host = document.createElement("div");
+    backdrop.appendChild(host);
+    document.body.appendChild(backdrop);
+    const root = createRoot(host);
+
+    act(() => {
+      root.render(
+        <SpeakerPicker
+          voiceLabel="Speaker 1"
+          currentProjectId="NOMAD"
+          options={makeOptions(5)}
+          selectedId={null}
+          selectedLabel={null}
+          skipped={false}
+          onSelect={vi.fn()}
+          onCreateNew={vi.fn()}
+          onSkip={vi.fn()}
+        />,
+      );
+    });
+
+    const trigger = host.querySelector<HTMLButtonElement>(".speaker-picker-trigger")!;
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: window.innerHeight - 40,
+      right: 320,
+      bottom: window.innerHeight - 10,
+      width: 220,
+      height: 30,
+      x: 100,
+      y: window.innerHeight - 40,
+      toJSON: () => ({}),
+    });
+
+    act(() => {
+      trigger.click();
+    });
+
+    const popover = document.querySelector<HTMLElement>(".speaker-picker-popover")!;
+    expect(popover).not.toBeNull();
+    expect(popover.parentElement).toBe(backdrop);
+    expect(popover.dataset.flippedY).toBe("true");
+    expect(popover.style.maxWidth).toBeTruthy();
+    expect(popover.style.maxHeight).toBeTruthy();
+
+    act(() => root.unmount());
+    backdrop.remove();
+    vi.restoreAllMocks();
   });
 });

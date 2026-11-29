@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { computePopoverPosition, type PopoverPlacement } from "./HelpPopover";
 
 export const SPEAKER_PICKER_PAGE_SIZE = 10;
 
@@ -67,6 +69,18 @@ export function filterSpeakerOptions(
   });
 }
 
+function samePlacement(a: PopoverPlacement | null, b: PopoverPlacement): boolean {
+  return (
+    a !== null &&
+    Math.abs(a.left - b.left) < 0.5 &&
+    Math.abs(a.top - b.top) < 0.5 &&
+    Math.abs(a.maxWidth - b.maxWidth) < 0.5 &&
+    Math.abs(a.maxHeight - b.maxHeight) < 0.5 &&
+    a.flippedX === b.flippedX &&
+    a.flippedY === b.flippedY
+  );
+}
+
 export function SpeakerPicker(props: {
   voiceLabel: string;
   currentProjectId: string | null;
@@ -92,24 +106,79 @@ export function SpeakerPicker(props: {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(SPEAKER_PICKER_PAGE_SIZE);
+  const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
+  const [portalTarget, setPortalTarget] = useState<Element | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const baseId = useId();
+  const popoverId = `${baseId}-popover`;
 
-  const closePicker = useCallback(() => {
+  const closePicker = useCallback((returnFocus = false) => {
     setOpen(false);
     setQuery("");
     setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
+    if (returnFocus) {
+      triggerRef.current?.focus();
+    }
   }, []);
+
+  const reposition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const triggerRect = trigger.getBoundingClientRect();
+    const hasLayout = triggerRect.width > 0 || triggerRect.height > 0;
+    if (
+      hasLayout &&
+      (triggerRect.bottom <= 0 ||
+        triggerRect.top >= window.innerHeight ||
+        triggerRect.right <= 0 ||
+        triggerRect.left >= window.innerWidth)
+    ) {
+      closePicker(false);
+      return;
+    }
+    const popRect = popoverRef.current?.getBoundingClientRect();
+    const next = computePopoverPosition(
+      triggerRect,
+      { width: popRect?.width ?? 0, height: popRect?.height ?? 0 },
+      { width: window.innerWidth, height: window.innerHeight },
+      8,
+      4,
+    );
+    setPlacement((prev) => (samePlacement(prev, next) ? prev : next));
+  }, [closePicker]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    reposition();
+    window.addEventListener("resize", reposition);
+    window.addEventListener("scroll", reposition, true);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && popoverRef.current) {
+      observer = new ResizeObserver(reposition);
+      observer.observe(popoverRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("scroll", reposition, true);
+      observer?.disconnect();
+    };
+  }, [open, reposition]);
 
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        closePicker();
+      const target = e.target as Node | null;
+      if (target && !rootRef.current?.contains(target) && !popoverRef.current?.contains(target)) {
+        closePicker(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closePicker();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        closePicker(true);
+      }
     };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKeyDown);
@@ -140,7 +209,7 @@ export function SpeakerPicker(props: {
           className={active ? "speaker-picker-item is-active" : "speaker-picker-item"}
           onClick={() => {
             onSelect(opt.id);
-            closePicker();
+            closePicker(true);
           }}
         >
           <span className="speaker-picker-name">{opt.name}</span>
@@ -164,20 +233,146 @@ export function SpeakerPicker(props: {
     );
   };
 
+  const popover = open ? (
+    <div
+      id={popoverId}
+      ref={popoverRef}
+      className="speaker-picker-popover"
+      data-flipped-x={placement?.flippedX ? "true" : undefined}
+      data-flipped-y={placement?.flippedY ? "true" : undefined}
+      style={
+        placement
+          ? {
+              left: `${placement.left}px`,
+              top: `${placement.top}px`,
+              maxWidth: `${placement.maxWidth}px`,
+              maxHeight: `${placement.maxHeight}px`,
+            }
+          : {
+              left: "8px",
+              top: "8px",
+              maxWidth: "calc(100vw - 16px)",
+              maxHeight: "calc(100vh - 16px)",
+            }
+      }
+    >
+      <input
+        type="search"
+        className="voice-input speaker-picker-search"
+        aria-label={`Search speakers for ${voiceLabel}`}
+        placeholder="Search by first or last name…"
+        autoFocus
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
+        }}
+      />
+
+      <div
+        className="speaker-picker-list"
+        role="listbox"
+        aria-label={`Speaker options for ${voiceLabel}`}
+      >
+        {visible.length === 0 ? (
+          <p className="speaker-picker-empty" role="presentation">
+            No matching speakers.
+          </p>
+        ) : (
+          <>
+            {currentGroup.length > 0 && (
+              <div
+                className="speaker-picker-group"
+                role="group"
+                aria-labelledby={`${baseId}-current`}
+              >
+                <div id={`${baseId}-current`} className="speaker-picker-group-label">
+                  {currentProjectId ? `Project: ${currentProjectId}` : "Current project"}
+                </div>
+                <ul role="none">{currentGroup.map(renderRow)}</ul>
+              </div>
+            )}
+            {otherGroup.length > 0 && (
+              <div
+                className="speaker-picker-group"
+                role="group"
+                aria-labelledby={`${baseId}-other`}
+              >
+                <div id={`${baseId}-other`} className="speaker-picker-group-label">
+                  Other projects
+                </div>
+                <ul role="none">{otherGroup.map(renderRow)}</ul>
+              </div>
+            )}
+            {globalGroup.length > 0 && (
+              <div
+                className="speaker-picker-group"
+                role="group"
+                aria-labelledby={`${baseId}-global`}
+              >
+                <div id={`${baseId}-global`} className="speaker-picker-group-label">
+                  Global
+                </div>
+                <ul role="none">{globalGroup.map(renderRow)}</ul>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {remaining > 0 && (
+        <button
+          type="button"
+          className="btn btn-small btn-ghost speaker-picker-more"
+          onClick={() => setVisibleCount((c) => c + SPEAKER_PICKER_PAGE_SIZE)}
+        >
+          Show more ({remaining} remaining)
+        </button>
+      )}
+
+      <div className="speaker-picker-footer">
+        <button
+          type="button"
+          className="btn btn-small btn-ghost"
+          onClick={() => {
+            closePicker(false);
+            onCreateNew();
+          }}
+        >
+          New participant…
+        </button>
+        <button
+          type="button"
+          className="btn btn-small btn-ghost"
+          onClick={() => {
+            closePicker(true);
+            onSkip();
+          }}
+        >
+          Not a person / skip
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div className="speaker-picker" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className="voice-select speaker-picker-trigger"
         aria-label={`Name for ${voiceLabel}`}
         aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
         aria-haspopup="listbox"
-        onClick={() => {
+        onClick={(e) => {
           if (open) {
-            closePicker();
+            closePicker(true);
           } else {
-            setOpen(true);
+            setPlacement(null);
+            setPortalTarget(e.currentTarget.closest(".modal-backdrop") ?? document.body);
             setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
+            setOpen(true);
           }
         }}
       >
@@ -185,106 +380,7 @@ export function SpeakerPicker(props: {
         <span aria-hidden="true">▾</span>
       </button>
 
-      {open && (
-        <div className="speaker-picker-popover">
-          <input
-            type="search"
-            className="voice-input speaker-picker-search"
-            aria-label={`Search speakers for ${voiceLabel}`}
-            placeholder="Search by first or last name…"
-            autoFocus
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setVisibleCount(SPEAKER_PICKER_PAGE_SIZE);
-            }}
-          />
-
-          <div
-            className="speaker-picker-list"
-            role="listbox"
-            aria-label={`Speaker options for ${voiceLabel}`}
-          >
-            {visible.length === 0 ? (
-              <p className="speaker-picker-empty" role="presentation">
-                No matching speakers.
-              </p>
-            ) : (
-              <>
-                {currentGroup.length > 0 && (
-                  <div
-                    className="speaker-picker-group"
-                    role="group"
-                    aria-labelledby={`${baseId}-current`}
-                  >
-                    <div id={`${baseId}-current`} className="speaker-picker-group-label">
-                      {currentProjectId ? `Project: ${currentProjectId}` : "Current project"}
-                    </div>
-                    <ul role="none">{currentGroup.map(renderRow)}</ul>
-                  </div>
-                )}
-                {otherGroup.length > 0 && (
-                  <div
-                    className="speaker-picker-group"
-                    role="group"
-                    aria-labelledby={`${baseId}-other`}
-                  >
-                    <div id={`${baseId}-other`} className="speaker-picker-group-label">
-                      Other projects
-                    </div>
-                    <ul role="none">{otherGroup.map(renderRow)}</ul>
-                  </div>
-                )}
-                {globalGroup.length > 0 && (
-                  <div
-                    className="speaker-picker-group"
-                    role="group"
-                    aria-labelledby={`${baseId}-global`}
-                  >
-                    <div id={`${baseId}-global`} className="speaker-picker-group-label">
-                      Global
-                    </div>
-                    <ul role="none">{globalGroup.map(renderRow)}</ul>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-
-          {remaining > 0 && (
-            <button
-              type="button"
-              className="btn btn-small btn-ghost speaker-picker-more"
-              onClick={() => setVisibleCount((c) => c + SPEAKER_PICKER_PAGE_SIZE)}
-            >
-              Show more ({remaining} remaining)
-            </button>
-          )}
-
-          <div className="speaker-picker-footer">
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => {
-                closePicker();
-                onCreateNew();
-              }}
-            >
-              New participant…
-            </button>
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => {
-                closePicker();
-                onSkip();
-              }}
-            >
-              Not a person / skip
-            </button>
-          </div>
-        </div>
-      )}
+      {popover && portalTarget && createPortal(popover, portalTarget)}
     </div>
   );
 }

@@ -545,7 +545,8 @@ test.describe("speakers on the mock backend", () => {
   test("an unknown voice is named after a new participant", async ({ page }) => {
     await page.goto(SPEAKERS);
     const card = voice(page, "SPEAKER_02");
-    await card.getByLabel("Name for SPEAKER_02").selectOption({ label: "New participant…" });
+    await card.getByRole("button", { name: "Name for SPEAKER_02" }).click();
+    await page.getByRole("button", { name: "New participant…" }).click();
     const create = card.getByRole("button", { name: "Create and name" });
     await expect(create).toBeDisabled();
     await card.getByLabel(/Name of the new participant/).fill("Mira Demo");
@@ -555,18 +556,25 @@ test.describe("speakers on the mock backend", () => {
     await expect(card.getByText("Mira Demo", { exact: true }).first()).toBeVisible();
     await expect(page.getByRole("status")).toHaveText("1 of 4 voices named");
     // The new participant is offered for the other voices, too.
-    const other = voice(page, "SPEAKER_03").getByLabel("Name for SPEAKER_03");
-    await expect(other.locator("option", { hasText: "Mira Demo" })).toHaveCount(1);
+    const other = voice(page, "SPEAKER_03");
+    await other.getByRole("button", { name: "Name for SPEAKER_03" }).click();
+    await expect(
+      page
+        .getByRole("group", { name: "Project: NOMAD" })
+        .getByRole("option", { name: /^Mira Demo\b/ }),
+    ).toHaveCount(1);
   });
 
   test("a voice can be named after an existing participant or skipped", async ({ page }) => {
     await page.goto(SPEAKERS);
-    const jan = voice(page, "SPEAKER_02").getByLabel("Name for SPEAKER_02");
-    await jan.selectOption({ label: "Jan Demo" });
-    await expect(voice(page, "SPEAKER_02").getByText("Named by you")).toBeVisible();
-    const skip = voice(page, "SPEAKER_03").getByLabel("Name for SPEAKER_03");
-    await skip.selectOption({ label: "Not a person / skip" });
-    await expect(voice(page, "SPEAKER_03").getByText("Not a person (skipped)")).toBeVisible();
+    const janCard = voice(page, "SPEAKER_02");
+    await janCard.getByRole("button", { name: "Name for SPEAKER_02" }).click();
+    await page.getByRole("option", { name: /^Jan Demo\b/ }).click();
+    await expect(janCard.getByText("Named by you")).toBeVisible();
+    const skipCard = voice(page, "SPEAKER_03");
+    await skipCard.getByRole("button", { name: "Name for SPEAKER_03" }).click();
+    await page.getByRole("button", { name: "Not a person / skip" }).click();
+    await expect(skipCard.getByText("Not a person (skipped)")).toBeVisible();
     await expect(page.getByRole("status")).toHaveText("2 of 4 voices named");
   });
 
@@ -625,12 +633,12 @@ test.describe("speakers on the mock backend", () => {
     await voice(page, "SPEAKER_01")
       .getByRole("button", { name: /^Accept/ })
       .click();
-    await voice(page, "SPEAKER_02")
-      .getByLabel("Name for SPEAKER_02")
-      .selectOption({ label: "Jan Demo" });
-    await voice(page, "SPEAKER_03")
-      .getByLabel("Name for SPEAKER_03")
-      .selectOption({ label: "Not a person / skip" });
+    const speaker2 = voice(page, "SPEAKER_02");
+    await speaker2.getByRole("button", { name: "Name for SPEAKER_02" }).click();
+    await page.getByRole("option", { name: /^Jan Demo\b/ }).click();
+    const speaker3 = voice(page, "SPEAKER_03");
+    await speaker3.getByRole("button", { name: "Name for SPEAKER_03" }).click();
+    await page.getByRole("button", { name: "Not a person / skip" }).click();
     await expect(page.getByRole("status")).toHaveText("4 of 4 voices named");
     await expect(page.getByText(/All voices are decided/)).toBeVisible();
     await expect(page.getByText(/No sample clips are available for this voice/)).toHaveCount(4);
