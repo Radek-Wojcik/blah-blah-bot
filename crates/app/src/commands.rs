@@ -615,7 +615,13 @@ mod tests {
         );
         let q = proc.queue_state().unwrap();
         assert_eq!(q.jobs[0].meeting_id, meeting_id);
-        assert_eq!(q.jobs[0].state, JobState::Queued);
+        // The background driver may already have moved the job to Waiting (idle-GPU gate)
+        // on a slow machine; either way it is in the queue and not failed.
+        assert!(
+            matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
+            "unexpected state {:?}",
+            q.jobs[0].state
+        );
     }
 
     #[test]
