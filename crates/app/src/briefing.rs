@@ -120,7 +120,16 @@ impl BriefingSource for CycleStoreSource {
         let repo = &located.repo;
         let mut warnings = Vec::new();
 
-        let (meeting, skipped) = meeting_tasks(&repo.meetings_dir(cycle_id)?);
+        let meetings = match located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.targets.github.as_ref())
+        {
+            Some(g) => repo.meetings_dir_at(&g.path, cycle_id)?,
+            None => repo.meetings_dir(cycle_id)?,
+        };
+        let (meeting, skipped) = meeting_tasks(&meetings);
         warnings.extend(skipped);
         let topics = repo.load_topics(cycle_id).unwrap_or_else(|e| {
             warnings.push(format!("topics.yaml could not be read: {e}"));
@@ -278,11 +287,12 @@ pub fn build_briefing(
             format!("the project {cycle_id} is not in any registered repository"),
         )
     })?;
-    let is_clone = located.setting.kind == RepoKind::Clone;
+    let has_git_remote =
+        located.setting.kind == RepoKind::Clone || located.setting.remote.is_some();
     let mut warnings = Vec::new();
     let mut pull = None;
     let mut pull_error = None;
-    if refresh && is_clone {
+    if refresh && has_git_remote {
         match located.repo.pull_rebase() {
             Ok(report) => {
                 if let PullOutcome::Failed(why) = &report.outcome {
@@ -338,7 +348,7 @@ pub fn build_briefing(
             .flat_map(|g| g.tasks.iter().map(BriefingTask::from))
             .collect(),
         topics: topics.open.iter().map(TopicDto::from).collect(),
-        has_remote: located.setting.remote.is_some() || is_clone || refreshed.is_some(),
+        has_remote: has_git_remote || refreshed.is_some(),
         state_as_of: oldest(tasks.as_of, topics.as_of),
         offline: repo.offline || issues_error.is_some(),
         // Issues that were just read are not behind the remote, unless the clone could not be
@@ -392,10 +402,9 @@ pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::Tas
     briefing.overdue_count = briefing.groups.iter().map(|g| g.overdue_count).sum();
 }
 
-/// Marks a task done (or open) in `task_completions`. The completion stays local: closing
-/// the GitHub issue is left to the publish flow (an approved status change), so that a click
-/// here never publishes anything, locks the draft of a meeting or skips the public-repo
-/// confirmation.
+/// Marks a task done (or open) in `task_completions` and, when the task is backed by a
+/// GitHub issue on a linked project, queues a `SetIssueState` operation in the outbox so the
+/// issue is closed (or reopened) on GitHub too.
 #[tauri::command]
 pub fn set_task_done(
     app: AppHandle,
@@ -407,8 +416,25 @@ pub fn set_task_done(
     let now = now_unix_ms() as i64;
     state.with_store(|s| s.set_task_done(&cycle_id, &task_key, done, None, now))?;
 
+    let sync_result = state
+        .publishing()
+        .sync_task_done(&cycle_id, &task_key, done);
+
     if let Err(e) = app.emit(EVENT_CYCLES, ()) {
         tracing::warn!(error = %e, "could not emit the projects change");
+    }
+
+    if let Err(e) = sync_result {
+        tracing::warn!(
+            cycle = %cycle_id,
+            task = %task_key,
+            error = %e.message,
+            "could not queue GitHub issue state change"
+        );
+        return Err(IpcError::new(
+            e.code,
+            format!("Saved locally, but could not update GitHub: {}", e.message),
+        ));
     }
     Ok(())
 }
@@ -900,5 +926,34 @@ mod tests {
         assert_eq!(b.done.len(), 1);
         assert_eq!(b.done[0].id, task_id);
         assert_eq!(b.done[0].closed_by_meeting.as_deref(), Some("2026-11-12"));
+    }
+
+    #[test]
+    fn build_briefing_pulls_local_repo_with_remote_and_reports_has_remote() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let bare = lab.dir.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(&bare)
+            .args(["init", "--bare", "--quiet"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bare_url = bare.to_string_lossy().to_string();
+        lab.repo().set_remote("origin", &bare_url).unwrap();
+        lab.settings.cycle_repos[0].remote = Some(bare_url);
+        assert_eq!(lab.settings.cycle_repos[0].kind, RepoKind::Local);
+
+        let b = build_briefing(&FixedSource, lab.repos(), "NOMAD", true, NOW_MS).unwrap();
+        assert!(
+            b.has_remote,
+            "local repo with remote must report has_remote"
+        );
+        assert_eq!(b.pull, Some("upToDate"));
+        assert!(
+            !b.offline,
+            "pull on empty remote should not mark offline: {b:?}"
+        );
     }
 }

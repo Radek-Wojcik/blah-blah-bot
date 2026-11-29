@@ -10,12 +10,12 @@ Machine-readable definitions: `schemas/cycle.schema.json`, `schemas/topics.schem
 cycles/
   NOMAD/
     cycle.yaml            # participants, glossary, defaults, targets
-    topics.yaml           # open and closed topics
     templates/
       default.md          # created with the project
       budget-review.md
 meetings/                 # `targets.github.path`; `meetings` unless the project says otherwise
   NOMAD/
+    topics.yaml           # open and closed topics (legacy `cycles/<ID>/topics.yaml` is still read as fallback)
     2026-11-13/
       report.md           # generated report, never parsed back
       transcript.md       # linked from the report

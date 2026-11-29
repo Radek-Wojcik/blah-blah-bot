@@ -146,7 +146,15 @@ impl BriefingSource for PublishingSource {
             return self.fallback.tasks(cycle_id);
         };
         let repo = &located.repo;
-        let meetings = repo.meetings_dir(cycle_id)?;
+        let meetings = match located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.targets.github.as_ref())
+        {
+            Some(g) => repo.meetings_dir_at(&g.path, cycle_id)?,
+            None => repo.meetings_dir(cycle_id)?,
+        };
         let (meeting, mut warnings) = meeting_tasks(&meetings);
         let topics = repo.load_topics(cycle_id).unwrap_or_else(|e| {
             warnings.push(format!("topics.yaml could not be read: {e}"));

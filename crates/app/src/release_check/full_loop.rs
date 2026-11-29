@@ -834,7 +834,7 @@ fn run(world: &World, log: Option<Captured>) {
         std::fs::read_to_string(verify.join(&folder_in_repo).join("transcript.md")).unwrap();
     assert!(transcript.contains("t-00-12-25"), "anchors of the quotes");
     let topics =
-        std::fs::read_to_string(verify.join(format!("cycles/{cycle_id}/topics.yaml"))).unwrap();
+        std::fs::read_to_string(verify.join(format!("meetings/{cycle_id}/topics.yaml"))).unwrap();
     assert!(
         topics.contains("Battery supplier for the rover"),
         "{topics}"

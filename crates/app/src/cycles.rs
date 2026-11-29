@@ -2498,7 +2498,14 @@ pub(crate) mod tests {
             .join("cycles")
             .join("NOMAD");
         assert!(root.join("cycle.yaml").is_file());
-        assert!(root.join("topics.yaml").is_file());
+        assert!(lab
+            .dir
+            .path()
+            .join(DEFAULT_REPO_DIR)
+            .join("meetings")
+            .join("NOMAD")
+            .join("topics.yaml")
+            .is_file());
         assert!(root.join("templates").join("default.md").is_file());
 
         let list = list_cycles(lab.repos());
@@ -3348,8 +3355,10 @@ targets:
         assert_eq!(data.cycle.id, "NOMAD");
         assert_eq!(data.templates.len(), 1);
         assert!(data.topics.is_empty() && data.issues.is_empty());
-        // No meetings folder yet: nothing to read.
-        assert!(data.previous_dirs.is_empty());
+        // The folder only holds topics.yaml (written at creation): no earlier meeting inside.
+        assert!(data.previous_dirs.iter().all(|dir| std::fs::read_dir(dir)
+            .unwrap()
+            .all(|entry| !entry.unwrap().path().is_dir())));
 
         // Cached issues come from inside .git; the meetings folder once it exists.
         let repo = lab.repo();

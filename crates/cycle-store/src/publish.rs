@@ -521,8 +521,26 @@ fn meeting_path(base: &str, cycle_id: &str, folder: &str, rel: &str) -> String {
     format!("{base}/{cycle_id}/{folder}/{rel}")
 }
 
-fn topics_path(cycle_id: &str) -> String {
+fn topics_path(base: &str, cycle_id: &str) -> String {
+    format!("{base}/{cycle_id}/topics.yaml")
+}
+
+fn legacy_topics_path(cycle_id: &str) -> String {
     format!("cycles/{cycle_id}/topics.yaml")
+}
+
+fn cat_topics_at(
+    g: &Git,
+    rev: &str,
+    base: &str,
+    cycle_id: &str,
+) -> Result<Option<String>, PublishError> {
+    let primary = topics_path(base, cycle_id);
+    if let Some(t) = g.try_ok(&["cat-file", "-p", &format!("{rev}:{primary}")])? {
+        return Ok(Some(t));
+    }
+    let legacy = legacy_topics_path(cycle_id);
+    g.try_ok(&["cat-file", "-p", &format!("{rev}:{legacy}")])
 }
 
 fn valid_rel(rel: &str) -> bool {
@@ -712,11 +730,13 @@ fn build(
     }
 
     // topics.yaml: the remote's version with our changes applied topic by topic.
+    // Always written to `<base_path>/<ID>/topics.yaml`; reads legacy `cycles/<ID>/topics.yaml`
+    // as a fallback without deleting or moving it.
     let mut merged = None;
     if let Some(ours) = req.topics {
-        let path = topics_path(req.cycle_id);
+        let path = topics_path(req.base_path, req.cycle_id);
         let upstream_text = match parent {
-            Some(p) => gi.try_ok(&["cat-file", "-p", &format!("{p}:{path}")])?,
+            Some(p) => cat_topics_at(&gi, p, req.base_path, req.cycle_id)?,
             None => None,
         };
         let upstream = match &upstream_text {
@@ -724,7 +744,7 @@ fn build(
             None => Vec::new(),
         };
         // Where our work started: the last commit of this clone.
-        let base_text = gi.try_ok(&["cat-file", "-p", &format!("HEAD:{path}")])?;
+        let base_text = cat_topics_at(&gi, "HEAD", req.base_path, req.cycle_id)?;
         let base = match &base_text {
             Some(t) => read_topics(t, "in the last commit of this clone")?,
             None => Vec::new(),
@@ -881,6 +901,7 @@ fn sync_local(
     target: &Target,
     commit: &str,
     topics_ours: Option<&[Topic]>,
+    base_path: &str,
     cycle_id: &str,
 ) -> Result<LocalSync, PublishError> {
     let _guard = repo.lock();
@@ -888,7 +909,7 @@ fn sync_local(
     if head.as_deref() == Some(commit) {
         return Ok(LocalSync::Updated);
     }
-    let topics_file = topics_path(cycle_id);
+    let topics_file = topics_path(base_path, cycle_id);
     let is_ours_topics = |path: &str| {
         path == topics_file
             && topics_ours.is_some_and(|ours| {
@@ -978,6 +999,44 @@ fn sync_local(
     }
 }
 
+/// Ensures the local branch tracks `<remote>/<remote_branch>` after a push so subsequent
+/// `git pull` / `@{upstream}` calls succeed. Does not overwrite an existing upstream.
+/// Runs under `repo.lock()` so `.git/config` updates cannot race with other local operations.
+fn ensure_upstream(repo: &Repo, g: &Git, target: &Target) -> Result<(), PublishError> {
+    let Some(remote) = &target.remote else {
+        return Ok(());
+    };
+    let _guard = repo.lock();
+    let has_upstream = g
+        .try_ok(&[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ])?
+        .is_some();
+    if has_upstream {
+        return Ok(());
+    }
+    let tracking = format!("{remote}/{}", target.remote_branch);
+    if g.run(&["branch", "--set-upstream-to", &tracking, &target.branch])?
+        .ok
+    {
+        return Ok(());
+    }
+    g.ok(&[
+        "config",
+        &format!("branch.{}.remote", target.branch),
+        remote,
+    ])?;
+    g.ok(&[
+        "config",
+        &format!("branch.{}.merge", target.branch),
+        &format!("refs/heads/{}", target.remote_branch),
+    ])?;
+    Ok(())
+}
+
 // ----- the public entry points ------------------------------------------------------------------
 
 /// Publishes the meeting: builds the commit, pushes it (with the rebuild-on-new-tip retry)
@@ -1064,7 +1123,18 @@ pub fn publish_meeting_observed(
                 ]);
             }
         }
-        let local = sync_local(repo, &g, &target, &commit, req.topics, req.cycle_id)?;
+        let local = sync_local(
+            repo,
+            &g,
+            &target,
+            &commit,
+            req.topics,
+            req.base_path,
+            req.cycle_id,
+        )?;
+        if pushed {
+            ensure_upstream(repo, &g, &target)?;
+        }
         return Ok(Published {
             paths: paths(&folder),
             folder,
@@ -1289,7 +1359,18 @@ pub fn add_file_observed(
                 ]);
             }
         }
-        let local = sync_local(repo, &g, &target, &built.commit, None, req.cycle_id)?;
+        let local = sync_local(
+            repo,
+            &g,
+            &target,
+            &built.commit,
+            None,
+            req.base_path,
+            req.cycle_id,
+        )?;
+        if pushed {
+            ensure_upstream(repo, &g, &target)?;
+        }
         return Ok(FileAdded {
             repo_path: format!(
                 "{}/{}/{}/{}",
@@ -1354,7 +1435,11 @@ pub fn preview_topics(
         });
     }
     let target = target_of(&g)?;
-    let path = topics_path(cycle_id);
+    let base_path = repo
+        .load_cycle(cycle_id)
+        .ok()
+        .and_then(|c| c.targets.github.map(|g| g.path))
+        .unwrap_or_else(|| crate::cycle::DEFAULT_MEETINGS_PATH.to_string());
     let tracking = match &target.remote {
         Some(remote) => g.try_ok(&[
             "rev-parse",
@@ -1373,7 +1458,7 @@ pub fn preview_topics(
         let Some(rev) = rev else {
             return Ok(Vec::new());
         };
-        match g.try_ok(&["cat-file", "-p", &format!("{rev}:{path}")])? {
+        match cat_topics_at(&g, rev, &base_path, cycle_id)? {
             Some(t) => read_topics(&t, "in the repository"),
             None => Ok(Vec::new()),
         }

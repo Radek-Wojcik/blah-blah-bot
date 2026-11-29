@@ -51,7 +51,7 @@ fn state(lab: &Lab, key: &str) -> OpState {
 fn meeting_paths(lab: &Lab) -> usize {
     lab.remote_paths()
         .iter()
-        .filter(|p| p.starts_with("meetings/NOMAD/"))
+        .filter(|p| p.starts_with("meetings/NOMAD/") && p.as_str() != "meetings/NOMAD/topics.yaml")
         .count()
 }
 

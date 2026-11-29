@@ -73,7 +73,7 @@ impl RepoContext {
     /// The key a confirmation of this repository is stored under; `None` for a repository
     /// without a remote, which nothing leaves.
     pub fn repo_key(&self) -> Option<String> {
-        if !self.has_remote {
+        if !self.has_remote && self.github.is_none() {
             return None;
         }
         match &self.github {
@@ -490,6 +490,12 @@ impl Dispatcher {
     fn commit(&self, op: &OutboxOp) -> OpResult {
         let p: CommitPayload = payload(op)?;
         let ctx = self.context(&p.cycle)?;
+        let expects_remote = ctx.github.is_some() || ctx.remote_url.is_some();
+        if expects_remote && !ctx.has_remote {
+            return Err(OpError::permanent(
+                "this project is linked to a remote repository, but its local Git folder has no remote configured; re-link the repository in Project Settings and retry",
+            ));
+        }
         self.gate(&ctx)?;
         let snapshot = self.env.snapshot_root().join(&p.snapshot);
         let mut files = Vec::new();
@@ -532,6 +538,11 @@ impl Dispatcher {
                 self.env.before_push(attempt)
             })
             .map_err(git_error)?;
+        if (expects_remote || ctx.has_remote) && !published.pushed {
+            return Err(OpError::permanent(
+                "the commit was not pushed to the remote repository",
+            ));
+        }
 
         let report_url = match (&ctx.github, published.pushed) {
             (Some(g), true) => Some(addr::report_url(
@@ -666,7 +677,7 @@ impl Dispatcher {
 
     fn set_issue_state(&self, op: &OutboxOp) -> OpResult {
         let p: StatusPayload = payload(op)?;
-        let (_, identity, github, report_url) = self.repository_for_issues(op, &p.cycle)?;
+        let (ctx, identity, github, report_url) = self.repository_for_issues(op, &p.cycle)?;
         let transcript_url = p
             .anchor
             .as_ref()
@@ -684,7 +695,38 @@ impl Dispatcher {
             transcript_anchor: p.anchor.clone(),
             time_ms: p.time_ms,
         };
-        let outcome = github.set_issue_status(&identity.repo, p.number, &spec)?;
+        let (outcome, issue) =
+            github.set_issue_status_with_issue(&identity.repo, p.number, &spec)?;
+        if let Ok(cache_path) = ctx.repo.issue_cache_path(&p.cycle) {
+            let _guard = ctx.repo.lock();
+            let mut cache = cycle_store::IssueCache::load(&cache_path);
+            if cache.fetched_unix_ms.is_some() {
+                if !p.open {
+                    cache.issues.retain(|i| i.number != p.number);
+                    if !cache.closed.contains(&p.number) {
+                        cache.closed.push(p.number);
+                    }
+                    for link in &mut cache.links {
+                        if link.number == p.number {
+                            link.open = false;
+                        }
+                    }
+                } else {
+                    cache.closed.retain(|&n| n != p.number);
+                    if !cache.issues.iter().any(|i| i.number == p.number) {
+                        if let Some(open_issue) = issue {
+                            cache.issues.push(open_issue);
+                        }
+                    }
+                    for link in &mut cache.links {
+                        if link.number == p.number {
+                            link.open = true;
+                        }
+                    }
+                }
+                let _ = cache.save(&cache_path);
+            }
+        }
         if outcome.changed || outcome.commented {
             self.env.sleep(WRITE_PACING);
         }
@@ -702,6 +744,12 @@ impl Dispatcher {
     fn commit_correction(&self, op: &OutboxOp) -> OpResult {
         let p: CorrectionPayload = payload(op)?;
         let ctx = self.context(&p.cycle)?;
+        let expects_remote = ctx.github.is_some() || ctx.remote_url.is_some();
+        if expects_remote && !ctx.has_remote {
+            return Err(OpError::permanent(
+                "this project is linked to a remote repository, but its local Git folder has no remote configured; re-link the repository in Project Settings and retry",
+            ));
+        }
         self.gate(&ctx)?;
         let folder = self
             .publication(op)?
@@ -744,6 +792,11 @@ impl Dispatcher {
             self.env.before_push(attempt)
         })
         .map_err(git_error)?;
+        if (expects_remote || ctx.has_remote) && !added.pushed {
+            return Err(OpError::permanent(
+                "the correction was not pushed to the remote repository",
+            ));
+        }
         let url = match (&ctx.github, added.pushed) {
             (Some(g), true) => Some(format!(
                 "{}/{}/blob/{}/{}",
@@ -1028,7 +1081,7 @@ impl Dispatcher {
         let report_link = self
             .publication(op)?
             .and_then(|r| r.report_url)
-            .unwrap_or_else(|| "report.md".to_string());
+            .unwrap_or_default();
         let word = match draft.language {
             cycle_store::Language::Pl => "Spotkanie",
             cycle_store::Language::En => "Meeting",
@@ -1059,20 +1112,6 @@ impl Dispatcher {
             self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
         let snapshot = self.env.snapshot_root().join(&p.snapshot);
         let links = self.issue_links(&op.meeting_id)?;
-        let text = discord::render_text(&discord::TextSpec {
-            draft: &draft,
-            participants: &ctx.cycle.participants,
-            template_body: template.as_deref(),
-            title: &title,
-            report_link: &report_link,
-            issue_links: &links,
-        })
-        .map_err(|issues| {
-            OpError::permanent(format!(
-                "the Discord message cannot be rendered: {}",
-                issues.first().map_or_else(String::new, ToString::to_string)
-            ))
-        })?;
         let mut files = Vec::new();
         for rel in &p.files {
             if let Ok(bytes) = std::fs::read(snapshot.join(rel)) {
@@ -1080,6 +1119,29 @@ impl Dispatcher {
                 files.push(Attachment::new(name, bytes));
             }
         }
+        if !discord::is_absolute_http_url(&report_link)
+            && !files.iter().any(|f| f.filename == "report.md")
+        {
+            if let Ok(bytes) = std::fs::read(snapshot.join("report.md")) {
+                files.push(Attachment::new("report.md", bytes));
+            }
+        }
+        let report_attached = files.iter().any(|f| f.filename == "report.md");
+        let text = discord::render_text(&discord::TextSpec {
+            draft: &draft,
+            participants: &ctx.cycle.participants,
+            template_body: template.as_deref(),
+            title: &title,
+            report_link: &report_link,
+            issue_links: &links,
+            report_attached,
+        })
+        .map_err(|issues| {
+            OpError::permanent(format!(
+                "the Discord message cannot be rendered: {}",
+                issues.first().map_or_else(String::new, ToString::to_string)
+            ))
+        })?;
         let plan = discord::build_plan(&text, Vec::new(), files, &ctx.cycle.participants);
         let start = op
             .result
@@ -1145,6 +1207,14 @@ impl Dispatcher {
                 files.push(Attachment::new(name, bytes));
             }
         }
+        if !discord::is_absolute_http_url(&report_link)
+            && !files.iter().any(|f| f.filename == "report.md")
+        {
+            if let Ok(bytes) = std::fs::read(snapshot.join("report.md")) {
+                files.push(Attachment::new("report.md", bytes));
+            }
+        }
+        let report_attached = files.iter().any(|f| f.filename == "report.md");
         let (all_messages, skipped_files) = if bot_cfg.thread {
             let summary_text = discord::render_text(&discord::TextSpec {
                 draft: &draft,
@@ -1153,6 +1223,7 @@ impl Dispatcher {
                 title: &title,
                 report_link: &report_link,
                 issue_links: "",
+                report_attached,
             })
             .map_err(|issues| {
                 OpError::permanent(format!(
@@ -1187,6 +1258,7 @@ impl Dispatcher {
                 title: &title,
                 report_link: &report_link,
                 issue_links: &links,
+                report_attached,
             })
             .map_err(|issues| {
                 OpError::permanent(format!(
@@ -1373,6 +1445,7 @@ impl Dispatcher {
             title: &title,
             report_link: &report_link,
             issue_links: &links,
+            report_attached: false,
         })
         .map_err(|issues| {
             OpError::permanent(format!(
