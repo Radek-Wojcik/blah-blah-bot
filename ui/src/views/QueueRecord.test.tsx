@@ -332,7 +332,9 @@ describe("Automatic post-stop processing", () => {
     await flush(6);
 
     // Persisted failed job exists in the queue and does NOT dismiss ProcessPrompt.
-    const added = (await backend.queueState()).jobs.filter((j) => !beforeJobs.includes(j.meetingId));
+    const added = (await backend.queueState()).jobs.filter(
+      (j) => !beforeJobs.includes(j.meetingId),
+    );
     expect(added).toHaveLength(1);
     expect(added[0].state).toBe("failed");
 
@@ -365,7 +367,9 @@ describe("Automatic post-stop processing", () => {
     });
     await backend.stopRecording();
 
-    const added = (await backend.queueState()).jobs.filter((j) => !beforeJobs.includes(j.meetingId));
+    const added = (await backend.queueState()).jobs.filter(
+      (j) => !beforeJobs.includes(j.meetingId),
+    );
     expect(added).toHaveLength(1);
     expect(added[0].state).toBe("failed");
 
