@@ -194,6 +194,30 @@ pub async fn detect_llama_server(state: State<'_, AppState>) -> IpcResult<Vec<St
     )
 }
 
+fn default_model_dirs(
+    downloads: PathBuf,
+    env_dir: Option<std::ffi::OsString>,
+    models_dir: &str,
+    env: &DetectEnv,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if downloads.is_dir() {
+        dirs.push(downloads);
+    }
+    if let Some(env_dir) = env_dir {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for d in setup::common_model_dirs(models_dir, env) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
 /// GGUF files below `dir`, or, without a folder, in the usual model folders. Language models
 /// come first; a `mmproj-*` file is marked as a vision projector.
 #[tauri::command]
@@ -215,12 +239,12 @@ pub async fn find_gguf_models(
         }
         None => {
             let models_dir = state.processing().settings_snapshot().models_dir;
-            let mut dirs = setup::common_model_dirs(&models_dir, &DetectEnv::from_process());
-            let downloads = state.processing().downloads_dir();
-            if downloads.is_dir() && !dirs.contains(&downloads) {
-                dirs.push(downloads);
-            }
-            dirs
+            default_model_dirs(
+                state.processing().downloads_dir(),
+                std::env::var_os("BBB_MODELS_DIR"),
+                &models_dir,
+                &DetectEnv::from_process(),
+            )
         }
     };
     Ok(setup::find_gguf(&dirs))
@@ -721,5 +745,42 @@ mod tests {
         );
         assert_eq!(settings.llm.default_kind, LlmKind::Managed);
         assert!(!settings.skip_reports);
+    }
+
+    #[test]
+    fn default_model_dirs_prioritizes_downloads_then_env_then_common_and_deduplicates() {
+        let base = tempfile::Builder::new()
+            .prefix("bbb-setup-commands-model-dirs-")
+            .tempdir()
+            .unwrap();
+        let downloads = base.path().join("downloads");
+        let env_models = base.path().join("env-models");
+        let settings_models = base.path().join("settings-models");
+        let home = base.path().join("home");
+        let user_models = home.join("models");
+        for dir in [&downloads, &env_models, &settings_models, &user_models] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let env = DetectEnv {
+            user_profile: Some(home),
+            ..DetectEnv::default()
+        };
+
+        let dirs = default_model_dirs(
+            downloads.clone(),
+            Some(env_models.as_os_str().to_os_string()),
+            &settings_models.to_string_lossy(),
+            &env,
+        );
+        assert_eq!(dirs, vec![downloads.clone(), env_models, settings_models, user_models.clone()]);
+
+        // Duplicate BBB_MODELS_DIR equal to downloads is not added twice.
+        let deduped = default_model_dirs(
+            downloads.clone(),
+            Some(downloads.as_os_str().to_os_string()),
+            "",
+            &env,
+        );
+        assert_eq!(deduped, vec![downloads, user_models]);
     }
 }

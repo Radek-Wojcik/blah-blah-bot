@@ -55,6 +55,7 @@ export interface SetupWorld {
 export const DEMO_LLAMA = "C:\\Tools\\llama\\llama-server.exe";
 export const DEMO_LLM = "D:\\Models\\gemma-4-12b-q4_k_m.gguf";
 const DEMO_LLM_SMALL = "D:\\Models\\gemma-4-4b-q4_k_m.gguf";
+const DEMO_VISION = "D:\\Models\\Qwen3VL-8B-Instruct-Q4_K_M.gguf";
 const DEMO_MMPROJ = "D:\\Models\\mmproj-gemma-4-12b-f16.gguf";
 const GB = 1024 ** 3;
 
@@ -62,6 +63,7 @@ export function demoGgufs(): GgufFile[] {
   return [
     { path: DEMO_LLM, size: Math.round(7.3 * GB), kind: "llm" },
     { path: DEMO_LLM_SMALL, size: Math.round(2.5 * GB), kind: "llm" },
+    { path: DEMO_VISION, size: Math.round(5.1 * GB), kind: "vision" },
     { path: DEMO_MMPROJ, size: Math.round(0.9 * GB), kind: "mmproj" },
   ];
 }

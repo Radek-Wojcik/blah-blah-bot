@@ -474,7 +474,13 @@ export function DraftEditor(props: {
         </>
       )}
 
-      {pane === "report" && <ReportPane meetingId={meetingId} view={view} />}
+      {pane === "report" && (
+        <ReportPane
+          meetingId={meetingId}
+          view={view}
+          onOpenTranscript={() => onOpenTranscript(0)}
+        />
+      )}
 
       {(draft.statusProposals?.length ?? 0) > 0 || !locked ? (
         <StatusProposals
@@ -1351,7 +1357,15 @@ const VARIANTS: { value: RenderVariant; label: string }[] = [
 ];
 
 /** The report as the layout renders it, as plain text (escaped, never interpreted as HTML). */
-function ReportPane({ meetingId, view }: { meetingId: string; view: DraftView }) {
+function ReportPane({
+  meetingId,
+  view,
+  onOpenTranscript,
+}: {
+  meetingId: string;
+  view: DraftView;
+  onOpenTranscript: () => void;
+}) {
   const backend = useBackend();
   const [variant, setVariant] = useState<RenderVariant>("markdown");
   const [chat, setChat] = useState<string | null>(null);
@@ -1451,6 +1465,7 @@ function ReportPane({ meetingId, view }: { meetingId: string; view: DraftView })
           source={text}
           variant={variant === "chat" ? "discord" : "github"}
           label={variant === "chat" ? "Discord message preview" : "Report preview"}
+          onOpenTranscript={onOpenTranscript}
         />
       ) : (
         <pre className="report-pre" aria-label="Rendered report" tabIndex={0}>

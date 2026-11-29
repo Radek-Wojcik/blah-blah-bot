@@ -220,6 +220,7 @@ export function createTauriBackend(): Backend {
     saveDetectionSettings: (settings) => invoke("save_detection_settings", { settings }),
     detectionPrompt: () => invoke("detection_prompt"),
     answerDetection: (key, answer) => invoke("answer_detection", { key, answer }),
+    openExternalUrl: (url) => invoke("open_external_url", { url }),
     onRecordingState: (cb) => listen("recording-state", (e) => cb(e.payload as never)),
     onRecordingLevels: (cb) => listen("recording-levels", (e) => cb(e.payload as never)),
     onMeetingsChanged: (cb) => listen("meetings-changed", () => cb()),

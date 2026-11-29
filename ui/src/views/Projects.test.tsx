@@ -283,7 +283,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await act(async () => {
       helpBtn.click();
     });
-    expect(host.querySelector(".help-popover-card")).not.toBeNull();
+    expect(document.querySelector(".help-popover-card")).not.toBeNull();
 
     // Enable local save & override LLM backend.
     const autoExportCheck = host.querySelector<HTMLInputElement>(
@@ -369,7 +369,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await act(async () => {
       help.click();
     });
-    expect(host.querySelector(".help-popover-card")!.textContent).toContain("several GB");
+    expect(document.querySelector(".help-popover-card")!.textContent).toContain("several GB");
 
     await setSelectValue(select, "keep");
     await act(async () => {

@@ -76,21 +76,15 @@ test.describe("first-run wizard on the mock backend", () => {
     await expect(page.getByText("The screenshot model is downloaded.")).toBeVisible();
     await next(page);
 
-    // Summary: all seven items ready.
+    // Summary: all seven items ready, step 7 of 7, then Finish enters the main window.
     await expect(title(page, "Summary")).toBeVisible();
+    await expect(page.getByText(/step 7 of 7/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: /First project/ })).toHaveCount(0);
     const items = page.getByRole("list", { name: "Readiness" }).getByRole("listitem");
     await expect(items).toHaveCount(7);
     await expect(items.getByText("Ready", { exact: true })).toHaveCount(7);
     await expect(page.getByText("Everything needed is ready.")).toBeVisible();
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
-
-    // First cycle, then the main window without a readiness banner.
-    await expect(title(page, "First project")).toBeVisible();
-    await page.getByLabel("Project id").fill("WEEKLY");
-    await page.getByLabel("Project name").fill("Weekly sync");
-    await page.getByRole("button", { name: "Create first project" }).click();
-    await expect(page.getByText("Project WEEKLY was created.")).toBeVisible();
-    await page.getByRole("button", { name: "Finish" }).click();
+    await page.getByRole("button", { name: "Finish", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Projects", level: 2 })).toBeVisible();
     await expect(page.getByText(/Setup is incomplete/)).toHaveCount(0);
   });
@@ -108,9 +102,6 @@ test.describe("first-run wizard on the mock backend", () => {
     await expect(
       page.getByRole("list", { name: "Readiness" }).getByText("Skipped", { exact: true }),
     ).toHaveCount(1);
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
-    // The demo already has cycles: the step says so and only offers to finish.
-    await expect(page.getByText(/There are already \d+ projects\./)).toBeVisible();
     await page.getByRole("button", { name: "Finish", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Projects", level: 2 })).toBeVisible();
     await expect(page.getByText(/Setup is incomplete/)).toHaveCount(0);
@@ -136,7 +127,7 @@ test.describe("first-run wizard on the mock backend", () => {
 
     // The summary still lists it, with a way back to the fix.
     await goTo(page, /Summary/);
-    await expect(page.getByRole("button", { name: "Continue anyway" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Finish anyway" })).toBeVisible();
     await page.getByRole("button", { name: "Fix llama-server" }).click();
     await expect(title(page, "llama-server")).toBeVisible();
   });

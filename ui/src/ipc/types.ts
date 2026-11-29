@@ -544,8 +544,8 @@ export interface GgufFile {
   path: string;
   /** Bytes. */
   size: number;
-  /** `mmproj` is the projector of a vision model, not a language model. */
-  kind: "llm" | "mmproj";
+  /** `vision` and `mmproj` belong to screenshot analysis, not the text-only language model picker. */
+  kind: "llm" | "vision" | "mmproj";
 }
 
 export type SetupPathKind = "uv" | "llamaServer" | "llmModel" | "workerDir" | "modelsDir";
