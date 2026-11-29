@@ -1041,13 +1041,177 @@ impl Processing {
             .enqueue(meeting_id, &json)
             .map_err(|e| IpcError::new("internal", e.to_string()))?;
         if !created {
-            self.apply_llm_to_existing_job(meeting_id, &options)?;
-            self.refresh_skip_vision(meeting_id)?;
+            let never_started = {
+                let store = self.store.lock().map_err(poisoned)?;
+                store
+                    .get_job(meeting_id)?
+                    .is_some_and(|j| j.stages.iter().all(|s| s.attempts == 0))
+            };
+            if never_started {
+                let store = self.store.lock().map_err(poisoned)?;
+                store.set_job_options(meeting_id, &json, queue::now_ms())?;
+            } else {
+                self.apply_llm_to_existing_job(meeting_id, &options)?;
+                self.refresh_skip_vision(meeting_id)?;
+            }
+            // If a previous auto-process attempt persisted a failed job, reset failed stages so
+            // manual "Process now" can run it.
+            self.supervisor
+                .retry(meeting_id)
+                .map_err(|e| IpcError::new("internal", e.to_string()))?;
         }
         self.had_active_jobs.store(true, Ordering::SeqCst);
         self.emit_queue();
         self.wake_driver();
         Ok(())
+    }
+
+    /// Persist an automatic-processing failure as a failed job in the store so it remains visible
+    /// in Queue and Meetings even when all windows are hidden or closed at stop time.
+    /// Does nothing if a job already exists for the meeting (e.g. manually enqueued).
+    fn record_auto_process_failure(&self, meeting_id: &str, options: &JobOptions, message: &str) {
+        let json = serde_json::to_string(options).unwrap_or_else(|_| "{}".into());
+        let names: Vec<&str> = queue::STAGES.iter().map(|s| s.as_str()).collect();
+        let now = queue::now_ms();
+        let persisted = match self.store.lock() {
+            Ok(store) => {
+                if store.get_meeting(meeting_id).ok().flatten().is_none()
+                    || store.get_job(meeting_id).ok().flatten().is_some()
+                {
+                    false
+                } else {
+                    match store.create_job(meeting_id, &names, &json, now) {
+                        Ok(true) => store
+                            .set_stage_status(
+                                meeting_id,
+                                queue::STAGES[0].as_str(),
+                                StageStatus::Failed,
+                                Some(message),
+                                now,
+                            )
+                            .is_ok(),
+                        _ => false,
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if persisted {
+            self.emit_queue();
+        }
+    }
+
+    /// Automatically enqueue a stopped recording when `process_after_recording == ProcessAfter::Now`.
+    ///
+    /// Idempotent: if a job already exists for `meeting_id`, returns `Ok(false)` without modifying
+    /// it. When automatic processing applies (setting is `Now` and the finished recording belongs
+    /// to a project) but cannot start, persists a failed job in the store so the error stays
+    /// visible in Queue/Meetings even if all windows are hidden, and returns `Err(e)`.
+    pub fn auto_process_after_stop<F, R>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<bool>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
+        let settings_snap = self.settings_snapshot();
+        if settings_snap.process_after_recording != ProcessAfter::Now {
+            return Ok(false);
+        }
+        let llm_settings = &settings_snap.llm;
+        let mut job = JobOptions {
+            skip_vision: should_skip_vision(&settings_snap),
+            ..JobOptions::default()
+        };
+        let plan_err = {
+            let store = self.store.lock().map_err(poisoned)?;
+            if store.get_job(meeting_id)?.is_some() {
+                return Ok(false);
+            }
+            let has_project = store
+                .get_report_settings(meeting_id)?
+                .and_then(|r| r.cycle_id)
+                .is_some_and(|c| !c.trim().is_empty());
+            if !has_project {
+                tracing::info!(
+                    meeting = %meeting_id,
+                    "skipping automatic processing: recording has no project"
+                );
+                return Ok(false);
+            }
+            let details = store
+                .get_meeting(meeting_id)?
+                .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
+            if !matches!(
+                details.meeting.state,
+                store::MeetingState::Stopped | store::MeetingState::Recovered
+            ) {
+                return Err(IpcError::new(
+                    "invalid_state",
+                    "only a finished recording can be processed",
+                ));
+            }
+            let mut first_err: Option<IpcError> = None;
+            if let Err(e) = crate::draft_commands::ensure_draft_unlocked(&store, meeting_id) {
+                first_err = Some(e);
+            }
+            if first_err.is_none() {
+                match llm::choose_llm(&store, meeting_id, llm_settings, None, &key_present) {
+                    Ok(chosen) => job.llm = chosen,
+                    Err(e) => first_err = Some(e),
+                }
+            }
+            // Apply project preferences even if LLM selection failed (e.g. missing API key) so a
+            // persisted failed job still carries project-derived options.
+            if let Err(e) =
+                apply_project_prefs_to_job_options(&store, meeting_id, llm_settings, &mut job)
+            {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            first_err
+        };
+        if let Some(err) = plan_err {
+            self.record_auto_process_failure(meeting_id, &job, &err.message);
+            return Err(err);
+        }
+        if let Err(err) = check_ready(&job) {
+            // If a manual Process succeeded while readiness was being checked, do not report a
+            // false failure or overwrite the existing job.
+            if self
+                .store
+                .lock()
+                .map_err(poisoned)?
+                .get_job(meeting_id)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            self.record_auto_process_failure(meeting_id, &job, &err.message);
+            return Err(err);
+        }
+        let json = serde_json::to_string(&job).unwrap_or_else(|_| "{}".into());
+        let names: Vec<&str> = queue::STAGES.iter().map(|s| s.as_str()).collect();
+        let created = {
+            let store = self.store.lock().map_err(poisoned)?;
+            if store.get_job(meeting_id)?.is_some() {
+                return Ok(false);
+            }
+            store
+                .create_job(meeting_id, &names, &json, queue::now_ms())
+                .map_err(|e| IpcError::new("internal", e.to_string()))?
+        };
+        if !created {
+            return Ok(false);
+        }
+        self.had_active_jobs.store(true, Ordering::SeqCst);
+        self.emit_queue();
+        self.wake_driver();
+        Ok(true)
     }
 
     /// Enqueue a processing job without immediately kicking the background driver.
@@ -1252,8 +1416,46 @@ impl Processing {
         set_skip_vision(&store, meeting_id, skip)
     }
 
-    pub fn retry(self: &Arc<Self>, meeting_id: &str) -> IpcResult<()> {
-        self.refresh_skip_vision(meeting_id)?;
+    /// Re-plan LLM/project preferences, verify setup readiness, refresh `skip_vision`, and reset
+    /// failed stages so a failed job (including one persisted by automatic post-stop processing)
+    /// can run with complete, up-to-date options.
+    pub fn retry_with<F, R>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<()>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
+        let settings_snap = self.settings_snapshot();
+        let llm_settings = &settings_snap.llm;
+        let options = {
+            let store = self.store.lock().map_err(poisoned)?;
+            let job = store
+                .get_job(meeting_id)?
+                .ok_or_else(|| IpcError::new("not_found", "job not found"))?;
+            crate::draft_commands::ensure_draft_unlocked(&store, meeting_id)?;
+            let mut options = JobOptions::from_json(&job.options);
+            let has_started = job.stages.iter().any(|s| s.attempts > 0);
+            let requested = if has_started {
+                options.llm.as_ref().map(|l| l.kind)
+            } else {
+                None
+            };
+            options.llm =
+                llm::choose_llm(&store, meeting_id, llm_settings, requested, &key_present)?;
+            apply_project_prefs_to_job_options(&store, meeting_id, llm_settings, &mut options)?;
+            options.skip_vision = should_skip_vision(&settings_snap);
+            options
+        };
+        check_ready(&options)?;
+        let json = serde_json::to_string(&options).unwrap_or_else(|_| "{}".into());
+        {
+            let store = self.store.lock().map_err(poisoned)?;
+            store.set_job_options(meeting_id, &json, queue::now_ms())?;
+        }
         self.supervisor
             .retry(meeting_id)
             .map_err(|e| IpcError::new("not_found", e.to_string()))?;
@@ -2980,6 +3182,415 @@ mod tests {
             last_m1 < first_m2,
             "m1 must finish all stages before m2 starts; order was: {:?}",
             *calls
+        );
+    }
+
+    #[test]
+    fn auto_process_enqueues_after_recorder_stop_when_setting_is_now() {
+        use crate::recording::Recorder;
+        use crate::recording_dto::StartRecordingRequest;
+        use recorder::session::ToneBackend;
+
+        let dir = test_tmp::TestDir::new("auto-process-now");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+        proc.modify_settings(|s| s.process_after_recording = ProcessAfter::Now)
+            .unwrap();
+
+        let report = store::ReportSettings {
+            cycle_id: Some("NOMAD".into()),
+            report_mode: Some("fixed".into()),
+            report_template: None,
+            meeting_type: None,
+            output_language: None,
+        };
+        let req = StartRecordingRequest {
+            title: Some("Auto test".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder.start(dir.path(), req, report).unwrap();
+        let meeting_id = recorder.stop().unwrap();
+
+        let enqueued = proc
+            .auto_process_after_stop(&meeting_id, |_| false, |_| Ok(()))
+            .expect("auto enqueue should succeed");
+        assert!(enqueued);
+
+        let q = proc.queue_state().unwrap();
+        assert_eq!(q.jobs.len(), 1);
+        assert_eq!(q.jobs[0].meeting_id, meeting_id);
+        assert!(
+            matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
+            "job must be queued (or waiting for the idle gate)"
+        );
+    }
+
+    #[test]
+    fn auto_process_skips_when_setting_is_ask_or_later_or_meeting_has_no_project() {
+        use crate::recording::Recorder;
+        use crate::recording_dto::StartRecordingRequest;
+        use recorder::session::ToneBackend;
+
+        let dir = test_tmp::TestDir::new("auto-process-skip");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+
+        let req_with = StartRecordingRequest {
+            title: Some("With project".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder
+            .start(
+                dir.path(),
+                req_with,
+                store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    report_mode: Some("fixed".into()),
+                    report_template: None,
+                    meeting_type: None,
+                    output_language: None,
+                },
+            )
+            .unwrap();
+        let with_project = recorder.stop().unwrap();
+
+        // Default is Ask: must not enqueue.
+        assert!(!proc
+            .auto_process_after_stop(&with_project, |_| false, |_| Ok(()))
+            .unwrap());
+        assert!(proc.queue_state().unwrap().jobs.is_empty());
+
+        // Later: must not enqueue.
+        proc.modify_settings(|s| s.process_after_recording = ProcessAfter::Later)
+            .unwrap();
+        assert!(!proc
+            .auto_process_after_stop(&with_project, |_| false, |_| Ok(()))
+            .unwrap());
+        assert!(proc.queue_state().unwrap().jobs.is_empty());
+
+        // Now, but recording has NO project: must not enqueue wrongly.
+        proc.modify_settings(|s| s.process_after_recording = ProcessAfter::Now)
+            .unwrap();
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m-no-project".into(),
+                title: "No project".into(),
+                started_unix_ms: 2,
+                duration_ms: Some(1_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-no-project".into(),
+            })
+            .unwrap();
+        }
+        assert!(!proc
+            .auto_process_after_stop("m-no-project", |_| false, |_| Ok(()))
+            .unwrap());
+        assert!(proc.queue_state().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn auto_process_surfaces_readiness_and_state_errors_instead_of_swallowing() {
+        let dir = test_tmp::TestDir::new("auto-process-errors");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m-err".into(),
+                title: "Err test".into(),
+                started_unix_ms: 1,
+                duration_ms: Some(1_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-err".into(),
+            })
+            .unwrap();
+            s.set_report_settings(
+                "m-err",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    report_mode: Some("fixed".into()),
+                    report_template: None,
+                    meeting_type: None,
+                    output_language: None,
+                },
+            )
+            .unwrap();
+        }
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+        proc.modify_settings(|s| s.process_after_recording = ProcessAfter::Now)
+            .unwrap();
+
+        // Setup readiness error is returned visibly AND persisted as a failed job so it stays
+        // visible in Queue/Meetings even when all windows are hidden.
+        let err = proc
+            .auto_process_after_stop(
+                "m-err",
+                |_| false,
+                |_| {
+                    Err(IpcError::new(
+                        "setup_worker_env",
+                        "Worker environment is missing.",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "setup_worker_env");
+        let q = proc.queue_state().unwrap();
+        assert_eq!(q.jobs.len(), 1);
+        assert_eq!(q.jobs[0].meeting_id, "m-err");
+        assert_eq!(q.jobs[0].state, JobState::Failed);
+        assert_eq!(
+            q.jobs[0].stages[0].error.as_deref(),
+            Some("Worker environment is missing.")
+        );
+
+        // Manual process afterwards clears the persisted failure and queues the job.
+        proc.process("m-err", JobOptions::default()).unwrap();
+        let q = proc.queue_state().unwrap();
+        assert!(
+            matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
+            "job must be queued (or waiting for the idle gate)"
+        );
+
+        // Invalid meeting state (e.g. still Recording) is surfaced visibly without creating a job.
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m-still-rec".into(),
+                title: "Still recording".into(),
+                started_unix_ms: 2,
+                duration_ms: None,
+                state: store::MeetingState::Recording,
+                dir: "m-still-rec".into(),
+            })
+            .unwrap();
+            s.set_report_settings(
+                "m-still-rec",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    report_mode: Some("fixed".into()),
+                    report_template: None,
+                    meeting_type: None,
+                    output_language: None,
+                },
+            )
+            .unwrap();
+        }
+        let err = proc
+            .auto_process_after_stop("m-still-rec", |_| false, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_state");
+        assert!(!proc
+            .queue_state()
+            .unwrap()
+            .jobs
+            .iter()
+            .any(|j| j.meeting_id == "m-still-rec"));
+    }
+
+    #[test]
+    fn auto_process_sets_skip_vision_before_readiness_and_failure_persistence() {
+        let dir = test_tmp::TestDir::new("auto-process-skip-vision");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m-vis".into(),
+                title: "Vision off".into(),
+                started_unix_ms: 1,
+                duration_ms: Some(1_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-vis".into(),
+            })
+            .unwrap();
+            s.set_report_settings(
+                "m-vis",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    report_mode: Some("fixed".into()),
+                    report_template: None,
+                    meeting_type: None,
+                    output_language: None,
+                },
+            )
+            .unwrap();
+        }
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+        proc.modify_settings(|s| {
+            s.process_after_recording = ProcessAfter::Now;
+            s.skip_screenshot_analysis = true;
+        })
+        .unwrap();
+
+        let mut seen_skip_vision = None;
+        let err = proc
+            .auto_process_after_stop(
+                "m-vis",
+                |_| false,
+                |job| {
+                    seen_skip_vision = Some(job.skip_vision);
+                    Err(IpcError::new(
+                        "setup_worker_env",
+                        "Worker environment is missing.",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "setup_worker_env");
+        assert_eq!(
+            seen_skip_vision,
+            Some(true),
+            "check_ready must see skip_vision = true when screenshot analysis is disabled"
+        );
+        let stored_opts = {
+            let s = store.lock().unwrap();
+            let row = s.get_job("m-vis").unwrap().expect("failed job persisted");
+            JobOptions::from_json(&row.options)
+        };
+        assert!(
+            stored_opts.skip_vision,
+            "persisted failed job must carry skip_vision = true"
+        );
+    }
+
+    #[test]
+    fn auto_process_plan_failure_persists_project_prefs_and_retry_replans_and_checks_readiness() {
+        let dir = test_tmp::TestDir::new("auto-process-plan-retry");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m-plan".into(),
+                title: "Plan fail".into(),
+                started_unix_ms: 1,
+                duration_ms: Some(1_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-plan".into(),
+            })
+            .unwrap();
+            s.set_report_settings(
+                "m-plan",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    report_mode: Some("fixed".into()),
+                    report_template: None,
+                    meeting_type: None,
+                    output_language: None,
+                },
+            )
+            .unwrap();
+            s.set_project_prefs(&store::ProjectPrefs {
+                cycle_id: "NOMAD".into(),
+                local_save_enabled: false,
+                local_save_dir: String::new(),
+                llm_kind_override: Some("external".into()),
+                llm_model_override: Some("qwen-local".into()),
+                audio_retention: None,
+            })
+            .unwrap();
+        }
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+        proc.modify_settings(|s| {
+            s.process_after_recording = ProcessAfter::Now;
+            s.skip_screenshot_analysis = true;
+            s.llm.cloud.base_url = "https://api.example.com/v1".into();
+            s.llm.cloud.model = "gpt-test".into();
+            s.llm.external.base_url = "http://127.0.0.1:11434/v1".into();
+            s.llm.external.model = "default-ext".into();
+        })
+        .unwrap();
+        // Force Cloud default in memory to simulate choose_llm failing (cloud_key_missing)
+        // before apply_project_prefs_to_job_options runs.
+        proc.settings.lock().unwrap().llm.default_kind = LlmKind::Cloud;
+
+        // Missing cloud API key causes choose_llm to fail during planning.
+        let err = proc
+            .auto_process_after_stop("m-plan", |_| false, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.code, "cloud_key_missing");
+
+        // Persisted failed job still carries skip_vision and project-derived LLM prefs.
+        let stored_opts = {
+            let s = store.lock().unwrap();
+            let row = s.get_job("m-plan").unwrap().expect("failed job persisted");
+            JobOptions::from_json(&row.options)
+        };
+        assert!(stored_opts.skip_vision);
+        let llm_after_fail = stored_opts.llm.expect("project prefs llm persisted");
+        assert_eq!(llm_after_fail.kind, LlmKind::External);
+        assert_eq!(llm_after_fail.model.as_deref(), Some("qwen-local"));
+
+        // Retry while cloud key is still missing refuses before queueing.
+        let retry_err = proc
+            .retry_with("m-plan", |_| false, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(retry_err.code, "cloud_key_missing");
+        assert_eq!(proc.queue_state().unwrap().jobs[0].state, JobState::Failed);
+
+        // User switches default to external; retry checks readiness and refuses if not ready.
+        proc.modify_settings(|s| {
+            s.llm.default_kind = LlmKind::External;
+        })
+        .unwrap();
+        let ready_err = proc
+            .retry_with(
+                "m-plan",
+                |_| false,
+                |_| Err(IpcError::new("setup_worker_env", "Worker env missing.")),
+            )
+            .unwrap_err();
+        assert_eq!(ready_err.code, "setup_worker_env");
+        assert_eq!(proc.queue_state().unwrap().jobs[0].state, JobState::Failed);
+
+        // Once ready, retry succeeds, updates options with project prefs, and queues the job.
+        let mut ready_seen_model = None;
+        proc.retry_with(
+            "m-plan",
+            |_| false,
+            |opts| {
+                ready_seen_model = opts.llm.as_ref().and_then(|l| l.model.clone());
+                Ok(())
+            },
+        )
+        .expect("retry should succeed once ready");
+        assert_eq!(ready_seen_model.as_deref(), Some("qwen-local"));
+        assert!(
+            matches!(
+                proc.queue_state().unwrap().jobs[0].state,
+                JobState::Queued | JobState::Waiting
+            ),
+            "job must be queued (or waiting for the idle gate)"
         );
     }
 }

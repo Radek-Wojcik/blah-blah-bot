@@ -6,10 +6,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-use crate::commands::{emit_meetings_changed, emit_state};
 use crate::ipc::{IpcError, IpcResult};
 use crate::overlay;
-use crate::recording_dto::RecordingState;
 use crate::settings::Settings;
 use crate::state::AppState;
 
@@ -264,11 +262,15 @@ fn on_record_hotkey(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.recorder.is_recording() {
         match state.recorder.stop() {
-            Ok(_) => {
-                state.browser().sync_recording(None);
-                overlay::cancel(app);
-                emit_state(app, &RecordingState::idle());
-                emit_meetings_changed(app);
+            Ok(meeting_id) => {
+                // Run stop finalization off the global-shortcut thread so readiness probing
+                // never blocks the UI loop; idle/meetings events still fire only after
+                // automatic enqueue (or failure persistence) finishes.
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app_handle.state::<AppState>();
+                    crate::commands::finish_recording_stop(&app_handle, state.inner(), meeting_id);
+                });
             }
             Err(e) => tracing::error!(error = %e, "stop from hotkey failed"),
         }
