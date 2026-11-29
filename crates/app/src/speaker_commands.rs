@@ -248,11 +248,8 @@ fn after_change(
             &before.participants,
             Some(&snap.meeting_dir),
         );
-        let after_names = voices::voice_display_names(
-            &snap.voices,
-            &snap.participants,
-            Some(&snap.meeting_dir),
-        );
+        let after_names =
+            voices::voice_display_names(&snap.voices, &snap.participants, Some(&snap.meeting_dir));
         let extra = voices::diff_voice_display_names(&before_names, &after_names);
         match voices::apply_speaker_sync_files(&snap, &extra) {
             Ok((_, title)) => new_title = title,
@@ -740,7 +737,8 @@ pub fn rename_participant(
         Some(old) if old != new_name => vec![(old, new_name)],
         _ => Vec::new(),
     };
-    let snaps = state.with_store(|s| collect_participant_sync_snapshots(s, &participant_id, &root))?;
+    let snaps =
+        state.with_store(|s| collect_participant_sync_snapshots(s, &participant_id, &root))?;
     let mut title_updates: Vec<(String, String)> = Vec::new();
     for snap in &snaps {
         match voices::apply_speaker_sync_files(snap, &extra) {
@@ -2152,10 +2150,9 @@ mod tests {
             Some(&p_ola.id),
         )
         .unwrap();
-        let snap1 =
-            voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
-                .unwrap()
-                .unwrap();
+        let snap1 = voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
+            .unwrap()
+            .unwrap();
         let before1_names = voices::voice_display_names(
             &before1.voices,
             &before1.participants,
@@ -2182,10 +2179,9 @@ mod tests {
             Some(&p_jan.id),
         )
         .unwrap();
-        let snap2 =
-            voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
-                .unwrap()
-                .unwrap();
+        let snap2 = voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
+            .unwrap()
+            .unwrap();
         let before2_names = voices::voice_display_names(
             &before2.voices,
             &before2.participants,
@@ -2217,10 +2213,9 @@ mod tests {
         // (never raw diarization label "SPEAKER_00").
         let before4 = snapshot_display_names(&lab.store, "m1");
         assign_voice_in(lab.repos(), &lab.store, "m1", "discord:SPEAKER_00", None).unwrap();
-        let snap4 =
-            voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
-                .unwrap()
-                .unwrap();
+        let snap4 = voices::collect_speaker_sync_snapshot(&lab.store, "m1", rec_root.path())
+            .unwrap()
+            .unwrap();
         let before4_names = voices::voice_display_names(
             &before4.voices,
             &before4.participants,
@@ -2232,7 +2227,10 @@ mod tests {
             Some(&snap4.meeting_dir),
         );
         let extra4 = voices::diff_voice_display_names(&before4_names, &after4);
-        assert_eq!(extra4, vec![("Janusz".to_string(), "Speaker 1".to_string())]);
+        assert_eq!(
+            extra4,
+            vec![("Janusz".to_string(), "Speaker 1".to_string())]
+        );
         voices::apply_speaker_sync_files(&snap4, &extra4).unwrap();
         let d4 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
         assert_eq!(d4.short_title.as_deref(), Some("Speaker 1 roadmap"));

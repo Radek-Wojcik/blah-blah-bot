@@ -235,7 +235,7 @@ pub fn substitute_speaker_labels(text: &str, replacements: &[(String, String)]) 
     if pairs.is_empty() || text.is_empty() {
         return text.to_string();
     }
-    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    pairs.sort_by_key(|pair| std::cmp::Reverse(pair.0.len()));
 
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(text.len());
@@ -248,8 +248,8 @@ pub fn substitute_speaker_labels(text: &str, replacements: &[(String, String)]) 
         let mut matched: Option<(&str, &str)> = None;
         if boundary_before {
             for &(from, to) in &pairs {
-                if rest.starts_with(from) {
-                    let after = rest[from.len()..].chars().next();
+                if let Some(tail) = rest.strip_prefix(from) {
+                    let after = tail.chars().next();
                     if after.is_none_or(|c| !is_word(c)) {
                         matched = Some((from, to));
                         break;
@@ -306,7 +306,10 @@ fn contains_generic_speaker_label(text: &str) -> bool {
         let mut offset = 0;
         while let Some(rel) = text[offset..].find(label) {
             let start = offset + rel;
-            let before_ok = text[..start].chars().next_back().is_none_or(|c| !is_word(c));
+            let before_ok = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word(c));
             let after_prefix = &text[start + label.len()..];
             let digits = after_prefix
                 .bytes()
@@ -625,7 +628,7 @@ pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
         (None, Vec::new(), true)
     } else if !new.assignees.is_empty() {
         let mut deduped: Vec<String> = Vec::new();
-        for who in new.assignees.into_iter().chain(new.assignee.into_iter()) {
+        for who in new.assignees.into_iter().chain(new.assignee) {
             let t = who.trim().to_string();
             if !deduped.contains(&t) {
                 deduped.push(t);
@@ -639,7 +642,11 @@ pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
         };
         (primary, multi, false)
     } else {
-        (new.assignee.map(|w| w.trim().to_string()), Vec::new(), false)
+        (
+            new.assignee.map(|w| w.trim().to_string()),
+            Vec::new(),
+            false,
+        )
     };
     let assignee_certainty = if assign_everyone || assignee.is_some() {
         CertaintyLevel::Stated

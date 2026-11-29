@@ -1137,10 +1137,11 @@ pub fn apply_speaker_sync_files(
     }
 
     let draft_files = crate::draft::DraftFiles::new(&snap.meeting_dir);
-    let draft_short_title_edited = draft_files
-        .exists()
-        .then(|| draft_files.load().ok().is_some_and(|d| d.short_title_edited))
-        .unwrap_or(false);
+    let draft_short_title_edited = draft_files.exists()
+        && draft_files
+            .load()
+            .ok()
+            .is_some_and(|d| d.short_title_edited);
 
     let mut changed = false;
     let mut new_title: Option<String> = None;
@@ -1148,8 +1149,7 @@ pub fn apply_speaker_sync_files(
         && !draft_short_title_edited
         && (snap.title_auto || crate::draft::is_auto_generated_title(&snap.title))
     {
-        let updated_title =
-            crate::draft::substitute_speaker_labels(&snap.title, &replacements);
+        let updated_title = crate::draft::substitute_speaker_labels(&snap.title, &replacements);
         if updated_title != snap.title {
             new_title = Some(updated_title);
             changed = true;
@@ -2183,7 +2183,10 @@ mod tests {
         let m2 = s.get_meeting("m2").unwrap().unwrap();
         assert_eq!(m2.meeting.title, "Speaker 1 custom title");
         let d2 = crate::draft::DraftFiles::new(&m2_dir).load().unwrap();
-        assert_eq!(d2.short_title.as_deref(), Some("Speaker 1 Q4 Launch Review"));
+        assert_eq!(
+            d2.short_title.as_deref(),
+            Some("Speaker 1 Q4 Launch Review")
+        );
         assert_eq!(d2.summary, "Ola agreed to ship.");
     }
 

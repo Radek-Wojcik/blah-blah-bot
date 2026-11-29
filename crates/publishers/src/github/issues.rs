@@ -473,12 +473,7 @@ impl Github {
         let returned_logins: Vec<String> = created
             .get("assignees")
             .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(login_of)
-                    .map(String::from)
-                    .collect()
-            })
+            .map(|list| list.iter().filter_map(login_of).map(String::from).collect())
             .unwrap_or_default();
         let assigned = returned_logins.first().cloned();
         let assignee_dropped = requested_logins.iter().any(|req| {

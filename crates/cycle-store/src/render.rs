@@ -1212,7 +1212,14 @@ mod tests {
 
     #[test]
     fn multi_assignee_and_everyone_render_in_markdown_and_discord() {
-        let mut multi = task("t1", "Pair on the mount", Some("alex"), None, Stated, Unknown);
+        let mut multi = task(
+            "t1",
+            "Pair on the mount",
+            Some("alex"),
+            None,
+            Stated,
+            Unknown,
+        );
         multi.assignees = vec!["alex".into(), "sam".into()];
         let mut everyone = task("t2", "Review release notes", None, None, Stated, Unknown);
         everyone.assign_everyone = true;
@@ -1233,7 +1240,10 @@ mod tests {
             ..opts()
         };
         let chat = render(&d, &participants, "{tasks}", &discord_opts).unwrap();
-        assert!(chat.contains("<@111111111111111111>, @Sam Sample"), "{chat}");
+        assert!(
+            chat.contains("<@111111111111111111>, @Sam Sample"),
+            "{chat}"
+        );
         assert!(chat.contains("(Everyone, due ?)"), "{chat}");
         assert!(!chat.contains("@everyone"), "{chat}");
     }

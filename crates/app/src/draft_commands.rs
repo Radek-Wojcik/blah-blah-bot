@@ -101,7 +101,11 @@ impl From<&Item> for ItemDto {
             item_type: i.item_type,
             text: i.text.clone(),
             assignee: i.assignee.clone(),
-            assignees: i.effective_assignees().into_iter().map(String::from).collect(),
+            assignees: i
+                .effective_assignees()
+                .into_iter()
+                .map(String::from)
+                .collect(),
             assign_everyone: i.assign_everyone,
             assignee_name: i.assignee_name.clone(),
             due: i.due.clone(),
@@ -602,16 +606,6 @@ pub fn set_sections(
         }
         ops::set_sections(d, out).map(|_| ())
     })
-}
-
-/// Updates the draft's `short_title` and marks `short_title_edited = true` so speaker name
-/// syncs never overwrite the user-authored title.
-pub fn set_short_title(
-    repos: &[CycleRepoSetting],
-    meeting_dir: &Path,
-    title: Option<String>,
-) -> IpcResult<DraftView> {
-    edit(repos, meeting_dir, |d| ops::set_short_title(d, title))
 }
 
 fn to_section(s: &SectionDto) -> Section {
@@ -1612,14 +1606,5 @@ mod tests {
             .find(|i| i.text == "Team retro")
             .unwrap();
         assert!(added.assign_everyone);
-    }
-
-    #[test]
-    fn set_short_title_marks_short_title_edited_on_disk() {
-        let (lab, dir) = lab_with_draft();
-        set_short_title(lab.repos(), &dir, Some("Speaker 1 Hand Edited".into())).unwrap();
-        let saved = DraftFiles::new(&dir).load().unwrap();
-        assert_eq!(saved.short_title.as_deref(), Some("Speaker 1 Hand Edited"));
-        assert!(saved.short_title_edited);
     }
 }

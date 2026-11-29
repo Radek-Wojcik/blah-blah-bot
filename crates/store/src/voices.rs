@@ -759,7 +759,11 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         for v in voices {
             let confirmed_code: i64 = if v.confirmed {
-                if v.auto_confirmed { 2 } else { 1 }
+                if v.auto_confirmed {
+                    2
+                } else {
+                    1
+                }
             } else {
                 0
             };
@@ -1018,7 +1022,8 @@ mod tests {
         manual_v.matched_participant = Some("p1".into());
 
         s.put_meeting_voices("m1", &[auto_v, manual_v]).unwrap();
-        s.set_voice_assignment("m1", "t:manual", Some("p1")).unwrap();
+        s.set_voice_assignment("m1", "t:manual", Some("p1"))
+            .unwrap();
 
         // Re-run speaker recognition: both voices now match p2.
         let mut auto_v2 = voice("t:auto");

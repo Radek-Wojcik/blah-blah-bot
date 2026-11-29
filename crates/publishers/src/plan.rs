@@ -648,7 +648,8 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 } else {
                     let mut logins = Vec::new();
                     for id in item.effective_assignees() {
-                        if let Some(gh) = input.cycle.participant(id).and_then(|p| p.github.as_ref())
+                        if let Some(gh) =
+                            input.cycle.participant(id).and_then(|p| p.github.as_ref())
                         {
                             if !logins.contains(gh) {
                                 logins.push(gh.clone());

@@ -703,21 +703,36 @@ fn multi_assignee_and_everyone_plan_all_github_users_and_notion_names() {
 
     let plan = case.explicit(&[PublishTarget::Github, PublishTarget::Notion]);
     let gh_multi: IssuePayload = serde_json::from_str(
-        &plan.ops.iter().find(|o| o.op_key == "issue:t-multi").unwrap().payload,
+        &plan
+            .ops
+            .iter()
+            .find(|o| o.op_key == "issue:t-multi")
+            .unwrap()
+            .payload,
     )
     .unwrap();
     assert_eq!(gh_multi.assignee.as_deref(), Some("alex-gh"));
     assert_eq!(gh_multi.assignees, vec!["alex-gh", "sam-gh"]);
 
     let gh_all: IssuePayload = serde_json::from_str(
-        &plan.ops.iter().find(|o| o.op_key == "issue:t-all").unwrap().payload,
+        &plan
+            .ops
+            .iter()
+            .find(|o| o.op_key == "issue:t-all")
+            .unwrap()
+            .payload,
     )
     .unwrap();
     assert_eq!(gh_all.assignee.as_deref(), Some("alex-gh"));
     assert_eq!(gh_all.assignees, vec!["alex-gh", "sam-gh"]);
 
     let notion_multi: NotionPayload = serde_json::from_str(
-        &plan.ops.iter().find(|o| o.op_key == "notion:t-multi").unwrap().payload,
+        &plan
+            .ops
+            .iter()
+            .find(|o| o.op_key == "notion:t-multi")
+            .unwrap()
+            .payload,
     )
     .unwrap();
     assert_eq!(notion_multi.assignee_id.as_deref(), Some("alex"));
@@ -732,7 +747,12 @@ fn multi_assignee_and_everyone_plan_all_github_users_and_notion_names() {
     assert!(!notion_multi.assign_everyone);
 
     let notion_all: NotionPayload = serde_json::from_str(
-        &plan.ops.iter().find(|o| o.op_key == "notion:t-all").unwrap().payload,
+        &plan
+            .ops
+            .iter()
+            .find(|o| o.op_key == "notion:t-all")
+            .unwrap()
+            .payload,
     )
     .unwrap();
     assert_eq!(notion_all.assignee_id, None);
@@ -746,7 +766,12 @@ fn multi_assignee_and_everyone_plan_all_github_users_and_notion_names() {
     case.draft = draft("m", vec![mixed], vec![]);
     let plan2 = case.explicit(&[PublishTarget::Notion]);
     let notion_mixed: NotionPayload = serde_json::from_str(
-        &plan2.ops.iter().find(|o| o.op_key == "notion:t-mixed").unwrap().payload,
+        &plan2
+            .ops
+            .iter()
+            .find(|o| o.op_key == "notion:t-mixed")
+            .unwrap()
+            .payload,
     )
     .unwrap();
     assert_eq!(notion_mixed.assignee_id.as_deref(), Some("sam"));

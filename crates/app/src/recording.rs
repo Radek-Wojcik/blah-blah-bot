@@ -556,7 +556,11 @@ mod tests {
             use_last_report: false,
         };
         custom_recorder
-            .start(&root.path().join("custom"), custom_req, ReportSettings::default())
+            .start(
+                &root.path().join("custom"),
+                custom_req,
+                ReportSettings::default(),
+            )
             .unwrap();
         let custom_id = custom_recorder.stop().unwrap();
 
@@ -569,7 +573,11 @@ mod tests {
             use_last_report: false,
         };
         default_recorder
-            .start(&root.path().join("default"), default_req, ReportSettings::default())
+            .start(
+                &root.path().join("default"),
+                default_req,
+                ReportSettings::default(),
+            )
             .unwrap();
         let default_id = default_recorder.stop().unwrap();
 

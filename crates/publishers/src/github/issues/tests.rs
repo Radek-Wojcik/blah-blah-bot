@@ -954,5 +954,8 @@ fn partial_silent_drop_and_trimmed_logins_are_handled() {
         .pop()
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
-    assert_eq!(body["assignees"], serde_json::json!(["alex-gh", "outsider-gh"]));
+    assert_eq!(
+        body["assignees"],
+        serde_json::json!(["alex-gh", "outsider-gh"])
+    );
 }

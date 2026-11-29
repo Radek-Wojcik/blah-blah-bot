@@ -1490,8 +1490,8 @@ impl Processing {
                 .unwrap_or_else(|| id.clone());
             let live_now = live.get(&id);
             let waiting_reason = self.supervisor.waiting_reason(&id);
-            let is_future_scheduled = job.scheduled_unix_ms.is_some_and(|ts| ts > now)
-                && !self.supervisor.is_forced(&id);
+            let is_future_scheduled =
+                job.scheduled_unix_ms.is_some_and(|ts| ts > now) && !self.supervisor.is_forced(&id);
             let mut queue_position: Option<u32> = None;
             let state = match queue::next_step(&job) {
                 Next::Finished => JobState::Done,
@@ -2765,7 +2765,9 @@ mod tests {
                 .unwrap();
             }
         }
-        let gate = Arc::new(CountingCountdownGate(std::sync::atomic::AtomicUsize::new(0)));
+        let gate = Arc::new(CountingCountdownGate(std::sync::atomic::AtomicUsize::new(
+            0,
+        )));
         let proc = Processing::new_for_test(
             store.clone(),
             dir.path(),
@@ -2829,13 +2831,10 @@ mod tests {
                 .unwrap();
             }
         }
-        let gate = Arc::new(CountingCountdownGate(std::sync::atomic::AtomicUsize::new(0)));
-        let proc = Processing::new_for_test(
-            store,
-            dir.path(),
-            Arc::new(FastRunner),
-            gate.clone(),
-        );
+        let gate = Arc::new(CountingCountdownGate(std::sync::atomic::AtomicUsize::new(
+            0,
+        )));
+        let proc = Processing::new_for_test(store, dir.path(), Arc::new(FastRunner), gate.clone());
         proc.supervisor.enqueue("m1", "{}").unwrap();
         proc.supervisor.enqueue("m2", "{}").unwrap();
 
@@ -2848,8 +2847,16 @@ mod tests {
         assert_eq!(gate.0.load(Ordering::SeqCst), 1);
 
         let qs_before = proc.queue_state().unwrap();
-        let j1_before = qs_before.jobs.iter().find(|j| j.meeting_id == "m1").unwrap();
-        let j2_before = qs_before.jobs.iter().find(|j| j.meeting_id == "m2").unwrap();
+        let j1_before = qs_before
+            .jobs
+            .iter()
+            .find(|j| j.meeting_id == "m1")
+            .unwrap();
+        let j2_before = qs_before
+            .jobs
+            .iter()
+            .find(|j| j.meeting_id == "m2")
+            .unwrap();
         assert_eq!(j1_before.queue_position, Some(1));
         assert_eq!(j1_before.state, JobState::Waiting);
         assert_eq!(
@@ -2887,10 +2894,7 @@ mod tests {
         struct RecordingRunner(Mutex<Vec<(String, Stage)>>);
         impl queue::StageRunner for RecordingRunner {
             fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((meeting_id.to_string(), stage));
+                self.0.lock().unwrap().push((meeting_id.to_string(), stage));
                 Ok(())
             }
         }
@@ -2916,12 +2920,8 @@ mod tests {
             .unwrap();
         }
         let runner = Arc::new(RecordingRunner(Mutex::new(Vec::new())));
-        let proc = Processing::new_for_test(
-            store,
-            dir.path(),
-            runner.clone(),
-            Arc::new(AlwaysGoGate),
-        );
+        let proc =
+            Processing::new_for_test(store, dir.path(), runner.clone(), Arc::new(AlwaysGoGate));
         proc.supervisor.enqueue("m2", "{}").unwrap();
 
         // Pass a missing/non-runnable head id ahead of m2; drive_once must not block m2.
@@ -2938,10 +2938,7 @@ mod tests {
         struct RecordingRunner(Mutex<Vec<(String, Stage)>>);
         impl queue::StageRunner for RecordingRunner {
             fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((meeting_id.to_string(), stage));
+                self.0.lock().unwrap().push((meeting_id.to_string(), stage));
                 Ok(())
             }
         }
@@ -2969,12 +2966,8 @@ mod tests {
             }
         }
         let runner = Arc::new(RecordingRunner(Mutex::new(Vec::new())));
-        let proc = Processing::new_for_test(
-            store,
-            dir.path(),
-            runner.clone(),
-            Arc::new(AlwaysGoGate),
-        );
+        let proc =
+            Processing::new_for_test(store, dir.path(), runner.clone(), Arc::new(AlwaysGoGate));
         proc.supervisor.enqueue("m1", "{}").unwrap();
         proc.supervisor.enqueue("m2", "{}").unwrap();
 

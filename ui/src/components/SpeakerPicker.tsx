@@ -127,9 +127,7 @@ export function SpeakerPicker(props: {
   const otherGroup = visible.filter((o) => !o.inCurrentProject && o.projects.length > 0);
   const globalGroup = visible.filter((o) => !o.inCurrentProject && o.projects.length === 0);
 
-  const buttonText = skipped
-    ? "Not a person / skip"
-    : selectedLabel || "Choose a name…";
+  const buttonText = skipped ? "Not a person / skip" : selectedLabel || "Choose a name…";
 
   const renderRow = (opt: SpeakerOption) => {
     const active = opt.id === selectedId && !skipped;

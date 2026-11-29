@@ -12,7 +12,12 @@ import {
 function makeOptions(count: number): SpeakerOption[] {
   return Array.from({ length: count }, (_, i) => ({
     id: `p-${i + 1}`,
-    name: i === 0 ? "Jan Kowalski" : i === 1 ? "Anna Nowak" : `Person ${String(i + 1).padStart(2, "0")}`,
+    name:
+      i === 0
+        ? "Jan Kowalski"
+        : i === 1
+          ? "Anna Nowak"
+          : `Person ${String(i + 1).padStart(2, "0")}`,
     projects: i % 3 === 0 ? ["NOMAD"] : i % 3 === 1 ? ["ATLAS"] : [],
     inCurrentProject: i % 3 === 0,
   }));

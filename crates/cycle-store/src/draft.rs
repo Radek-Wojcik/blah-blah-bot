@@ -133,7 +133,12 @@ impl Item {
                 out.push(trimmed);
             }
         }
-        if let Some(primary) = self.assignee.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(primary) = self
+            .assignee
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if !out.contains(&primary) {
                 out.insert(0, primary);
             }

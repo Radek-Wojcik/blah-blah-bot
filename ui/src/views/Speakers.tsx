@@ -207,8 +207,7 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
     const byId = new Map<string, SpeakerOption>();
     const currentIds = new Set((activeData?.participants ?? []).map((p) => p.id));
     for (const p of allProfiles) {
-      const inCurrent =
-        currentIds.has(p.id) || (!!cycleId && p.projects.includes(cycleId));
+      const inCurrent = currentIds.has(p.id) || (!!cycleId && p.projects.includes(cycleId));
       byId.set(p.id, {
         id: p.id,
         name: p.name,
@@ -387,7 +386,16 @@ function VoiceCard(props: {
   onAssignNew: (name: string) => Promise<boolean>;
   onMerge: (voiceId: string, into: string | null) => Promise<boolean>;
 }) {
-  const { group, currentProjectId, participants, speakerOptions, candidates, rejected, acceptedUndo, playing } = props;
+  const {
+    group,
+    currentProjectId,
+    participants,
+    speakerOptions,
+    candidates,
+    rejected,
+    acceptedUndo,
+    playing,
+  } = props;
   const { voice, merged } = group;
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");

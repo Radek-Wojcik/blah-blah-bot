@@ -268,7 +268,9 @@ describe("DraftEditor assigneeName", () => {
     await flush();
     expect(host.querySelector(".assignee-picker-popover")).not.toBeNull();
 
-    const checkboxes = [...host.querySelectorAll<HTMLInputElement>('.assignee-picker-popover input[type="checkbox"]')];
+    const checkboxes = [
+      ...host.querySelectorAll<HTMLInputElement>('.assignee-picker-popover input[type="checkbox"]'),
+    ];
     // Order: Everyone, Alex Example, Sam Sample
     expect(checkboxes).toHaveLength(3);
     act(() => {
@@ -297,7 +299,9 @@ describe("DraftEditor assigneeName", () => {
     });
     await flush();
 
-    const textInput = host.querySelector<HTMLInputElement>('input[aria-label="Text of the new item"]')!;
+    const textInput = host.querySelector<HTMLInputElement>(
+      'input[aria-label="Text of the new item"]',
+    )!;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     act(() => {
       setter.call(textInput, "Team sync task");
@@ -313,7 +317,9 @@ describe("DraftEditor assigneeName", () => {
     await flush();
 
     const formCheckboxes = [
-      ...host.querySelectorAll<HTMLInputElement>('form.add-form .assignee-picker-popover input[type="checkbox"]'),
+      ...host.querySelectorAll<HTMLInputElement>(
+        'form.add-form .assignee-picker-popover input[type="checkbox"]',
+      ),
     ];
     act(() => {
       formCheckboxes[0].click();

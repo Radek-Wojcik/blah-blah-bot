@@ -1956,7 +1956,10 @@ mod tests {
                     "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf".to_string(),
                     GgufKind::Vision
                 ),
-                ("Qwen3VL-8B-Instruct-Q4_K_M.gguf".to_string(), GgufKind::Vision),
+                (
+                    "Qwen3VL-8B-Instruct-Q4_K_M.gguf".to_string(),
+                    GgufKind::Vision
+                ),
                 ("Qwen3VL2B-Q4_K_M.gguf".to_string(), GgufKind::Vision),
                 ("mmproj-Qwen3VL-F16.gguf".to_string(), GgufKind::Mmproj),
             ]

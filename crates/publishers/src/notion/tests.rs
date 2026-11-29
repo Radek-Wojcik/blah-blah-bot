@@ -1134,7 +1134,10 @@ fn notion_mapping_handles_multiple_assignees_and_everyone() {
     // Select strips commas so Notion API accepts the option name.
     let props_sel = property_values(&map, &default_schema(), &r_multi, true).unwrap();
     let sel_name = props_sel["Assignee"]["select"]["name"].as_str().unwrap();
-    assert!(!sel_name.contains(','), "select option must not contain comma: {sel_name}");
+    assert!(
+        !sel_name.contains(','),
+        "select option must not contain comma: {sel_name}"
+    );
     assert!(sel_name.contains("Alex Example") && sel_name.contains("Sam Sample"));
 
     // When both `assignee` and `assignees` are populated with distinct people, neither is dropped.

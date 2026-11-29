@@ -413,10 +413,7 @@ export function addItem(draft: Draft, n: NewDraftItem): string {
   while (draft.items.some((i) => i.id === `u${String(k).padStart(3, "0")}`)) k += 1;
   const id = `u${String(k).padStart(3, "0")}`;
   const assignEveryone = Boolean(n.assignEveryone);
-  const rawList = [
-    ...(n.assignees ?? []),
-    ...(n.assignee ? [n.assignee] : []),
-  ];
+  const rawList = [...(n.assignees ?? []), ...(n.assignee ? [n.assignee] : [])];
   const assignees: string[] = [];
   if (!assignEveryone) {
     for (const raw of rawList) {

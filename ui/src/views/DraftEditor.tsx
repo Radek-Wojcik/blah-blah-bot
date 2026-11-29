@@ -1088,7 +1088,15 @@ function AssigneePicker(props: {
               style={{ width: "100%", marginBottom: 6 }}
             />
           )}
-          <div style={{ maxHeight: 200, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+          <div
+            style={{
+              maxHeight: 200,
+              overflowY: "auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
             <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
               <input
                 type="checkbox"
@@ -1144,7 +1152,9 @@ function AssigneePicker(props: {
             ))}
           </div>
           {(assignEveryone || assignees.length > 0) && (
-            <div style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--border, #333a47)" }}>
+            <div
+              style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--border, #333a47)" }}
+            >
               <button
                 type="button"
                 className="btn btn-small btn-ghost"
