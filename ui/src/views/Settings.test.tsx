@@ -99,6 +99,9 @@ describe("SettingsView", () => {
     expect(host.textContent).toContain("Hugging Face Token");
     expect(host.textContent).toContain("External / Cloud LLM API Keys");
     expect(host.textContent).toContain("no global Discord webhook here");
+    expect(host.textContent).toContain("309237746688");
+    expect(host.textContent).toContain("Install Link");
+    expect(host.textContent).toContain("None");
     expect(host.querySelector('input[placeholder*="discord.com/api/webhooks"]')).toBeNull();
 
     await clickTab("When to publish");

@@ -2333,6 +2333,13 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       return result;
     },
     deleteProject: async (cycleId, deleteMeetings) => {
+      if (
+        state.status === "recording" &&
+        state.meetingId !== null &&
+        cycleOf(state.meetingId) === cycleId
+      ) {
+        fail("busy", "Stop the recording first");
+      }
       cycles.deleteCycle(cycleId);
       projectPrefs.delete(cycleId);
       if (deleteMeetings) {
