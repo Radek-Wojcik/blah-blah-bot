@@ -408,9 +408,10 @@ test.describe("draft editor on the mock backend", () => {
     await page.mouse.down();
     await page.mouse.move(
       secondBox!.x + secondBox!.width / 2,
-      secondBox!.y + secondBox!.height - 4,
+      secondBox!.y + secondBox!.height * 0.75,
       { steps: 10 },
     );
+    await expect(items.nth(1)).toHaveClass(/item-drop-after/);
     await page.mouse.up();
 
     await expect(items.nth(0).locator(".item-text")).toHaveText(secondText);
@@ -438,7 +439,9 @@ test.describe("draft editor on the mock backend", () => {
       selfHandle!.y + selfHandle!.height / 2,
     );
     await page.mouse.down();
-    await page.mouse.move(selfBox!.x + selfBox!.width / 2, selfBox!.y + 4, { steps: 6 });
+    await page.mouse.move(selfBox!.x + selfBox!.width / 2, selfBox!.y + selfBox!.height * 0.25, {
+      steps: 6,
+    });
     await page.mouse.up();
     await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
 
@@ -448,9 +451,13 @@ test.describe("draft editor on the mock backend", () => {
       selfHandle2!.y + selfHandle2!.height / 2,
     );
     await page.mouse.down();
-    await page.mouse.move(aboveBox!.x + aboveBox!.width / 2, aboveBox!.y + aboveBox!.height - 4, {
-      steps: 6,
-    });
+    await page.mouse.move(
+      aboveBox!.x + aboveBox!.width / 2,
+      aboveBox!.y + aboveBox!.height * 0.75,
+      {
+        steps: 6,
+      },
+    );
     await page.mouse.up();
     await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
 
@@ -512,9 +519,10 @@ test.describe("draft editor on the mock backend", () => {
     expect(mHandle && mSecond).toBeTruthy();
     await page.mouse.move(mHandle!.x + mHandle!.width / 2, mHandle!.y + mHandle!.height / 2);
     await page.mouse.down();
-    await page.mouse.move(mSecond!.x + mSecond!.width / 2, mSecond!.y + mSecond!.height - 4, {
+    await page.mouse.move(mSecond!.x + mSecond!.width / 2, mSecond!.y + mSecond!.height * 0.75, {
       steps: 8,
     });
+    await expect(modalItems.nth(1)).toHaveClass(/item-drop-after/);
     await page.mouse.up();
     await expect(modalItems.nth(0).locator(".item-text")).toHaveText(secondModalText);
     await expect(modalItems.nth(1).locator(".item-text")).toHaveText(firstModalText);
