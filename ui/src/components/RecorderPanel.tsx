@@ -67,6 +67,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [switchingSystem, setSwitchingSystem] = useState(false);
   const cycleSelectId = useId();
   const modeSelectId = useId();
 
@@ -492,6 +493,36 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
           </select>
         </div>
       )}
+
+      {recording &&
+        state.sources
+          .filter((s) => s.silentWarning && (s.status === "recording" || s.status === "starting"))
+          .map((s) => (
+            <div key={`silence-${s.id}`} className="pick-warning" role="alert">
+              <span>{s.label}: no audio captured, try System audio</span>
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={switchingSystem}
+                onClick={() => {
+                  const sysId =
+                    sources.find((src) => src.kind === "system")?.id ?? "system:default";
+                  setSwitchingSystem(true);
+                  run(
+                    backend
+                      .addSource(sysId)
+                      .catch((e) => {
+                        if (!isIpcError(e) || e.code !== "source_already_added") throw e;
+                      })
+                      .then(() => backend.removeSource(s.id))
+                      .finally(() => setSwitchingSystem(false)),
+                  );
+                }}
+              >
+                Switch to System audio
+              </button>
+            </div>
+          ))}
 
       {doubled && (
         <p className="pick-warning" role="status">

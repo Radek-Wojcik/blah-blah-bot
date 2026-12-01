@@ -118,6 +118,9 @@ pub struct MeetingSummary {
     /// The draft is read-only because the meeting was published or has outbox operations.
     #[serde(default)]
     pub publish_locked: bool,
+    /// Post-recording/processing warning when a selected application track yielded almost no speech.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_warning: Option<String>,
 }
 
 impl From<store::MeetingSummary> for MeetingSummary {
@@ -135,6 +138,7 @@ impl From<store::MeetingSummary> for MeetingSummary {
             short_title: None,
             report_url: None,
             publish_locked: false,
+            audio_warning: None,
         }
     }
 }
@@ -174,11 +178,65 @@ pub fn read_draft_short_title(meeting_dir: &std::path::Path) -> Option<String> {
         .and_then(derive_short_title)
 }
 
-/// Populate `cycle_id`, `short_title` and `report_url` on a [`MeetingSummary`].
+/// Detect when a recorded application track (`process-loopback`) yielded almost no speech
+/// (< 5% of recording duration) while the microphone track had speech, unless the user already
+/// switched to `system-loopback` during the meeting.
+pub fn compute_audio_warning(
+    duration_ms: Option<i64>,
+    track_speech: &[(String, u64)],
+) -> Option<String> {
+    let duration_ms = u64::try_from(duration_ms?).ok()?;
+    if duration_ms == 0 || track_speech.is_empty() {
+        return None;
+    }
+    if track_speech
+        .iter()
+        .any(|(source, _)| source == "system-loopback")
+    {
+        return None;
+    }
+    let mic_speech_ms: u64 = track_speech
+        .iter()
+        .filter(|(source, _)| source == "mic" || source == "microphone")
+        .map(|(_, speech_ms)| *speech_ms)
+        .sum();
+    if mic_speech_ms < 1_000 {
+        return None;
+    }
+    let has_app_track = track_speech
+        .iter()
+        .any(|(source, _)| source == "process-loopback");
+    if !has_app_track {
+        return None;
+    }
+    let total_app_speech_ms: u64 = track_speech
+        .iter()
+        .filter(|(source, _)| source == "process-loopback")
+        .map(|(_, speech_ms)| *speech_ms)
+        .sum();
+    let low_app_speech = total_app_speech_ms.saturating_mul(100) < duration_ms.saturating_mul(5);
+    low_app_speech.then(|| {
+        "Application audio captured almost no speech (< 5% of recording). Try System audio next time."
+            .to_string()
+    })
+}
+
+/// Populate `cycle_id`, `short_title`, `report_url`, `publish_locked` and `audio_warning` on a [`MeetingSummary`].
 pub fn enrich_meeting_summary(
     store: &store::Store,
     recordings_root: &std::path::Path,
     dir: &str,
+    summary: &mut MeetingSummary,
+) {
+    enrich_meeting_summary_with_speech(store, recordings_root, dir, None, summary);
+}
+
+/// Same as [`enrich_meeting_summary`], reusing pre-fetched per-track speech totals when available.
+pub fn enrich_meeting_summary_with_speech(
+    store: &store::Store,
+    recordings_root: &std::path::Path,
+    dir: &str,
+    track_speech: Option<&[(String, u64)]>,
     summary: &mut MeetingSummary,
 ) {
     let publication = store.get_publication(&summary.id).ok().flatten();
@@ -197,6 +255,21 @@ pub fn enrich_meeting_summary(
     summary.short_title = read_draft_short_title(&recordings_root.join(dir));
     summary.report_url = publication.and_then(|p| p.report_url);
     summary.publish_locked = publishers::flow::is_locked(store, &summary.id).unwrap_or(false);
+    let owned_speech;
+    let speech = match track_speech {
+        Some(s) => s,
+        None => {
+            owned_speech = match store.meeting_track_speech(&summary.id) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(meeting = %summary.id, error = %e, "could not query meeting track speech");
+                    Vec::new()
+                }
+            };
+            &owned_speech
+        }
+    };
+    summary.audio_warning = compute_audio_warning(summary.duration_ms, speech);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -346,5 +419,195 @@ mod background_error_tests {
         assert_eq!(summary.cycle_id.as_deref(), Some("ZERO-PROJ"));
         let json = serde_json::to_value(&summary).unwrap();
         assert_eq!(json["cycleId"], "ZERO-PROJ");
+    }
+
+    #[test]
+    fn post_recording_audio_warning_triggers_when_app_track_has_low_speech() {
+        // N-39 case: 1972 s recording, mic 568 s speech, app 3.9 s (< 5%).
+        let low = vec![("mic".into(), 568_000), ("process-loopback".into(), 3_900)];
+        assert!(compute_audio_warning(Some(1_972_000), &low).is_some());
+
+        // Also matches "microphone" source name.
+        let low_microphone = vec![
+            ("microphone".into(), 568_000),
+            ("process-loopback".into(), 3_900),
+        ];
+        assert!(compute_audio_warning(Some(1_972_000), &low_microphone).is_some());
+
+        // User switched to System audio mid-meeting -> no false-positive warning.
+        let switched = vec![
+            ("mic".into(), 568_000),
+            ("process-loopback".into(), 0),
+            ("system-loopback".into(), 400_000),
+        ];
+        assert!(compute_audio_warning(Some(1_972_000), &switched).is_none());
+
+        // Normal call: app track has 300 s (> 5%) -> no warning.
+        let ok = vec![
+            ("mic".into(), 568_000),
+            ("process-loopback".into(), 300_000),
+        ];
+        assert!(compute_audio_warning(Some(1_972_000), &ok).is_none());
+
+        // Silent meeting (mic also < 1 s) -> no warning.
+        let silent = vec![("mic".into(), 200), ("process-loopback".into(), 0)];
+        assert!(compute_audio_warning(Some(1_972_000), &silent).is_none());
+
+        // Multi-track process-loopback (silent UI root PID + active ExtraTrack PID) -> no warning.
+        let multi_app = vec![
+            ("mic".into(), 568_000),
+            ("process-loopback".into(), 0),
+            ("process-loopback".into(), 300_000),
+        ];
+        assert!(compute_audio_warning(Some(1_972_000), &multi_app).is_none());
+    }
+
+    #[test]
+    fn real_store_track_speech_queries_and_enrich_summary_work_end_to_end() {
+        let dir = test_tmp::TestDir::new("ipc-track-speech");
+        let store = store::Store::open_in_memory().unwrap();
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-warn".into(),
+                title: "Discord call".into(),
+                started_unix_ms: 1_000,
+                duration_ms: Some(1_000_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-warn".into(),
+            })
+            .unwrap();
+        store
+            .upsert_track(
+                "m-warn",
+                &store::Track {
+                    name: "mic".into(),
+                    source: "mic".into(),
+                    pid: None,
+                    offset_ms: 0.0,
+                    ended: true,
+                    end_offset_ms: Some(1_000_000.0),
+                    total_samples: Some(16_000_000),
+                },
+            )
+            .unwrap();
+        store
+            .upsert_track(
+                "m-warn",
+                &store::Track {
+                    name: "pid-2864".into(),
+                    source: "process-loopback".into(),
+                    pid: Some(2864),
+                    offset_ms: 0.0,
+                    ended: true,
+                    end_offset_ms: Some(1_000_000.0),
+                    total_samples: Some(16_000_000),
+                },
+            )
+            .unwrap();
+        store
+            .put_meeting_voices(
+                "m-warn",
+                &[
+                    store::VoiceRow {
+                        voice_id: "mic:S0".into(),
+                        track: "mic".into(),
+                        label: "S0".into(),
+                        embedding: vec![],
+                        speech_ms: 400_000,
+                        decision: store::VoiceDecision::Unknown,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: None,
+                        confirmed: false,
+                        auto_confirmed: false,
+                        merged_into: None,
+                    },
+                    store::VoiceRow {
+                        voice_id: "pid-2864:S0".into(),
+                        track: "pid-2864".into(),
+                        label: "S0".into(),
+                        embedding: vec![],
+                        speech_ms: 2_000,
+                        decision: store::VoiceDecision::Unknown,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: None,
+                        confirmed: false,
+                        auto_confirmed: false,
+                        merged_into: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let single = store.meeting_track_speech("m-warn").unwrap();
+        assert_eq!(single.len(), 2);
+        let all = store.list_all_track_speech().unwrap();
+        let batch = all.get("m-warn").unwrap();
+        assert_eq!(batch.len(), 2);
+
+        let mut summary: MeetingSummary = store.list_summaries().unwrap().remove(0).into();
+        enrich_meeting_summary_with_speech(&store, dir.path(), "m-warn", Some(batch), &mut summary);
+        assert!(summary.audio_warning.is_some());
+
+        let mut summary_single: MeetingSummary = store.list_summaries().unwrap().remove(0).into();
+        enrich_meeting_summary_with_speech(&store, dir.path(), "m-warn", None, &mut summary_single);
+        assert_eq!(summary.audio_warning, summary_single.audio_warning);
+
+        // Second meeting with tracks that have 0 rows in meeting_voices: verifies LEFT JOIN +
+        // COALESCE(..., 0) and that speech from m-warn does not leak into m-zero-voices.
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-zero-voices".into(),
+                title: "Empty voices call".into(),
+                started_unix_ms: 2_000,
+                duration_ms: Some(600_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-zero-voices".into(),
+            })
+            .unwrap();
+        store
+            .upsert_track(
+                "m-zero-voices",
+                &store::Track {
+                    name: "mic".into(),
+                    source: "mic".into(),
+                    pid: None,
+                    offset_ms: 0.0,
+                    ended: true,
+                    end_offset_ms: Some(600_000.0),
+                    total_samples: Some(9_600_000),
+                },
+            )
+            .unwrap();
+        store
+            .upsert_track(
+                "m-zero-voices",
+                &store::Track {
+                    name: "pid-9999".into(),
+                    source: "process-loopback".into(),
+                    pid: Some(9999),
+                    offset_ms: 0.0,
+                    ended: true,
+                    end_offset_ms: Some(600_000.0),
+                    total_samples: Some(9_600_000),
+                },
+            )
+            .unwrap();
+
+        let all_two = store.list_all_track_speech().unwrap();
+        let zero_batch = all_two.get("m-zero-voices").unwrap();
+        assert_eq!(zero_batch.len(), 2);
+        assert!(zero_batch.iter().all(|(_, ms)| *ms == 0));
+        assert_eq!(
+            all_two
+                .get("m-warn")
+                .unwrap()
+                .iter()
+                .map(|(_, ms)| *ms)
+                .sum::<u64>(),
+            402_000
+        );
+        assert!(compute_audio_warning(Some(600_000), zero_batch).is_none());
     }
 }

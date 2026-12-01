@@ -3,8 +3,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import { createMockBackend } from "../ipc/mock";
+import { RecorderPanel } from "../components/RecorderPanel";
 import type { QueueState } from "../ipc/types";
 import { Main } from "./Main";
+import { MeetingDetailView } from "./MeetingDetail";
 import { Modal } from "./Modal";
 import { ProcessPrompt } from "./ProcessPrompt";
 import { formatEta, nextLocalMidnightMs, QueueView, startOfLocalDayMs } from "./Queue";
@@ -940,5 +942,85 @@ describe("QueueView", () => {
     expect(
       host.querySelector('article[aria-label="Queued two"] .badge-queue-pos')?.textContent,
     ).toBe("#2");
+  });
+
+  it("shows silence warning with one-click switch to System audio during recording", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    vi.spyOn(backend, "recordingState").mockResolvedValue({
+      status: "recording",
+      meetingId: "m-live",
+      elapsedMs: 42_000,
+      screenshotCount: 0,
+      sources: [
+        {
+          id: "mic:default",
+          label: "Microphone (USB headset)",
+          kind: "microphone",
+          status: "recording",
+          offsetMs: 0,
+          level: 0.42,
+        },
+        {
+          id: "app:discord",
+          label: "Discord",
+          kind: "application",
+          status: "recording",
+          offsetMs: 0,
+          level: 0,
+          silentWarning: true,
+        },
+      ],
+    });
+    const addSpy = vi.spyOn(backend, "addSource").mockResolvedValue(undefined);
+    const removeSpy = vi.spyOn(backend, "removeSource").mockResolvedValue(undefined);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecorderPanel />
+        </BackendProvider>,
+      );
+    });
+    await flush(4);
+
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Discord: no audio captured, try System audio");
+    const switchBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Switch to System audio",
+    );
+    expect(switchBtn).toBeDefined();
+
+    await act(async () => {
+      switchBtn!.click();
+    });
+    await flush(4);
+
+    expect(addSpy).toHaveBeenCalledWith("system:default");
+    expect(removeSpy).toHaveBeenCalledWith("app:discord");
+  });
+
+  it("surfaces post-recording audioWarning on MeetingDetailView", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const base = await backend.getMeeting("m5");
+    vi.spyOn(backend, "getMeeting").mockResolvedValue({
+      ...base,
+      summary: {
+        ...base.summary,
+        audioWarning:
+          "Application audio captured almost no speech (< 5% of recording). Try System audio next time.",
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <MeetingDetailView meetingId="m5" onBack={() => {}} onOpenQueue={() => {}} />
+        </BackendProvider>,
+      );
+    });
+    await flush(4);
+
+    const status = host.querySelector('[role="status"]');
+    expect(status?.textContent).toContain("Application audio captured almost no speech");
   });
 });

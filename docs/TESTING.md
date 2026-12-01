@@ -365,3 +365,17 @@ The regression suite, the report with the go/no-go recommendation and the ten ho
 
 
 
+
+## 20. Meeting Apps & Discord Audio Capture Manual Checklist (R3-0)
+
+Verify on a real Windows machine with a second call participant before release:
+
+| Scenario | Sources selected | Expected result |
+|---|---|---|
+| **Discord** (voice call with another person) | `Microphone` + `Discord` (under **Meeting apps**, single grouped entry) | Live level meter moves when the remote participant speaks (not only on mute/UI sounds); both mic and remote speech appear in the processed meeting with two distinct speakers. |
+| **Microsoft Teams** (`ms-teams.exe` / WebView2) | `Microphone` + `Microsoft Teams` | Single `Microsoft Teams` source captures remote voices; both speakers appear in the meeting. |
+| **Zoom** (`Zoom.exe` / `CptHost.exe`) | `Microphone` + `Zoom` | Single `Zoom` source captures remote voices; both speakers appear in the meeting. |
+| **Google Meet in Chrome** | `Microphone` + `Chrome (whole browser)` (or single captured tab) | Remote participants' speech is captured; both speakers appear in the meeting. |
+| **Meet / Teams in Microsoft Edge** | `Microphone` + `Microsoft Edge` | Single `Microsoft Edge` source captures tab audio; both speakers appear in the meeting. |
+| **Bluetooth / USB headset output** | `Microphone` + meeting app (and re-test with `System audio (everything you hear)`) | Both process loopback and `System audio (everything you hear)` capture remote audio on the active headset without feedback loops. |
+| **Silence warning & System audio fallback** | `Microphone` + a silent app source | After ~35 s of mic activity with zero signal on the app source, `<App>: no audio captured, try System audio` appears; clicking **Switch to System audio** swaps to `System audio (everything you hear)` mid-recording. |

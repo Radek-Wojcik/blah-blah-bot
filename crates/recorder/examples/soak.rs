@@ -75,7 +75,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session.add_source(SourceSpec::Microphone, "microphone")?;
     }
     for pid in &args.pids {
-        session.add_source(SourceSpec::Application { pid: *pid }, &format!("pid {pid}"))?;
+        session.add_source(
+            SourceSpec::Application {
+                pid: *pid,
+                extra_pids: vec![],
+            },
+            &format!("pid {pid}"),
+        )?;
     }
 
     let cpus = logical_cpus() as f64;
