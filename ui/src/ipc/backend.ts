@@ -189,8 +189,6 @@ export interface Backend {
   createParticipant(name: string, cycleId?: string): Promise<ParticipantView>;
   renameParticipant(participantId: string, name: string): Promise<void>;
   deleteParticipant(participantId: string): Promise<void>;
-  /** Forget the voice of a participant but keep the name. */
-  resetProfile(participantId: string): Promise<void>;
   /** Delete every profile, stored voice embedding and sample clip. */
   deleteVoiceData(): Promise<void>;
 
@@ -510,8 +508,6 @@ export interface Backend {
   addProfileToProject(participantId: string, cycleId: string): Promise<GlobalVoiceProfile>;
   /** Unlink a voice profile from a project/cycle (keeps global profile & samples intact). */
   removeProfileFromProject(participantId: string, cycleId: string): Promise<GlobalVoiceProfile>;
-  /** Merge two voice profiles (`dropId` into `keepId`). */
-  mergeParticipants(keepId: string, dropId: string): Promise<GlobalVoiceProfile>;
   /** Undo a naming decision on a voice, optionally unlinking from `unlinkCycleId`. */
   undoVoiceDecision(
     meetingId: string,

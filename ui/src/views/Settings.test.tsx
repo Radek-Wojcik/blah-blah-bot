@@ -308,7 +308,8 @@ describe("SettingsView", () => {
     // Project membership badges shown for mock profiles.
     const list = host.querySelector('ul[aria-label="Voice profiles"]')!;
     expect(list.textContent).toContain("Alex Demo");
-    expect(list.textContent).toContain("NOMAD");
+    expect(list.textContent).toContain("Nomad rover");
+    expect(list.textContent).not.toContain("NOMAD");
 
     // Play sample clip and then stop (revoking object URL cleanly).
     const playBtn = host.querySelector<HTMLButtonElement>(
@@ -482,21 +483,15 @@ describe("SettingsView", () => {
     expect(host.querySelector('ul[aria-label="Processing jobs"]')).not.toBeNull();
   });
 
-  it("does not reveal duplicate Global rows when renaming or resetting a cycle voice profile", async () => {
+  it("does not reveal duplicate Global rows when renaming a cycle voice profile", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     await backend.renameParticipant("NOMAD:jan", "Janek Demo");
-    await backend.resetProfile("NOMAD:alex");
 
     const all = await backend.listAllVoiceProfiles();
     const names = all.map((p) => p.name);
     expect(names).not.toContain("Jan Demo");
+    expect(names.filter((n) => n === "Janek Demo")).toHaveLength(1);
     expect(names.filter((n) => n === "Alex Demo")).toHaveLength(1);
-    const alex = all.find((p) => p.id === "NOMAD:alex")!;
-    expect(alex.sampleCount).toBe(0);
-    expect(alex.hasSampleClip).toBe(false);
-    await expect(backend.voiceProfileSampleClip("NOMAD:alex")).rejects.toMatchObject({
-      code: "not_found",
-    });
   });
 });
 
@@ -644,15 +639,20 @@ describe("Keep audio after processing (global setting)", () => {
     expect(saveSpy.mock.calls[0][0].mouseButtons).toBe("swapped");
   });
 
-  it("shows removable project badges, + Add to project, duplicate hint, and merge modal in Voice profiles", async () => {
+  it("shows removable project name badges, + project popover menu, sort control, and hides reset/merge in Voice profiles", async () => {
     const backend = createMockBackend({ clockRate: 0 });
+    const cycles = await backend.listCycles();
+    const nomadName = cycles.find((c) => c.id === "NOMAD")!.name;
     const p1 = await backend.enrollVoiceProfile("Dup Person", "NOMAD", "C:\\Audio\\d1.wav");
     await backend.enrollVoiceProfile("Dup Person", null, "C:\\Audio\\d2.wav");
     await mount(backend, "voices");
 
     expect(host.textContent).toContain("Possible duplicate name");
+    expect(host.textContent).not.toContain("Reset voice");
+    expect(host.textContent).not.toContain("Same person as");
+
     const removeBtn = host.querySelector<HTMLButtonElement>(
-      `button[aria-label="Remove NOMAD from ${p1.name}"]`,
+      `button[aria-label="Remove ${nomadName} from ${p1.name}"]`,
     )!;
     expect(removeBtn).not.toBeNull();
     await act(async () => {
@@ -660,32 +660,128 @@ describe("Keep audio after processing (global setting)", () => {
     });
     await flush();
 
-    // After removing NOMAD, p1 falls back to Global and + Add to project has NOMAD.
-    const addSelect = host.querySelector<HTMLSelectElement>(
-      `select[aria-label="Add ${p1.name} to project"]`,
+    // After removing NOMAD, p1 falls back to Global and + opens a portal menu with NOMAD's name.
+    const addBtn = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="Add ${p1.name} to project"]`,
     )!;
-    expect(addSelect).not.toBeNull();
-    expect(Array.from(addSelect.options).map((o) => o.value)).toContain("NOMAD");
+    expect(addBtn).not.toBeNull();
+    await act(async () => {
+      addBtn.click();
+    });
+    await flush();
+    const menu = document.body.querySelector("[data-project-menu-portal]");
+    expect(menu).not.toBeNull();
+    expect(menu!.textContent).toContain(nomadName);
+    expect(menu!.textContent).not.toContain("NOMAD");
 
-    // Merge selector opens confirmation modal.
-    const mergeSelect = host.querySelector<HTMLSelectElement>(
-      `select[aria-label="Same person as ${p1.name}"]`,
+    // Sort control switches between Name and Project and reorders rows (Global stays at the end).
+    const rowNames = () =>
+      Array.from(host.querySelectorAll("ul[aria-label='Voice profiles'] > li .person-name")).map(
+        (el) => el.textContent ?? "",
+      );
+    const beforeNames = rowNames();
+    expect(beforeNames).toEqual(
+      [...beforeNames].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" })),
+    );
+
+    const sortSelect = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="Sort voice profiles"]',
     )!;
-    expect(mergeSelect).not.toBeNull();
-    const targetOpt = Array.from(mergeSelect.options).find((o) =>
-      o.textContent?.includes("Dup Person"),
-    )!;
+    expect(sortSelect.value).toBe("name");
     await act(async () => {
-      mergeSelect.value = targetOpt.value;
-      mergeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setSelectValue(sortSelect, "project");
     });
     await flush();
-    expect(host.textContent).toContain("Merge these voice profiles?");
+    expect(sortSelect.value).toBe("project");
+    const afterProjectSort = rowNames();
+    // Global profile (Dup Person after removing NOMAD) must sort after profiles with projects.
+    expect(afterProjectSort[afterProjectSort.length - 1]).toBe("Dup Person");
+  });
+
+  it("collapses >3 project tags to +N and expands them on click", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const baseCycle = {
+      participantsCount: 1,
+      defaultMode: "auto" as const,
+      valid: true,
+      issues: [],
+      repoId: "local",
+      stateAsOf: null,
+      offline: false,
+    };
+    vi.spyOn(backend, "listCycles").mockResolvedValue([
+      { ...baseCycle, id: "P1", name: "Alpha" },
+      { ...baseCycle, id: "P2", name: "Beta" },
+      { ...baseCycle, id: "P3", name: "Gamma" },
+      { ...baseCycle, id: "P4", name: "Delta" },
+    ]);
+    vi.spyOn(backend, "listAllVoiceProfiles").mockResolvedValue([
+      {
+        id: "p-many",
+        name: "Adam Was",
+        cycleId: "P1",
+        projects: ["P1", "P2", "P3", "P4"],
+        sampleCount: 2,
+        updatedUnixMs: 1000,
+        hasSampleClip: false,
+      },
+    ]);
+    await mount(backend, "voices");
+
+    const moreBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show 1 more projects for Adam Was"]',
+    )!;
+    const tagsText = () => host.querySelector(".person-tags")!.textContent;
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn.textContent).toBe("+1");
+    expect(tagsText()).not.toContain("Gamma");
+
     await act(async () => {
-      buttonByText("Merge profiles").click();
+      moreBtn.click();
     });
     await flush();
-    expect(host.textContent).not.toContain("Possible duplicate name");
+    expect(tagsText()).toContain("Gamma");
+    expect(host.querySelector('button[aria-label="Show 1 more projects for Adam Was"]')).toBeNull();
+  });
+
+  it("renders Speaker recognition threshold slider in Preferences, validates empty input, and saves it", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const saveSpy = vi.spyOn(backend, "saveSettings");
+    await mount(backend, "preferences");
+
+    const input = host.querySelector<HTMLInputElement>("#pref-speaker-threshold")!;
+    expect(input).not.toBeNull();
+    expect(input.value).toBe("75");
+
+    // Empty input marks dirty and shows validation error on Save.
+    await act(async () => {
+      setInputValue(input, "");
+    });
+    await flush();
+    const saveBtn = buttonByText("Save preferences") as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+    expect(host.textContent).toContain(
+      "Speaker recognition threshold must be between 50% and 100%.",
+    );
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      setInputValue(input, "82");
+    });
+    await flush();
+
+    await act(async () => {
+      buttonByText("Save preferences").click();
+    });
+    await flush();
+
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ speakerRecognitionThreshold: 0.82 }),
+    );
   });
 });
 
@@ -887,5 +983,35 @@ describe("Settings cards and compact Detection panel", () => {
     const controlledId = toggle.getAttribute("aria-controls");
     expect(controlledId).toBeTruthy();
     expect(document.getElementById(controlledId!)).not.toBeNull();
+  });
+
+  it("allows setting voiceSuggest above 0.75 when speakerRecognitionThreshold is raised to 0.90", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const current = await backend.getSettings();
+    await backend.saveSettings({ ...current, speakerRecognitionThreshold: 0.9 });
+
+    await mount(backend, "processing");
+
+    const suggestInput = inputByLabel("Suggest a name from score");
+    await act(async () => {
+      setInputValue(suggestInput, "0.80");
+    });
+    await flush();
+
+    // Render-time validation must accept 0.80 <= 0.90 without showing an error or disabling Save.
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    const saveBtn = buttonByText("Save processing policy");
+    expect(saveBtn.disabled).toBe(false);
+
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+
+    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+      "Processing policy saved.",
+    );
+    const savedProc = await backend.getProcessingSettings();
+    expect(savedProc.voiceSuggest).toBe(0.8);
   });
 });

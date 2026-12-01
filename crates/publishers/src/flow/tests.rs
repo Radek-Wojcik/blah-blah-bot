@@ -59,6 +59,7 @@ fn plan_for(visibility: RepoVisibility, confirmed: bool, snapshot: &str) -> plan
         existing: &[],
         trigger: Trigger::Explicit,
         targets: &[PublishTarget::Github],
+        speakers_confirmed: true,
     })
 }
 

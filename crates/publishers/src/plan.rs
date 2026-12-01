@@ -238,6 +238,8 @@ pub struct PlanInput<'a> {
     pub trigger: Trigger,
     /// The targets the user asked for (an explicit publication).
     pub targets: &'a [PublishTarget],
+    /// Whether all speakers of the meeting are confirmed (manually or at >= threshold).
+    pub speakers_confirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -408,6 +410,8 @@ pub enum Block {
     /// A correction needs the meeting in the repository, and it is not there (its commit has
     /// not been queued, or it was cancelled).
     MeetingNotInRepository,
+    /// Automatic publishing is waiting because some speakers of the meeting are not confirmed.
+    SpeakersUnconfirmed,
 }
 
 impl Block {
@@ -418,6 +422,7 @@ impl Block {
             Self::NotionTokenMissing => "notion_token_missing",
             Self::NothingToPublish => "nothing_to_publish",
             Self::MeetingNotInRepository => "not_in_repository",
+            Self::SpeakersUnconfirmed => "speakers_unconfirmed",
         }
     }
 
@@ -439,6 +444,10 @@ impl Block {
             }
             Self::MeetingNotInRepository => {
                 "the meeting is not in the repository: publish it to GitHub first, then its corrections can follow"
+                    .into()
+            }
+            Self::SpeakersUnconfirmed => {
+                "some speakers are not confirmed: confirm speakers before automatic publishing can proceed"
                     .into()
             }
         }
@@ -935,6 +944,9 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 visibility: e.visibility.as_str().to_string(),
             });
         }
+    }
+    if !input.speakers_confirmed && !explicit && !plan.ops.is_empty() {
+        plan.blocks.push(Block::SpeakersUnconfirmed);
     }
     if plan.ops.is_empty() && explicit && plan.blocks.is_empty() {
         plan.blocks.push(Block::NothingToPublish);

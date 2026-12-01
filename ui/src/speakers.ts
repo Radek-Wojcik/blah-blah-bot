@@ -138,11 +138,12 @@ type Thresholds = Pick<
 >;
 
 /** The rules the backend enforces: 0 <= suggest <= accept <= 1, margin >= 0, clip days >= 1. */
-export function validateVoiceSettings(s: Thresholds): string | null {
+export function validateVoiceSettings(s: Thresholds, autoConfirmThreshold?: number): string | null {
+  const accept = autoConfirmThreshold ?? s.voiceAccept;
   const unit = (n: number) => Number.isFinite(n) && n >= 0 && n <= 1;
-  if (!unit(s.voiceSuggest) || !unit(s.voiceAccept))
+  if (!unit(s.voiceSuggest) || !unit(accept))
     return "The match thresholds must be between 0 and 1.";
-  if (s.voiceSuggest > s.voiceAccept)
+  if (s.voiceSuggest > accept)
     return "The suggestion threshold cannot be higher than the automatic match threshold.";
   if (!Number.isFinite(s.voiceMargin) || s.voiceMargin < 0) return "The margin must be 0 or more.";
   if (!Number.isInteger(s.clipMaxDays) || s.clipMaxDays < 1)

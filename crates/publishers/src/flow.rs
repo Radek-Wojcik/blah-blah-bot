@@ -323,6 +323,7 @@ fn plan_input<'a>(
     existing: &'a [OutboxOp],
     existing_refs: &'a [ExternalRef],
     topics: &'a [cycle_store::Topic],
+    speakers_confirmed: bool,
 ) -> PlanInput<'a> {
     let discord_mode = p.ctx.cycle.targets.discord.as_ref().and_then(|d| d.mode());
     let webhook =
@@ -354,6 +355,7 @@ fn plan_input<'a>(
         existing,
         trigger: p.trigger,
         targets: p.targets,
+        speakers_confirmed,
     }
 }
 
@@ -393,6 +395,9 @@ pub fn preview(store: &Store, p: &Prepared<'_>) -> Result<PublishPlan, StoreErro
     let existing = store.list_ops(Some(p.meeting_id))?;
     let existing_refs = store.list_external_refs(p.meeting_id)?;
     let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
+    let voices = store.list_meeting_voices(p.meeting_id)?;
+    let speakers_confirmed =
+        store::voices_confirmed_at_threshold(&voices, p.env.speaker_recognition_threshold());
     let snapshot = SnapshotRef::default();
     let mut plan = plan::build(&plan_input(
         p,
@@ -401,6 +406,7 @@ pub fn preview(store: &Store, p: &Prepared<'_>) -> Result<PublishPlan, StoreErro
         &existing,
         &existing_refs,
         &topics,
+        speakers_confirmed,
     ));
     attach_topics(p, &topics, &mut plan);
     Ok(plan)
@@ -469,6 +475,9 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
     let facts = repo_facts(p.env, store, p.ctx)?;
     let existing_refs = store.list_external_refs(p.meeting_id)?;
     let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
+    let voices = store.list_meeting_voices(p.meeting_id)?;
+    let speakers_confirmed =
+        store::voices_confirmed_at_threshold(&voices, p.env.speaker_recognition_threshold());
     let build = |snapshot: &SnapshotRef| {
         plan::build(&plan_input(
             p,
@@ -477,6 +486,7 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
             &existing,
             &existing_refs,
             &topics,
+            speakers_confirmed,
         ))
     };
     let mut plan = build(&snapshot);
@@ -566,7 +576,15 @@ pub fn reexport_notion(store: &Store, p: &Prepared<'_>) -> Result<Outcome, Start
     };
     let facts = repo_facts(p.env, store, p.ctx)?;
     let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
-    let mut input = plan_input(p, &facts, &snapshot, &existing, &existing_refs, &topics);
+    let mut input = plan_input(
+        p,
+        &facts,
+        &snapshot,
+        &existing,
+        &existing_refs,
+        &topics,
+        true,
+    );
     input.trigger = Trigger::Explicit;
     input.targets = &[PublishTarget::Notion];
     let mut plan = plan::build(&input);

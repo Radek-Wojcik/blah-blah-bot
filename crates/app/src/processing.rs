@@ -201,6 +201,17 @@ impl ProcessingSettings {
         }
     }
 
+    pub fn voice_settings_with_threshold(&self, speaker_threshold: f32) -> VoiceSettings {
+        let mut voice = self.voice_settings();
+        let accept = speaker_threshold.clamp(
+            crate::settings::MIN_SPEAKER_RECOGNITION_THRESHOLD,
+            crate::settings::MAX_SPEAKER_RECOGNITION_THRESHOLD,
+        );
+        voice.thresholds.accept = accept;
+        voice.thresholds.suggest = voice.thresholds.suggest.min(accept);
+        voice
+    }
+
     fn guard_policy(&self) -> GuardPolicy {
         GuardPolicy {
             idle_ms: self.gpu_idle_seconds * 1000,
@@ -457,6 +468,7 @@ pub trait ProcessingHooks: Send + Sync {
     fn emit_models_changed(&self);
     fn emit_setup_progress(&self, payload: serde_json::Value);
     fn on_reduce_completed(&self, meeting_id: &str);
+    fn speaker_recognition_threshold(&self) -> f32;
 }
 
 struct TauriProcessingHooks(AppHandle);
@@ -492,6 +504,14 @@ impl ProcessingHooks for TauriProcessingHooks {
             }
         }
     }
+
+    fn speaker_recognition_threshold(&self) -> f32 {
+        self.0
+            .try_state::<crate::state::AppState>()
+            .and_then(|s| s.settings().ok())
+            .map(|s| s.speaker_recognition_threshold)
+            .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD)
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +524,9 @@ impl ProcessingHooks for NoopProcessingHooks {
     fn emit_models_changed(&self) {}
     fn emit_setup_progress(&self, _payload: serde_json::Value) {}
     fn on_reduce_completed(&self, _meeting_id: &str) {}
+    fn speaker_recognition_threshold(&self) -> f32 {
+        crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD
+    }
 }
 
 pub struct Processing {
@@ -544,6 +567,7 @@ pub struct Processing {
 
 impl Processing {
     /// `meeting_root` is asked before every stage, so a changed recordings folder applies.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: AppHandle,
         store: Arc<Mutex<Store>>,
@@ -552,6 +576,7 @@ impl Processing {
         config_dir: &Path,
         meeting_root: impl Fn() -> PathBuf + Send + Sync + 'static,
         cycle_repos: impl Fn() -> Vec<CycleRepoSetting> + Send + Sync + 'static,
+        speaker_threshold: impl Fn() -> f32 + Send + Sync + 'static,
     ) -> Arc<Self> {
         let resource_dir = app.path().resource_dir().ok();
         Self::new_with_hooks(
@@ -563,6 +588,7 @@ impl Processing {
             resource_dir,
             meeting_root,
             cycle_repos,
+            speaker_threshold,
         )
     }
 
@@ -576,6 +602,7 @@ impl Processing {
         resource_dir: Option<PathBuf>,
         meeting_root: impl Fn() -> PathBuf + Send + Sync + 'static,
         cycle_repos: impl Fn() -> Vec<CycleRepoSetting> + Send + Sync + 'static,
+        speaker_threshold: impl Fn() -> f32 + Send + Sync + 'static,
     ) -> Arc<Self> {
         let settings_path = config_dir.join("processing.json");
         let settings = Arc::new(Mutex::new(ProcessingSettings::load(&settings_path)));
@@ -603,7 +630,7 @@ impl Processing {
                     ),
                     meeting_root: meeting_root(),
                     retention: s.audio_retention.into(),
-                    voice: s.voice_settings(),
+                    voice: s.voice_settings_with_threshold(speaker_threshold()),
                 }
             }
         };
@@ -781,12 +808,21 @@ impl Processing {
         Ok(s)
     }
 
+    #[cfg(test)]
     pub fn save_settings(&self, new: ProcessingSettings) -> IpcResult<()> {
+        self.save_settings_with_threshold(new, self.hooks.speaker_recognition_threshold())
+    }
+
+    pub fn save_settings_with_threshold(
+        &self,
+        new: ProcessingSettings,
+        speaker_threshold: f32,
+    ) -> IpcResult<()> {
         let mut current = self
             .settings
             .lock()
             .map_err(|_| IpcError::new("internal", "settings lock poisoned"))?;
-        self.commit_settings(&mut current, new)
+        self.commit_settings(&mut current, new, speaker_threshold)
     }
 
     /// Reads the stored settings, applies `change` and saves the result while holding the
@@ -803,13 +839,18 @@ impl Processing {
             .map_err(|_| IpcError::new("internal", "settings lock poisoned"))?;
         let mut next = current.clone();
         change(&mut next);
-        self.commit_settings(&mut current, next)
+        self.commit_settings(
+            &mut current,
+            next,
+            self.hooks.speaker_recognition_threshold(),
+        )
     }
 
     fn commit_settings(
         &self,
         current: &mut ProcessingSettings,
         mut new: ProcessingSettings,
+        speaker_threshold: f32,
     ) -> IpcResult<()> {
         if new.gpu_max_util_percent == 0 || new.gpu_max_util_percent > 100 {
             return Err(IpcError::new(
@@ -823,11 +864,23 @@ impl Processing {
             .key_entry(LlmKind::External)
             .is_some_and(|entry| secrets::get(&entry).is_some());
         new.llm.check_external_key_transport(external_key_stored)?;
-        let thresholds = new.voice_settings().thresholds;
+        let mut thresholds = new.voice_settings().thresholds;
+        let accept = speaker_threshold.clamp(
+            crate::settings::MIN_SPEAKER_RECOGNITION_THRESHOLD,
+            crate::settings::MAX_SPEAKER_RECOGNITION_THRESHOLD,
+        );
+        let suggest_unchanged = (new.voice_suggest - current.voice_suggest).abs() < f32::EPSILON;
+        thresholds.accept = if suggest_unchanged && new.voice_suggest > accept {
+            // Do not block unrelated saves/setup steps when speaker_recognition_threshold was
+            // lowered in Preferences below an existing voice_suggest.
+            new.voice_suggest.clamp(0.0, 1.0)
+        } else {
+            accept
+        };
         if !thresholds.is_valid() {
             return Err(IpcError::new(
                 "invalid",
-                "voice thresholds must satisfy 0 <= suggest <= accept <= 1 and margin >= 0",
+                "voice thresholds must satisfy 0 <= suggest <= auto-confirm threshold <= 1 and margin >= 0",
             ));
         }
         // A path that is run or read later is checked when it changes (an executable is never
@@ -842,12 +895,18 @@ impl Processing {
     }
 
     /// Delete sample clips of confirmed meetings and of meetings past the clip limit.
-    pub fn sweep_clips(&self, meeting_root: &Path) {
+    pub fn sweep_clips(&self, meeting_root: &Path, speaker_threshold: f32) {
         let days = self.settings.lock().map(|s| s.clip_max_days).unwrap_or(30);
         let Ok(store) = self.store.lock() else {
             return;
         };
-        match queue::voices::sweep_clips(&store, meeting_root, days, queue::now_ms()) {
+        match queue::voices::sweep_clips(
+            &store,
+            meeting_root,
+            days,
+            queue::now_ms(),
+            speaker_threshold,
+        ) {
             Ok(0) => {}
             Ok(n) => tracing::info!(meetings = n, "deleted voice sample clips"),
             Err(e) => tracing::warn!(error = %e, "clip sweep failed"),
@@ -2784,6 +2843,35 @@ mod tests {
     }
 
     #[test]
+    fn save_settings_validates_voice_suggest_against_active_speaker_threshold() {
+        let dir = test_tmp::TestDir::new("proc-voice-threshold");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let proc = Processing::new_for_test(
+            Arc::clone(&store),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        let mut s = proc.settings().unwrap();
+        // Default voice_accept is 0.75, but raising speaker_threshold to 0.90 allows suggest = 0.80.
+        s.voice_suggest = 0.80;
+        assert!(proc.save_settings_with_threshold(s.clone(), 0.75).is_err());
+        assert!(proc.save_settings_with_threshold(s.clone(), 0.90).is_ok());
+
+        // Suggest above active speaker_threshold is still rejected.
+        s.voice_suggest = 0.95;
+        assert!(proc.save_settings_with_threshold(s, 0.90).is_err());
+
+        // Lowering speaker_threshold below an existing voice_suggest does not block unrelated saves,
+        // but changing voice_suggest above the lowered threshold is rejected.
+        let mut s2 = proc.settings().unwrap();
+        s2.skip_screenshot_analysis = true;
+        assert!(proc.save_settings_with_threshold(s2.clone(), 0.50).is_ok());
+        s2.voice_suggest = 0.55;
+        assert!(proc.save_settings_with_threshold(s2, 0.50).is_err());
+    }
+
+    #[test]
     fn find_worker_dir_release_prefers_resource_dir_and_ignores_env_and_parents() {
         let dir = test_tmp::TestDir::new("proc-worker-release");
         let res = dir.path().join("res");
@@ -3907,5 +3995,23 @@ mod tests {
                 .unwrap()
                 .dismissed
         );
+    }
+
+    #[test]
+    fn speaker_threshold_overrides_voice_accept_and_clamps_suggest() {
+        let ps = ProcessingSettings {
+            voice_accept: 0.75,
+            voice_suggest: 0.65,
+            ..ProcessingSettings::default()
+        };
+
+        let overridden = ps.voice_settings_with_threshold(0.88);
+        assert_eq!(overridden.thresholds.accept, 0.88);
+        assert_eq!(overridden.thresholds.suggest, 0.65);
+
+        // When speaker_threshold is lowered below voice_suggest, suggest is clamped to accept.
+        let clamped = ps.voice_settings_with_threshold(0.55);
+        assert_eq!(clamped.thresholds.accept, 0.55);
+        assert_eq!(clamped.thresholds.suggest, 0.55);
     }
 }

@@ -53,16 +53,37 @@ export function MeetingDetailView({
 
   useEffect(() => {
     let cancelled = false;
-    void backend
-      .getMeeting(meetingId)
-      .then((d) => {
-        if (!cancelled) setDetails(d);
-      })
-      .catch(() => undefined);
+    const load = () => {
+      void backend
+        .getMeeting(meetingId)
+        .then((d) => {
+          if (!cancelled) setDetails(d);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    let offMeetings: (() => void) | undefined;
+    let offOutbox: (() => void) | undefined;
+    let offQueue: (() => void) | undefined;
+    void backend.onMeetingsChanged(load).then((u) => {
+      if (cancelled) u();
+      else offMeetings = u;
+    });
+    void backend.onOutboxChanged(load).then((u) => {
+      if (cancelled) u();
+      else offOutbox = u;
+    });
+    void backend.onQueueChanged(load).then((u) => {
+      if (cancelled) u();
+      else offQueue = u;
+    });
     return () => {
       cancelled = true;
+      offMeetings?.();
+      offOutbox?.();
+      offQueue?.();
     };
-  }, [backend, meetingId]);
+  }, [backend, meetingId, tab]);
 
   const summary = details?.summary;
   const heading = summary?.shortTitle?.trim() || summary?.title || meetingId;
@@ -96,6 +117,19 @@ export function MeetingDetailView({
                     <span className={`badge badge-job-${summary.job}`}>
                       {jobStateLabel(summary.job)}
                     </span>
+                  </>
+                )}
+                {summary.speakersConfirmationNeeded && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="badge badge-warn badge-warn-btn"
+                      title="Automatic publishing is waiting because some speakers are not confirmed above the recognition threshold. Click to open Speakers."
+                      onClick={() => selectTab("speakers")}
+                    >
+                      <span aria-hidden="true">&#9888;</span> Action needed: confirm speakers
+                    </button>
                   </>
                 )}
               </p>

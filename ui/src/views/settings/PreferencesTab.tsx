@@ -3,6 +3,7 @@ import { useBackend } from "../../backend-context";
 import { BrowseButton } from "../../components/BrowseButton";
 import { HelpPopover } from "../../components/HelpPopover";
 import { HotkeyCapture } from "../../components/HotkeyCapture";
+import { RangeNumberField, parseFormNumber } from "../../components/RangeNumberField";
 import { repoState } from "../../cycles";
 import { errorMessage, useCycles } from "../../hooks";
 import { notifySettingsChanged } from "../../hotkeys";
@@ -32,6 +33,7 @@ function normalizeSettings(s: Settings, fallbackSaveDir: string): Settings {
     mouseButtons: s.mouseButtons ?? "normal",
     localSaveEnabled: Boolean(s.localSaveEnabled),
     localSaveDir,
+    speakerRecognitionThreshold: s.speakerRecognitionThreshold ?? 0.75,
   };
 }
 
@@ -43,7 +45,9 @@ function isPrefsDirty(saved: Settings | null, draft: Settings | null): boolean {
     saved.screenshotHotkey !== draft.screenshotHotkey ||
     (saved.mouseButtons ?? "normal") !== (draft.mouseButtons ?? "normal") ||
     Boolean(saved.localSaveEnabled) !== Boolean(draft.localSaveEnabled) ||
-    (saved.localSaveDir ?? "") !== (draft.localSaveDir ?? "")
+    (saved.localSaveDir ?? "") !== (draft.localSaveDir ?? "") ||
+    Math.round((saved.speakerRecognitionThreshold ?? 0.75) * 100) !==
+      Math.round((draft.speakerRecognitionThreshold ?? 0.75) * 100)
   ) {
     return true;
   }
@@ -62,6 +66,7 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
   const { repos, reload: reloadCycles } = useCycles();
   const [saved, setSaved] = useState<Settings | null>(null);
   const [draft, setDraft] = useState<Settings | null>(null);
+  const [thresholdText, setThresholdText] = useState("75");
   const [message, setMessage] = useState<{ text: string; kind: "status" | "error" } | null>(null);
 
   const [repoKind, setRepoKind] = useState<RepoKind>("clone");
@@ -79,6 +84,9 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
         const normalized = normalizeSettings(s, detected.defaultLocalSaveDir);
         setSaved(structuredClone(normalized));
         setDraft(structuredClone(normalized));
+        setThresholdText(
+          String(Math.round((normalized.speakerRecognitionThreshold ?? 0.75) * 100)),
+        );
       })
       .catch((err) => {
         if (!cancelled) setMessage({ text: errorMessage(err), kind: "error" });
@@ -88,7 +96,13 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
     };
   }, [backend]);
 
-  const dirty = useMemo(() => isPrefsDirty(saved, draft), [saved, draft]);
+  const dirty = useMemo(() => {
+    if (isPrefsDirty(saved, draft)) return true;
+    if (!saved) return false;
+    return (
+      thresholdText.trim() !== String(Math.round((saved.speakerRecognitionThreshold ?? 0.75) * 100))
+    );
+  }, [saved, draft, thresholdText]);
 
   useEffect(() => {
     onDirtyChange(dirty);
@@ -99,9 +113,23 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
   const save = useCallback(async (): Promise<boolean> => {
     if (!draft) return false;
     setMessage(null);
+    const parsedThreshold = parseFormNumber(thresholdText);
+    if (!Number.isFinite(parsedThreshold) || parsedThreshold < 50 || parsedThreshold > 100) {
+      setMessage({
+        text: "Speaker recognition threshold must be between 50% and 100%.",
+        kind: "error",
+      });
+      return false;
+    }
+    const nextDraft: Settings = {
+      ...draft,
+      speakerRecognitionThreshold: Math.round(parsedThreshold) / 100,
+    };
     try {
-      await backend.saveSettings(draft);
-      setSaved(structuredClone(draft));
+      await backend.saveSettings(nextDraft);
+      setSaved(structuredClone(nextDraft));
+      setDraft(structuredClone(nextDraft));
+      setThresholdText(String(Math.round(parsedThreshold)));
       notifySettingsChanged();
       setMessage({ text: "Preferences saved.", kind: "status" });
       return true;
@@ -109,10 +137,13 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
       setMessage({ text: errorMessage(err), kind: "error" });
       return false;
     }
-  }, [backend, draft]);
+  }, [backend, draft, thresholdText]);
 
   const discard = useCallback(() => {
-    if (saved) setDraft(structuredClone(saved));
+    if (saved) {
+      setDraft(structuredClone(saved));
+      setThresholdText(String(Math.round((saved.speakerRecognitionThreshold ?? 0.75) * 100)));
+    }
     setMessage(null);
   }, [saved]);
 
@@ -171,144 +202,180 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
               void save();
             }}
           >
-            <fieldset className="llm-group">
-              <legend>
-                <span className="field-label-row">
-                  Local folder auto-save
-                  <HelpPopover
-                    title="Local Folder Auto-Save"
-                    recommended="Enable to keep an offline Markdown archive of every meeting"
-                  >
-                    <p>
-                      Writes finished meeting notes and transcripts as plain Markdown files to your
-                      chosen local folder automatically. Works completely independently of GitHub or
-                      Discord.
-                    </p>
-                  </HelpPopover>
-                </span>
-              </legend>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={Boolean(draft.localSaveEnabled)}
-                  onChange={(e) => set({ localSaveEnabled: e.target.checked })}
-                />
-                Automatically save meeting notes &amp; transcripts to a local folder
-              </label>
-              <label>
-                Local notes folder
-                <span className="path-row">
-                  <input
-                    aria-label="Local notes folder"
-                    value={draft.localSaveDir ?? ""}
-                    placeholder="Documents\BlahBlahBot\notes"
-                    onChange={(e) => set({ localSaveDir: e.target.value })}
-                  />
-                  <BrowseButton
-                    target={{ folder: true }}
-                    label="Browse for the local notes folder"
-                    title="Choose the notes folder"
-                    onPicked={(path) => set({ localSaveDir: path })}
-                  />
-                </span>
-                <small>Works independently of GitHub or Discord.</small>
-              </label>
-            </fieldset>
-
-            <fieldset className="llm-group">
-              <legend>
-                <span className="field-label-row">
-                  Recordings &amp; hotkeys
-                  <HelpPopover title="Recordings & Hotkeys">
-                    <p>
-                      Choose where raw meeting audio and screenshots are stored, and configure
-                      global keyboard shortcuts for starting/stopping recording and taking region
-                      screenshots.
-                    </p>
-                  </HelpPopover>
-                </span>
-              </legend>
-              <label>
-                Recordings folder
-                <span className="path-row">
-                  <input
-                    aria-label="Recordings folder"
-                    value={draft.recordingsDir}
-                    onChange={(e) => set({ recordingsDir: e.target.value })}
-                  />
-                  <BrowseButton
-                    target={{ folder: true }}
-                    label="Browse for the recordings folder"
-                    title="Choose the recordings folder"
-                    onPicked={(path) => set({ recordingsDir: path })}
-                  />
-                </span>
-                <small>Leave empty to use the default folder in Documents.</small>
-              </label>
-              <div className="settings-grid-2col">
-                <HotkeyCapture
-                  id="pref-record-hotkey"
-                  label="Record / Stop hotkey"
-                  value={draft.recordHotkey}
-                  otherHotkey={draft.screenshotHotkey}
-                  onChange={(recordHotkey) => set({ recordHotkey })}
-                />
-                <HotkeyCapture
-                  id="pref-screenshot-hotkey"
-                  label="Region screenshot hotkey"
-                  value={draft.screenshotHotkey}
-                  otherHotkey={draft.recordHotkey}
-                  onChange={(screenshotHotkey) => set({ screenshotHotkey })}
-                />
-              </div>
-              <label>
-                Mouse side buttons
-                <select
-                  aria-label="Mouse side buttons"
-                  value={draft.mouseButtons ?? "normal"}
-                  onChange={(e) => set({ mouseButtons: e.target.value as MouseButtonsMode })}
-                >
-                  <option value="normal">Normal (Back / Forward)</option>
-                  <option value="swapped">Swapped (Forward / Back)</option>
-                  <option value="off">Off (Disabled)</option>
-                </select>
-              </label>
-            </fieldset>
-
-            {bridge && (
+            <div className="llm-group prefs-col-stack">
               <fieldset className="llm-group">
-                <legend>Chrome extension bridge</legend>
+                <legend>
+                  <span className="field-label-row">
+                    Local folder auto-save
+                    <HelpPopover
+                      title="Local Folder Auto-Save"
+                      recommended="Enable to keep an offline Markdown archive of every meeting"
+                    >
+                      <p>
+                        Writes finished meeting notes and transcripts as plain Markdown files to
+                        your chosen local folder automatically. Works completely independently of
+                        GitHub or Discord.
+                      </p>
+                    </HelpPopover>
+                  </span>
+                </legend>
                 <label className="check">
                   <input
                     type="checkbox"
-                    checked={bridge.enabled}
-                    onChange={(e) => setBridge({ enabled: e.target.checked })}
+                    checked={Boolean(draft.localSaveEnabled)}
+                    onChange={(e) => set({ localSaveEnabled: e.target.checked })}
                   />
-                  Accept the Chrome extension on this computer
+                  Automatically save meeting notes &amp; transcripts to a local folder
                 </label>
                 <label>
-                  Bridge port
-                  <input
-                    type="number"
-                    min={1024}
-                    max={65535}
-                    value={bridge.port}
-                    onChange={(e) => setBridge({ port: Number(e.target.value) })}
-                  />
-                  <small>
-                    If taken, the next free port up to {bridge.port + 9} is used automatically.
-                  </small>
-                </label>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={bridge.autoAddTabs}
-                    onChange={(e) => setBridge({ autoAddTabs: e.target.checked })}
-                  />
-                  Record a tab as soon as the extension sends it during a recording
+                  Local notes folder
+                  <span className="path-row">
+                    <input
+                      aria-label="Local notes folder"
+                      value={draft.localSaveDir ?? ""}
+                      placeholder="Documents\BlahBlahBot\notes"
+                      onChange={(e) => set({ localSaveDir: e.target.value })}
+                    />
+                    <BrowseButton
+                      target={{ folder: true }}
+                      label="Browse for the local notes folder"
+                      title="Choose the notes folder"
+                      onPicked={(path) => set({ localSaveDir: path })}
+                    />
+                  </span>
+                  <small>Works independently of GitHub or Discord.</small>
                 </label>
               </fieldset>
-            )}
+
+              {bridge && (
+                <fieldset className="llm-group">
+                  <legend>Chrome extension bridge</legend>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={bridge.enabled}
+                      onChange={(e) => setBridge({ enabled: e.target.checked })}
+                    />
+                    Accept the Chrome extension on this computer
+                  </label>
+                  <label>
+                    Bridge port
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={bridge.port}
+                      onChange={(e) => setBridge({ port: Number(e.target.value) })}
+                    />
+                    <small>
+                      If taken, the next free port up to {bridge.port + 9} is used automatically.
+                    </small>
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={bridge.autoAddTabs}
+                      onChange={(e) => setBridge({ autoAddTabs: e.target.checked })}
+                    />
+                    Record a tab as soon as the extension sends it during a recording
+                  </label>
+                </fieldset>
+              )}
+            </div>
+
+            <div className="llm-group prefs-col-stack">
+              <fieldset className="llm-group">
+                <legend>
+                  <span className="field-label-row">
+                    Recordings &amp; hotkeys
+                    <HelpPopover title="Recordings & Hotkeys">
+                      <p>
+                        Choose where raw meeting audio and screenshots are stored, and configure
+                        global keyboard shortcuts for starting/stopping recording and taking region
+                        screenshots.
+                      </p>
+                    </HelpPopover>
+                  </span>
+                </legend>
+                <label>
+                  Recordings folder
+                  <span className="path-row">
+                    <input
+                      aria-label="Recordings folder"
+                      value={draft.recordingsDir}
+                      onChange={(e) => set({ recordingsDir: e.target.value })}
+                    />
+                    <BrowseButton
+                      target={{ folder: true }}
+                      label="Browse for the recordings folder"
+                      title="Choose the recordings folder"
+                      onPicked={(path) => set({ recordingsDir: path })}
+                    />
+                  </span>
+                  <small>Leave empty to use the default folder in Documents.</small>
+                </label>
+                <div className="settings-grid-2col">
+                  <HotkeyCapture
+                    id="pref-record-hotkey"
+                    label="Record / Stop hotkey"
+                    value={draft.recordHotkey}
+                    otherHotkey={draft.screenshotHotkey}
+                    onChange={(recordHotkey) => set({ recordHotkey })}
+                  />
+                  <HotkeyCapture
+                    id="pref-screenshot-hotkey"
+                    label="Region screenshot hotkey"
+                    value={draft.screenshotHotkey}
+                    otherHotkey={draft.recordHotkey}
+                    onChange={(screenshotHotkey) => set({ screenshotHotkey })}
+                  />
+                </div>
+                <label>
+                  Mouse side buttons
+                  <select
+                    aria-label="Mouse side buttons"
+                    value={draft.mouseButtons ?? "normal"}
+                    onChange={(e) => set({ mouseButtons: e.target.value as MouseButtonsMode })}
+                  >
+                    <option value="normal">Normal (Back / Forward)</option>
+                    <option value="swapped">Swapped (Forward / Back)</option>
+                    <option value="off">Off (Disabled)</option>
+                  </select>
+                </label>
+              </fieldset>
+
+              <fieldset className="llm-group">
+                <legend>
+                  <span className="field-label-row">
+                    Speaker recognition
+                    <HelpPopover title="Speaker recognition" recommended="75%">
+                      <p>
+                        Minimum voice match confidence required to auto-approve speakers and allow
+                        Automatic publishing to proceed without manual confirmation.
+                      </p>
+                    </HelpPopover>
+                  </span>
+                </legend>
+                <div className="range-number-compact">
+                  <RangeNumberField
+                    id="pref-speaker-threshold"
+                    label="Auto-confirm threshold"
+                    unit="%"
+                    min={50}
+                    max={100}
+                    step={1}
+                    value={thresholdText}
+                    onChange={(next) => {
+                      setThresholdText(next);
+                      const parsed = parseFormNumber(next);
+                      if (Number.isFinite(parsed)) {
+                        set({ speakerRecognitionThreshold: Math.round(parsed) / 100 });
+                      }
+                    }}
+                  />
+                </div>
+              </fieldset>
+            </div>
 
             {message && (
               <p

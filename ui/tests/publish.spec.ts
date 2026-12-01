@@ -217,7 +217,8 @@ test.describe("publishing on the mock backend", () => {
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     // The commit comes first and the rest follows it: cancel from the last one back.
     const cancelButtons = outbox.getByRole("button", { name: /^Cancel:/ });
-    const count = await cancelButtons.count();
+    const count = 6;
+    await expect(cancelButtons).toHaveCount(count);
     for (let remaining = count; remaining > 0; remaining -= 1) {
       await cancelButtons.last().click();
       await expect(cancelButtons).toHaveCount(remaining - 1);

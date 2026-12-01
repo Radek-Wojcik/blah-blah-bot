@@ -8,7 +8,7 @@ import type { ProcessingSettings } from "../../ipc/types";
 import { validateVoiceSettings } from "../../speakers";
 import type { EditableTabProps } from "../Settings";
 
-function validateProcessingPolicy(s: ProcessingSettings): string | null {
+function validateProcessingPolicy(s: ProcessingSettings, speakerThreshold?: number): string | null {
   if (
     !Number.isInteger(s.gpuMaxUtilPercent) ||
     s.gpuMaxUtilPercent < 1 ||
@@ -19,7 +19,7 @@ function validateProcessingPolicy(s: ProcessingSettings): string | null {
   if (!Number.isInteger(s.gpuIdleSeconds) || s.gpuIdleSeconds < 0) {
     return "GPU idle wait time must be 0 seconds or more.";
   }
-  return validateVoiceSettings(s);
+  return validateVoiceSettings(s, speakerThreshold);
 }
 
 /**
@@ -61,16 +61,17 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
   const backend = useBackend();
   const [saved, setSaved] = useState<ProcessingSettings | null>(null);
   const [draft, setDraft] = useState<ProcessingSettings | null>(null);
+  const [speakerThreshold, setSpeakerThreshold] = useState<number | undefined>(undefined);
   const [message, setMessage] = useState<{ text: string; kind: "status" | "error" } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void backend
-      .getProcessingSettings()
-      .then((s) => {
+    void Promise.all([backend.getProcessingSettings(), backend.getSettings()])
+      .then(([s, prefs]) => {
         if (cancelled) return;
         setSaved(structuredClone(s));
         setDraft(structuredClone(s));
+        setSpeakerThreshold(prefs.speakerRecognitionThreshold);
       })
       .catch((err) => {
         if (!cancelled) setMessage({ text: errorMessage(err), kind: "error" });
@@ -90,14 +91,24 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
 
   const save = useCallback(async (): Promise<boolean> => {
     if (!draft) return false;
-    const problem = validateProcessingPolicy(draft);
+    const problem = validateProcessingPolicy(draft, speakerThreshold);
     if (problem) {
       setMessage({ text: problem, kind: "error" });
       return false;
     }
     setMessage(null);
     try {
-      const latest = await backend.getProcessingSettings();
+      const [latest, latestPrefs] = await Promise.all([
+        backend.getProcessingSettings(),
+        backend.getSettings(),
+      ]);
+      const activeThreshold = latestPrefs.speakerRecognitionThreshold;
+      setSpeakerThreshold(activeThreshold);
+      const freshProblem = validateProcessingPolicy(draft, activeThreshold);
+      if (freshProblem) {
+        setMessage({ text: freshProblem, kind: "error" });
+        return false;
+      }
       const merged: ProcessingSettings = {
         ...latest,
         processAfterRecording: draft.processAfterRecording,
@@ -120,7 +131,7 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
       setMessage({ text: errorMessage(err), kind: "error" });
       return false;
     }
-  }, [backend, draft]);
+  }, [backend, draft, speakerThreshold]);
 
   const discard = useCallback(() => {
     if (saved) setDraft(structuredClone(saved));
@@ -135,7 +146,7 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
   if (!draft) return null;
   const set = (patch: Partial<ProcessingSettings>) => setDraft({ ...draft, ...patch });
   const num = (v: string) => (v === "" ? 0 : Number(v));
-  const problem = validateProcessingPolicy(draft);
+  const problem = validateProcessingPolicy(draft, speakerThreshold);
 
   return (
     <form
@@ -261,7 +272,7 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
               <h3 className="sub-head">Voice recognition thresholds</h3>
               <HelpPopover
                 title="Voice Recognition Thresholds"
-                recommended="Accept: 0.75, Suggest: 0.60, Margin: 0.10"
+                recommended="Suggest: 0.60, Margin: 0.10"
               >
                 <p>
                   Scores range from 0 to 1. Voices scoring at or above the automatic threshold are
@@ -271,18 +282,11 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
             </div>
           </div>
           <div className="form">
+            <p className="person-meta" style={{ margin: 0 }}>
+              Auto-confirm threshold is configured in{" "}
+              <strong>Preferences → Speaker recognition</strong>.
+            </p>
             <div className="settings-grid-2col">
-              <label>
-                Name automatically from score
-                <input
-                  type="number"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={draft.voiceAccept}
-                  onChange={(e) => set({ voiceAccept: num(e.target.value) })}
-                />
-              </label>
               <label>
                 Suggest a name from score
                 <input

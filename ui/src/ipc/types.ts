@@ -18,6 +18,8 @@ export interface MeetingSummary {
   reportUrl?: string | null;
   /** The draft is read-only (published, or operations are queued in the outbox). */
   publishLocked?: boolean;
+  /** True when the project publishes in Automatic mode and some speakers are not confirmed. */
+  speakersConfirmationNeeded?: boolean;
   /** Project/cycle ID associated with this meeting, or null when standalone. */
   cycleId?: string | null;
   /** Post-recording warning when an application track yielded almost no speech. */
@@ -131,6 +133,8 @@ export interface Settings {
   detection?: DetectionSettings;
   /** The global "When to publish" rules. Read-only here: they change through `setGlobalPublishRule`. */
   publishRules?: GlobalPublishRules;
+  /** Cosine similarity threshold (0.50..=1.00) for auto-approving speaker recognition matches. */
+  speakerRecognitionThreshold?: number;
 }
 
 export type GeneralSettings = Settings;
@@ -268,6 +272,7 @@ export type IpcErrorCode =
   // Stage 4: cycles, report modes, language-model backends and drafts.
   /** A recording needs a valid cycle and report mode (also for a bad template or type). */
   | "report_mode_required"
+  | "speakers_unconfirmed"
   | "cycle_invalid"
   | "git_unavailable"
   | "git_failed"
@@ -1311,7 +1316,8 @@ export type PlanBlockCode =
   | "discord_bot_token_missing"
   | "notion_token_missing"
   | "nothing_to_publish"
-  | "not_in_repository";
+  | "not_in_repository"
+  | "speakers_unconfirmed";
 
 export interface PlanBlock {
   code: PlanBlockCode;

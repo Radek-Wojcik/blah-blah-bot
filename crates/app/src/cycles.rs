@@ -1970,6 +1970,7 @@ pub fn rename_cycle_participant(
 /// Validates and prepares `cycle.yaml` updates for all projects owned by `drop_id` when merging
 /// `drop_id` into `keep_id`, so `drop_id`'s entries carry `keep_name` and a subsequent
 /// `sync_cycle` does not overwrite `keep_id` with a stale name.
+#[cfg(test)]
 pub fn prepare_merge_cycle_updates(
     repos: &[CycleRepoSetting],
     store: &Store,
