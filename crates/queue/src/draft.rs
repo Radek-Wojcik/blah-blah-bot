@@ -390,27 +390,6 @@ pub fn has_edited_items(draft: &Draft) -> bool {
             .any(|p| p.edited || p.decision != Decision::Proposed)
 }
 
-/// Sets or clears the draft's `short_title` as a user edit, marking `short_title_edited = true`
-/// so subsequent speaker name syncs never overwrite the user's title.
-pub fn set_short_title(draft: &mut Draft, title: Option<String>) -> Result<(), DraftError> {
-    match title {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(DraftError::Invalid(
-                    "the meeting title cannot be empty".into(),
-                ));
-            }
-            draft.short_title = Some(trimmed.to_string());
-        }
-        None => {
-            draft.short_title = None;
-        }
-    }
-    draft.short_title_edited = true;
-    Ok(())
-}
-
 // ----- item operations -------------------------------------------------------------------
 
 /// The changes of one item. `None` leaves a field as it is. `assignee` and `due` are
@@ -1713,12 +1692,10 @@ mod tests {
     }
 
     #[test]
-    fn set_short_title_marks_edited_and_blocks_speaker_sync_overwrite() {
+    fn short_title_edited_blocks_speaker_sync_overwrite() {
         let mut d = draft();
-        d.short_title = Some("Speaker 1 roadmap".into());
-        set_short_title(&mut d, Some("Speaker 1 custom roadmap".into())).unwrap();
-        assert_eq!(d.short_title.as_deref(), Some("Speaker 1 custom roadmap"));
-        assert!(d.short_title_edited);
+        d.short_title = Some("Speaker 1 custom roadmap".into());
+        d.short_title_edited = true;
         assert!(has_edited_items(&d));
 
         let dir = crate::test_util::TestDir::new("short-title-edited");
