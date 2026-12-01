@@ -685,19 +685,15 @@ test.describe("voice profiles on the mock backend", () => {
     await expect(page.getByRole("alert").filter({ hasText: "already exists" })).toBeVisible();
   });
 
-  test("resetting a voice and deleting a participant ask first", async ({ page }) => {
+  test("deleting a participant asks first", async ({ page }) => {
     await page.goto(VOICES);
     const people = page.getByRole("list", { name: "Voice profiles" });
-    await page.getByRole("button", { name: "Reset the voice of Alex Demo" }).click();
-    const dialog = page.getByRole("dialog", { name: "Reset this voice?" });
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(people.getByText("4 samples")).toBeVisible();
+    await expect(page.getByRole("button", { name: /Reset voice/i })).toHaveCount(0);
 
-    await page.getByRole("button", { name: "Reset the voice of Alex Demo" }).click();
-    await dialog.getByRole("button", { name: "Reset voice" }).click();
-    await expect(people.getByRole("listitem")).toHaveCount(5);
-    await expect(people.getByText("4 samples")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Reset the voice of Alex Demo" })).toBeDisabled();
+    await page.getByRole("button", { name: "Delete Kasia Demo" }).click();
+    const cancel = page.getByRole("dialog", { name: "Delete this participant?" });
+    await cancel.getByRole("button", { name: "Cancel" }).click();
+    await expect(people.getByText("Kasia Demo")).toBeVisible();
 
     await page.getByRole("button", { name: "Delete Kasia Demo" }).click();
     const del = page.getByRole("dialog", { name: "Delete this participant?" });
@@ -730,7 +726,7 @@ test.describe("voice profiles on the mock backend", () => {
   test("voice settings are saved and invalid thresholds are refused", async ({ page }) => {
     await page.goto(PROCESSING);
     const form = page.getByRole("form", { name: "Processing policy" });
-    await expect(form.getByLabel(/name automatically from score/i)).toHaveValue("0.75");
+    await expect(form.getByText(/Preferences → Speaker recognition/i)).toBeVisible();
     await expect(form.getByLabel(/suggest a name from score/i)).toHaveValue("0.6");
     await expect(form.getByLabel(/margin over second best match/i)).toHaveValue("0.1");
     await expect(form.getByLabel(/Keep unconfirmed sample clips/i)).toHaveValue("30");
@@ -740,7 +736,6 @@ test.describe("voice profiles on the mock backend", () => {
     await expect(form.getByRole("button", { name: "Save processing policy" })).toBeDisabled();
 
     await form.getByLabel(/suggest a name from score/i).fill("0.55");
-    await form.getByLabel(/name automatically from score/i).fill("0.75");
     await form.getByLabel(/Keep unconfirmed sample clips/i).fill("14");
     await form.getByRole("button", { name: "Save processing policy" }).click();
     await expect(form.getByRole("status")).toHaveText("Processing policy saved.");

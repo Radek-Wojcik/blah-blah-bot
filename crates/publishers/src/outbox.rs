@@ -102,6 +102,10 @@ pub trait Env: Send + Sync {
     fn global_publish_rules(&self) -> crate::rules::GlobalPublishRules {
         crate::rules::GlobalPublishRules::default()
     }
+    /// Cosine similarity threshold (0.50..=1.00) at or above which auto-matched voices count as confirmed.
+    fn speaker_recognition_threshold(&self) -> f32 {
+        0.75
+    }
     /// The Notion integration token behind a `cred:` reference.
     fn notion_token(&self, _reference: &str) -> Option<String> {
         None

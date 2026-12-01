@@ -59,6 +59,7 @@ pub struct AppEnv {
     root: Box<dyn Fn() -> PathBuf + Send + Sync>,
     secrets: Arc<dyn SecretStore + Send + Sync>,
     global_rules: Option<GlobalRules>,
+    speaker_threshold: Option<Box<dyn Fn() -> f32 + Send + Sync>>,
     notify: OnceLock<Notify>,
     notion_api: String,
     discord_api: String,
@@ -75,6 +76,7 @@ impl AppEnv {
             root: Box::new(root),
             secrets,
             global_rules: None,
+            speaker_threshold: None,
             notify: OnceLock::new(),
             notion_api: publishers::notion::DEFAULT_API.to_string(),
             discord_api: publishers::discord_bot::DEFAULT_API.to_string(),
@@ -87,6 +89,15 @@ impl AppEnv {
         rules: impl Fn() -> publishers::rules::GlobalPublishRules + Send + Sync + 'static,
     ) -> Self {
         self.global_rules = Some(Box::new(rules));
+        self
+    }
+
+    /// Where the speaker recognition threshold is read from (defaults to 0.75 without it).
+    pub fn with_speaker_threshold(
+        mut self,
+        threshold: impl Fn() -> f32 + Send + Sync + 'static,
+    ) -> Self {
+        self.speaker_threshold = Some(Box::new(threshold));
         self
     }
 
@@ -158,6 +169,13 @@ impl Env for AppEnv {
 
     fn discord_api(&self) -> String {
         self.discord_api.clone()
+    }
+
+    fn speaker_recognition_threshold(&self) -> f32 {
+        self.speaker_threshold.as_ref().map_or(
+            crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+            |f| f(),
+        )
     }
 
     #[cfg(test)]
@@ -919,6 +937,20 @@ impl Publishing {
             plan: self.plan_dto(&loaded, &outcome.plan)?,
             queued,
         })
+    }
+
+    pub fn cycle_has_auto_target(&self, cycle_id: &str) -> bool {
+        let Ok(ctx) = self.env.context(cycle_id) else {
+            return false;
+        };
+        let rules = flow::target_rules(self.env.as_ref(), &ctx);
+        [
+            PublishTarget::Github,
+            PublishTarget::Discord,
+            PublishTarget::Notion,
+        ]
+        .into_iter()
+        .any(|t| rules.allows(t, Trigger::Auto))
     }
 
     /// The `auto` rules for a draft that was just completed: what the cycle sets to `auto`

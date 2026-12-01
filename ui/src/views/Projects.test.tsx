@@ -1305,4 +1305,43 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     expect(host.querySelector(".page-head-start .back-btn")?.textContent).toBe("Back");
     expect(host.textContent).not.toContain("Back to meetings");
   });
+
+  it("shows Action needed: confirm speakers warning on meeting list and meeting detail when speakersConfirmationNeeded is true", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const origList = backend.listMeetings.bind(backend);
+    vi.spyOn(backend, "listMeetings").mockImplementation(async () => {
+      const list = await origList();
+      return list.map((m) => (m.id === "m5" ? { ...m, speakersConfirmationNeeded: true } : m));
+    });
+    const origGet = backend.getMeeting.bind(backend);
+    vi.spyOn(backend, "getMeeting").mockImplementation(async (id) => {
+      const d = await origGet(id);
+      return id === "m5"
+        ? { ...d, summary: { ...d.summary, speakersConfirmationNeeded: true } }
+        : d;
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(host.textContent).toContain("Action needed: confirm speakers");
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <MeetingDetailView meetingId="m5" onBack={vi.fn()} onOpenQueue={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    const warnBtn = host.querySelector<HTMLButtonElement>(".badge-warn-btn");
+    expect(warnBtn).not.toBeNull();
+    expect(warnBtn!.textContent).toContain("Action needed: confirm speakers");
+    expect(warnBtn!.title).toContain("Automatic publishing");
+  });
 });

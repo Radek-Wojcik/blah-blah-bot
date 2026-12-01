@@ -191,7 +191,7 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     const elena = profiles.getByRole("listitem").filter({
       has: page.getByRole("button", { name: "Rename Elena Vance" }),
     });
-    await expect(elena).toContainText("NOMAD");
+    await expect(elena).toContainText("Nomad rover");
     await expect(elena).toContainText("1 sample");
 
     await elena.getByRole("button", { name: "Play sample for Elena Vance" }).click();

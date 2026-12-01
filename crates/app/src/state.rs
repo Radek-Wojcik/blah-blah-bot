@@ -105,6 +105,7 @@ impl AppState {
         let settings = Arc::new(Mutex::new(loaded));
         let root_app = app.clone();
         let repos_settings = settings.clone();
+        let proc_threshold_settings = settings.clone();
         let briefing_settings = settings.clone();
         let processing = Processing::new(
             app.clone(),
@@ -124,9 +125,16 @@ impl AppState {
                     .map(|s| s.cycle_repos.clone())
                     .unwrap_or_default()
             },
+            move || {
+                proc_threshold_settings
+                    .lock()
+                    .map(|s| s.speaker_recognition_threshold)
+                    .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD)
+            },
         );
         let env_settings = settings.clone();
         let env_rules = settings.clone();
+        let env_threshold = settings.clone();
         let env_app = app.clone();
         let publishing = Publishing::new(
             store.clone(),
@@ -151,6 +159,12 @@ impl AppState {
                         .lock()
                         .map(|s| s.publish_rules)
                         .unwrap_or_default()
+                })
+                .with_speaker_threshold(move || {
+                    env_threshold
+                        .lock()
+                        .map(|s| s.speaker_recognition_threshold)
+                        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD)
                 }),
             ),
         );
@@ -274,6 +288,8 @@ impl AppState {
     pub fn save_settings(&self, new: Settings) -> IpcResult<()> {
         new.bridge
             .validate()
+            .map_err(|m| IpcError::new("invalid", m))?;
+        new.validate_speaker_recognition_threshold()
             .map_err(|m| IpcError::new("invalid", m))?;
         let bridge = self.update_settings(|s| {
             new.check_new_locations(s)

@@ -95,6 +95,7 @@ export function useMeetings(): { meetings: MeetingSummary[]; reload: () => void 
     let off: (() => void) | undefined;
     let cancelled = false;
     let offQueue: (() => void) | undefined;
+    let offOutbox: (() => void) | undefined;
     void backend.onMeetingsChanged(reload).then((u) => {
       if (cancelled) u();
       else off = u;
@@ -104,10 +105,16 @@ export function useMeetings(): { meetings: MeetingSummary[]; reload: () => void 
       if (cancelled) u();
       else offQueue = u;
     });
+    // Publish lock, reportUrl, and speaker confirmation warnings follow the outbox.
+    void backend.onOutboxChanged(reload).then((u) => {
+      if (cancelled) u();
+      else offOutbox = u;
+    });
     return () => {
       cancelled = true;
       off?.();
       offQueue?.();
+      offOutbox?.();
     };
   }, [backend, reload]);
   return { meetings, reload };

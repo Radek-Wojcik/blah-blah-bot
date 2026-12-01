@@ -293,7 +293,13 @@ pub fn save_processing_settings(
     state: State<'_, AppState>,
     settings: ProcessingSettings,
 ) -> IpcResult<()> {
-    state.processing().save_settings(settings)
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    state
+        .processing()
+        .save_settings_with_threshold(settings, threshold)
 }
 
 #[tauri::command]

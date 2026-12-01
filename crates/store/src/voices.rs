@@ -130,6 +130,27 @@ pub fn blob_to_embedding(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// True when a single voice is confirmed: either manually approved, or auto-confirmed with a
+/// similarity score at or above `threshold`.
+pub fn voice_confirmed_at_threshold(v: &VoiceRow, threshold: f32) -> bool {
+    if !v.confirmed {
+        return false;
+    }
+    if v.auto_confirmed {
+        v.score.is_some_and(|s| s >= threshold)
+    } else {
+        true
+    }
+}
+
+/// True when every unmerged voice of a meeting is confirmed: either manually approved,
+/// or auto-confirmed with a similarity score at or above `threshold`.
+pub fn voices_confirmed_at_threshold(voices: &[VoiceRow], threshold: f32) -> bool {
+    voices
+        .iter()
+        .all(|v| v.merged_into.is_some() || voice_confirmed_at_threshold(v, threshold))
+}
+
 type ParticipantProjects = HashMap<String, Vec<(String, Option<String>)>>;
 
 impl Store {
@@ -1360,5 +1381,60 @@ mod tests {
         assert_eq!(p.cycle_id.as_deref(), Some("NOMAD"));
         assert_eq!(p.cycle_participant_id.as_deref(), Some("ola"));
         assert_eq!(p.projects, vec!["NOMAD".to_string()]);
+    }
+
+    #[test]
+    fn voices_confirmed_at_threshold_checks_boundary_0749_vs_075_and_manual_approval() {
+        let base = VoiceRow {
+            voice_id: "mic:SPEAKER_00".into(),
+            track: "mic".into(),
+            label: "SPEAKER_00".into(),
+            embedding: vec![1.0],
+            speech_ms: 5_000,
+            decision: VoiceDecision::Auto,
+            score: Some(0.75),
+            matched_participant: Some("p1".into()),
+            assigned_participant: Some("p1".into()),
+            confirmed: true,
+            auto_confirmed: true,
+            merged_into: None,
+        };
+        assert!(voices_confirmed_at_threshold(
+            std::slice::from_ref(&base),
+            0.75
+        ));
+        assert!(!voices_confirmed_at_threshold(
+            &[VoiceRow {
+                score: Some(0.749),
+                ..base.clone()
+            }],
+            0.75
+        ));
+        assert!(!voices_confirmed_at_threshold(
+            &[VoiceRow {
+                confirmed: false,
+                ..base.clone()
+            }],
+            0.75
+        ));
+        // Manually approved voice is confirmed regardless of score.
+        assert!(voices_confirmed_at_threshold(
+            &[VoiceRow {
+                score: Some(0.40),
+                confirmed: true,
+                auto_confirmed: false,
+                ..base.clone()
+            }],
+            0.90
+        ));
+        // Merged voice is ignored.
+        assert!(voices_confirmed_at_threshold(
+            &[VoiceRow {
+                confirmed: false,
+                merged_into: Some("mic:SPEAKER_01".into()),
+                ..base
+            }],
+            0.75
+        ));
     }
 }

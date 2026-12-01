@@ -22,8 +22,9 @@ pub use outbox::{
 };
 pub use publications::{repo_key, Publication, RepoConfirmation};
 pub use voices::{
-    blob_to_embedding, cycle_participant_key, embedding_to_blob, ClipRow, Participant,
-    ParticipantInfo, SampleRow, VoiceDecision, VoiceRow,
+    blob_to_embedding, cycle_participant_key, embedding_to_blob, voice_confirmed_at_threshold,
+    voices_confirmed_at_threshold, ClipRow, Participant, ParticipantInfo, SampleRow, VoiceDecision,
+    VoiceRow,
 };
 
 use std::path::Path;

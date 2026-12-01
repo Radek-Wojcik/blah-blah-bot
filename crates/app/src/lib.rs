@@ -181,6 +181,9 @@ pub fn run() {
                         if let Err(e) = to_ui.emit(publishing::EVENT_OUTBOX, state) {
                             tracing::warn!(error = %e, "could not emit the outbox state");
                         }
+                        if let Err(e) = to_ui.emit(commands::EVENT_MEETINGS, ()) {
+                            tracing::warn!(error = %e, "could not emit the meetings change");
+                        }
                     },
                     move |_| {
                         if let Err(e) = to_cycles.emit(cycle_commands::EVENT_CYCLES, ()) {
@@ -191,7 +194,10 @@ pub fn run() {
                 publishing.start();
             }
             if let Ok(root) = handle.state::<AppState>().recordings_root() {
-                handle.state::<AppState>().processing().sweep_clips(&root);
+                handle
+                    .state::<AppState>()
+                    .processing()
+                    .sweep_clips(&root, settings.speaker_recognition_threshold);
             }
 
             // A taken hotkey must not stop the application from starting.
@@ -286,14 +292,12 @@ pub fn run() {
             speaker_commands::create_participant,
             speaker_commands::rename_participant,
             speaker_commands::delete_participant,
-            speaker_commands::reset_profile,
             speaker_commands::delete_voice_data,
             speaker_commands::list_all_voice_profiles,
             speaker_commands::voice_profile_sample_clip,
             speaker_commands::enroll_voice_profile,
             speaker_commands::add_profile_to_project,
             speaker_commands::remove_profile_from_project,
-            speaker_commands::merge_participants,
             speaker_commands::undo_voice_decision,
             processing_commands::set_cloud_key,
             processing_commands::clear_cloud_key,

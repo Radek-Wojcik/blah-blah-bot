@@ -118,6 +118,10 @@ pub struct MeetingSummary {
     /// The draft is read-only because the meeting was published or has outbox operations.
     #[serde(default)]
     pub publish_locked: bool,
+    /// True when the meeting's project publishes in Automatic mode and some speakers are not
+    /// yet confirmed at or above the recognition threshold.
+    #[serde(default)]
+    pub speakers_confirmation_needed: bool,
 }
 
 impl From<store::MeetingSummary> for MeetingSummary {
@@ -135,6 +139,7 @@ impl From<store::MeetingSummary> for MeetingSummary {
             short_title: None,
             report_url: None,
             publish_locked: false,
+            speakers_confirmation_needed: false,
         }
     }
 }
@@ -197,6 +202,33 @@ pub fn enrich_meeting_summary(
     summary.short_title = read_draft_short_title(&recordings_root.join(dir));
     summary.report_url = publication.and_then(|p| p.report_url);
     summary.publish_locked = publishers::flow::is_locked(store, &summary.id).unwrap_or(false);
+}
+
+/// Set `speakers_confirmation_needed` when the meeting is not yet published/locked, has
+/// unconfirmed speakers under `threshold`, and its project has at least one Automatic target.
+pub fn populate_speakers_confirmation_needed(
+    store: &store::Store,
+    summary: &mut MeetingSummary,
+    threshold: f32,
+    has_auto_target: impl FnOnce(&str) -> bool,
+) {
+    if summary.publish_locked {
+        summary.speakers_confirmation_needed = false;
+        return;
+    }
+    let Some(cycle_id) = summary.cycle_id.as_deref() else {
+        summary.speakers_confirmation_needed = false;
+        return;
+    };
+    let Ok(voices) = store.list_meeting_voices(&summary.id) else {
+        summary.speakers_confirmation_needed = false;
+        return;
+    };
+    if store::voices_confirmed_at_threshold(&voices, threshold) {
+        summary.speakers_confirmation_needed = false;
+        return;
+    }
+    summary.speakers_confirmation_needed = has_auto_target(cycle_id);
 }
 
 #[derive(Debug, Clone, Serialize)]

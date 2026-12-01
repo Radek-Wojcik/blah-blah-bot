@@ -116,6 +116,14 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
       {meeting.job && (
         <span className={`badge badge-job-${meeting.job}`}>{jobStateLabel(meeting.job)}</span>
       )}
+      {meeting.speakersConfirmationNeeded && (
+        <span
+          className="badge badge-warn"
+          title="Automatic publishing is waiting because some speakers are not confirmed above the recognition threshold. Open Speakers to confirm them."
+        >
+          <span aria-hidden="true">&#9888;</span> Action needed: confirm speakers
+        </span>
+      )}
     </>
   );
 }

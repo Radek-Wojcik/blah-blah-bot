@@ -323,6 +323,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     localSaveEnabled: false,
     localSaveDir: "",
     lastSourceKeys: [],
+    speakerRecognitionThreshold: 0.75,
   };
   const projectPrefs = new Map<string, ProjectPrefs>([
     [
@@ -455,7 +456,6 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   ]);
   const extraProjects = new Map<string, Set<string>>();
   const removedProjects = new Map<string, Set<string>>();
-  const mergedDeleted = new Set<string>();
   /** The participants of a cycle as the voice screens see them. */
   const cycleViews = (cycleId: string): ParticipantView[] =>
     cycles
@@ -1292,16 +1292,6 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           if (v.suggestedParticipantId === participantId) v.suggestedParticipantId = null;
         }
     },
-    resetProfile: async (participantId) => {
-      stats.delete(participantId);
-      const inCycle = splitKey(participantId);
-      const legacyId = inCycle ? `p-${inCycle.id}` : participantId;
-      const p = participants.find((x) => x.id === legacyId);
-      if (p) {
-        p.sampleCount = 0;
-        p.speechMs = 0;
-      }
-    },
     deleteVoiceData: async () => {
       // Participants stay; profiles, detected voices and clips go.
       voices.clear();
@@ -1318,7 +1308,13 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       return s;
     },
     saveProcessingSettings: async (s) => {
-      const invalid = validateVoiceSettings(s) ?? (s.llm ? validateLlmSettings(s.llm) : null);
+      const threshold = settings.speakerRecognitionThreshold ?? 0.75;
+      const accept =
+        s.voiceSuggest === processing.voiceSuggest && s.voiceSuggest > threshold
+          ? s.voiceSuggest
+          : threshold;
+      const invalid =
+        validateVoiceSettings(s, accept) ?? (s.llm ? validateLlmSettings(s.llm) : null);
       if (invalid) fail("invalid", invalid);
       // The token and key flags are owned by set/clear, as in the real application.
       const flags = { externalKeySet: llm().externalKeySet, cloudKeySet: llm().cloudKeySet };
@@ -1598,6 +1594,12 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           `\`${s.screenshotHotkey}\` cannot be used as a hotkey (already taken or not a valid shortcut)`,
         );
       }
+      if (s.speakerRecognitionThreshold !== undefined) {
+        const t = s.speakerRecognitionThreshold;
+        if (!Number.isFinite(t) || t < 0.5 || t > 1.0) {
+          fail("invalid", "Speaker recognition threshold must be between 50% and 100%");
+        }
+      }
       bridge.save(s.bridge);
       Object.assign(settings, {
         recordingsDir: s.recordingsDir,
@@ -1607,6 +1609,9 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         ...(s.localSaveEnabled === undefined ? {} : { localSaveEnabled: s.localSaveEnabled }),
         ...(s.localSaveDir === undefined ? {} : { localSaveDir: s.localSaveDir }),
         ...(s.lastSourceKeys === undefined ? {} : { lastSourceKeys: [...s.lastSourceKeys] }),
+        ...(s.speakerRecognitionThreshold === undefined
+          ? {}
+          : { speakerRecognitionThreshold: s.speakerRecognitionThreshold }),
       });
     },
     saveLastSources: async (keys: string[]) => {
@@ -1989,7 +1994,6 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       for (const c of allCycles.filter((x) => x.valid)) {
         for (const p of cycles.participants(c.id)) {
           const fullId = keyOf(c.id, p.id);
-          if (mergedDeleted.has(fullId)) continue;
           seenIds.add(fullId);
           const st = stats.get(fullId);
           const sampleCount = st?.sampleCount ?? 0;
@@ -2014,7 +2018,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       }
       const legacyShadowIds = new Set(["p-alex", "p-jan", "p-kasia"]);
       for (const p of participants) {
-        if (mergedDeleted.has(p.id) || seenIds.has(p.id)) continue;
+        if (seenIds.has(p.id)) continue;
         if (!legacyShadowIds.has(p.id)) {
           const projects = [...(extraProjects.get(p.id) ?? [])]
             .filter((cid) => !removedProjects.get(p.id)?.has(cid))
@@ -2156,80 +2160,6 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         sampleCount,
         updatedUnixMs: DEMO_NOW,
         hasSampleClip: sampleCount > 0,
-      };
-    },
-    mergeParticipants: async (keepId, dropId) => {
-      if (keepId === dropId) fail("invalid", "cannot merge a participant with itself");
-      if (mergedDeleted.has(keepId) || mergedDeleted.has(dropId)) {
-        fail("not_found", "participant not found");
-      }
-      const keepInCycle = splitKey(keepId);
-      const dropInCycle = splitKey(dropId);
-      const keepLocal = participants.find((x) => x.id === keepId);
-      const dropLocal = participants.find((x) => x.id === dropId);
-      const keepCycleEntry = keepInCycle
-        ? cycles.participants(keepInCycle.cycleId).find((p) => p.id === keepInCycle.id)
-        : undefined;
-      const dropCycleEntry = dropInCycle
-        ? cycles.participants(dropInCycle.cycleId).find((p) => p.id === dropInCycle.id)
-        : undefined;
-      if (!keepLocal && !keepCycleEntry) fail("not_found", "participant not found");
-      if (!dropLocal && !dropCycleEntry) fail("not_found", "participant not found");
-      const keepProjs = new Set<string>(extraProjects.get(keepId) ?? []);
-      if (keepInCycle && !removedProjects.get(keepId)?.has(keepInCycle.cycleId)) {
-        keepProjs.add(keepInCycle.cycleId);
-      }
-      const dropProjs = new Set<string>(extraProjects.get(dropId) ?? []);
-      if (dropInCycle && !removedProjects.get(dropId)?.has(dropInCycle.cycleId)) {
-        dropProjs.add(dropInCycle.cycleId);
-      }
-      for (const proj of dropProjs) {
-        if (keepProjs.has(proj)) {
-          fail("invalid", `cannot merge participants that both belong to project ${proj}`);
-        }
-      }
-      const keepSt = stats.get(keepId) ?? {
-        sampleCount: keepLocal?.sampleCount ?? 0,
-        speechMs: keepLocal?.speechMs ?? 0,
-      };
-      const dropSt = stats.get(dropId) ?? {
-        sampleCount: dropLocal?.sampleCount ?? 0,
-        speechMs: dropLocal?.speechMs ?? 0,
-      };
-      const totalSamples = Math.min(20, keepSt.sampleCount + dropSt.sampleCount);
-      const totalSpeech = keepSt.speechMs + dropSt.speechMs;
-      stats.set(keepId, { sampleCount: totalSamples, speechMs: totalSpeech });
-      stats.delete(dropId);
-      if (keepLocal) {
-        keepLocal.sampleCount = totalSamples;
-        keepLocal.speechMs = totalSpeech;
-      }
-      const mergedProjs = new Set([...keepProjs, ...dropProjs]);
-      const keepRemoved = removedProjects.get(keepId);
-      if (keepRemoved) {
-        for (const proj of dropProjs) keepRemoved.delete(proj);
-      }
-      extraProjects.set(keepId, mergedProjs);
-      extraProjects.delete(dropId);
-      removedProjects.delete(dropId);
-      mergedDeleted.add(dropId);
-      participants = participants.filter((p) => p.id !== dropId);
-      for (const list of voices.values()) {
-        for (const v of list) {
-          if (v.assignedParticipantId === dropId) v.assignedParticipantId = keepId;
-          if (v.suggestedParticipantId === dropId) v.suggestedParticipantId = keepId;
-        }
-      }
-      emitCycles();
-      const keepName = keepCycleEntry?.name ?? keepLocal!.name;
-      return {
-        id: keepId,
-        name: keepName,
-        cycleId: [...mergedProjs].sort()[0] ?? null,
-        projects: [...mergedProjs].sort(),
-        sampleCount: totalSamples,
-        updatedUnixMs: DEMO_NOW,
-        hasSampleClip: totalSamples > 0,
       };
     },
     undoVoiceDecision: async (id, voiceId, unlinkCycleId = null) => {

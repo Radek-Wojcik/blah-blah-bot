@@ -1070,7 +1070,7 @@ describe("meeting detection", () => {
     }
   });
 
-  it("supports global voice profile project links, merge, and undo", async () => {
+  it("supports global voice profile project links and undo", async () => {
     const b = createMockBackend({ clockRate: 0 });
     const g = await b.enrollVoiceProfile("Marta Global", null, "C:\\Audio\\marta.wav");
     expect(g.projects).toEqual([]);
@@ -1082,11 +1082,6 @@ describe("meeting detection", () => {
     expect(unlinked.projects).toEqual([]);
     expect(unlinked.sampleCount).toBe(1);
 
-    const p2 = await b.enrollVoiceProfile("Marta Two", "NOMAD", "C:\\Audio\\marta2.wav");
-    const merged = await b.mergeParticipants(g.id, p2.id);
-    expect(merged.projects).toEqual(["NOMAD"]);
-    expect(merged.sampleCount).toBe(2);
-
     const before = await b.getMeetingVoices("m5");
     const vId = before.voices[0].voiceId;
     await b.assignVoice("m5", vId, g.id);
@@ -1094,5 +1089,21 @@ describe("meeting detection", () => {
     const afterVoice = undone.voices.find((v) => v.voiceId === vId)!;
     expect(afterVoice.confirmed).toBe(false);
     expect(afterVoice.assignedParticipantId).toBeUndefined();
+  });
+
+  it("persists and validates speakerRecognitionThreshold in settings", async () => {
+    const b = createMockBackend({ clockRate: 0 });
+    const initial = await b.getSettings();
+    expect(initial.speakerRecognitionThreshold).toBe(0.75);
+
+    await b.saveSettings({ ...initial, speakerRecognitionThreshold: 0.85 });
+    expect((await b.getSettings()).speakerRecognitionThreshold).toBe(0.85);
+
+    await expect(
+      b.saveSettings({ ...initial, speakerRecognitionThreshold: 0.49 }),
+    ).rejects.toMatchObject({ code: "invalid" });
+    await expect(
+      b.saveSettings({ ...initial, speakerRecognitionThreshold: 1.01 }),
+    ).rejects.toMatchObject({ code: "invalid" });
   });
 });

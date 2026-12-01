@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { BrowseButton } from "../components/BrowseButton";
 import { HelpPopover } from "../components/HelpPopover";
@@ -7,11 +8,10 @@ import { bytesToBlob } from "../ipc/bytes";
 import type { CycleListItem, GlobalVoiceProfile } from "../ipc/types";
 import type { EditableTabProps } from "./Settings";
 
-type Confirm =
-  | { kind: "reset"; profile: GlobalVoiceProfile }
-  | { kind: "delete"; profile: GlobalVoiceProfile }
-  | { kind: "merge"; keep: GlobalVoiceProfile; drop: GlobalVoiceProfile }
-  | { kind: "all" };
+type Confirm = { kind: "delete"; profile: GlobalVoiceProfile } | { kind: "all" };
+type SortMode = "name" | "project";
+
+const MAX_VISIBLE_PROJECT_TAGS = 3;
 
 function useSampleClipPlayer(onError: (msg: string) => void) {
   const backend = useBackend();
@@ -80,7 +80,7 @@ function useSampleClipPlayer(onError: (msg: string) => void) {
 
 /**
  * Participants and their voice profiles across projects:
- * project badges, playable sample clip, manual 15-30 s enrollment, rename, reset, and delete.
+ * project badges, playable sample clip, manual 15-30 s enrollment, rename, and delete.
  */
 export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<EditableTabProps> = {}) {
   const backend = useBackend();
@@ -89,6 +89,15 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
   const [error, setError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [sortBy, setSortBy] = useState<SortMode>("name");
+  const [expandedTags, setExpandedTags] = useState<Set<string>>(() => new Set());
+  const [projectMenu, setProjectMenu] = useState<{
+    profileId: string;
+    profileName: string;
+    projects: CycleListItem[];
+    top: number;
+    left: number;
+  } | null>(null);
 
   const [enrollName, setEnrollName] = useState("");
   const [enrollCycleId, setEnrollCycleId] = useState("");
@@ -135,14 +144,40 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
     return () => window.removeEventListener("keydown", onKey);
   }, [confirm]);
 
+  useEffect(() => {
+    if (!projectMenu) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("[data-project-menu-portal]") ||
+        target?.closest("[data-add-project-btn]")
+      ) {
+        return;
+      }
+      setProjectMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProjectMenu(null);
+    };
+    const onScroll = () => setProjectMenu(null);
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [projectMenu]);
+
   const runConfirm = () => {
     if (confirm === null) return;
     const c = confirm;
     setConfirm(null);
     player.stop();
-    if (c.kind === "reset") void act(backend.resetProfile(c.profile.id));
-    else if (c.kind === "delete") void act(backend.deleteParticipant(c.profile.id));
-    else if (c.kind === "merge") void act(backend.mergeParticipants(c.keep.id, c.drop.id));
+    if (c.kind === "delete") void act(backend.deleteParticipant(c.profile.id));
     else void act(backend.deleteVoiceData());
   };
 
@@ -229,6 +264,60 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
     return () => registerHandle?.(null);
   }, [registerHandle, save, discard]);
 
+  const projectNameById = useMemo(() => new Map(cycles.map((c) => [c.id, c.name])), [cycles]);
+
+  const projectLabel = useCallback(
+    (projectId: string) => projectNameById.get(projectId) ?? "Unknown project",
+    [projectNameById],
+  );
+
+  const sortedProfiles = useMemo(() => {
+    const list = [...(profiles ?? [])];
+    list.sort((a, b) => {
+      if (sortBy === "project") {
+        const aHasProjects = a.projects.length > 0;
+        const bHasProjects = b.projects.length > 0;
+        if (aHasProjects !== bHasProjects) return aHasProjects ? -1 : 1;
+        if (aHasProjects && bHasProjects) {
+          const aNames = a.projects
+            .map(projectLabel)
+            .sort((x, y) => x.localeCompare(y, undefined, { sensitivity: "base" }));
+          const bNames = b.projects
+            .map(projectLabel)
+            .sort((x, y) => x.localeCompare(y, undefined, { sensitivity: "base" }));
+          const byProj = aNames[0].localeCompare(bNames[0], undefined, { sensitivity: "base" });
+          if (byProj !== 0) return byProj;
+        }
+      }
+      const byName = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      return byName !== 0 ? byName : a.id.localeCompare(b.id);
+    });
+    return list;
+  }, [profiles, projectLabel, sortBy]);
+
+  const openProjectMenu = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    profile: GlobalVoiceProfile,
+    available: CycleListItem[],
+  ) => {
+    if (projectMenu?.profileId === profile.id) {
+      setProjectMenu(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuWidth = 240;
+    const menuHeight = 220;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
+    const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - menuHeight - 8));
+    setProjectMenu({
+      profileId: profile.id,
+      profileName: profile.name,
+      projects: available,
+      top,
+      left,
+    });
+  };
+
   return (
     <div className="settings-pane">
       <div className="panel quiet">
@@ -278,7 +367,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                   <option value="">All projects (Global)</option>
                   {cycles.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} ({c.id})
+                      {c.name}
                     </option>
                   ))}
                 </select>
@@ -327,9 +416,22 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
 
       <div className="panel quiet">
         <div className="panel-body">
-          <h3 className="sub-head" style={{ marginTop: 0 }}>
-            Voice profiles
-          </h3>
+          <div className="people-header">
+            <h3 className="sub-head" style={{ margin: 0 }}>
+              Voice profiles
+            </h3>
+            <label className="people-sort">
+              <span>Sort by</span>
+              <select
+                aria-label="Sort voice profiles"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as SortMode)}
+              >
+                <option value="name">Name</option>
+                <option value="project">Project</option>
+              </select>
+            </label>
+          </div>
           <p className="notice">
             A profile is a numeric fingerprint of a voice, learned from confirmed meeting speakers
             or manual samples. It stays on this computer and recognizes the person across meetings.
@@ -346,17 +448,25 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
             </p>
           )}
           <ul className="people" aria-label="Voice profiles">
-            {(profiles ?? []).map((p) => {
+            {sortedProfiles.map((p) => {
               const isPlaying = player.playingId === p.id;
               const nameKey = p.name.trim().toLowerCase();
               const isDuplicateName =
-                (profiles ?? []).filter((other) => other.name.trim().toLowerCase() === nameKey)
+                sortedProfiles.filter((other) => other.name.trim().toLowerCase() === nameKey)
                   .length > 1;
               const availableProjects = cycles.filter((c) => c.valid && !p.projects.includes(c.id));
-              const mergeCandidates = (profiles ?? []).filter(
-                (other) =>
-                  other.id !== p.id && !other.projects.some((proj) => p.projects.includes(proj)),
+              const orderedProjects = [...p.projects].sort((a, b) =>
+                projectLabel(a).localeCompare(projectLabel(b), undefined, { sensitivity: "base" }),
               );
+              const isExpanded = expandedTags.has(p.id);
+              const visibleProjects =
+                isExpanded || orderedProjects.length <= MAX_VISIBLE_PROJECT_TAGS
+                  ? orderedProjects
+                  : orderedProjects.slice(0, MAX_VISIBLE_PROJECT_TAGS);
+              const hiddenProjects =
+                isExpanded || orderedProjects.length <= MAX_VISIBLE_PROJECT_TAGS
+                  ? []
+                  : orderedProjects.slice(MAX_VISIBLE_PROJECT_TAGS);
               return (
                 <li key={p.id} className="person">
                   {renaming?.id === p.id ? (
@@ -402,40 +512,68 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                   ) : (
                     <>
                       <div className="person-main">
-                        <span className="person-name">
-                          {p.name}{" "}
-                          {p.projects.length > 0 ? (
-                            p.projects.map((proj) => (
-                              <span
-                                key={proj}
-                                className="badge badge-recovered"
-                                style={{ marginLeft: 4 }}
+                        <div className="person-name-row">
+                          <span className="person-name">{p.name}</span>
+                          <div className="person-tags">
+                            {orderedProjects.length > 0 ? (
+                              <>
+                                {visibleProjects.map((proj) => {
+                                  const label = projectLabel(proj);
+                                  return (
+                                    <span key={proj} className="badge badge-recovered person-tag">
+                                      <span>{label}</span>
+                                      <button
+                                        type="button"
+                                        className="btn btn-small btn-ghost person-tag-remove"
+                                        aria-label={`Remove ${label} from ${p.name}`}
+                                        onClick={() =>
+                                          void act(backend.removeProfileFromProject(p.id, proj))
+                                        }
+                                      >
+                                        ×
+                                      </button>
+                                    </span>
+                                  );
+                                })}
+                                {hiddenProjects.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="badge person-tag-more"
+                                    title={hiddenProjects.map(projectLabel).join(", ")}
+                                    aria-label={`Show ${hiddenProjects.length} more projects for ${p.name}`}
+                                    onClick={() =>
+                                      setExpandedTags((cur) => {
+                                        const next = new Set(cur);
+                                        next.add(p.id);
+                                        return next;
+                                      })
+                                    }
+                                  >
+                                    +{hiddenProjects.length}
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <span className="badge">Global</span>
+                            )}
+                            {availableProjects.length > 0 && (
+                              <button
+                                type="button"
+                                data-add-project-btn
+                                className="btn btn-small btn-ghost person-add-project"
+                                aria-label={`Add ${p.name} to project`}
+                                aria-expanded={projectMenu?.profileId === p.id}
+                                title="Add to project"
+                                onClick={(e) => openProjectMenu(e, p, availableProjects)}
                               >
-                                {proj}{" "}
-                                <button
-                                  type="button"
-                                  className="btn btn-small btn-ghost"
-                                  style={{ padding: "0 4px", minWidth: "auto" }}
-                                  aria-label={`Remove ${proj} from ${p.name}`}
-                                  onClick={() =>
-                                    void act(backend.removeProfileFromProject(p.id, proj))
-                                  }
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            ))
-                          ) : (
-                            <span className="badge" style={{ marginLeft: 4 }}>
-                              Global
-                            </span>
-                          )}
-                          {isDuplicateName && (
-                            <span className="badge" style={{ marginLeft: 4 }}>
-                              Possible duplicate name
-                            </span>
-                          )}
-                        </span>
+                                +
+                              </button>
+                            )}
+                            {isDuplicateName && (
+                              <span className="badge">Possible duplicate name</span>
+                            )}
+                          </div>
+                        </div>
                         <span className="person-meta">
                           {p.sampleCount === 0
                             ? "No voice learned yet"
@@ -443,42 +581,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                         </span>
                       </div>
                       <div className="person-actions">
-                        {availableProjects.length > 0 && (
-                          <select
-                            aria-label={`Add ${p.name} to project`}
-                            value=""
-                            onChange={(e) => {
-                              const cid = e.target.value;
-                              if (cid) void act(backend.addProfileToProject(p.id, cid));
-                            }}
-                          >
-                            <option value="">+ Add to project</option>
-                            {availableProjects.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name} ({c.id})
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        {mergeCandidates.length > 0 && (
-                          <select
-                            aria-label={`Same person as ${p.name}`}
-                            value=""
-                            onChange={(e) => {
-                              const target = (profiles ?? []).find((x) => x.id === e.target.value);
-                              if (target) setConfirm({ kind: "merge", keep: p, drop: target });
-                            }}
-                          >
-                            <option value="">Same person as…</option>
-                            {mergeCandidates.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name} ({c.projects.length > 0 ? c.projects.join(", ") : "Global"}
-                                )
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        {p.hasSampleClip && (
+                        {p.hasSampleClip ? (
                           <button
                             type="button"
                             className={isPlaying ? "btn btn-small btn-stop" : "btn btn-small"}
@@ -489,6 +592,8 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                           >
                             {isPlaying ? "Stop" : "Play sample"}
                           </button>
+                        ) : (
+                          <span aria-hidden="true" />
                         )}
                         <button
                           type="button"
@@ -497,15 +602,6 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                           onClick={() => setRenaming({ id: p.id, name: p.name })}
                         >
                           Rename
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-small btn-stop"
-                          aria-label={`Reset the voice of ${p.name}`}
-                          disabled={p.sampleCount === 0}
-                          onClick={() => setConfirm({ kind: "reset", profile: p })}
-                        >
-                          Reset voice
                         </button>
                         <button
                           type="button"
@@ -534,6 +630,34 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
         </div>
       </div>
 
+      {projectMenu &&
+        createPortal(
+          <div
+            data-project-menu-portal
+            className="person-project-menu"
+            role="menu"
+            aria-label={`Add ${projectMenu.profileName} to project`}
+            style={{ top: projectMenu.top, left: projectMenu.left }}
+          >
+            {projectMenu.projects.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                role="menuitem"
+                className="person-project-menu-item"
+                onClick={() => {
+                  const pid = projectMenu.profileId;
+                  setProjectMenu(null);
+                  void act(backend.addProfileToProject(pid, c.id));
+                }}
+              >
+                {c.name}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
+
       {confirm && (
         <div className="modal-backdrop">
           <div
@@ -544,18 +668,12 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
           >
             <div className="panel-body">
               <h3 id="voice-confirm-title" className="modal-title">
-                {confirm.kind === "reset" && "Reset this voice?"}
                 {confirm.kind === "delete" && "Delete this participant?"}
-                {confirm.kind === "merge" && "Merge these voice profiles?"}
                 {confirm.kind === "all" && "Delete all voice data?"}
               </h3>
               <p className="modal-text">
-                {confirm.kind === "reset" &&
-                  `The learned voice of ${confirm.profile.name} is forgotten, so ${confirm.profile.name} is no longer recognized automatically. The name is kept.`}
                 {confirm.kind === "delete" &&
                   `${confirm.profile.name} and their voice profile are deleted. Voices in meetings that were named after them become unnamed. This cannot be undone.`}
-                {confirm.kind === "merge" &&
-                  `Merge ${confirm.drop.name} into ${confirm.keep.name}? Their voice samples, project memberships, and meeting assignments will be combined into ${confirm.keep.name}. This cannot be undone.`}
                 {confirm.kind === "all" &&
                   "This removes all voice profiles, all stored voice embeddings of your meetings and all sample clips. Participant names are kept, but nobody is recognized automatically until you name voices again. This cannot be undone."}
               </p>
@@ -569,9 +687,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                   Cancel
                 </button>
                 <button type="button" className="btn btn-record" onClick={runConfirm}>
-                  {confirm.kind === "reset" && "Reset voice"}
                   {confirm.kind === "delete" && "Delete participant"}
-                  {confirm.kind === "merge" && "Merge profiles"}
                   {confirm.kind === "all" && "Delete all voice data"}
                 </button>
               </div>

@@ -182,6 +182,8 @@ describe("validateVoiceSettings", () => {
     expect(validateVoiceSettings({ ...ok, voiceAccept: 1.01 })).not.toBeNull();
     expect(validateVoiceSettings({ ...ok, voiceSuggest: -0.1 })).not.toBeNull();
     expect(validateVoiceSettings({ ...ok, voiceSuggest: 0.8 })).toMatch(/cannot be higher/);
+    expect(validateVoiceSettings({ ...ok, voiceSuggest: 0.8 }, 0.9)).toBeNull();
+    expect(validateVoiceSettings({ ...ok, voiceSuggest: 0.95 }, 0.9)).toMatch(/cannot be higher/);
     expect(validateVoiceSettings({ ...ok, voiceAccept: Number.NaN })).not.toBeNull();
   });
 

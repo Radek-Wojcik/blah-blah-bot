@@ -106,6 +106,7 @@ fn to_dto(
     clips: &[store::ClipRow],
     all_participants: &[ParticipantInfo],
     current_cycle: Option<&str>,
+    threshold: f32,
 ) -> VoiceDto {
     let suggested_id = (v.decision == VoiceDecision::Suggested)
         .then(|| v.matched_participant.clone())
@@ -131,6 +132,7 @@ fn to_dto(
         .as_deref()
         .and_then(|aid| all_participants.iter().find(|p| p.id == aid))
         .map(|p| p.name.clone());
+    let confirmed = store::voice_confirmed_at_threshold(&v, threshold);
     VoiceDto {
         clips: clips
             .iter()
@@ -151,9 +153,9 @@ fn to_dto(
         speech_ms: v.speech_ms,
         decision: v.decision,
         score: v.score,
-        assigned_participant_id: v.assigned_participant,
+        assigned_participant_id: v.assigned_participant.clone(),
         assigned_participant_name,
-        confirmed: v.confirmed,
+        confirmed,
         merged_into: v.merged_into,
     }
 }
@@ -187,20 +189,35 @@ fn participants_for(
     Ok(store.list_participants_for(cycle.as_deref())?)
 }
 
+#[cfg(test)]
 fn voices_data_in(repos: &[CycleRepoSetting], store: &Store, id: &str) -> IpcResult<VoicesData> {
+    voices_data_in_at(
+        repos,
+        store,
+        id,
+        crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+    )
+}
+
+fn voices_data_in_at(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    id: &str,
+    threshold: f32,
+) -> IpcResult<VoicesData> {
     let cycle_id = meeting_cycle(store, id)?;
     let participants = participants_for(repos, store, cycle_id.as_deref(), Some(id))?;
     let voices = store.list_meeting_voices(id)?;
     let clips = store.list_clips(id)?;
     let all_participants = store.list_participants()?;
-    let all_confirmed = voices::all_voices_confirmed(&voices);
+    let all_confirmed = voices::all_voices_confirmed(&voices, threshold);
     // The labels of the transcript ("Speaker 1") are shown as they are; the screen lists voices
     // by their order of appearance, which is the diarization label order.
     Ok(VoicesData {
         meeting_id: id.to_string(),
         voices: voices
             .into_iter()
-            .map(|v| to_dto(v, &clips, &all_participants, cycle_id.as_deref()))
+            .map(|v| to_dto(v, &clips, &all_participants, cycle_id.as_deref(), threshold))
             .collect(),
         participants: participants.into_iter().map(Into::into).collect(),
         all_confirmed,
@@ -210,7 +227,11 @@ fn voices_data_in(repos: &[CycleRepoSetting], store: &Store, id: &str) -> IpcRes
 
 fn voices_data(state: &AppState, id: &str) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    state.with_store_ipc(|s| voices_data_in(&repos, s, id))
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    state.with_store_ipc(|s| voices_data_in_at(&repos, s, id, threshold))
 }
 
 struct VoiceDisplaySnapshot {
@@ -258,12 +279,20 @@ fn after_change(
             }
         }
     }
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
     state.with_store(|s| {
         if let Some(title) = new_title.as_deref() {
             s.rename_meeting_auto(meeting_id, title)?;
         }
-        voices::sweep_clips(s, &root, days, queue::now_ms()).map(|_| ())
-    })
+        voices::sweep_clips(s, &root, days, queue::now_ms(), threshold).map(|_| ())
+    })?;
+    // If the meeting is in Automatic publishing mode and all speakers are now confirmed,
+    // proceed with automatic publishing.
+    state.publishing().draft_completed(meeting_id);
+    Ok(())
 }
 
 fn new_id() -> String {
@@ -278,12 +307,13 @@ fn new_id() -> String {
 /// Names a voice after the person called `name`. In a meeting of a cycle the person is one
 /// of the cycle's (added to `cycle.yaml` and to the store when new); without a cycle it is
 /// one of the legacy list. Returns `false` when the voice does not exist.
-fn name_voice_after_new(
+fn name_voice_after_new_at(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_id: &str,
     voice_id: &str,
     name: &str,
+    threshold: f32,
 ) -> IpcResult<bool> {
     let name = clean_name(name)?;
     let participant = match meeting_cycle(store, meeting_id)? {
@@ -296,13 +326,32 @@ fn name_voice_after_new(
             queue::now_ms(),
         )?,
     };
-    Ok(voices::assign_voice(
+    Ok(voices::assign_voice_at(
         store,
         meeting_id,
         voice_id,
         Some(&participant),
         queue::now_ms(),
+        threshold,
     )?)
+}
+
+#[cfg(test)]
+fn name_voice_after_new(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    name: &str,
+) -> IpcResult<bool> {
+    name_voice_after_new_at(
+        repos,
+        store,
+        meeting_id,
+        voice_id,
+        name,
+        crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+    )
 }
 
 /// A new participant: of the cycle (also written to `cycle.yaml`) or of the legacy list.
@@ -463,6 +512,7 @@ fn delete_participant_in(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn reset_profile_in(
     store: &Store,
     recordings_root: &Path,
@@ -508,12 +558,13 @@ pub fn get_meeting_voices(state: State<'_, AppState>, id: String) -> IpcResult<V
     voices_data(&state, &id)
 }
 
-fn assign_voice_in(
+fn assign_voice_in_at(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_id: &str,
     voice_id: &str,
     participant_id: Option<&str>,
+    threshold: f32,
 ) -> IpcResult<bool> {
     if let Some(pid) = participant_id {
         if let Some(cycle) = meeting_cycle(store, meeting_id)? {
@@ -526,66 +577,116 @@ fn assign_voice_in(
             }
         }
     }
-    Ok(voices::assign_voice(
+    Ok(voices::assign_voice_at(
         store,
         meeting_id,
         voice_id,
         participant_id,
         queue::now_ms(),
+        threshold,
     )?)
+}
+
+#[cfg(test)]
+fn assign_voice_in(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    participant_id: Option<&str>,
+) -> IpcResult<bool> {
+    assign_voice_in_at(
+        repos,
+        store,
+        meeting_id,
+        voice_id,
+        participant_id,
+        crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+    )
 }
 
 #[tauri::command]
 pub fn assign_voice(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     voice_id: String,
     participant_id: Option<String>,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
     let (before, ok) = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = assign_voice_in(&repos, s, &id, &voice_id, participant_id.as_deref())?;
+        let ok = assign_voice_in_at(
+            &repos,
+            s,
+            &id,
+            &voice_id,
+            participant_id.as_deref(),
+            threshold,
+        )?;
         Ok((before, ok))
     })?;
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
     after_change(&state, &id, &before)?;
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     voices_data(&state, &id)
 }
 
 /// Name a voice after a new participant (or an existing one with the same name).
 #[tauri::command]
 pub fn assign_voice_new(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     voice_id: String,
     name: String,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
     let (before, ok) = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = name_voice_after_new(&repos, s, &id, &voice_id, &name)?;
+        let ok = name_voice_after_new_at(&repos, s, &id, &voice_id, &name, threshold)?;
         Ok((before, ok))
     })?;
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
     after_change(&state, &id, &before)?;
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     voices_data(&state, &id)
 }
 
 #[tauri::command]
 pub fn merge_voices(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     voice_id: String,
     into: Option<String>,
 ) -> IpcResult<VoicesData> {
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
     let (before, ok) = state.with_store(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = voices::merge_voice(s, &id, &voice_id, into.as_deref(), queue::now_ms())?;
+        let ok = voices::merge_voice_at(
+            s,
+            &id,
+            &voice_id,
+            into.as_deref(),
+            queue::now_ms(),
+            threshold,
+        )?;
         Ok((before, ok))
     })?;
     if !ok {
@@ -595,17 +696,35 @@ pub fn merge_voices(
         ));
     }
     after_change(&state, &id, &before)?;
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     voices_data(&state, &id)
 }
 
+#[cfg(test)]
 pub fn confirm_matches_in(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_id: &str,
 ) -> IpcResult<usize> {
+    confirm_matches_in_at(
+        repos,
+        store,
+        meeting_id,
+        crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+    )
+}
+
+pub fn confirm_matches_in_at(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    threshold: f32,
+) -> IpcResult<usize> {
     if let Some(cycle) = meeting_cycle(store, meeting_id)? {
         for v in store.list_meeting_voices(meeting_id)? {
-            if v.decision == VoiceDecision::Auto && !v.confirmed {
+            if v.decision == VoiceDecision::Auto
+                && !store::voice_confirmed_at_threshold(&v, threshold)
+            {
                 if let Some(pid) = v.assigned_participant.as_deref() {
                     let already_in_cycle = store
                         .participants_for_cycle(&cycle)?
@@ -618,23 +737,33 @@ pub fn confirm_matches_in(
             }
         }
     }
-    Ok(voices::confirm_automatic(
+    Ok(voices::confirm_automatic_at(
         store,
         meeting_id,
         queue::now_ms(),
+        threshold,
     )?)
 }
 
 /// Accept all automatic matches of a meeting.
 #[tauri::command]
-pub fn confirm_matches(state: State<'_, AppState>, id: String) -> IpcResult<VoicesData> {
+pub fn confirm_matches(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
     let before = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        confirm_matches_in(&repos, s, &id)?;
+        confirm_matches_in_at(&repos, s, &id, threshold)?;
         Ok(before)
     })?;
     after_change(&state, &id, &before)?;
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     voices_data(&state, &id)
 }
 
@@ -773,13 +902,6 @@ pub fn delete_participant(state: State<'_, AppState>, participant_id: String) ->
     let repos = state.cycle_repos();
     let root = state.recordings_root()?;
     state.with_store_ipc(|s| delete_participant_in(&repos, s, &root, &participant_id))
-}
-
-/// Forget the voice of a participant but keep the name.
-#[tauri::command]
-pub fn reset_profile(state: State<'_, AppState>, participant_id: String) -> IpcResult<()> {
-    let root = state.recordings_root()?;
-    state.with_store_ipc(|s| reset_profile_in(s, &root, &participant_id))
 }
 
 /// Delete every voice profile, stored voice embedding and sample clip.
@@ -1100,6 +1222,7 @@ pub fn remove_profile_from_project_in(
         .ok_or_else(|| IpcError::new("not_found", "participant not found"))
 }
 
+#[cfg(test)]
 pub fn merge_participants_in(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -1177,12 +1300,13 @@ pub fn merge_participants_in(
         .ok_or_else(|| IpcError::new("not_found", "participant not found"))
 }
 
-pub fn undo_voice_decision_in(
+pub fn undo_voice_decision_in_at(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_id: &str,
     voice_id: &str,
     unlink_cycle_id: Option<&str>,
+    threshold: f32,
 ) -> IpcResult<bool> {
     let voices = store.list_meeting_voices(meeting_id)?;
     let Some(voice) = voices.iter().find(|v| v.voice_id == voice_id) else {
@@ -1198,13 +1322,32 @@ pub fn undo_voice_decision_in(
             cycles::delete_cycle_participant(repos, store, &in_cycle)?;
         }
     }
-    Ok(voices::undo_voice_decision(
+    Ok(voices::undo_voice_decision_at(
         store,
         meeting_id,
         voice_id,
         None,
         queue::now_ms(),
+        threshold,
     )?)
+}
+
+#[cfg(test)]
+pub fn undo_voice_decision_in(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    unlink_cycle_id: Option<&str>,
+) -> IpcResult<bool> {
+    undo_voice_decision_in_at(
+        repos,
+        store,
+        meeting_id,
+        voice_id,
+        unlink_cycle_id,
+        crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+    )
 }
 
 #[tauri::command]
@@ -1233,33 +1376,35 @@ pub fn remove_profile_from_project(
 }
 
 #[tauri::command]
-pub fn merge_participants(
-    state: State<'_, AppState>,
-    keep_id: String,
-    drop_id: String,
-) -> IpcResult<GlobalVoiceProfileDto> {
-    let repos = state.cycle_repos();
-    let root = state.recordings_root()?;
-    state.with_store_ipc(|s| merge_participants_in(&repos, s, &root, &keep_id, &drop_id))
-}
-
-#[tauri::command]
 pub fn undo_voice_decision(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     voice_id: String,
     unlink_cycle_id: Option<String>,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
     let (before, ok) = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = undo_voice_decision_in(&repos, s, &id, &voice_id, unlink_cycle_id.as_deref())?;
+        let ok = undo_voice_decision_in_at(
+            &repos,
+            s,
+            &id,
+            &voice_id,
+            unlink_cycle_id.as_deref(),
+            threshold,
+        )?;
         Ok((before, ok))
     })?;
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
     after_change(&state, &id, &before)?;
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     voices_data(&state, &id)
 }
 
@@ -2235,5 +2380,37 @@ mod tests {
         let d4 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
         assert_eq!(d4.short_title.as_deref(), Some("Speaker 1 roadmap"));
         assert_eq!(d4.summary, "Speaker 1 presented the roadmap.");
+    }
+
+    #[test]
+    fn raising_threshold_from_075_to_090_marks_auto_confirmed_voice_unconfirmed_until_confirmed() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        lab.meeting("m1", Some("NOMAD"));
+        let p = create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Alex").unwrap();
+        let mut v = voice("mic:SPEAKER_00");
+        v.decision = VoiceDecision::Auto;
+        v.score = Some(0.80);
+        v.matched_participant = Some(p.id.clone());
+        v.assigned_participant = Some(p.id.clone());
+        v.confirmed = true;
+        v.auto_confirmed = true;
+        lab.store.put_meeting_voices("m1", &[v]).unwrap();
+
+        let at_75 = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.75).unwrap();
+        assert!(at_75.all_confirmed);
+        assert!(at_75.voices[0].confirmed);
+
+        // Raising threshold to 0.90 makes the 0.80 auto-confirmed match unconfirmed.
+        let at_90 = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
+        assert!(!at_90.all_confirmed);
+        assert!(!at_90.voices[0].confirmed);
+
+        // Manual confirmation via confirm_matches_in_at makes it confirmed even at 0.90.
+        let n = confirm_matches_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
+        assert_eq!(n, 1);
+        let after = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
+        assert!(after.all_confirmed);
+        assert!(after.voices[0].confirmed);
     }
 }

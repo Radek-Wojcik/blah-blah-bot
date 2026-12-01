@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_RECORD_HOTKEY: &str = "Ctrl+Alt+Shift+F9";
 pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Ctrl+Alt+Shift+F10";
+pub const DEFAULT_SPEAKER_RECOGNITION_THRESHOLD: f32 = 0.75;
+pub const MIN_SPEAKER_RECOGNITION_THRESHOLD: f32 = 0.50;
+pub const MAX_SPEAKER_RECOGNITION_THRESHOLD: f32 = 1.00;
 
 /// How mouse side buttons (X1/X2, back/forward) behave in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -20,6 +23,10 @@ pub enum MouseButtonsMode {
 
 fn default_false() -> bool {
     false
+}
+
+fn default_speaker_recognition_threshold() -> f32 {
+    DEFAULT_SPEAKER_RECOGNITION_THRESHOLD
 }
 
 /// How a cycle repository came to be registered.
@@ -284,6 +291,10 @@ pub struct Settings {
     /// rule of its own. Changed through `set_global_publish_rule`: a settings save from the
     /// settings screen keeps the stored value.
     pub publish_rules: publishers::rules::GlobalPublishRules,
+    /// Cosine similarity threshold (0.50..=1.00) at or above which speaker recognition matches
+    /// are auto-approved without manual confirmation.
+    #[serde(default = "default_speaker_recognition_threshold")]
+    pub speaker_recognition_threshold: f32,
 }
 
 impl Default for Settings {
@@ -302,6 +313,7 @@ impl Default for Settings {
             bridge: BridgeSettings::default(),
             detection: DetectionSettings::default(),
             publish_rules: publishers::rules::GlobalPublishRules::default(),
+            speaker_recognition_threshold: DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
         }
     }
 }
@@ -328,12 +340,25 @@ impl Settings {
         true
     }
 
+    pub fn validate_speaker_recognition_threshold(&self) -> Result<(), String> {
+        let t = self.speaker_recognition_threshold;
+        if !t.is_finite()
+            || !(MIN_SPEAKER_RECOGNITION_THRESHOLD..=MAX_SPEAKER_RECOGNITION_THRESHOLD).contains(&t)
+        {
+            return Err("Speaker recognition threshold must be between 50% and 100%".into());
+        }
+        Ok(())
+    }
+
     /// Load settings; a missing or unreadable file yields the defaults.
     pub fn load(path: &Path) -> Self {
         let mut settings: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if settings.validate_speaker_recognition_threshold().is_err() {
+            settings.speaker_recognition_threshold = DEFAULT_SPEAKER_RECOGNITION_THRESHOLD;
+        }
         settings.detection.migrate_legacy_meet();
         if settings.migrate_legacy_hotkeys() {
             let _ = settings.save(path);
@@ -469,6 +494,7 @@ mod tests {
                 github: cycle_store::PublishMode::Auto,
                 ..publishers::rules::GlobalPublishRules::default()
             },
+            speaker_recognition_threshold: 0.80,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -786,5 +812,36 @@ mod tests {
         assert_eq!(s.mouse_buttons, MouseButtonsMode::Off);
         let s2: Settings = serde_json::from_str(r#"{"mouseButtons":"swapped"}"#).unwrap();
         assert_eq!(s2.mouse_buttons, MouseButtonsMode::Swapped);
+    }
+
+    #[test]
+    fn speaker_recognition_threshold_defaults_to_075_and_validates_range() {
+        assert_eq!(Settings::default().speaker_recognition_threshold, 0.75);
+        // Old settings file without the field defaults to 0.75.
+        let legacy: Settings = serde_json::from_str(r#"{"recordingsDir":"C:\\rec"}"#).unwrap();
+        assert_eq!(legacy.speaker_recognition_threshold, 0.75);
+        assert!(legacy.validate_speaker_recognition_threshold().is_ok());
+
+        for valid in [0.50_f32, 0.75, 1.00] {
+            let s = Settings {
+                speaker_recognition_threshold: valid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_speaker_recognition_threshold().is_ok(),
+                "{valid} should be valid"
+            );
+        }
+
+        for invalid in [0.49_f32, 1.01, f32::NAN, f32::INFINITY] {
+            let s = Settings {
+                speaker_recognition_threshold: invalid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_speaker_recognition_threshold().is_err(),
+                "{invalid} should be rejected"
+            );
+        }
     }
 }

@@ -51,7 +51,6 @@ export function createTauriBackend(): Backend {
     renameParticipant: (participantId, name) =>
       invoke("rename_participant", { participantId, name }),
     deleteParticipant: (participantId) => invoke("delete_participant", { participantId }),
-    resetProfile: (participantId) => invoke("reset_profile", { participantId }),
     deleteVoiceData: () => invoke("delete_voice_data"),
     getProcessingSettings: () => invoke("get_processing_settings"),
     saveProcessingSettings: (settings) => invoke("save_processing_settings", { settings }),
@@ -205,7 +204,6 @@ export function createTauriBackend(): Backend {
       invoke("add_profile_to_project", { participantId, cycleId }),
     removeProfileFromProject: (participantId, cycleId) =>
       invoke("remove_profile_from_project", { participantId, cycleId }),
-    mergeParticipants: (keepId, dropId) => invoke("merge_participants", { keepId, dropId }),
     undoVoiceDecision: (id, voiceId, unlinkCycleId = null) =>
       invoke("undo_voice_decision", { id, voiceId, unlinkCycleId }),
     getSettings: () => invoke("get_settings"),

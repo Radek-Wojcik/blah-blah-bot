@@ -56,6 +56,13 @@ pub fn emit_auto_process_failed(app: &AppHandle, payload: &AutoProcessFailedDto)
 pub fn list_meetings(state: State<'_, AppState>) -> IpcResult<Vec<MeetingSummary>> {
     let jobs = state.processing().job_states();
     let root = state.recordings_root().unwrap_or_default();
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let publishing = state.publishing();
+    let mut auto_target_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     state.with_store(|s| {
         let summaries = s.list_summaries()?;
         Ok(summaries
@@ -65,6 +72,11 @@ pub fn list_meetings(state: State<'_, AppState>) -> IpcResult<Vec<MeetingSummary
                 let mut summary: MeetingSummary = row.into();
                 summary.job = jobs.get(&summary.id).copied();
                 ipc::enrich_meeting_summary(s, &root, &dir, &mut summary);
+                ipc::populate_speakers_confirmation_needed(s, &mut summary, threshold, |cid| {
+                    *auto_target_cache
+                        .entry(cid.to_string())
+                        .or_insert_with(|| publishing.cycle_has_auto_target(cid))
+                });
                 summary
             })
             .collect())
@@ -75,6 +87,11 @@ pub fn list_meetings(state: State<'_, AppState>) -> IpcResult<Vec<MeetingSummary
 pub fn get_meeting(state: State<'_, AppState>, id: String) -> IpcResult<MeetingDetails> {
     let root = state.recordings_root().unwrap_or_default();
     let jobs = state.processing().job_states();
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let publishing = state.publishing();
     state
         .with_store(|s| {
             let Some(details) = s.get_meeting(&id)? else {
@@ -84,6 +101,9 @@ pub fn get_meeting(state: State<'_, AppState>, id: String) -> IpcResult<MeetingD
             let mut dto = MeetingDetails::from(details);
             dto.summary.job = jobs.get(&dto.summary.id).copied();
             ipc::enrich_meeting_summary(s, &root, &dir, &mut dto.summary);
+            ipc::populate_speakers_confirmation_needed(s, &mut dto.summary, threshold, |cid| {
+                publishing.cycle_has_auto_target(cid)
+            });
             Ok(Some(dto))
         })?
         .ok_or_else(|| IpcError::new("internal", "meeting not found"))

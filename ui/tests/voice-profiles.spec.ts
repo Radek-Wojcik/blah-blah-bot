@@ -3,13 +3,16 @@ import { expect, test } from "@playwright/test";
 const MAIN = "/?view=main&backend=mock";
 
 test.describe("global voice profiles with per-project badges", () => {
-  test("enroll global profile, link/unlink project badge, duplicate hint, and merge", async ({
+  test("enroll global profile, link/unlink project badge via + menu, sort, and duplicate hint", async ({
     page,
   }) => {
     await page.goto(`${MAIN}&rate=0`);
 
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByRole("tab", { name: "Voice profiles" }).click();
+
+    await expect(page.getByRole("button", { name: /Reset voice/i })).toHaveCount(0);
+    await expect(page.getByLabel(/Same person as/i)).toHaveCount(0);
 
     const enrollForm = page.getByRole("form", { name: "Add voice profile manually" });
     await enrollForm.getByLabel("Person name").fill("Sam Cross");
@@ -25,25 +28,29 @@ test.describe("global voice profiles with per-project badges", () => {
     await enrollForm.getByRole("button", { name: "Enroll voice profile" }).click();
     await expect(page.getByText("Possible duplicate name").first()).toBeVisible();
 
-    // Remove NOMAD badge from the NOMAD card -> falls back to Global.
-    await page.getByRole("button", { name: "Remove NOMAD from Sam Cross" }).click();
+    // Remove Nomad rover badge from the card -> falls back to Global.
+    await page.getByRole("button", { name: "Remove Nomad rover from Sam Cross" }).click();
 
-    // Add one Sam Cross to NOMAD via + Add to project.
-    const addSelect = page.getByLabel("Add Sam Cross to project").first();
-    await addSelect.selectOption("NOMAD");
+    // Add Sam Cross to Nomad rover via the + button portal menu.
+    await page.getByRole("button", { name: "Add Sam Cross to project" }).first().click();
+    const menu = page.getByRole("menu", { name: "Add Sam Cross to project" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Nomad rover" }).click();
+    await expect(
+      page.getByRole("button", { name: "Remove Nomad rover from Sam Cross" }),
+    ).toBeVisible();
 
-    // Merge the two Sam Cross profiles via Same person as...
-    const mergeSelect = page.getByLabel("Same person as Sam Cross").first();
-    const optionValue = await mergeSelect
-      .locator("option", { hasText: "Sam Cross" })
-      .first()
-      .getAttribute("value");
-    expect(optionValue).toBeTruthy();
-    await mergeSelect.selectOption(optionValue!);
-    const dialog = page.getByRole("dialog");
-    await expect(dialog.getByText("Merge these voice profiles?")).toBeVisible();
-    await dialog.getByRole("button", { name: "Merge profiles" }).click();
+    // Sort by project works.
+    await page.getByLabel("Sort voice profiles").selectOption("project");
+    await expect(page.getByLabel("Sort voice profiles")).toHaveValue("project");
+  });
 
-    await expect(page.getByText("Possible duplicate name")).toHaveCount(0);
+  test("speaker recognition threshold in Preferences saves and persists", async ({ page }) => {
+    await page.goto(`${MAIN}&page=settings&tab=preferences`);
+    const input = page.locator("#pref-speaker-threshold");
+    await expect(input).toHaveValue("75");
+    await input.fill("85");
+    await page.getByRole("button", { name: "Save preferences" }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Preferences saved." })).toBeVisible();
   });
 });

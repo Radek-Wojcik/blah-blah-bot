@@ -1946,3 +1946,81 @@ fn sync_task_done_advances_seq_after_cancelled_op() {
             .open
     );
 }
+
+#[test]
+fn auto_publish_gates_on_unconfirmed_speakers_and_proceeds_when_confirmed() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::Auto), None)));
+    rig.save_draft(&draft());
+
+    // Insert a voice below threshold (0.749, unconfirmed).
+    {
+        let s = rig.store.lock().unwrap();
+        s.create_participant("alex", "Alex", 1).unwrap();
+        s.put_meeting_voices(
+            MEETING,
+            &[store::VoiceRow {
+                voice_id: "mic:SPEAKER_00".into(),
+                track: "mic".into(),
+                label: "SPEAKER_00".into(),
+                embedding: vec![1.0],
+                speech_ms: 4_000,
+                decision: store::VoiceDecision::Suggested,
+                score: Some(0.749),
+                matched_participant: Some("alex".into()),
+                assigned_participant: None,
+                confirmed: false,
+                auto_confirmed: false,
+                merged_into: None,
+            }],
+        )
+        .unwrap();
+
+        let mut summary = crate::ipc::MeetingSummary::from(
+            s.list_summaries().unwrap().into_iter().next().unwrap(),
+        );
+        summary.cycle_id = Some("NOMAD".into());
+        crate::ipc::populate_speakers_confirmation_needed(&s, &mut summary, 0.75, |cid| {
+            rig.publishing.cycle_has_auto_target(cid)
+        });
+        assert!(summary.speakers_confirmation_needed);
+    }
+
+    // Automatic publishing prepares/checks but does NOT queue anything while unconfirmed.
+    assert_eq!(rig.publishing.auto_publish(MEETING).unwrap(), 0);
+    assert!(rig.ops().is_empty());
+
+    // Confirming the speaker (manually or at >= 0.75) clears the flag and allows auto_publish.
+    {
+        let s = rig.store.lock().unwrap();
+        s.put_meeting_voices(
+            MEETING,
+            &[store::VoiceRow {
+                voice_id: "mic:SPEAKER_00".into(),
+                track: "mic".into(),
+                label: "SPEAKER_00".into(),
+                embedding: vec![1.0],
+                speech_ms: 4_000,
+                decision: store::VoiceDecision::Auto,
+                score: Some(0.75),
+                matched_participant: Some("alex".into()),
+                assigned_participant: Some("alex".into()),
+                confirmed: true,
+                auto_confirmed: true,
+                merged_into: None,
+            }],
+        )
+        .unwrap();
+
+        let mut summary = crate::ipc::MeetingSummary::from(
+            s.list_summaries().unwrap().into_iter().next().unwrap(),
+        );
+        summary.cycle_id = Some("NOMAD".into());
+        crate::ipc::populate_speakers_confirmation_needed(&s, &mut summary, 0.75, |cid| {
+            rig.publishing.cycle_has_auto_target(cid)
+        });
+        assert!(!summary.speakers_confirmation_needed);
+    }
+
+    assert!(rig.publishing.auto_publish(MEETING).unwrap() > 0);
+    assert!(!rig.ops().is_empty());
+}

@@ -55,6 +55,7 @@ struct Case {
     existing_refs: Vec<ExternalRef>,
     existing: Vec<OutboxOp>,
     anchors: BTreeMap<String, String>,
+    speakers_confirmed: bool,
 }
 
 impl Case {
@@ -77,6 +78,7 @@ impl Case {
             existing_refs: vec![],
             existing: vec![],
             anchors: BTreeMap::from([("i1".to_string(), "t-00-12-25".to_string())]),
+            speakers_confirmed: true,
         }
     }
 
@@ -97,6 +99,7 @@ impl Case {
             existing: &self.existing,
             trigger,
             targets,
+            speakers_confirmed: self.speakers_confirmed,
         })
     }
 
@@ -776,4 +779,36 @@ fn multi_assignee_and_everyone_plan_all_github_users_and_notion_names() {
     .unwrap();
     assert_eq!(notion_mixed.assignee_id.as_deref(), Some("sam"));
     assert_eq!(notion_mixed.assignee_names, vec!["Sam Sample"]);
+}
+
+#[test]
+fn auto_mode_blocks_when_speakers_unconfirmed_while_explicit_approval_is_unaffected() {
+    let mut case = Case::new(cycle(
+        Some(PublishMode::Auto),
+        Some(("cred:hook", PublishMode::Auto)),
+    ));
+    case.speakers_confirmed = false;
+
+    let auto_plan = case.plan(Trigger::Auto, &[]);
+    assert!(
+        !auto_plan.ops.is_empty(),
+        "everything should still be prepared in the plan"
+    );
+    assert_eq!(auto_plan.blocks, vec![Block::SpeakersUnconfirmed]);
+
+    // Confirming speakers removes the block.
+    case.speakers_confirmed = true;
+    let confirmed_plan = case.plan(Trigger::Auto, &[]);
+    assert!(confirmed_plan.blocks.is_empty());
+    assert!(!confirmed_plan.ops.is_empty());
+
+    // Approval (explicit) mode is unaffected even when speakers are unconfirmed.
+    let mut approval_case = Case::new(cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:hook", PublishMode::OnApproval)),
+    ));
+    approval_case.speakers_confirmed = false;
+    let explicit_plan = approval_case.explicit(&[PublishTarget::Github, PublishTarget::Discord]);
+    assert!(explicit_plan.blocks.is_empty());
+    assert!(!explicit_plan.ops.is_empty());
 }

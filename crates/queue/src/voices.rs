@@ -471,6 +471,7 @@ pub fn preserve_confirmed_clips(
     store: &Store,
     meeting_id: &str,
     meeting_root: &Path,
+    speaker_threshold: f32,
 ) -> Result<usize, store::StoreError> {
     let voices = store.list_meeting_voices(meeting_id)?;
     if voices.is_empty() {
@@ -482,7 +483,8 @@ pub fn preserve_confirmed_clips(
     }
     let mut best_by_participant: BTreeMap<String, &ClipRow> = BTreeMap::new();
     for v in &voices {
-        let confirmed = v.confirmed || is_merged_with_confirmed(&voices, &v.voice_id);
+        let confirmed = store::voice_confirmed_at_threshold(v, speaker_threshold)
+            || is_merged_with_confirmed(&voices, &v.voice_id, speaker_threshold);
         if !confirmed {
             continue;
         }
@@ -606,7 +608,7 @@ pub fn run_clips(
                 .map_err(err)?;
         }
     }
-    let _ = preserve_confirmed_clips(store, meeting_id, meeting_root);
+    let _ = preserve_confirmed_clips(store, meeting_id, meeting_root, settings.thresholds.accept);
     Ok(total)
 }
 
@@ -639,28 +641,28 @@ pub fn remove_files(meeting_root: &Path, files: &[String]) -> usize {
     removed
 }
 
-/// Whether the user has decided about every voice of the meeting.
-pub fn all_voices_confirmed(voices: &[VoiceRow]) -> bool {
-    !voices.is_empty()
-        && voices
-            .iter()
-            .all(|v| v.confirmed || v.merged_into.is_some())
+/// Whether every voice of the meeting is confirmed at `speaker_threshold` (manually or
+/// auto-confirmed with score >= `speaker_threshold`).
+pub fn all_voices_confirmed(voices: &[VoiceRow], speaker_threshold: f32) -> bool {
+    !voices.is_empty() && store::voices_confirmed_at_threshold(voices, speaker_threshold)
 }
 
-/// Delete the clips of meetings whose voices are all confirmed, or whose clips are older than
-/// the limit. Before removing temporary meeting clips, preserves 1 best sample clip per
-/// confirmed participant under `<recordings_root>/.voice-samples/<participant_id>.wav`.
+/// Delete the clips of meetings whose voices are all confirmed at `speaker_threshold`, or whose
+/// clips are older than the limit. Before removing temporary meeting clips, preserves 1 best sample
+/// clip per confirmed participant under `<recordings_root>/.voice-samples/<participant_id>.wav`.
 /// Returns the number of meetings cleaned.
 pub fn sweep_clips(
     store: &Store,
     meeting_root: &Path,
     clip_max_days: u32,
     now_ms: i64,
+    speaker_threshold: f32,
 ) -> Result<usize, store::StoreError> {
     let mut cleaned = 0;
     for (meeting_id, oldest) in store.meetings_with_clips()? {
-        preserve_confirmed_clips(store, &meeting_id, meeting_root)?;
-        let confirmed = all_voices_confirmed(&store.list_meeting_voices(&meeting_id)?);
+        preserve_confirmed_clips(store, &meeting_id, meeting_root, speaker_threshold)?;
+        let confirmed =
+            all_voices_confirmed(&store.list_meeting_voices(&meeting_id)?, speaker_threshold);
         let expired = now_ms - oldest >= i64::from(clip_max_days) * 86_400_000;
         if confirmed || expired {
             remove_clip_files(store, &meeting_id, meeting_root)?;
@@ -785,11 +787,13 @@ pub fn refresh_learning(
     store: &Store,
     meeting_id: &str,
     now_ms: i64,
+    speaker_threshold: f32,
 ) -> Result<(), store::StoreError> {
     let voices = store.list_meeting_voices(meeting_id)?;
     for v in &voices {
         store.remove_samples_of_source(&source_key(meeting_id, &v.voice_id))?;
-        let group_confirmed = v.confirmed || is_merged_with_confirmed(&voices, &v.voice_id);
+        let group_confirmed = store::voice_confirmed_at_threshold(v, speaker_threshold)
+            || is_merged_with_confirmed(&voices, &v.voice_id, speaker_threshold);
         if !group_confirmed {
             continue;
         }
@@ -800,7 +804,7 @@ pub fn refresh_learning(
     Ok(())
 }
 
-fn is_merged_with_confirmed(voices: &[VoiceRow], voice_id: &str) -> bool {
+fn is_merged_with_confirmed(voices: &[VoiceRow], voice_id: &str, speaker_threshold: f32) -> bool {
     // A merged voice carries the confirmation of the voice it was merged into.
     let by_id: HashMap<&str, &VoiceRow> = voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
     let mut current = voice_id;
@@ -810,7 +814,7 @@ fn is_merged_with_confirmed(voices: &[VoiceRow], voice_id: &str) -> bool {
         };
         match v.merged_into.as_deref() {
             Some(next) => current = next,
-            None => return v.confirmed,
+            None => return store::voice_confirmed_at_threshold(v, speaker_threshold),
         }
     }
     false
@@ -858,10 +862,30 @@ pub fn assign_voice(
     participant_id: Option<&str>,
     now_ms: i64,
 ) -> Result<bool, store::StoreError> {
+    assign_voice_at(
+        store,
+        meeting_id,
+        voice_id,
+        participant_id,
+        now_ms,
+        speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD,
+    )
+}
+
+/// Name a voice as the user's decision (`None` leaves it deliberately unnamed), then update
+/// the profiles using `speaker_threshold` to gate auto-confirmed voices.
+pub fn assign_voice_at(
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    participant_id: Option<&str>,
+    now_ms: i64,
+    speaker_threshold: f32,
+) -> Result<bool, store::StoreError> {
     if !store.set_voice_assignment(meeting_id, voice_id, participant_id)? {
         return Ok(false);
     }
-    refresh_learning(store, meeting_id, now_ms)?;
+    refresh_learning(store, meeting_id, now_ms, speaker_threshold)?;
     Ok(true)
 }
 
@@ -875,6 +899,25 @@ pub fn undo_voice_decision(
     unlink_cycle_id: Option<&str>,
     now_ms: i64,
 ) -> Result<bool, store::StoreError> {
+    undo_voice_decision_at(
+        store,
+        meeting_id,
+        voice_id,
+        unlink_cycle_id,
+        now_ms,
+        speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD,
+    )
+}
+
+/// Undo a naming decision on a voice, refreshing learned samples at `speaker_threshold`.
+pub fn undo_voice_decision_at(
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    unlink_cycle_id: Option<&str>,
+    now_ms: i64,
+    speaker_threshold: f32,
+) -> Result<bool, store::StoreError> {
     let voices = store.list_meeting_voices(meeting_id)?;
     let Some(voice) = voices.iter().find(|v| v.voice_id == voice_id) else {
         return Ok(false);
@@ -883,7 +926,7 @@ pub fn undo_voice_decision(
     if !store.clear_voice_assignment(meeting_id, voice_id)? {
         return Ok(false);
     }
-    refresh_learning(store, meeting_id, now_ms)?;
+    refresh_learning(store, meeting_id, now_ms, speaker_threshold)?;
     if let (Some(cid), Some(pid)) = (unlink_cycle_id, prev_participant.as_deref()) {
         store.remove_participant_from_project(pid, cid)?;
     }
@@ -898,6 +941,26 @@ pub fn merge_voice(
     voice_id: &str,
     into: Option<&str>,
     now_ms: i64,
+) -> Result<bool, store::StoreError> {
+    merge_voice_at(
+        store,
+        meeting_id,
+        voice_id,
+        into,
+        now_ms,
+        speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD,
+    )
+}
+
+/// Merge a voice into another one of the same meeting, refreshing learned samples at
+/// `speaker_threshold`.
+pub fn merge_voice_at(
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    into: Option<&str>,
+    now_ms: i64,
+    speaker_threshold: f32,
 ) -> Result<bool, store::StoreError> {
     if let Some(target) = into {
         let voices = store.list_meeting_voices(meeting_id)?;
@@ -923,7 +986,7 @@ pub fn merge_voice(
     if !store.set_voice_merge(meeting_id, voice_id, into)? {
         return Ok(false);
     }
-    refresh_learning(store, meeting_id, now_ms)?;
+    refresh_learning(store, meeting_id, now_ms, speaker_threshold)?;
     Ok(true)
 }
 
@@ -933,16 +996,32 @@ pub fn confirm_automatic(
     meeting_id: &str,
     now_ms: i64,
 ) -> Result<usize, store::StoreError> {
+    confirm_automatic_at(
+        store,
+        meeting_id,
+        now_ms,
+        speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD,
+    )
+}
+
+/// Accept every automatic match of a meeting that is not yet confirmed at `threshold`.
+pub fn confirm_automatic_at(
+    store: &Store,
+    meeting_id: &str,
+    now_ms: i64,
+    threshold: f32,
+) -> Result<usize, store::StoreError> {
     let mut n = 0;
     for v in store.list_meeting_voices(meeting_id)? {
-        if v.decision == VoiceDecision::Auto && !v.confirmed {
+        if v.decision == VoiceDecision::Auto && !store::voice_confirmed_at_threshold(&v, threshold)
+        {
             if let Some(p) = v.assigned_participant.as_deref() {
                 store.set_voice_assignment(meeting_id, &v.voice_id, Some(p))?;
                 n += 1;
             }
         }
     }
-    refresh_learning(store, meeting_id, now_ms)?;
+    refresh_learning(store, meeting_id, now_ms, threshold)?;
     Ok(n)
 }
 
@@ -1294,7 +1373,7 @@ mod tests {
         v.decision = VoiceDecision::Auto;
         v.assigned_participant = Some("ola".into());
         s.put_meeting_voices("m", &[v]).unwrap();
-        refresh_learning(&s, "m", 1).unwrap();
+        refresh_learning(&s, "m", 1, speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD).unwrap();
         assert!(s.samples_of("ola").unwrap().is_empty());
         assert_eq!(confirm_automatic(&s, "m", 2).unwrap(), 1);
         assert_eq!(s.samples_of("ola").unwrap().len(), 1);
@@ -1497,9 +1576,15 @@ mod tests {
         // Confirming the voices preserves 1 preview clip and removes the temporary meeting clips.
         s.put_meeting_voices("m", &[voice("t:S0", vec![1.0, 0.0], 12_000)])
             .unwrap();
-        assert_eq!(sweep_clips(&s, &root, 30, 200).unwrap(), 0);
+        assert_eq!(
+            sweep_clips(&s, &root, 30, 200, speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD).unwrap(),
+            0
+        );
         assign_voice(&s, "m", "t:S0", Some("ola"), 201).unwrap();
-        assert_eq!(sweep_clips(&s, &root, 30, 202).unwrap(), 1);
+        assert_eq!(
+            sweep_clips(&s, &root, 30, 202, speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD).unwrap(),
+            1
+        );
         assert!(s.list_clips("m").unwrap().is_empty());
         assert!(!root.join(&clips[0].file).exists());
 
@@ -1538,8 +1623,72 @@ mod tests {
         )
         .unwrap();
         let root = tempdir("expire");
-        assert_eq!(sweep_clips(&s, &root, 30, 29 * 86_400_000).unwrap(), 0);
-        assert_eq!(sweep_clips(&s, &root, 30, 30 * 86_400_000).unwrap(), 1);
+        assert_eq!(
+            sweep_clips(
+                &s,
+                &root,
+                30,
+                29 * 86_400_000,
+                speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sweep_clips(
+                &s,
+                &root,
+                30,
+                30 * 86_400_000,
+                speakers::DEFAULT_AUTO_ACCEPT_THRESHOLD
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn sweep_clips_preserves_clips_when_threshold_exceeds_auto_confirmed_score() {
+        let s = setup();
+        let root = tempdir("threshold_sweep");
+        let clip_rel = "m/clips/a.wav";
+        let clip_path = root.join(clip_rel);
+        fs::create_dir_all(clip_path.parent().unwrap()).unwrap();
+        fs::write(&clip_path, b"RIFF").unwrap();
+        s.replace_clips(
+            "m",
+            "t:A",
+            &[ClipRow {
+                voice_id: "t:A".into(),
+                idx: 0,
+                file: clip_rel.into(),
+                start_ms: 0,
+                end_ms: 5_000,
+                text: String::new(),
+            }],
+            100,
+        )
+        .unwrap();
+        let mut v = voice("t:A", vec![1.0, 0.0], 20_000);
+        v.decision = VoiceDecision::Auto;
+        v.assigned_participant = Some("ola".into());
+        v.score = Some(0.80);
+        v.confirmed = true;
+        v.auto_confirmed = true;
+        s.put_meeting_voices("m", &[v]).unwrap();
+
+        // At 0.90, an auto-confirmed voice at 0.80 is unconfirmed: clips are kept and nothing is learned.
+        assert_eq!(sweep_clips(&s, &root, 30, 200, 0.90).unwrap(), 0);
+        assert_eq!(s.list_clips("m").unwrap().len(), 1);
+        assert!(clip_path.is_file());
+        refresh_learning(&s, "m", 201, 0.90).unwrap();
+        assert!(s.samples_of("ola").unwrap().is_empty());
+
+        // At 0.75, the same voice qualifies as confirmed: preview clip is preserved and temporary clip is swept.
+        assert_eq!(sweep_clips(&s, &root, 30, 202, 0.75).unwrap(), 1);
+        assert!(s.list_clips("m").unwrap().is_empty());
+        assert!(!clip_path.exists());
+        assert!(root.join(".voice-samples/ola.wav").is_file());
     }
 
     #[test]
