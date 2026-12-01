@@ -105,15 +105,12 @@ fn delete_project_blocking(
     let state = app.state::<AppState>();
     let root = state.recordings_root()?;
     let data_dir = state.data_dir().to_path_buf();
-    if state.recorder.is_recording() {
-        return Err(IpcError::new(
-            "busy",
-            "a recording is in progress; stop it before deleting a project",
-        ));
-    }
+    let active_meeting_id = state.recorder.meeting_id();
     let (folder, finished) = state.with_store_ipc(|store| {
         // Meetings being recorded, jobs and outbox operations are read from the locked store.
-        cycles::ensure_project_idle(store, cycle_id, false)?;
+        let recording_this_project =
+            cycles::is_recording_project(store, active_meeting_id.as_deref(), cycle_id)?;
+        cycles::ensure_project_idle(store, cycle_id, recording_this_project)?;
         let folder = state.update_settings(|s| {
             cycles::plan_project_deletion(s, &data_dir, cycle_id, delete_folder)
         })?;

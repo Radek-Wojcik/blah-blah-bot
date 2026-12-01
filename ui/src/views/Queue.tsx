@@ -407,7 +407,6 @@ function JobCard(props: {
                 {" "}
                 <span
                   className="badge badge-queue-pos"
-                  aria-label={`Queue position ${job.queuePosition}`}
                   title={`Queue position ${job.queuePosition}`}
                 >
                   #{job.queuePosition}
@@ -442,7 +441,7 @@ function JobCard(props: {
           {eta && (
             <span
               className="person-meta"
-              aria-label={`ETA for ${job.title}`}
+              title={`ETA for ${job.title}`}
               style={{ whiteSpace: "nowrap" }}
             >
               {eta}

@@ -2241,22 +2241,30 @@ pub fn managed_delete_target(data_dir: &Path, target: &Path) -> IpcResult<PathBu
     Ok(real)
 }
 
+/// Returns `true` when `active_meeting_id` belongs to `cycle_id`.
+pub(crate) fn is_recording_project(
+    store: &Store,
+    active_meeting_id: Option<&str>,
+    cycle_id: &str,
+) -> store::Result<bool> {
+    let Some(id) = active_meeting_id else {
+        return Ok(false);
+    };
+    Ok(store
+        .get_report_settings(id)?
+        .is_some_and(|r| r.cycle_id.as_deref() == Some(cycle_id)))
+}
+
 /// Refuses to delete a project while something still works on it: a recording, a queued or
 /// running job of one of its meetings, or an outbox operation that is not finished.
 pub fn ensure_project_idle(store: &Store, cycle_id: &str, recording: bool) -> IpcResult<()> {
     use store::MeetingState;
     if recording {
-        return Err(IpcError::new(
-            "busy",
-            "a recording is in progress; stop it before deleting a project",
-        ));
+        return Err(IpcError::new("busy", "Stop the recording first"));
     }
     for m in store.list_meetings_by_cycle(cycle_id)? {
         if m.state == MeetingState::Recording {
-            return Err(IpcError::new(
-                "busy",
-                "a meeting of this project is being recorded",
-            ));
+            return Err(IpcError::new("busy", "Stop the recording first"));
         }
         // Read from the store itself, so the answer holds while the caller keeps it locked.
         let job_active = store
@@ -4223,6 +4231,27 @@ targets:
         lab.store
             .set_meeting_state("m-rec", MeetingState::Recording, None)
             .unwrap();
-        assert!(ensure_project_idle(&lab.store, "NOMAD", false).is_err());
+        let err = ensure_project_idle(&lab.store, "NOMAD", false).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert_eq!(err.message, "Stop the recording first");
+    }
+
+    #[test]
+    fn recording_blocks_only_its_owning_project() {
+        let lab = Lab::new();
+        meeting_in(&lab, "m-rec", "NOMAD");
+        meeting_in(&lab, "m-other", "OTHER");
+        lab.store
+            .set_meeting_state("m-rec", MeetingState::Recording, None)
+            .unwrap();
+
+        assert!(is_recording_project(&lab.store, Some("m-rec"), "NOMAD").unwrap());
+        assert!(!is_recording_project(&lab.store, Some("m-rec"), "OTHER").unwrap());
+        assert!(!is_recording_project(&lab.store, None, "NOMAD").unwrap());
+
+        let err = ensure_project_idle(&lab.store, "NOMAD", true).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert_eq!(err.message, "Stop the recording first");
+        assert!(ensure_project_idle(&lab.store, "OTHER", false).is_ok());
     }
 }
