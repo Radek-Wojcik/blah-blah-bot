@@ -43,13 +43,44 @@ test.describe("recorder widget on the mock backend", () => {
 });
 
 test.describe("source picker on the mock backend", () => {
-  test("is grouped Microphone, Applications, Browser", async ({ page }) => {
+  test("is grouped Microphone, Meeting apps, Browser, System audio", async ({ page }) => {
     await page.goto("/?view=widget&backend=mock");
     const picker = page.getByRole("group", { name: "Sources" });
-    await expect(picker.getByRole("group")).toHaveCount(3);
+    await expect(picker.getByRole("group")).toHaveCount(4);
     await expect(picker.getByRole("group").nth(0)).toHaveAccessibleName("Microphone");
-    await expect(picker.getByRole("group").nth(1)).toHaveAccessibleName("Applications");
+    await expect(picker.getByRole("group").nth(1)).toHaveAccessibleName("Meeting apps");
     await expect(picker.getByRole("group").nth(2)).toHaveAccessibleName("Browser");
+    await expect(picker.getByRole("group").nth(3)).toHaveAccessibleName("System audio");
+  });
+
+  test("shows live silence warning and switches to System audio in one click", async ({ page }) => {
+    await page.goto("/?view=widget&backend=mock&state=recording&silent=1");
+    await expect(page.getByRole("alert")).toContainText(
+      "Discord: no audio captured, try System audio",
+    );
+    await page.getByRole("button", { name: "Switch to System audio" }).click();
+    const sources = page.getByRole("list", { name: "Recorded sources" });
+    await expect(sources.getByText("System audio (everything you hear)")).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("surfaces post-recording audioWarning on meeting badge and detail view", async ({
+    page,
+  }) => {
+    await page.goto("/?view=main&backend=mock&audiowarning=1");
+    await page
+      .getByRole("article", { name: "Project Nomad rover" })
+      .getByRole("button", { name: "Open project" })
+      .click();
+    const row = page
+      .getByRole("list", { name: "Meetings list" })
+      .getByRole("listitem")
+      .filter({ hasText: "ORBIT weekly sync" });
+    await expect(row.getByText("Low app audio")).toBeVisible();
+    await row.getByRole("button", { name: "Open" }).click();
+    await expect(
+      page.getByText("Application audio captured almost no speech (< 5% of recording)"),
+    ).toBeVisible();
   });
 
   test("offers the whole browser as the fallback while the extension offers no tab", async ({

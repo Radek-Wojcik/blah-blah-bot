@@ -32,8 +32,8 @@ const GAP_TOLERANCE_MS: f64 = 30.0;
 pub enum Source {
     /// Capture device whose name contains the text, or the default capture device.
     Mic(Option<String>),
-    /// Everything played on the default render device (reference track).
-    System,
+    /// Everything played on the default render device (or a named render device).
+    System(Option<String>),
     /// One process with its child processes (`tree`), or everything except them.
     Process { pid: u32, tree: bool },
 }
@@ -66,7 +66,7 @@ impl Source {
     pub fn track_name(&self) -> String {
         match self {
             Source::Mic(_) => "mic".into(),
-            Source::System => "system".into(),
+            Source::System(_) => "system".into(),
             Source::Process { pid, tree: true } => format!("pid-{pid}"),
             Source::Process { pid, tree: false } => format!("pid-{pid}-excl"),
         }
@@ -76,7 +76,7 @@ impl Source {
     pub fn kind(&self) -> &'static str {
         match self {
             Source::Mic(_) => "mic",
-            Source::System => "system-loopback",
+            Source::System(_) => "system-loopback",
             Source::Process { .. } => "process-loopback",
         }
     }
@@ -580,9 +580,33 @@ pub fn try_format_tuned(
                     .ok_or_else(|| WasapiError::DeviceNotFound(name.clone()))?
                     .get_iaudioclient()?
             }
-            Source::System => DeviceEnumerator::new()?
-                .get_default_device(Direction::Render)?
-                .get_iaudioclient()?,
+            Source::System(None) => {
+                // Prefer exclude-self process loopback so all render devices (including
+                // non-default Bluetooth/USB headsets) are captured without a feedback loop.
+                match AudioClient::new_application_loopback_client(std::process::id(), false) {
+                    Ok(c) => c,
+                    Err(_) => DeviceEnumerator::new()?
+                        .get_default_device(Direction::Render)?
+                        .get_iaudioclient()?,
+                }
+            }
+            Source::System(Some(name)) => {
+                let wanted = name.to_lowercase();
+                let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
+                let mut found = None;
+                for d in &devices {
+                    let d = d?;
+                    if d.get_friendlyname()
+                        .is_ok_and(|n| n.to_lowercase().contains(&wanted))
+                    {
+                        found = Some(d);
+                        break;
+                    }
+                }
+                found
+                    .ok_or_else(|| WasapiError::DeviceNotFound(name.clone()))?
+                    .get_iaudioclient()?
+            }
         };
         let mode = StreamMode::EventsShared {
             autoconvert: true,
@@ -755,9 +779,10 @@ fn run_track_inner(
     let mut buf = vec![0u8; frame_bytes * 48_000];
     let mut samples: Vec<i16> = Vec::with_capacity(48_000);
     let mut corrected: Vec<i16> = Vec::with_capacity(48_000);
-    // Process loopback derives its timestamps from the sample count, so only sources with
-    // real device timestamps can be corrected.
-    let drift_correction = !matches!(source, Source::Process { .. }) && shared.drift_correction;
+    // Process loopback (and exclude-self system loopback) derives its timestamps from the sample
+    // count, so only microphone sources with real device timestamps can be drift-corrected.
+    let drift_correction =
+        !matches!(source, Source::Process { .. } | Source::System(_)) && shared.drift_correction;
     let mut corrector = Corrector::new(drift_correction);
     let mut last_publish = std::time::Instant::now();
 

@@ -124,6 +124,11 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
           <span aria-hidden="true">&#9888;</span> Action needed: confirm speakers
         </span>
       )}
+      {meeting.audioWarning && (
+        <span className="badge badge-warn" title={meeting.audioWarning} role="status">
+          Low app audio
+        </span>
+      )}
     </>
   );
 }

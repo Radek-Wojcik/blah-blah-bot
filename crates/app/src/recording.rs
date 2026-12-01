@@ -144,6 +144,8 @@ fn to_dto(meeting_id: &str, screenshots: u32, snap: SessionSnapshot) -> Recordin
             .map(|s| ActiveSource {
                 kind: if s.id.starts_with("mic:") {
                     SourceKind::Microphone
+                } else if s.id.starts_with("system:") {
+                    SourceKind::System
                 } else if s.id.starts_with("tab:") {
                     SourceKind::BrowserTab
                 } else {
@@ -159,6 +161,7 @@ fn to_dto(meeting_id: &str, screenshots: u32, snap: SessionSnapshot) -> Recordin
                 label: s.label,
                 offset_ms: s.offset_ms,
                 level: s.level,
+                silent_warning: s.silent_warning,
                 detail: s.detail,
             })
             .collect(),
@@ -193,14 +196,41 @@ impl Recorder {
     /// session and Chrome as a whole. The tabs of the extension are added by the caller.
     pub fn list_sources(&self) -> IpcResult<Vec<SourceInfo>> {
         if self.demo {
-            let tone = |hz: u32, label: &str, kind, active| {
-                SourceInfo::new(format!("tone:{hz}"), kind, label.into(), active)
+            let tone = |hz: u32, label: &str, kind, active, meeting_app| {
+                let mut info = SourceInfo::new(format!("tone:{hz}"), kind, label.into(), active);
+                info.meeting_app = meeting_app;
+                info
             };
             return Ok(vec![
-                tone(220, "Microphone (demo tone)", SourceKind::Microphone, true),
-                tone(440, "Discord (demo tone)", SourceKind::Application, true),
-                tone(660, "Teams (demo tone)", SourceKind::Application, false),
-                tone(880, "Chrome (demo tone)", SourceKind::Browser, true),
+                tone(
+                    220,
+                    "Microphone (demo tone)",
+                    SourceKind::Microphone,
+                    true,
+                    false,
+                ),
+                tone(
+                    440,
+                    "Discord (demo tone)",
+                    SourceKind::Application,
+                    true,
+                    true,
+                ),
+                tone(
+                    660,
+                    "Teams (demo tone)",
+                    SourceKind::Application,
+                    false,
+                    true,
+                ),
+                tone(880, "Chrome (demo tone)", SourceKind::Browser, true, true),
+                tone(
+                    330,
+                    "System audio (everything you hear)",
+                    SourceKind::System,
+                    true,
+                    false,
+                ),
             ]);
         }
         let mut out = vec![SourceInfo::new(
@@ -212,16 +242,34 @@ impl Recorder {
         let apps =
             recorder::source_list::list_apps().map_err(|e| IpcError::new("io", e.to_string()))?;
         for app in apps {
-            out.push(SourceInfo::new(
-                format!("app:{}", app.pid),
+            let id = if app.extra_pids.is_empty() {
+                format!("app:{}", app.pid)
+            } else {
+                let mut s = format!("app:{}", app.pid);
+                for ep in &app.extra_pids {
+                    s.push(',');
+                    s.push_str(&ep.to_string());
+                }
+                s
+            };
+            let mut info = SourceInfo::new(
+                id,
                 match app.kind {
                     AppKind::Chrome => SourceKind::Browser,
                     AppKind::Application => SourceKind::Application,
                 },
                 app.label,
                 app.active,
-            ));
+            );
+            info.meeting_app = app.meeting_app;
+            out.push(info);
         }
+        out.push(SourceInfo::new(
+            "system:default".into(),
+            SourceKind::System,
+            "System audio (everything you hear)".into(),
+            true,
+        ));
         Ok(out)
     }
 

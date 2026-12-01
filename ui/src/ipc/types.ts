@@ -22,6 +22,8 @@ export interface MeetingSummary {
   speakersConfirmationNeeded?: boolean;
   /** Project/cycle ID associated with this meeting, or null when standalone. */
   cycleId?: string | null;
+  /** Post-recording warning when an application track yielded almost no speech. */
+  audioWarning?: string | null;
 }
 
 export interface TrackInfo {
@@ -44,11 +46,11 @@ export interface MeetingDetails {
 
 export type MeetingDetail = MeetingDetails;
 
-export type SourceKind = "microphone" | "application" | "browser_tab" | "browser";
+export type SourceKind = "microphone" | "application" | "browser_tab" | "browser" | "system";
 
 /**
  * A source that can be recorded: a microphone, an application with an audio session, a browser
- * tab the extension has captured, or the whole browser.
+ * tab the extension has captured, the whole browser, or system audio loopback.
  */
 export interface SourceInfo {
   id: string;
@@ -56,6 +58,8 @@ export interface SourceInfo {
   label: string;
   /** True while the application is producing sound. */
   active: boolean;
+  /** True for recognized meeting applications and browsers. */
+  meetingApp?: boolean;
   /** Why the source is on offer, for the whole browser (the fallback for single tabs). */
   hint?: string;
   /** The browser tab group of a tab, for example `Group 1`. */
@@ -75,6 +79,8 @@ export interface ActiveSource {
   offsetMs: number;
   /** Peak level of the last interval, 0 to 1. */
   level: number;
+  /** True when an application source has been silent for too long while another source has signal. */
+  silentWarning?: boolean;
   /** Human-readable reason when the status is `ended` or `error`. */
   detail?: string;
 }

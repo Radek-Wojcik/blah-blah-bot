@@ -154,6 +154,11 @@ export function MeetingDetailView({
         </span>
       </div>
 
+      {summary?.audioWarning && (
+        <p className="pick-warning" role="status">
+          {summary.audioWarning}
+        </p>
+      )}
       {note.savedPath && (
         <p className="valid-note" role="status">
           Saved note to {note.savedPath}

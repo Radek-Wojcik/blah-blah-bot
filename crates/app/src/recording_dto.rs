@@ -13,6 +13,8 @@ pub enum SourceKind {
     BrowserTab,
     /// The whole browser (Chrome): the fallback when single tabs cannot be captured.
     Browser,
+    /// All system playback audio (excluding own process).
+    System,
 }
 
 /// A source that can be recorded.
@@ -23,6 +25,9 @@ pub struct SourceInfo {
     pub kind: SourceKind,
     pub label: String,
     pub active: bool,
+    /// True for recognized meeting applications and browsers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub meeting_app: bool,
     /// A short explanation shown with the source, for example why the whole browser is on
     /// offer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +44,7 @@ impl SourceInfo {
             kind,
             label,
             active,
+            meeting_app: false,
             hint: None,
             group: None,
         }
@@ -63,6 +69,8 @@ pub struct ActiveSource {
     pub status: SourceStatus,
     pub offset_ms: f64,
     pub level: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent_warning: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

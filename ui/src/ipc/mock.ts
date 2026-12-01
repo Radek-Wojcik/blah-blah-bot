@@ -88,9 +88,21 @@ export const DEMO_NOW = Date.UTC(2026, 10, 13, 14, 0, 0);
 
 const demoSources: SourceInfo[] = [
   { id: "mic:default", kind: "microphone", label: "Microphone (USB headset)", active: true },
-  { id: "app:discord", kind: "application", label: "Discord", active: true },
-  { id: "app:teams", kind: "application", label: "Microsoft Teams", active: false },
+  { id: "app:discord", kind: "application", label: "Discord", active: true, meetingApp: true },
+  {
+    id: "app:teams",
+    kind: "application",
+    label: "Microsoft Teams",
+    active: false,
+    meetingApp: true,
+  },
   { id: "app:chrome", kind: "browser", label: "Chrome (whole browser)", active: true },
+  {
+    id: "system:default",
+    kind: "system",
+    label: "System audio (everything you hear)",
+    active: true,
+  },
 ];
 
 /** The hints of the whole browser, as the application words them. */
@@ -303,6 +315,10 @@ export interface MockOptions {
   takenHotkeys?: string[];
   /** Called when the UI suspends (true) or resumes (false) the global hotkeys. */
   onHotkeysSuspended?: (suspended: boolean) => void;
+  /** Simulate a silent Discord source during recording (triggers live silence warning). */
+  silentApp?: boolean;
+  /** Attach a post-recording low-speech audioWarning to meeting m5. */
+  audioWarning?: boolean;
 }
 
 /** In-memory backend that serves the fictional demo cycle. No audio devices, files or network. */
@@ -688,6 +704,12 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     ...m,
     job: jobs.find((j) => j.meetingId === m.id)?.state ?? null,
     cycleId: m.cycleId !== undefined ? m.cycleId : cycleOf(m.id),
+    ...(opts.audioWarning && m.id === "m5"
+      ? {
+          audioWarning:
+            "Application audio captured almost no speech (< 5% of recording). Try System audio next time.",
+        }
+      : {}),
   });
 
   function patchJob(id: string, fn: (j: JobView) => JobView) {
@@ -790,7 +812,16 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   function active(id: string, offsetMs: number): ActiveSource {
     const src = sourceList().find((s) => s.id === id);
     if (!src) fail("source_not_found", `Unknown source ${id}`);
-    return { id, label: src.label, kind: src.kind, status: "recording", offsetMs, level: 0.3 };
+    const isSilentApp = Boolean(opts.silentApp && id === "app:discord");
+    return {
+      id,
+      label: src.label,
+      kind: src.kind,
+      status: "recording",
+      offsetMs,
+      level: isSilentApp ? 0 : 0.3,
+      ...(isSilentApp ? { silentWarning: true } : {}),
+    };
   }
 
   function begin(sourceIds: string[], elapsed = 0) {
@@ -809,7 +840,11 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         sources: state.sources.map((s, i) => ({
           ...s,
           level:
-            s.status === "recording" ? 0.15 + 0.6 * Math.abs(Math.sin(elapsedMs / 900 + i)) : 0,
+            opts.silentApp && s.id === "app:discord"
+              ? 0
+              : s.status === "recording"
+                ? 0.15 + 0.6 * Math.abs(Math.sin(elapsedMs / 900 + i))
+                : 0,
         })),
       };
       emit();
