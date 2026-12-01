@@ -41,13 +41,22 @@ pub enum SessionError {
     Recorder(#[from] RecorderError),
 }
 
+/// Minimum normalized dBFS peak counted as active audio signal (`10 / 60`, about `-50 dBFS` on
+/// the `-60..=0 dBFS -> 0.0..=1.0` scale returned by [`CaptureContext::take_peak`]).
+pub const SIGNAL_THRESHOLD: f32 = 10.0 / 60.0;
+/// Default duration of silence on an app source (while another source has signal) before
+/// raising a live silence warning, in milliseconds.
+pub const SILENCE_WARN_MS: f64 = 35_000.0;
+
 /// What can be recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SourceSpec {
     /// The default microphone.
     Microphone,
-    /// One application (with its child processes).
-    Application { pid: u32 },
+    /// All system playback audio (excluding own process), or a specific playback device.
+    System(Option<String>),
+    /// One application (with its child processes, plus any disjoint root PIDs).
+    Application { pid: u32, extra_pids: Vec<u32> },
     /// A generated sine tone, for tests and demos.
     Tone { hz: u32 },
     /// A browser tab streamed by the extension; `stream` is the stream id it chose.
@@ -55,16 +64,30 @@ pub enum SourceSpec {
 }
 
 impl SourceSpec {
-    /// Parse an id as used by the UI: `mic:default`, `app:<pid>`, `tone:<hz>` or
-    /// `tab:<stream id>`.
+    /// Parse an id as used by the UI: `mic:default`, `system:default` (or `system:<device>`),
+    /// `app:<pid>[,<pid>...]`, `tone:<hz>` or `tab:<stream id>`.
     pub fn parse(id: &str) -> Result<Self> {
         let bad = || RecorderError::InvalidArgument(format!("unknown source id `{id}`"));
         let (kind, rest) = id.split_once(':').ok_or_else(bad)?;
         match kind {
             "mic" => Ok(Self::Microphone),
-            "app" => Ok(Self::Application {
-                pid: rest.parse().map_err(|_| bad())?,
-            }),
+            "system" if !rest.trim().is_empty() => {
+                if rest == "default" {
+                    Ok(Self::System(None))
+                } else {
+                    Ok(Self::System(Some(rest.to_string())))
+                }
+            }
+            "app" => {
+                let mut parts = rest.split(',');
+                let first = parts.next().ok_or_else(bad)?;
+                let pid = first.parse().map_err(|_| bad())?;
+                let mut extra_pids = Vec::new();
+                for p in parts {
+                    extra_pids.push(p.parse().map_err(|_| bad())?);
+                }
+                Ok(Self::Application { pid, extra_pids })
+            }
             "tone" => Ok(Self::Tone {
                 hz: rest.parse().map_err(|_| bad())?,
             }),
@@ -79,7 +102,20 @@ impl SourceSpec {
     pub fn id(&self) -> String {
         match self {
             Self::Microphone => "mic:default".into(),
-            Self::Application { pid } => format!("app:{pid}"),
+            Self::System(None) => "system:default".into(),
+            Self::System(Some(dev)) => format!("system:{dev}"),
+            Self::Application { pid, extra_pids } => {
+                if extra_pids.is_empty() {
+                    format!("app:{pid}")
+                } else {
+                    let mut out = format!("app:{pid}");
+                    for ep in extra_pids {
+                        out.push(',');
+                        out.push_str(&ep.to_string());
+                    }
+                    out
+                }
+            }
             Self::Tone { hz } => format!("tone:{hz}"),
             Self::BrowserTab { stream } => format!("tab:{stream}"),
         }
@@ -88,7 +124,8 @@ impl SourceSpec {
     fn base_track_name(&self) -> String {
         match self {
             Self::Microphone => "mic".into(),
-            Self::Application { pid } => format!("pid-{pid}"),
+            Self::System(_) => "system".into(),
+            Self::Application { pid, .. } => format!("pid-{pid}"),
             Self::Tone { hz } => format!("tone-{hz}"),
             Self::BrowserTab { .. } => "tab".into(),
         }
@@ -97,6 +134,7 @@ impl SourceSpec {
     fn kind(&self) -> &'static str {
         match self {
             Self::Microphone => "mic",
+            Self::System(_) => "system-loopback",
             Self::Application { .. } => "process-loopback",
             Self::Tone { .. } => "tone",
             Self::BrowserTab { .. } => crate::push::TAB_SOURCE_KIND,
@@ -132,7 +170,8 @@ impl CaptureBackend for WasapiBackend {
     fn run(&self, spec: SourceSpec, track: String, ctx: Arc<CaptureContext>, state: SharedState) {
         let source = match spec {
             SourceSpec::Microphone => Source::Mic(None),
-            SourceSpec::Application { pid } => Source::Process { pid, tree: true },
+            SourceSpec::System(device) => Source::System(device),
+            SourceSpec::Application { pid, .. } => Source::Process { pid, tree: true },
             SourceSpec::Tone { .. } | SourceSpec::BrowserTab { .. } => {
                 fail(&state, "this source needs another capture backend");
                 return;
@@ -319,6 +358,14 @@ fn run_tab_track(
     Ok(())
 }
 
+struct ExtraTrack {
+    track: String,
+    ctx: Arc<CaptureContext>,
+    state: SharedState,
+    handle: Option<JoinHandle<()>>,
+    error_logged: bool,
+}
+
 struct ActiveSource {
     spec: SourceSpec,
     label: String,
@@ -326,37 +373,92 @@ struct ActiveSource {
     ctx: Arc<CaptureContext>,
     state: SharedState,
     handle: Option<JoinHandle<()>>,
+    extra: Vec<ExtraTrack>,
     machine: SourceMachine,
     level: f32,
     levels: AudioLevels,
+    last_signal_ms: Option<f64>,
+}
+
+fn effective_track_status(
+    state: &SharedState,
+    handle: Option<&JoinHandle<()>>,
+) -> (TrackStatus, Option<String>) {
+    let (status, error) = match state.lock() {
+        Ok(s) => (s.status, s.error.clone()),
+        Err(_) => (
+            TrackStatus::Failed,
+            Some("track state lock poisoned".into()),
+        ),
+    };
+    if matches!(status, TrackStatus::Starting | TrackStatus::Running)
+        && handle.is_some_and(JoinHandle::is_finished)
+    {
+        return (TrackStatus::Failed, error);
+    }
+    (status, error)
 }
 
 impl ActiveSource {
     fn observe(&mut self) {
-        let status = match self.state.lock() {
-            Ok(s) => s.status,
-            Err(_) => TrackStatus::Failed,
-        };
-        self.machine.observe(match status {
-            TrackStatus::Starting => CaptureStatus::Starting,
-            TrackStatus::Running => CaptureStatus::Running,
-            TrackStatus::Stopped => CaptureStatus::Stopped,
-            TrackStatus::Failed => CaptureStatus::Failed,
-        });
-        // A thread that is gone without having reported a final status counts as failed.
-        if self.machine.is_active() && self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.machine.observe(CaptureStatus::Failed);
+        let (primary_status, _) = effective_track_status(&self.state, self.handle.as_ref());
+        let mut any_running = primary_status == TrackStatus::Running;
+        let mut any_starting = primary_status == TrackStatus::Starting;
+        let mut any_stopped = primary_status == TrackStatus::Stopped;
+
+        for ex in &mut self.extra {
+            let (st, err) = effective_track_status(&ex.state, ex.handle.as_ref());
+            match st {
+                TrackStatus::Running => any_running = true,
+                TrackStatus::Starting => any_starting = true,
+                TrackStatus::Stopped => any_stopped = true,
+                TrackStatus::Failed => {
+                    if !ex.error_logged {
+                        ex.error_logged = true;
+                        tracing::warn!(
+                            track = %ex.track,
+                            error = %err.as_deref().unwrap_or("capture failed"),
+                            "extra process-tree track failed"
+                        );
+                    }
+                }
+            }
         }
+
+        let combined = if any_running {
+            CaptureStatus::Running
+        } else if any_starting {
+            CaptureStatus::Starting
+        } else if any_stopped {
+            CaptureStatus::Stopped
+        } else {
+            CaptureStatus::Failed
+        };
+        self.machine.observe(combined);
     }
 
     fn stop_and_join(&mut self) {
         self.ctx.stop.store(true, Ordering::Relaxed);
+        for ex in &mut self.extra {
+            ex.ctx.stop.store(true, Ordering::Relaxed);
+        }
         if let Some(h) = self.handle.take() {
             if h.join().is_err() {
                 tracing::error!(track = %self.track, "capture thread panicked");
                 if let Ok(mut s) = self.state.lock() {
                     s.status = TrackStatus::Failed;
                     s.error = Some("capture thread panicked".into());
+                }
+            }
+        }
+        for ex in &mut self.extra {
+            if let Some(h) = ex.handle.take() {
+                if h.join().is_err() {
+                    tracing::error!(track = %ex.track, "extra capture thread panicked");
+                    if let Ok(mut s) = ex.state.lock() {
+                        s.status = TrackStatus::Failed;
+                        s.error = Some("extra capture thread panicked".into());
+                    }
                 }
             }
         }
@@ -377,6 +479,9 @@ pub struct SourceSnapshot {
     pub level: f32,
     /// Real-time 12-bar audio envelope of this source (`0.0..=1.0`).
     pub levels: AudioLevels,
+    /// True when this application source has been silent for too long while another active
+    /// source has signal (and System audio is not already active).
+    pub silent_warning: bool,
     /// Explanation for an ended or failed source.
     pub detail: Option<String>,
 }
@@ -423,6 +528,7 @@ pub struct Session {
     sources: Vec<ActiveSource>,
     used_names: HashSet<String>,
     next_screenshot: u32,
+    silence_warn_ms: f64,
 }
 
 impl Session {
@@ -452,7 +558,13 @@ impl Session {
             sources: Vec::new(),
             used_names: HashSet::new(),
             next_screenshot: 1,
+            silence_warn_ms: SILENCE_WARN_MS,
         })
+    }
+
+    /// Override the silence warning threshold (used in tests).
+    pub fn set_silence_warn_ms(&mut self, ms: f64) {
+        self.silence_warn_ms = ms;
     }
 
     pub fn dir(&self) -> &Path {
@@ -512,6 +624,54 @@ impl Session {
                 .spawn(move || backend.run(spec, track, ctx, state))
                 .map_err(RecorderError::from)?
         };
+        let mut extra: Vec<ExtraTrack> = Vec::new();
+        if let SourceSpec::Application { ref extra_pids, .. } = spec {
+            for &ep in extra_pids {
+                let ep_spec = SourceSpec::Application {
+                    pid: ep,
+                    extra_pids: vec![],
+                };
+                let ep_track = self.unique_track_name(&ep_spec);
+                let ep_ctx = Arc::new(CaptureContext::new(
+                    self.clock_start_hns,
+                    self.journal.clone(),
+                    self.dir.clone(),
+                    self.seg_samples,
+                    true,
+                ));
+                let ep_state: SharedState = Arc::new(Mutex::new(TrackState::default()));
+                let ep_backend = self.backend.clone();
+                let ep_handle = {
+                    let (t, c, st) = (ep_track.clone(), ep_ctx.clone(), ep_state.clone());
+                    match std::thread::Builder::new()
+                        .name(format!("capture-{t}"))
+                        .spawn(move || ep_backend.run(ep_spec, t, c, st))
+                    {
+                        Ok(h) => h,
+                        Err(e) => {
+                            ctx.stop.store(true, Ordering::Relaxed);
+                            for prev in &mut extra {
+                                prev.ctx.stop.store(true, Ordering::Relaxed);
+                            }
+                            let _ = handle.join();
+                            for prev in &mut extra {
+                                if let Some(h) = prev.handle.take() {
+                                    let _ = h.join();
+                                }
+                            }
+                            return Err(RecorderError::from(e).into());
+                        }
+                    }
+                };
+                extra.push(ExtraTrack {
+                    track: ep_track,
+                    ctx: ep_ctx,
+                    state: ep_state,
+                    handle: Some(ep_handle),
+                    error_logged: false,
+                });
+            }
+        }
         self.sources.push(ActiveSource {
             spec,
             label: label.to_string(),
@@ -519,9 +679,11 @@ impl Session {
             ctx,
             state,
             handle: Some(handle),
+            extra,
             machine: SourceMachine::new(),
             level: 0.0,
             levels: AudioLevels::default(),
+            last_signal_ms: None,
         });
         Ok(track)
     }
@@ -578,40 +740,80 @@ impl Session {
 
     /// Current combined 12-bar audio envelope across all active sources (`0.0..=1.0`).
     pub fn levels(&self) -> AudioLevels {
-        self.sources
-            .iter()
-            .filter(|s| s.machine.is_active())
-            .fold(AudioLevels::default(), |acc, s| acc.merge(s.ctx.levels()))
+        self.sources.iter().filter(|s| s.machine.is_active()).fold(
+            AudioLevels::default(),
+            |acc, s| {
+                let mut src_levels = s.ctx.levels();
+                for ex in &s.extra {
+                    src_levels = src_levels.merge(ex.ctx.levels());
+                }
+                acc.merge(src_levels)
+            },
+        )
     }
 
     /// Current state of every source. Reading resets the level meters.
     pub fn snapshot(&mut self) -> SessionSnapshot {
         self.refresh();
         let elapsed_ms = self.now_ms();
-        let mut combined = AudioLevels::default();
-        let sources = self
+        let warn_after_ms = self.silence_warn_ms;
+        let has_system_active = self
             .sources
-            .iter_mut()
-            .map(|s| {
-                let peak = s.ctx.take_peak();
-                // Fall off smoothly instead of jumping to zero between packets.
-                s.level = if peak >= s.level { peak } else { s.level * 0.7 };
-                // Read-only: the capture thread owns the envelope and the reader only falls off
-                // while the stream is idle (see `capture::idle_fall`), so repeated reads agree.
-                s.levels = s.ctx.levels();
-                let (offset_ms, error) = s
-                    .state
-                    .lock()
-                    .map(|st| (st.offset_ms, st.error.clone()))
-                    .unwrap_or((0.0, None));
-                let phase = s.machine.phase();
-                let active = s.machine.is_active();
-                let src_levels = if active {
-                    combined = combined.merge(s.levels);
-                    s.levels
-                } else {
-                    AudioLevels::default()
-                };
+            .iter()
+            .any(|s| matches!(s.spec, SourceSpec::System(_)) && s.machine.is_active());
+
+        // First pass: sample each source's level and record the latest signal timestamp.
+        let mut raw_snapshots = Vec::with_capacity(self.sources.len());
+        let mut combined = AudioLevels::default();
+        for s in &mut self.sources {
+            let mut peak = s.ctx.take_peak();
+            let mut levels = s.ctx.levels();
+            for ex in &s.extra {
+                peak = peak.max(ex.ctx.take_peak());
+                levels = levels.merge(ex.ctx.levels());
+            }
+            // Fall off smoothly instead of jumping to zero between packets.
+            s.level = if peak >= s.level { peak } else { s.level * 0.7 };
+            s.levels = levels;
+            let (primary_offset, primary_status, error) = s
+                .state
+                .lock()
+                .map(|st| (st.offset_ms, st.status, st.error.clone()))
+                .unwrap_or((0.0, TrackStatus::Failed, None));
+            let mut offset_ms = if primary_status != TrackStatus::Failed {
+                Some(primary_offset)
+            } else {
+                None
+            };
+            for ex in &s.extra {
+                if let Ok(st) = ex.state.lock() {
+                    if st.status != TrackStatus::Failed {
+                        offset_ms = Some(offset_ms.map_or(st.offset_ms, |o| o.min(st.offset_ms)));
+                    }
+                }
+            }
+            let offset_ms = offset_ms.unwrap_or(primary_offset);
+            let phase = s.machine.phase();
+            let active = s.machine.is_active();
+            if active && (peak >= SIGNAL_THRESHOLD || s.levels.peak >= SIGNAL_THRESHOLD) {
+                s.last_signal_ms = Some(elapsed_ms);
+            }
+            let src_levels = if active {
+                combined = combined.merge(s.levels);
+                s.levels
+            } else {
+                AudioLevels::default()
+            };
+            let has_recent_signal = active
+                && s.last_signal_ms
+                    .is_some_and(|t| (elapsed_ms - t) < warn_after_ms);
+            let is_app = matches!(
+                s.spec,
+                SourceSpec::Application { .. } | SourceSpec::BrowserTab { .. }
+            );
+            let silent_for_ms = elapsed_ms - s.last_signal_ms.unwrap_or(offset_ms);
+            let is_recording = phase == SourcePhase::Recording;
+            raw_snapshots.push((
                 SourceSnapshot {
                     id: s.spec.id(),
                     label: s.label.clone(),
@@ -620,10 +822,27 @@ impl Session {
                     offset_ms,
                     level: if active { s.level } else { 0.0 },
                     levels: src_levels,
+                    silent_warning: false,
                     detail: end_detail(phase, error),
-                }
-            })
-            .collect();
+                },
+                is_app && is_recording && !has_system_active && silent_for_ms >= warn_after_ms,
+                has_recent_signal,
+            ));
+        }
+
+        // Second pass: raise `silent_warning` on a silent app source only when at least one
+        // other active source has recent signal.
+        let mut sources = Vec::with_capacity(raw_snapshots.len());
+        for i in 0..raw_snapshots.len() {
+            let other_has_signal = raw_snapshots
+                .iter()
+                .enumerate()
+                .any(|(j, (_, _, sig))| j != i && *sig);
+            let mut snap = raw_snapshots[i].0.clone();
+            snap.silent_warning = raw_snapshots[i].1 && other_has_signal;
+            sources.push(snap);
+        }
+
         SessionSnapshot {
             elapsed_ms,
             sources,
@@ -655,6 +874,9 @@ impl Drop for Session {
         // No `session_end` is written, so the recording stays recoverable.
         for s in &self.sources {
             s.ctx.stop.store(true, Ordering::Relaxed);
+            for ex in &s.extra {
+                ex.ctx.stop.store(true, Ordering::Relaxed);
+            }
         }
     }
 }

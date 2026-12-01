@@ -58,13 +58,21 @@ pub fn list_meetings(state: State<'_, AppState>) -> IpcResult<Vec<MeetingSummary
     let root = state.recordings_root().unwrap_or_default();
     state.with_store(|s| {
         let summaries = s.list_summaries()?;
+        let speech_by_meeting = match s.list_all_track_speech() {
+            Ok(map) => map,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not query track speech totals");
+                Default::default()
+            }
+        };
         Ok(summaries
             .into_iter()
             .map(|row| {
                 let dir = row.meeting.dir.clone();
                 let mut summary: MeetingSummary = row.into();
                 summary.job = jobs.get(&summary.id).copied();
-                ipc::enrich_meeting_summary(s, &root, &dir, &mut summary);
+                let speech = speech_by_meeting.get(&summary.id).map(Vec::as_slice);
+                ipc::enrich_meeting_summary_with_speech(s, &root, &dir, speech, &mut summary);
                 summary
             })
             .collect())

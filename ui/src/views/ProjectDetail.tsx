@@ -116,6 +116,11 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
       {meeting.job && (
         <span className={`badge badge-job-${meeting.job}`}>{jobStateLabel(meeting.job)}</span>
       )}
+      {meeting.audioWarning && (
+        <span className="badge badge-warn" title={meeting.audioWarning} role="status">
+          Low app audio
+        </span>
+      )}
     </>
   );
 }

@@ -228,4 +228,22 @@ describe("mock backend UX Wave 2B IPC commands", () => {
     expect(detected.llmModels.length).toBeGreaterThan(0);
     expect(detected.defaultLocalSaveDir).toBeTruthy();
   });
+
+  it("groups meeting apps before general applications and includes System audio", () => {
+    const meetingDiscord = src("app:10", "application", "Discord", { meetingApp: true });
+    const meetingTeams = src("app:20", "application", "Microsoft Teams", { meetingApp: true });
+    const spotify = src("app:30", "application", "Spotify");
+    const sys = src("system:default", "system", "System audio (everything you hear)");
+
+    const sections = groupSources([spotify, sys, meetingDiscord, whole, mic, meetingTeams]);
+    expect(sections.map((s) => s.title)).toEqual([
+      "Microphone",
+      "Meeting apps",
+      "Applications",
+      "Browser",
+      "System audio",
+    ]);
+    expect(kindLabel(sys)).toBe("system");
+    expect(sourceStableKey(sys)).toBe("system:default");
+  });
 });

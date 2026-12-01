@@ -679,6 +679,9 @@ select {
 .badge-recording {
   color: var(--magenta);
 }
+.badge-warn {
+  color: var(--yellow);
+}
 
 .form {
   display: flex;
