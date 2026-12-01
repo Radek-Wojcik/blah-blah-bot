@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  SECTION_ITEM_LIMIT,
   addSection,
   buildColumns,
   certaintyMark,
@@ -15,6 +16,7 @@ import {
   orphanedItems,
   removeSection,
   renameSection,
+  reorderTarget,
   sectionIndexOf,
   sectionsError,
   usesSections,
@@ -205,5 +207,33 @@ describe("describeLayout", () => {
       "By type: budget",
     );
     expect(describeLayout(draft({ mode: "fixed" }))).toBe("Fixed");
+  });
+});
+
+describe("reorderTarget", () => {
+  it("computes the neighbour for moving up or down within a section", () => {
+    const col = buildColumns(draft())[0];
+    expect(col.id).toBe("thruster-tests");
+    expect(col.items.length).toBeGreaterThanOrEqual(3);
+    expect(reorderTarget(col, 0, -1)).toBeNull();
+    expect(reorderTarget(col, col.items.length - 1, 1)).toBeNull();
+    expect(reorderTarget(col, 1, -1)).toEqual({
+      sectionId: "thruster-tests",
+      beforeItemId: col.items[0].id,
+    });
+    expect(reorderTarget(col, 0, 1)).toEqual({
+      sectionId: "thruster-tests",
+      beforeItemId: col.items[2].id,
+    });
+    expect(reorderTarget(col, col.items.length - 2, 1)).toEqual({
+      sectionId: "thruster-tests",
+      beforeItemId: undefined,
+    });
+  });
+
+  it("returns null in fixed mode and exposes SECTION_ITEM_LIMIT as 5", () => {
+    const fixedCol = buildColumns(draft({ mode: "fixed" }))[0];
+    expect(reorderTarget(fixedCol, 0, 1)).toBeNull();
+    expect(SECTION_ITEM_LIMIT).toBe(5);
   });
 });

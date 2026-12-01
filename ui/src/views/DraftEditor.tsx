@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import {
   type DraftColumn,
   ITEM_TYPES,
   ITEM_TYPE_LABELS,
   MODE_LABELS,
+  SECTION_ITEM_LIMIT,
   addSection,
   buildColumns,
   certaintyMark,
@@ -18,6 +20,7 @@ import {
   orphanedItems,
   removeSection,
   renameSection,
+  reorderTarget,
   sectionsError,
   usesSections,
 } from "../draft";
@@ -36,6 +39,7 @@ import { noteFileName, useSaveNote } from "../note-export";
 import { lockedByOps, opsOf } from "../publish";
 import { MODE_HELP, MODE_NAMES, REPORT_MODES } from "../report-gate";
 import { MarkdownView } from "./MarkdownView";
+import { Modal } from "./Modal";
 import { BuildDraftDialog } from "./ProcessDialogs";
 import { CorrectionsPanel } from "./CorrectionsPanel";
 import { PublishPanel } from "./PublishPanel";
@@ -66,6 +70,19 @@ export function DraftEditor(props: {
   const [editingSections, setEditingSections] = useState(false);
   const [building, setBuilding] = useState(false);
   const [dragId, setDragId] = useState<string | null>(null);
+  const [dragTarget, setDragTarget] = useState<{
+    sectionId: string;
+    beforeItemId: string | undefined;
+    overItemId: string | null;
+    placement: "before" | "after" | null;
+  } | null>(null);
+  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
+  const [expandedColumnKey, setExpandedColumnKey] = useState<string | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const latestColumnsRef = useRef<DraftColumn[]>([]);
+  const latestDraftRef = useRef<DraftView["draft"] | null>(null);
+
+  useEffect(() => () => dragCleanupRef.current?.(), []);
 
   const load = useCallback(() => {
     backend
@@ -151,6 +168,194 @@ export function DraftEditor(props: {
   }, []);
 
   const columns = useMemo(() => (view ? buildColumns(view.draft) : []), [view]);
+  useEffect(() => {
+    latestColumnsRef.current = columns;
+    latestDraftRef.current = view?.draft ?? null;
+  }, [columns, view]);
+  const expandedColumn = useMemo(
+    () => columns.find((c) => c.key === expandedColumnKey) ?? null,
+    [columns, expandedColumnKey],
+  );
+
+  const hitTestDrop = useCallback((itemId: string, clientX: number, clientY: number) => {
+    const curDraft = latestDraftRef.current;
+    const curCols = latestColumnsRef.current;
+    const moving = curDraft?.items.find((i) => i.id === itemId);
+    if (!moving) return null;
+
+    const modal = document.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen');
+    const scope: ParentNode = modal ?? document;
+    const clipRect =
+      modal?.querySelector<HTMLElement>(".modal-content")?.getBoundingClientRect() ?? null;
+
+    const itemEls = scope.querySelectorAll<HTMLElement>("[data-drop-item]");
+    for (const el of itemEls) {
+      const raw = el.getBoundingClientRect();
+      const rect = clipRect
+        ? {
+            left: Math.max(raw.left, clipRect.left),
+            right: Math.min(raw.right, clipRect.right),
+            top: Math.max(raw.top, clipRect.top),
+            bottom: Math.min(raw.bottom, clipRect.bottom),
+            height: raw.height,
+            rawTop: raw.top,
+          }
+        : {
+            left: raw.left,
+            right: raw.right,
+            top: raw.top,
+            bottom: raw.bottom,
+            height: raw.height,
+            rawTop: raw.top,
+          };
+      if (rect.left >= rect.right || rect.top >= rect.bottom) continue;
+      if (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        const overId = el.getAttribute("data-drop-item");
+        const sectionId = el.getAttribute("data-drop-section-id");
+        if (!overId || !sectionId) continue;
+        const col = curCols.find((c) => c.id === sectionId);
+        const overIdx = col?.items.findIndex((i) => i.id === overId) ?? -1;
+        if (!col || overIdx < 0) continue;
+        const placement: "before" | "after" =
+          clientY < rect.rawTop + rect.height / 2 ? "before" : "after";
+        const targetItem =
+          placement === "before" ? col.items[overIdx] : (col.items[overIdx + 1] ?? null);
+        const currentIdx = col.items.findIndex((i) => i.id === moving.id);
+        const sameSpot =
+          targetItem?.id === moving.id ||
+          (currentIdx >= 0 &&
+            (moving.section ?? null) === sectionId &&
+            ((targetItem !== null && targetItem.id === col.items[currentIdx + 1]?.id) ||
+              (targetItem === null && currentIdx === col.items.length - 1)));
+        if (sameSpot) {
+          return {
+            sectionId,
+            beforeItemId: moving.id,
+            overItemId: null,
+            placement: null,
+          };
+        }
+        return {
+          sectionId,
+          beforeItemId: dropBefore(sectionId, targetItem, moving),
+          overItemId: overId,
+          placement,
+        };
+      }
+    }
+
+    const sectionEls = scope.querySelectorAll<HTMLElement>("[data-drop-section]");
+    for (const el of sectionEls) {
+      const rect = el.getBoundingClientRect();
+      if (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        const sectionId = el.getAttribute("data-drop-section");
+        if (!sectionId) continue;
+        return {
+          sectionId,
+          beforeItemId: undefined,
+          overItemId: null,
+          placement: null,
+        };
+      }
+    }
+
+    return null;
+  }, []);
+
+  const startPointerDrag = useCallback(
+    (itemId: string, startX: number, startY: number) => {
+      dragCleanupRef.current?.();
+      let active = false;
+      let latestTarget: {
+        sectionId: string;
+        beforeItemId: string | undefined;
+        overItemId: string | null;
+        placement: "before" | "after" | null;
+      } | null = null;
+
+      const onMove = (e: PointerEvent) => {
+        if (!active) {
+          if (Math.hypot(e.clientX - startX, e.clientY - startY) < 4) return;
+          active = true;
+          setDragId(itemId);
+        }
+        setDragPos({ x: e.clientX, y: e.clientY });
+        latestTarget = hitTestDrop(itemId, e.clientX, e.clientY);
+        setDragTarget(latestTarget);
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
+        dragCleanupRef.current = null;
+        if (commit && active && latestTarget) {
+          const curDraft = latestDraftRef.current;
+          const curCols = latestColumnsRef.current;
+          const moving = curDraft?.items.find((i) => i.id === itemId);
+          if (moving) {
+            const targetCol = curCols.find((c) => c.id === latestTarget!.sectionId);
+            const currentIdx = targetCol?.items.findIndex((i) => i.id === moving.id) ?? -1;
+            const currentNextId =
+              currentIdx >= 0 && targetCol ? targetCol.items[currentIdx + 1]?.id : undefined;
+            const samePosition =
+              currentIdx >= 0 &&
+              (latestTarget.beforeItemId === moving.id ||
+                ((moving.section ?? null) === latestTarget.sectionId &&
+                  (latestTarget.beforeItemId === currentNextId ||
+                    (latestTarget.beforeItemId === undefined &&
+                      currentIdx === (targetCol?.items.length ?? 0) - 1))));
+            if (!samePosition) {
+              void apply(
+                backend.moveDraftItem(
+                  meetingId,
+                  moving.id,
+                  latestTarget.sectionId,
+                  latestTarget.beforeItemId,
+                ),
+              );
+            }
+          }
+        }
+        setDragId(null);
+        setDragTarget(null);
+        setDragPos(null);
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
+      dragCleanupRef.current = () => finish(false);
+    },
+    [apply, backend, hitTestDrop, meetingId],
+  );
+
+  const reorderItem = useCallback(
+    (column: DraftColumn, itemIndex: number, delta: -1 | 1) => {
+      const target = reorderTarget(column, itemIndex, delta);
+      if (!target) return;
+      const moving = column.items[itemIndex];
+      void apply(
+        backend.moveDraftItem(meetingId, moving.id, target.sectionId, target.beforeItemId),
+      );
+    },
+    [apply, backend, meetingId],
+  );
 
   const header = (
     <div className="page-head">
@@ -250,15 +455,6 @@ export function DraftEditor(props: {
           : {}),
       }),
     );
-
-  const dropOn = (column: DraftColumn, over: DraftItem | null) => {
-    const moving = draft.items.find((i) => i.id === dragId);
-    setDragId(null);
-    if (!moving || column.id === null) return;
-    void apply(
-      backend.moveDraftItem(meetingId, moving.id, column.id, dropBefore(column.id, over, moving)),
-    );
-  };
 
   return (
     <>
@@ -446,6 +642,7 @@ export function DraftEditor(props: {
                 movable={movable && !locked}
                 locked={locked}
                 dragId={dragId}
+                dragTarget={dragTarget}
                 sourceOf={sourceOf}
                 transcriptPresent={view.transcriptPresent}
                 onUpdate={(id, patch) => apply(backend.updateDraftItem(meetingId, id, patch))}
@@ -453,16 +650,123 @@ export function DraftEditor(props: {
                 onMove={(id, sectionId) =>
                   void apply(backend.moveDraftItem(meetingId, id, sectionId))
                 }
+                onReorder={(itemIndex, delta) => reorderItem(col, itemIndex, delta)}
                 onAdd={(type, text, assignment) => addItem(type, text, col.id, assignment)}
                 onToggleSource={(id) => setSourceOf((cur) => (cur === id ? null : id))}
                 onJump={(ms) => onOpenTranscript(ms)}
-                onDragStart={setDragId}
-                onDragEnd={() => setDragId(null)}
-                onDrop={(over) => dropOn(col, over)}
+                onDragPointerDown={startPointerDrag}
+                onShowAll={() => {
+                  setSourceOf(null);
+                  setExpandedColumnKey(col.key);
+                }}
                 onError={setError}
               />
             ))}
           </div>
+          {dragId &&
+            dragPos &&
+            (() => {
+              const movingItem = draft.items.find((i) => i.id === dragId);
+              if (!movingItem) return null;
+              return createPortal(
+                <div
+                  className="drag-ghost"
+                  aria-hidden="true"
+                  style={{ left: dragPos.x + 12, top: dragPos.y + 12 }}
+                >
+                  {movingItem.text}
+                </div>,
+                document.body,
+              );
+            })()}
+          {expandedColumn &&
+            createPortal(
+              <Modal
+                title={`${expandedColumn.title} (${expandedColumn.items.length})`}
+                fullscreen
+                onClose={() => {
+                  setSourceOf(null);
+                  setExpandedColumnKey(null);
+                }}
+                footer={
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => {
+                        setSourceOf(null);
+                        setExpandedColumnKey(null);
+                      }}
+                    >
+                      Close
+                    </button>
+                  </div>
+                }
+              >
+                {expandedColumn.description && (
+                  <p className="column-desc">{expandedColumn.description}</p>
+                )}
+                <ul
+                  className="items"
+                  aria-label={`All items of ${expandedColumn.title}`}
+                  data-drop-section={
+                    movable && !locked && expandedColumn.id !== null ? expandedColumn.id : undefined
+                  }
+                >
+                  {expandedColumn.items.map((item, idx) => (
+                    <ItemCard
+                      key={item.id}
+                      item={item}
+                      draft={draft}
+                      people={people}
+                      movable={movable && !locked}
+                      locked={locked}
+                      dragging={dragId === item.id}
+                      dropPlacement={
+                        dragTarget?.sectionId === expandedColumn.id &&
+                        dragTarget?.overItemId === item.id
+                          ? dragTarget.placement
+                          : null
+                      }
+                      canMoveUp={idx > 0}
+                      canMoveDown={idx < expandedColumn.items.length - 1}
+                      sectionId={movable && !locked ? expandedColumn.id : null}
+                      sourceOpen={sourceOf === `modal:${item.id}`}
+                      transcriptPresent={view.transcriptPresent}
+                      onUpdate={(patch) =>
+                        apply(backend.updateDraftItem(meetingId, item.id, patch))
+                      }
+                      onDelete={() => void apply(backend.deleteDraftItem(meetingId, item.id))}
+                      onMove={(sectionId) =>
+                        void apply(backend.moveDraftItem(meetingId, item.id, sectionId))
+                      }
+                      onMoveUp={() => reorderItem(expandedColumn, idx, -1)}
+                      onMoveDown={() => reorderItem(expandedColumn, idx, 1)}
+                      onToggleSource={() =>
+                        setSourceOf((cur) =>
+                          cur === `modal:${item.id}` ? null : `modal:${item.id}`,
+                        )
+                      }
+                      onJump={(ms) => onOpenTranscript(ms)}
+                      onDragPointerDown={(x, y) => startPointerDrag(item.id, x, y)}
+                      onError={setError}
+                    />
+                  ))}
+                </ul>
+                {!locked && (
+                  <AddItemForm
+                    label={`Add item to ${expandedColumn.title}`}
+                    types={expandedColumn.type ? [expandedColumn.type] : ITEM_TYPES}
+                    people={people}
+                    onAdd={(type, text, assignment) =>
+                      addItem(type, text, expandedColumn.id, assignment)
+                    }
+                    compact
+                  />
+                )}
+              </Modal>,
+              document.body,
+            )}
           {!movable && !locked && (
             <AddItemForm
               label="Add an item"
@@ -521,6 +825,12 @@ function SectionColumn(props: {
   /** The draft is read-only: nothing can be edited, added or removed. */
   locked: boolean;
   dragId: string | null;
+  dragTarget: {
+    sectionId: string;
+    beforeItemId: string | undefined;
+    overItemId: string | null;
+    placement: "before" | "after" | null;
+  } | null;
   sourceOf: string | null;
   transcriptPresent: boolean;
   onUpdate: (
@@ -535,6 +845,7 @@ function SectionColumn(props: {
   ) => Promise<boolean>;
   onDelete: (id: string) => void;
   onMove: (id: string, sectionId: string) => void;
+  onReorder: (itemIndex: number, delta: -1 | 1) => void;
   onAdd: (
     type: ItemType,
     text: string,
@@ -542,40 +853,29 @@ function SectionColumn(props: {
   ) => Promise<boolean>;
   onToggleSource: (id: string) => void;
   onJump: (ms: number) => void;
-  onDragStart: (id: string) => void;
-  onDragEnd: () => void;
-  onDrop: (over: DraftItem | null) => void;
+  onDragPointerDown: (itemId: string, clientX: number, clientY: number) => void;
+  onShowAll: () => void;
   onError: (message: string | null) => void;
 }) {
-  const { column, draft, movable, locked, dragId } = props;
-  const [over, setOver] = useState(false);
+  const { column, draft, movable, locked, dragId, dragTarget } = props;
   const droppable = movable && column.id !== null && dragId !== null;
+  const isOverColumn = droppable && dragTarget?.sectionId === column.id;
+  const total = column.items.length;
+  const hasMore = total > SECTION_ITEM_LIMIT;
+  const visibleItems = hasMore ? column.items.slice(0, SECTION_ITEM_LIMIT) : column.items;
   return (
     <section
-      className={over && droppable ? "column column-over" : "column"}
+      className={isOverColumn ? "column column-over" : "column"}
       aria-label={column.title}
-      onDragOver={(e) => {
-        if (!droppable) return;
-        e.preventDefault();
-        setOver(true);
-      }}
-      onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
-      }}
-      onDrop={(e) => {
-        if (!droppable) return;
-        e.preventDefault();
-        setOver(false);
-        props.onDrop(null);
-      }}
+      data-drop-section={movable && column.id !== null ? column.id : undefined}
     >
       <header className="column-head">
         <h3>{column.title}</h3>
-        <span className="chip">{column.items.length}</span>
+        <span className="chip">{total}</span>
       </header>
       {column.description && <p className="column-desc">{column.description}</p>}
       <ul className="items" aria-label={`Items of ${column.title}`}>
-        {column.items.map((item) => (
+        {visibleItems.map((item, idx) => (
           <ItemCard
             key={item.id}
             item={item}
@@ -584,23 +884,36 @@ function SectionColumn(props: {
             movable={movable}
             locked={locked}
             dragging={dragId === item.id}
+            dropPlacement={
+              isOverColumn && dragTarget?.overItemId === item.id ? dragTarget.placement : null
+            }
+            canMoveUp={idx > 0}
+            canMoveDown={idx < total - 1}
+            sectionId={movable ? column.id : null}
             sourceOpen={props.sourceOf === item.id}
             transcriptPresent={props.transcriptPresent}
             onUpdate={(patch) => props.onUpdate(item.id, patch)}
             onDelete={() => props.onDelete(item.id)}
             onMove={(sectionId) => props.onMove(item.id, sectionId)}
+            onMoveUp={() => props.onReorder(idx, -1)}
+            onMoveDown={() => props.onReorder(idx, 1)}
             onToggleSource={() => props.onToggleSource(item.id)}
             onJump={props.onJump}
-            onDragStart={() => props.onDragStart(item.id)}
-            onDragEnd={props.onDragEnd}
-            onDropOn={() => {
-              setOver(false);
-              props.onDrop(item);
-            }}
+            onDragPointerDown={(x, y) => props.onDragPointerDown(item.id, x, y)}
             onError={props.onError}
           />
         ))}
       </ul>
+      {hasMore && (
+        <div className="column-more">
+          <span>
+            Showing {SECTION_ITEM_LIMIT} of {total}
+          </span>
+          <button type="button" className="btn btn-small btn-ghost" onClick={props.onShowAll}>
+            Show all ({total})
+          </button>
+        </div>
+      )}
       {!locked && (
         <AddItemForm
           label={`Add item to ${column.title}`}
@@ -631,6 +944,10 @@ function ItemCard(props: {
   movable: boolean;
   locked: boolean;
   dragging: boolean;
+  dropPlacement: "before" | "after" | null;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  sectionId: string | null;
   sourceOpen: boolean;
   transcriptPresent: boolean;
   onUpdate: (patch: {
@@ -642,11 +959,11 @@ function ItemCard(props: {
   }) => Promise<boolean>;
   onDelete: () => void;
   onMove: (sectionId: string) => void;
+  onMoveUp: () => void;
+  onMoveDown: () => void;
   onToggleSource: () => void;
   onJump: (ms: number) => void;
-  onDragStart: () => void;
-  onDragEnd: () => void;
-  onDropOn: () => void;
+  onDragPointerDown: (clientX: number, clientY: number) => void;
   onError: (message: string | null) => void;
 }) {
   const { item, draft, people, movable, locked, sourceOpen } = props;
@@ -654,10 +971,44 @@ function ItemCard(props: {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(item.text);
   const [addingPerson, setAddingPerson] = useState(false);
+  const [sourcePos, setSourcePos] = useState<{ top: number; left: number } | null>(null);
+  const sourceBtnRef = useRef<HTMLButtonElement | null>(null);
   // Set when Escape or a save already ended the edit, so the blur that follows does nothing.
   const finished = useRef(false);
   const targets = moveTargets(draft, item);
   const unverified = isUnverified(item);
+
+  const onToggleSourceRef = useRef(props.onToggleSource);
+  useEffect(() => {
+    onToggleSourceRef.current = props.onToggleSource;
+  }, [props.onToggleSource]);
+
+  useEffect(() => {
+    if (!sourceOpen || !sourceBtnRef.current) return;
+    const update = () => {
+      const r = sourceBtnRef.current?.getBoundingClientRect();
+      if (!r) return;
+      setSourcePos({
+        top: Math.max(8, Math.min(r.bottom + 6, window.innerHeight - 220)),
+        left: Math.max(8, Math.min(r.left, window.innerWidth - 368)),
+      });
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onToggleSourceRef.current();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+    };
+  }, [sourceOpen]);
 
   const addToProjectPeople = async (name: string) => {
     const trimmed = name.trim();
@@ -713,38 +1064,49 @@ function ItemCard(props: {
     void props.onUpdate({ text: next });
   };
 
+  const itemClass = [
+    "item",
+    props.dragging ? "item-dragging" : "",
+    props.dropPlacement === "before" ? "item-drop-before" : "",
+    props.dropPlacement === "after" ? "item-drop-after" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <li
-      className={props.dragging ? "item item-dragging" : "item"}
+      className={itemClass}
       data-source-root={sourceOpen ? "" : undefined}
-      onDragOver={(e) => {
-        if (movable) e.preventDefault();
-      }}
-      onDrop={(e) => {
-        if (!movable) return;
-        e.preventDefault();
-        e.stopPropagation();
-        props.onDropOn();
+      data-drop-item={props.sectionId !== null ? item.id : undefined}
+      data-drop-section-id={props.sectionId ?? undefined}
+      onKeyDown={(e) => {
+        if (locked || !movable || !e.altKey) return;
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (props.canMoveUp) props.onMoveUp();
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (props.canMoveDown) props.onMoveDown();
+        }
       }}
     >
       <div className="item-head">
         {movable && (
-          <span
+          <button
+            type="button"
             className="drag-handle"
-            draggable
-            title="Drag to another section"
-            aria-hidden="true"
-            onDragStart={(e) => {
-              e.dataTransfer.effectAllowed = "move";
-              e.dataTransfer.setData("text/plain", item.id);
-              const card = e.currentTarget.closest("li");
-              if (card) e.dataTransfer.setDragImage(card, 12, 12);
-              props.onDragStart();
+            title="Drag to reorder or move to another section"
+            aria-label={`Drag: ${item.text}`}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || locked) return;
+              e.preventDefault();
+              props.onDragPointerDown(e.clientX, e.clientY);
             }}
-            onDragEnd={props.onDragEnd}
           >
             ⋮⋮
-          </span>
+          </button>
         )}
         <span className={`badge badge-type badge-type-${item.type}`}>
           {ITEM_TYPE_LABELS[item.type]}
@@ -782,6 +1144,7 @@ function ItemCard(props: {
             } else if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
+              e.nativeEvent.stopImmediatePropagation();
               finished.current = true;
               setEditing(false);
             }
@@ -858,13 +1221,47 @@ function ItemCard(props: {
       <div className="item-actions">
         {item.source && (
           <button
+            ref={sourceBtnRef}
             className="btn btn-small btn-ghost"
             aria-expanded={sourceOpen}
             aria-label={`Source of: ${item.text}`}
-            onClick={props.onToggleSource}
+            onClick={() => {
+              if (!sourceOpen && sourceBtnRef.current) {
+                const r = sourceBtnRef.current.getBoundingClientRect();
+                setSourcePos({
+                  top: Math.max(8, Math.min(r.bottom + 6, window.innerHeight - 220)),
+                  left: Math.max(8, Math.min(r.left, window.innerWidth - 368)),
+                });
+              }
+              props.onToggleSource();
+            }}
           >
             Source
           </button>
+        )}
+        {movable && !locked && (
+          <>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={`Move up: ${item.text}`}
+              title="Move up (Alt+Up)"
+              disabled={!props.canMoveUp}
+              onClick={props.onMoveUp}
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={`Move down: ${item.text}`}
+              title="Move down (Alt+Down)"
+              disabled={!props.canMoveDown}
+              onClick={props.onMoveDown}
+            >
+              ↓
+            </button>
+          </>
         )}
         {targets.length > 0 && !locked && (
           <select
@@ -893,55 +1290,62 @@ function ItemCard(props: {
         )}
       </div>
 
-      {sourceOpen && item.source && (
-        <div
-          className="popover"
-          role="dialog"
-          aria-label={`Source of: ${item.text}`}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              props.onToggleSource();
-            }
-          }}
-        >
-          <blockquote>{item.source.quote}</blockquote>
-          <dl className="facts">
-            <div>
-              <dt>Speaker</dt>
-              <dd>{item.source.speaker}</dd>
+      {sourceOpen &&
+        item.source &&
+        sourcePos &&
+        createPortal(
+          <div
+            className="popover popover-portal"
+            data-source-root=""
+            role="dialog"
+            aria-label={`Source of: ${item.text}`}
+            style={{ top: sourcePos.top, left: sourcePos.left }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+                props.onToggleSource();
+              }
+            }}
+          >
+            <blockquote>{item.source.quote}</blockquote>
+            <dl className="facts">
+              <div>
+                <dt>Speaker</dt>
+                <dd>{item.source.speaker}</dd>
+              </div>
+              <div>
+                <dt>Time</dt>
+                <dd>{formatClock(item.source.tStartMs)}</dd>
+              </div>
+              <div>
+                <dt>Track</dt>
+                <dd>{item.source.track}</dd>
+              </div>
+              <div>
+                <dt>Match</dt>
+                <dd>
+                  {matchPercent(item.source.match)}
+                  {item.source.verified ? " · found" : " · not found"}
+                </dd>
+              </div>
+            </dl>
+            <div className="popover-actions">
+              <button
+                className="btn btn-small"
+                autoFocus
+                disabled={!props.transcriptPresent}
+                onClick={() => props.onJump(item.source!.tStartMs)}
+              >
+                Jump to transcript
+              </button>
+              <button className="btn btn-small btn-ghost" onClick={props.onToggleSource}>
+                Close
+              </button>
             </div>
-            <div>
-              <dt>Time</dt>
-              <dd>{formatClock(item.source.tStartMs)}</dd>
-            </div>
-            <div>
-              <dt>Track</dt>
-              <dd>{item.source.track}</dd>
-            </div>
-            <div>
-              <dt>Match</dt>
-              <dd>
-                {matchPercent(item.source.match)}
-                {item.source.verified ? " · found" : " · not found"}
-              </dd>
-            </div>
-          </dl>
-          <div className="popover-actions">
-            <button
-              className="btn btn-small"
-              autoFocus
-              disabled={!props.transcriptPresent}
-              onClick={() => props.onJump(item.source!.tStartMs)}
-            >
-              Jump to transcript
-            </button>
-            <button className="btn btn-small btn-ghost" onClick={props.onToggleSource}>
-              Close
-            </button>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </li>
   );
 }
@@ -993,27 +1397,48 @@ function AssigneePicker(props: {
   const { ariaLabel, people, assignees, assignEveryone, disabled, onChange } = props;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    const update = () => {
+      const r = triggerRef.current?.getBoundingClientRect();
+      if (!r) return;
+      setPos({
+        top: Math.max(8, Math.min(r.bottom + 4, window.innerHeight - 260)),
+        left: Math.max(8, Math.min(r.left, window.innerWidth - 288)),
+      });
+    };
     const onDocClick = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        (!rootRef.current || !rootRef.current.contains(target)) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
         setOpen(false);
         setQuery("");
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setOpen(false);
         setQuery("");
       }
     };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
     return () => {
       document.removeEventListener("mousedown", onDocClick);
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
     };
   }, [open]);
 
@@ -1039,6 +1464,7 @@ function AssigneePicker(props: {
       style={{ position: "relative", display: "inline-block" }}
     >
       <button
+        ref={triggerRef}
         type="button"
         className="btn btn-small btn-ghost assignee-picker-trigger"
         aria-label={ariaLabel}
@@ -1046,6 +1472,13 @@ function AssigneePicker(props: {
         aria-haspopup="dialog"
         disabled={disabled}
         onClick={() => {
+          if (!open && triggerRef.current) {
+            const r = triggerRef.current.getBoundingClientRect();
+            setPos({
+              top: Math.max(8, Math.min(r.bottom + 4, window.innerHeight - 260)),
+              left: Math.max(8, Math.min(r.left, window.innerWidth - 288)),
+            });
+          }
           setOpen((v) => {
             if (v) setQuery("");
             return !v;
@@ -1058,114 +1491,122 @@ function AssigneePicker(props: {
         </span>
       </button>
 
-      {open && !disabled && (
-        <div
-          className="assignee-picker-popover"
-          role="dialog"
-          aria-label={`Select assignees (${ariaLabel})`}
-          style={{
-            position: "absolute",
-            zIndex: 20,
-            top: "100%",
-            left: 0,
-            marginTop: 4,
-            minWidth: 200,
-            maxWidth: 280,
-            padding: 8,
-            borderRadius: 6,
-            background: "var(--surface-2, #1f232b)",
-            border: "1px solid var(--border, #333a47)",
-            boxShadow: "0 6px 18px rgba(0,0,0,0.35)",
-          }}
-        >
-          {people.length > 6 && (
-            <input
-              type="search"
-              aria-label="Filter assignees"
-              placeholder="Filter people…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              style={{ width: "100%", marginBottom: 6 }}
-            />
-          )}
+      {open &&
+        !disabled &&
+        pos &&
+        createPortal(
           <div
+            ref={popoverRef}
+            className="assignee-picker-popover"
+            role="dialog"
+            aria-label={`Select assignees (${ariaLabel})`}
             style={{
-              maxHeight: 200,
-              overflowY: "auto",
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
+              position: "fixed",
+              zIndex: 70,
+              top: pos.top,
+              left: pos.left,
+              minWidth: 200,
+              maxWidth: 280,
+              padding: 8,
+              borderRadius: 6,
+              background: "var(--surface-2, #1f232b)",
+              border: "1px solid var(--border, #333a47)",
+              boxShadow: "0 6px 18px rgba(0,0,0,0.35)",
             }}
           >
-            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+            {people.length > 6 && (
               <input
-                type="checkbox"
-                checked={assignEveryone}
-                onChange={() =>
-                  onChange(
-                    assignEveryone
-                      ? { assignees: [], assignEveryone: false }
-                      : { assignees: [], assignEveryone: true },
-                  )
-                }
+                type="search"
+                aria-label="Filter assignees"
+                placeholder="Filter people…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                style={{ width: "100%", marginBottom: 6 }}
               />
-              <span>Everyone</span>
-            </label>
-            {visiblePeople.map((p) => {
-              const checked = !assignEveryone && assignees.includes(p.id);
-              return (
+            )}
+            <div
+              style={{
+                maxHeight: 200,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={assignEveryone}
+                  onChange={() =>
+                    onChange(
+                      assignEveryone
+                        ? { assignees: [], assignEveryone: false }
+                        : { assignees: [], assignEveryone: true },
+                    )
+                  }
+                />
+                <span>Everyone</span>
+              </label>
+              {visiblePeople.map((p) => {
+                const checked = !assignEveryone && assignees.includes(p.id);
+                return (
+                  <label
+                    key={p.id}
+                    style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => {
+                        const next = checked
+                          ? assignees.filter((id) => id !== p.id)
+                          : [...assignees, p.id];
+                        onChange({ assignees: next, assignEveryone: false });
+                      }}
+                    />
+                    <span>{p.name}</span>
+                  </label>
+                );
+              })}
+              {extraIds.map((id) => (
                 <label
-                  key={p.id}
+                  key={id}
                   style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
                 >
                   <input
                     type="checkbox"
-                    checked={checked}
-                    onChange={() => {
-                      const next = checked
-                        ? assignees.filter((id) => id !== p.id)
-                        : [...assignees, p.id];
-                      onChange({ assignees: next, assignEveryone: false });
-                    }}
+                    checked={!assignEveryone}
+                    onChange={() =>
+                      onChange({
+                        assignees: assignees.filter((x) => x !== id),
+                        assignEveryone: false,
+                      })
+                    }
                   />
-                  <span>{p.name}</span>
+                  <span>{id}</span>
                 </label>
-              );
-            })}
-            {extraIds.map((id) => (
-              <label
-                key={id}
-                style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={!assignEveryone}
-                  onChange={() =>
-                    onChange({
-                      assignees: assignees.filter((x) => x !== id),
-                      assignEveryone: false,
-                    })
-                  }
-                />
-                <span>{id}</span>
-              </label>
-            ))}
-          </div>
-          {(assignEveryone || assignees.length > 0) && (
-            <div
-              style={{ marginTop: 6, paddingTop: 6, borderTop: "1px solid var(--border, #333a47)" }}
-            >
-              <button
-                type="button"
-                className="btn btn-small btn-ghost"
-                onClick={() => onChange({ assignees: [], assignEveryone: false })}
-              >
-                Unassigned
-              </button>
+              ))}
             </div>
-          )}
-        </div>
-      )}
+            {(assignEveryone || assignees.length > 0) && (
+              <div
+                style={{
+                  marginTop: 6,
+                  paddingTop: 6,
+                  borderTop: "1px solid var(--border, #333a47)",
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn btn-small btn-ghost"
+                  onClick={() => onChange({ assignees: [], assignEveryone: false })}
+                >
+                  Unassigned
+                </button>
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -1222,7 +1663,13 @@ function AddItemForm(props: {
         e.preventDefault();
         submit();
       }}
-      onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          e.nativeEvent.stopImmediatePropagation();
+          setOpen(false);
+        }
+      }}
     >
       {props.types.length > 1 && (
         <select

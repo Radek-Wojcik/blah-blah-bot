@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import type { Backend } from "../ipc/backend";
 import { createMockBackend } from "../ipc/mock";
-import type { DraftItem, DraftView, ParticipantView } from "../ipc/types";
+import type { DraftItem, DraftView, ParticipantView, PublishPlan } from "../ipc/types";
 import { DraftEditor } from "./DraftEditor";
+import { PublishPanel } from "./PublishPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -260,16 +261,18 @@ describe("DraftEditor assigneeName", () => {
 
     // Clicking empty space inside the open popover must NOT synthetically click the trigger
     // and close the popover.
-    const popover = host.querySelector<HTMLElement>(".assignee-picker-popover")!;
+    const popover = document.body.querySelector<HTMLElement>(".assignee-picker-popover")!;
     expect(popover).not.toBeNull();
     act(() => {
       popover.click();
     });
     await flush();
-    expect(host.querySelector(".assignee-picker-popover")).not.toBeNull();
+    expect(document.body.querySelector(".assignee-picker-popover")).not.toBeNull();
 
     const checkboxes = [
-      ...host.querySelectorAll<HTMLInputElement>('.assignee-picker-popover input[type="checkbox"]'),
+      ...document.body.querySelectorAll<HTMLInputElement>(
+        '.assignee-picker-popover input[type="checkbox"]',
+      ),
     ];
     // Order: Everyone, Alex Example, Sam Sample
     expect(checkboxes).toHaveLength(3);
@@ -317,8 +320,8 @@ describe("DraftEditor assigneeName", () => {
     await flush();
 
     const formCheckboxes = [
-      ...host.querySelectorAll<HTMLInputElement>(
-        'form.add-form .assignee-picker-popover input[type="checkbox"]',
+      ...document.body.querySelectorAll<HTMLInputElement>(
+        '[aria-label="Select assignees (Assignee of the new task)"] input[type="checkbox"]',
       ),
     ];
     act(() => {
@@ -339,5 +342,402 @@ describe("DraftEditor assigneeName", () => {
       assignees: [],
       assignEveryone: true,
     });
+  });
+});
+
+describe("DraftEditor reordering & section limits", () => {
+  function makeSectionedView(count: number): DraftView {
+    const items: DraftItem[] = Array.from({ length: count }, (_, idx) =>
+      makeTask({
+        id: `i${idx + 1}`,
+        text: `Item ${idx + 1}`,
+        section: "sec-a",
+        assigneeName: null,
+      }),
+    );
+    return {
+      draft: {
+        meetingId: "m1",
+        cycle: "NOMAD",
+        date: "2026-11-13",
+        language: "en",
+        mode: "template",
+        template: "default",
+        meetingType: null,
+        sections: [
+          { id: "sec-a", title: "Section A", description: "" },
+          { id: "sec-b", title: "Section B", description: "" },
+        ],
+        summary: "Summary.",
+        items,
+        warnings: [],
+      },
+      reportMarkdown: "# Report",
+      hasNewDraft: false,
+      participants: [{ id: "alex", name: "Alex" }],
+      transcriptPresent: false,
+      reportWarning: null,
+      locked: false,
+    };
+  }
+
+  it("reorders items via Move up/down buttons and Alt+Arrow keys", async () => {
+    const view = makeSectionedView(3);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const moveDraftItem = vi.spyOn(backend, "moveDraftItem").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    const up1 = host.querySelector<HTMLButtonElement>('button[aria-label="Move up: Item 1"]')!;
+    const down1 = host.querySelector<HTMLButtonElement>('button[aria-label="Move down: Item 1"]')!;
+    const up2 = host.querySelector<HTMLButtonElement>('button[aria-label="Move up: Item 2"]')!;
+    const down3 = host.querySelector<HTMLButtonElement>('button[aria-label="Move down: Item 3"]')!;
+
+    expect(up1.disabled).toBe(true);
+    expect(down3.disabled).toBe(true);
+
+    act(() => {
+      down1.click();
+    });
+    await flush();
+    expect(moveDraftItem).toHaveBeenCalledWith("m1", "i1", "sec-a", "i3");
+
+    act(() => {
+      up2.click();
+    });
+    await flush();
+    expect(moveDraftItem).toHaveBeenCalledWith("m1", "i2", "sec-a", "i1");
+
+    const dragBtn2 = host.querySelector<HTMLButtonElement>('button[aria-label="Drag: Item 2"]')!;
+    act(() => {
+      dragBtn2.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true }),
+      );
+    });
+    await flush();
+    expect(moveDraftItem).toHaveBeenCalledWith("m1", "i2", "sec-a", undefined);
+  });
+
+  it("limits section items to 5 and opens a full-screen portal modal for Show all", async () => {
+    const view = makeSectionedView(7);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    const sectionList = host.querySelector('ul[aria-label="Items of Section A"]')!;
+    expect(sectionList.querySelectorAll("li.item").length).toBe(5);
+
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (7)"),
+    )!;
+    expect(showAll).toBeTruthy();
+
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen');
+    expect(dialog).toBeTruthy();
+    expect(dialog!.querySelectorAll("li.item").length).toBe(7);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeNull();
+  });
+
+  it("keeps Show all modal open when Escape closes AddItemForm or AssigneePicker inside it", async () => {
+    const view = makeSectionedView(6);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (6)"),
+    )!;
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
+    expect(dialog).toBeTruthy();
+
+    // Open AddItemForm inside the modal and press Escape: form closes, modal stays open.
+    const addBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Add item to Section A"]',
+    )!;
+    act(() => {
+      addBtn.click();
+    });
+    await flush();
+    const form = dialog.querySelector<HTMLFormElement>('form[aria-label="Add item to Section A"]')!;
+    expect(form).toBeTruthy();
+    act(() => {
+      form.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(dialog.querySelector('form[aria-label="Add item to Section A"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
+
+    // Open AssigneePicker inside the modal and press Escape: picker closes, modal stays open.
+    const pickerBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Assignee of: Item 1"]',
+    )!;
+    act(() => {
+      pickerBtn.click();
+    });
+    await flush();
+    expect(document.body.querySelector(".assignee-picker-popover")).toBeTruthy();
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector(".assignee-picker-popover")).toBeNull();
+    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
+
+    // Open inline text editor and press Escape: editing cancels, modal stays open.
+    const itemBtn = dialog.querySelector<HTMLButtonElement>("button.item-text")!;
+    act(() => {
+      itemBtn.click();
+    });
+    await flush();
+    const textarea = dialog.querySelector<HTMLTextAreaElement>("textarea.seg-edit")!;
+    expect(textarea).toBeTruthy();
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(dialog.querySelector("textarea.seg-edit")).toBeNull();
+    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
+
+    // Open Source popover (with transcriptPresent=false so Jump is disabled) and press Escape:
+    // popover closes, modal stays open.
+    const sourceBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Source of: Item 1"]',
+    )!;
+    act(() => {
+      sourceBtn.click();
+    });
+    await flush();
+    expect(document.body.querySelector(".popover-portal")).toBeTruthy();
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector(".popover-portal")).toBeNull();
+    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
+  });
+
+  it("reorders items via Move up/down inside the Show all modal", async () => {
+    const view = makeSectionedView(6);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const moveDraftItem = vi.spyOn(backend, "moveDraftItem").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (6)"),
+    )!;
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
+    const moveDown6 = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Move down: Item 5"]',
+    )!;
+    act(() => {
+      moveDown6.click();
+    });
+    await flush();
+    expect(moveDraftItem).toHaveBeenCalledWith("m1", "i5", "sec-a", undefined);
+  });
+});
+
+describe("PublishPanel Automatic mode visibility", () => {
+  function makePlan(githubMode: "auto" | "on-approval", source: "project" | "global"): PublishPlan {
+    return {
+      meetingId: "m1",
+      cycleId: "NOMAD",
+      targets: [
+        {
+          target: "github",
+          mode: githubMode,
+          source,
+          global: "auto",
+          available: true,
+          configured: true,
+        },
+        {
+          target: "discord",
+          mode: null,
+          source: "global",
+          global: "on-approval",
+          available: false,
+          configured: false,
+        },
+        {
+          target: "notion",
+          mode: null,
+          source: "global",
+          global: "on-approval",
+          available: false,
+          configured: false,
+        },
+      ],
+      summary: {
+        commit: true,
+        pushes: true,
+        files: ["meetings/2026-11-13.md"],
+        issues: [],
+        statuses: [],
+        topicsAdded: [],
+        topicsSet: [],
+        topics: null,
+        discord: false,
+        discordMode: null,
+        discordThread: false,
+        proposalsPending: 0,
+        notion: [],
+      },
+      blocks: [],
+      notes: [],
+      repo: {
+        key: "default",
+        github: "org/repo",
+        visibility: "private",
+        confirmed: true,
+        hasRemote: true,
+      },
+      locked: false,
+      newDraftPending: false,
+      ops: [],
+    };
+  }
+
+  it("hides Publishing heading and switches for Automatic projects and keeps What will happen", async () => {
+    const backend = createMockBackend();
+    vi.spyOn(backend, "publishPlan").mockResolvedValue(makePlan("auto", "global"));
+
+    act(() => {
+      root.render(
+        <BackendProvider value={backend}>
+          <PublishPanel meetingId="m1" cycleId="NOMAD" draftVersion={1} hasNewDraft={false} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(host.querySelector('ul[aria-label="Targets"]')).toBeNull();
+    expect(host.textContent).not.toContain("Publishing");
+    expect(host.querySelector("h3")?.textContent).toBe("What will happen");
+    expect(
+      [...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Publish"),
+    ).toBe(true);
+  });
+
+  it("treats auto + off as Automatic and keeps Publish button until sent", async () => {
+    const plan = makePlan("auto", "project");
+    plan.targets[1] = {
+      target: "discord",
+      mode: "off",
+      source: "project",
+      global: "on-approval",
+      available: false,
+      configured: true,
+    };
+    const backend = createMockBackend();
+    vi.spyOn(backend, "publishPlan").mockResolvedValue(plan);
+
+    act(() => {
+      root.render(
+        <BackendProvider value={backend}>
+          <PublishPanel meetingId="m1" cycleId="NOMAD" draftVersion={1} hasNewDraft={false} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(host.querySelector('ul[aria-label="Targets"]')).toBeNull();
+    expect(host.textContent).not.toContain("Publishing");
+    expect(host.querySelector("h3")?.textContent).toBe("What will happen");
+    expect(
+      [...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Publish"),
+    ).toBe(true);
+
+    // When locked (after publishing), the manual Publish button disappears.
+    const lockedPlan = { ...plan, locked: true };
+    vi.spyOn(backend, "publishPlan").mockResolvedValue(lockedPlan);
+    vi.spyOn(backend, "outboxState").mockResolvedValue({
+      ops: [
+        {
+          id: 1,
+          meetingId: "m1",
+          kind: "commit_meeting",
+          target: "github",
+          state: "done",
+          label: "Commit report",
+          opKey: "commit:m1",
+          attempts: 1,
+          nextAttemptUnixMs: null,
+          lastError: null,
+          result: null,
+          afterId: null,
+          createdUnixMs: 0,
+          updatedUnixMs: 0,
+        },
+      ],
+      offline: [],
+      nowUnixMs: 1000,
+    });
+    act(() => {
+      root.render(
+        <BackendProvider value={backend}>
+          <PublishPanel
+            key="sent"
+            meetingId="m1"
+            cycleId="NOMAD"
+            draftVersion={2}
+            hasNewDraft={false}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(
+      [...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Publish"),
+    ).toBe(false);
+    expect(host.querySelector("h3")?.textContent).toBe("What was published");
+  });
+
+  it("shows full Publishing section with switches for on-approval projects", async () => {
+    const backend = createMockBackend();
+    vi.spyOn(backend, "publishPlan").mockResolvedValue(makePlan("on-approval", "project"));
+
+    act(() => {
+      root.render(
+        <BackendProvider value={backend}>
+          <PublishPanel meetingId="m1" cycleId="NOMAD" draftVersion={1} hasNewDraft={false} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(host.querySelector('ul[aria-label="Targets"]')).toBeTruthy();
+    expect(host.textContent).toContain("Publishing");
+    expect(host.textContent).toContain("What will happen");
   });
 });

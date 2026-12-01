@@ -22,8 +22,10 @@ export function Modal(props: {
   footer?: ReactNode;
   /** A wider dialog for forms. */
   wide?: boolean;
+  /** A full-screen dialog over the page. */
+  fullscreen?: boolean;
 }) {
-  const { title, onClose, children, footer, wide } = props;
+  const { title, onClose, children, footer, wide, fullscreen } = props;
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
 
@@ -72,7 +74,13 @@ export function Modal(props: {
     <div className="modal-backdrop">
       <div
         ref={dialogRef}
-        className={wide ? "panel modal modal-wide" : "panel modal"}
+        className={
+          fullscreen
+            ? "panel modal modal-fullscreen"
+            : wide
+              ? "panel modal modal-wide"
+              : "panel modal"
+        }
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
