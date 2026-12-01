@@ -1043,15 +1043,16 @@ impl Processing {
         if !created {
             let never_started = {
                 let store = self.store.lock().map_err(poisoned)?;
-                store
+                let never = store
                     .get_job(meeting_id)?
-                    .is_some_and(|j| j.stages.iter().all(|s| s.attempts == 0))
+                    .is_some_and(|j| j.stages.iter().all(|s| s.attempts == 0));
+                if never {
+                    store.set_job_options(meeting_id, &json, queue::now_ms())?;
+                    store.set_job_dismissed(meeting_id, false)?;
+                }
+                never
             };
-            if never_started {
-                let store = self.store.lock().map_err(poisoned)?;
-                store.set_job_options(meeting_id, &json, queue::now_ms())?;
-                store.set_job_dismissed(meeting_id, false)?;
-            } else {
+            if !never_started {
                 self.apply_llm_to_existing_job(meeting_id, &options)?;
                 self.refresh_skip_vision(meeting_id)?;
                 let store = self.store.lock().map_err(poisoned)?;
@@ -3792,5 +3793,119 @@ mod tests {
             .get_meeting("m-failed")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn manual_process_on_already_queued_job_without_failed_stages() {
+        let dir = test_tmp::TestDir::new("proc-requeue-no-failed");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Queued meeting".into(),
+                started_unix_ms: 100,
+                duration_ms: Some(1_000),
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+            s.create_job("m1", &stage_names, "{}", 100).unwrap();
+        }
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        let opts = JobOptions {
+            language: "pl".into(),
+            ..Default::default()
+        };
+        proc.process("m1", opts).unwrap();
+
+        let job = store.lock().unwrap().get_job("m1").unwrap().unwrap();
+        assert!(!job.dismissed);
+        assert!(job.stages.iter().all(|s| s.status == StageStatus::Pending));
+        assert_eq!(JobOptions::from_json(&job.options).language, "pl");
+    }
+
+    #[test]
+    fn retrying_or_rerunning_dismissed_job_clears_dismissed() {
+        let dir = test_tmp::TestDir::new("proc-undismiss");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+        {
+            let s = store.lock().unwrap();
+            for id in ["m-failed", "m-done"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 100,
+                    duration_ms: Some(1_000),
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+                s.create_job(id, &stage_names, "{}", 100).unwrap();
+            }
+            s.set_stage_status("m-failed", stage_names[0], StageStatus::Running, None, 150)
+                .unwrap();
+            s.set_stage_status(
+                "m-failed",
+                stage_names[0],
+                StageStatus::Failed,
+                Some("boom"),
+                200,
+            )
+            .unwrap();
+            for st in &stage_names {
+                // Transition through Running so attempts >= 1 and process() takes the !never_started branch.
+                s.set_stage_status("m-done", st, StageStatus::Running, None, 150)
+                    .unwrap();
+                s.set_stage_status("m-done", st, StageStatus::Done, None, 200)
+                    .unwrap();
+            }
+        }
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        proc.dismiss("m-failed").unwrap();
+        proc.dismiss("m-done").unwrap();
+        assert!(!proc
+            .queue_state()
+            .unwrap()
+            .jobs
+            .iter()
+            .any(|j| j.meeting_id == "m-failed" || j.meeting_id == "m-done"));
+
+        proc.retry_with("m-failed", |_| false, |_| Ok(())).unwrap();
+        proc.process("m-done", JobOptions::default()).unwrap();
+
+        let q = proc.queue_state().unwrap();
+        assert!(q.jobs.iter().any(|j| j.meeting_id == "m-failed"));
+        assert!(q.jobs.iter().any(|j| j.meeting_id == "m-done"));
+        assert!(
+            !store
+                .lock()
+                .unwrap()
+                .get_job("m-failed")
+                .unwrap()
+                .unwrap()
+                .dismissed
+        );
+        assert!(
+            !store
+                .lock()
+                .unwrap()
+                .get_job("m-done")
+                .unwrap()
+                .unwrap()
+                .dismissed
+        );
     }
 }

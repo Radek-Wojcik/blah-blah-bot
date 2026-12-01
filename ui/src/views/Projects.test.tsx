@@ -854,6 +854,55 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect((await backend.listCycles()).some((c) => c.id === "NOMAD")).toBe(false);
   });
 
+  it("blocks deleting only the project with an active recording and allows other projects", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    await backend.createCycle("OTHER", "Other Project");
+    const sources = await backend.listSources();
+    await backend.startRecording({
+      sourceIds: [sources[0].id],
+      report: { cycleId: "NOMAD", mode: "auto", template: null, meetingType: "sync" },
+    });
+
+    const onBack = vi.fn();
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={onBack} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+    });
+    await flush();
+
+    await act(async () => {
+      findButton("Delete project").click();
+    });
+    await flush();
+
+    const cycle = await backend.getCycle("NOMAD");
+    await setInputValue(
+      host.querySelector<HTMLInputElement>('input[aria-label="Confirm project name"]')!,
+      cycle.cycle.name,
+    );
+    await act(async () => {
+      findButton("Confirm delete project").click();
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Stop the recording first");
+    expect(onBack).not.toHaveBeenCalled();
+    expect((await backend.listCycles()).some((c) => c.id === "NOMAD")).toBe(true);
+
+    // Deleting a different project while NOMAD is recording succeeds.
+    await backend.deleteProject("OTHER", false, false);
+    expect((await backend.listCycles()).some((c) => c.id === "OTHER")).toBe(false);
+  });
+
   it("keeps the delete section outside the preferences form and resets it on cancel", async () => {
     const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
     await act(async () => {
