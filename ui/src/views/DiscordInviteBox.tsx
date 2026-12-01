@@ -33,7 +33,10 @@ export function DiscordInviteBox(props: { compact?: boolean }) {
         />
         <small id={helpId}>
           Copy Application ID from the Discord Developer Portal (General Information). Scope:{" "}
-          <code>bot</code>, permissions integer: <code>{BOT_PERMISSIONS_VALUE}</code>.
+          <code>bot</code>, permissions integer: <code>{BOT_PERMISSIONS_VALUE}</code>. For a private
+          bot, set <strong>Installation → Install Link</strong> to <strong>None</strong> in the
+          Developer Portal (otherwise Discord shows &ldquo;Private application cannot have a default
+          authorization link&rdquo;).
         </small>
       </label>
       {invalid && (

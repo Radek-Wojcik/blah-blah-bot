@@ -216,12 +216,11 @@ test.describe("publishing on the mock backend", () => {
     // Waiting operations have sent nothing, so they do not lock the draft.
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     // The commit comes first and the rest follows it: cancel from the last one back.
-    const count = await outbox.getByRole("listitem").count();
-    for (let i = 0; i < count; i += 1) {
-      await outbox
-        .getByRole("button", { name: /^Cancel:/ })
-        .last()
-        .click();
+    const cancelButtons = outbox.getByRole("button", { name: /^Cancel:/ });
+    const count = await cancelButtons.count();
+    for (let remaining = count; remaining > 0; remaining -= 1) {
+      await cancelButtons.last().click();
+      await expect(cancelButtons).toHaveCount(remaining - 1);
     }
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Delete:/ }).first()).toBeVisible();
