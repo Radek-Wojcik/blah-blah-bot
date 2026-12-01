@@ -216,38 +216,47 @@ impl Detection {
 
 /// Applications that are being recorded now: `app:<pid>` sources map to the application of
 /// the session with that process, a tab of Google Meet maps to `meet`.
-fn recorded_apps(app: &AppHandle, sessions: &[AppSession]) -> Vec<String> {
-    let Some(state) = app.try_state::<AppState>() else {
-        return Vec::new();
-    };
-    let current = state.recorder.current();
+pub(crate) fn recorded_apps_from_sources(
+    sources: &[crate::recording_dto::ActiveSource],
+    sessions: &[AppSession],
+    meet_tab_ids: &[String],
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for s in &current.sources {
+    for s in sources {
         if s.status == crate::recording_dto::SourceStatus::Ended
             || s.status == crate::recording_dto::SourceStatus::Error
         {
             continue;
         }
-        if let Some(pid) =
-            s.id.strip_prefix("app:")
-                .and_then(|p| p.parse::<u32>().ok())
-        {
-            if let Some(x) = sessions.iter().find(|x| x.pid == pid) {
-                out.push(x.app.clone());
+        if let Some(rest) = s.id.strip_prefix("app:") {
+            for pid in rest.split(',').filter_map(|p| p.parse::<u32>().ok()) {
+                if let Some(x) = sessions.iter().find(|x| x.pid == pid) {
+                    if !out.contains(&x.app) {
+                        out.push(x.app.clone());
+                    }
+                }
             }
-        } else if s.id.starts_with("tab:") {
-            let on_meet = state
-                .browser()
-                .status()
-                .streams
-                .iter()
-                .any(|t| t.host == "meet.google.com" && s.id == format!("tab:{}", t.stream_id));
-            if on_meet {
-                out.push(MEET_APP.to_string());
-            }
+        } else if s.id.starts_with("tab:") && meet_tab_ids.iter().any(|id| id == &s.id) {
+            out.push(MEET_APP.to_string());
         }
     }
     out
+}
+
+fn recorded_apps(app: &AppHandle, sessions: &[AppSession]) -> Vec<String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Vec::new();
+    };
+    let current = state.recorder.current();
+    let meet_tab_ids: Vec<String> = state
+        .browser()
+        .status()
+        .streams
+        .into_iter()
+        .filter(|t| t.host == "meet.google.com")
+        .map(|t| format!("tab:{}", t.stream_id))
+        .collect();
+    recorded_apps_from_sources(&current.sources, sessions, &meet_tab_ids)
 }
 
 /// Show or withdraw the prompt window and tell the UI.
@@ -579,5 +588,30 @@ mod tests {
         let k: AnswerKind = serde_json::from_str("\"not_now\"").unwrap();
         assert_eq!(k, AnswerKind::NotNow);
         assert!(serde_json::from_str::<AnswerKind>("\"maybe\"").is_err());
+    }
+
+    #[test]
+    fn app_source_id_with_comma_separated_pids_matches_all_recorded_pids() {
+        let sources = [crate::recording_dto::ActiveSource {
+            id: "app:1000,2000".into(),
+            label: "Discord".into(),
+            kind: crate::recording_dto::SourceKind::Application,
+            status: crate::recording_dto::SourceStatus::Recording,
+            offset_ms: 0.0,
+            level: 0.5,
+            silent_warning: false,
+            detail: None,
+        }];
+        let sessions = [AppSession {
+            pid: 2000,
+            app: "discord".into(),
+            flow: recorder::detect::Flow::Render,
+            state: recorder::detect::SessionState::Active,
+            peak: recorder::detect::Level::from_peak(Some(0.5)),
+        }];
+        assert_eq!(
+            recorded_apps_from_sources(&sources, &sessions, &[]),
+            vec!["discord"]
+        );
     }
 }

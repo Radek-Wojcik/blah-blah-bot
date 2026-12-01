@@ -842,6 +842,49 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Lightweight per-track `(source, speech_ms)` totals for a single meeting (avoids loading
+    /// segments, screenshots, or voice embedding BLOBs).
+    pub fn meeting_track_speech(&self, meeting_id: &str) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.source, COALESCE(SUM(v.speech_ms), 0)
+             FROM tracks t
+             LEFT JOIN meeting_voices v ON v.meeting_id = t.meeting_id AND v.track = t.name
+             WHERE t.meeting_id = ?1
+             GROUP BY t.name, t.source",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Batch lightweight per-track `(source, speech_ms)` totals keyed by `meeting_id`, avoiding
+    /// N+1 queries in `list_meetings`.
+    pub fn list_all_track_speech(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<(String, u64)>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.meeting_id, t.source, COALESCE(SUM(v.speech_ms), 0)
+             FROM tracks t
+             LEFT JOIN meeting_voices v ON v.meeting_id = t.meeting_id AND v.track = t.name
+             GROUP BY t.meeting_id, t.name, t.source",
+        )?;
+        let mut map: std::collections::HashMap<String, Vec<(String, u64)>> =
+            std::collections::HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?;
+        for row in rows {
+            let (id, source, speech_ms) = row?;
+            map.entry(id).or_default().push((source, speech_ms));
+        }
+        Ok(map)
+    }
+
     /// Name a voice (or leave it unnamed with `None`) as the user's decision.
     pub fn set_voice_assignment(
         &self,

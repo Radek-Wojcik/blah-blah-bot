@@ -30,6 +30,8 @@ export function selectBackend(search: string = window.location.search): Backend 
   const ghfault = params.get("ghfault");
   return createMockBackend({
     recording: params.get("state") === "recording",
+    silentApp: params.get("silent") === "1",
+    audioWarning: params.get("audiowarning") === "1",
     // `newdraft=1` starts with a newer draft next to the edited one of the demo meeting.
     newDraft: params.get("newdraft") === "1",
     // `net=offline` starts with the network off: publishing waits until it is back.

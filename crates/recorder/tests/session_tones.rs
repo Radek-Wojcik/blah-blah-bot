@@ -367,3 +367,395 @@ fn killed_process_loses_at_most_one_segment() {
         found: 0,
     };
 }
+
+#[test]
+fn system_source_id_is_parsed_and_formatted() {
+    assert_eq!(
+        SourceSpec::parse("system:default").unwrap(),
+        SourceSpec::System(None)
+    );
+    assert_eq!(SourceSpec::System(None).id(), "system:default");
+    assert_eq!(
+        SourceSpec::parse("system:Bluetooth Headset").unwrap(),
+        SourceSpec::System(Some("Bluetooth Headset".into()))
+    );
+    assert_eq!(
+        SourceSpec::System(Some("Bluetooth Headset".into())).id(),
+        "system:Bluetooth Headset"
+    );
+    assert_eq!(
+        SourceSpec::parse("app:1000,2000").unwrap(),
+        SourceSpec::Application {
+            pid: 1000,
+            extra_pids: vec![2000]
+        }
+    );
+    assert_eq!(
+        SourceSpec::Application {
+            pid: 1000,
+            extra_pids: vec![2000]
+        }
+        .id(),
+        "app:1000,2000"
+    );
+}
+
+#[test]
+fn silent_application_source_raises_warning_and_clears_on_system_fallback() {
+    use recorder::capture::{CaptureContext, SharedState, TrackStatus};
+    use recorder::journal::Entry;
+    use recorder::session::CaptureBackend;
+    use recorder::track::TrackWriter;
+    use std::sync::atomic::Ordering;
+
+    struct MixedBackend {
+        app_amp: f64,
+    }
+    impl CaptureBackend for MixedBackend {
+        fn run(
+            &self,
+            spec: SourceSpec,
+            track: String,
+            ctx: Arc<CaptureContext>,
+            state: SharedState,
+        ) {
+            let amp = match spec {
+                SourceSpec::Application { .. } => self.app_amp,
+                _ => 8_000.0,
+            };
+            let kind = match spec {
+                SourceSpec::Microphone => "mic",
+                SourceSpec::System(_) => "system-loopback",
+                SourceSpec::Application { .. } => "process-loopback",
+                _ => "tone",
+            };
+            let offset_ms = ctx.now_ms();
+            ctx.journal
+                .lock()
+                .unwrap()
+                .append(&Entry::TrackStart {
+                    track: track.clone(),
+                    source: kind.into(),
+                    pid: match spec {
+                        SourceSpec::Application { pid, .. } => Some(pid),
+                        _ => None,
+                    },
+                    include_tree: None,
+                    offset_ms,
+                })
+                .unwrap();
+            if let Ok(mut s) = state.lock() {
+                s.status = TrackStatus::Running;
+                s.offset_ms = offset_ms;
+            }
+            let mut writer = TrackWriter::new(
+                &track,
+                &ctx.out_dir,
+                ctx.journal.clone(),
+                offset_ms,
+                SAMPLE_RATE,
+                ctx.seg_samples,
+            )
+            .unwrap();
+            let step = 2.0 * std::f64::consts::PI * 440.0 / f64::from(SAMPLE_RATE);
+            let mut produced = 0u64;
+            let mut buf = Vec::new();
+            while !ctx.stop.load(Ordering::Relaxed) {
+                let due = ((ctx.now_ms() - offset_ms) * f64::from(SAMPLE_RATE) / 1000.0) as u64;
+                if due > produced {
+                    buf.clear();
+                    for n in produced..due {
+                        let sample = if amp == 0.0 {
+                            0
+                        } else {
+                            (f64::sin(step * n as f64) * amp) as i16
+                        };
+                        buf.push(sample);
+                    }
+                    produced = due;
+                    ctx.note_peak(&buf);
+                    writer.push(&buf).unwrap();
+                }
+                sleep(Duration::from_millis(5));
+            }
+            let total = writer.finish().unwrap();
+            ctx.journal
+                .lock()
+                .unwrap()
+                .append(&Entry::TrackEnd {
+                    track,
+                    total_samples: total,
+                    end_offset_ms: ctx.now_ms(),
+                })
+                .unwrap();
+            if let Ok(mut s) = state.lock() {
+                s.stored_samples = total;
+                s.status = TrackStatus::Stopped;
+            }
+        }
+    }
+
+    // -55 dBFS (~58 linear out of 32768) is below -50 dBFS threshold and must still warn.
+    let dir = TempDir::new("silence-warn-55db");
+    let mut s = Session::start(dir.path(), 1, Arc::new(MixedBackend { app_amp: 58.0 })).unwrap();
+    s.set_silence_warn_ms(120.0);
+    s.add_source(SourceSpec::Microphone, "Microphone").unwrap();
+    s.add_source(
+        SourceSpec::Application {
+            pid: 2864,
+            extra_pids: vec![],
+        },
+        "Discord",
+    )
+    .unwrap();
+
+    // Initially below threshold: no silence warning.
+    ms(30);
+    let snap_early = s.snapshot();
+    assert!(!snap_early.sources.iter().any(|x| x.silent_warning));
+
+    // After threshold while mic has signal: -55 dBFS app still triggers silent_warning.
+    ms(200);
+    let snap_warn = s.snapshot();
+    let mic = snap_warn
+        .sources
+        .iter()
+        .find(|x| x.id == "mic:default")
+        .unwrap();
+    let app = snap_warn
+        .sources
+        .iter()
+        .find(|x| x.id == "app:2864")
+        .unwrap();
+    assert!(!mic.silent_warning);
+    assert!(mic.level > 0.5);
+    assert!(app.silent_warning);
+    assert!(app.level < recorder::session::SIGNAL_THRESHOLD);
+
+    // One-click fallback: add System audio and remove the silent app source.
+    s.add_source(
+        SourceSpec::System(None),
+        "System audio (everything you hear)",
+    )
+    .unwrap();
+    s.remove_source("app:2864").unwrap();
+    ms(60);
+    let snap_after = s.snapshot();
+    assert!(!snap_after.sources.iter().any(|x| x.silent_warning));
+    let sys = snap_after
+        .sources
+        .iter()
+        .find(|x| x.id == "system:default")
+        .unwrap();
+    assert!(sys.level > 0.5);
+    s.stop().unwrap();
+
+    // -30 dBFS (~1036 linear out of 32768) is above -50 dBFS threshold and must NOT warn.
+    let dir2 = TempDir::new("signal-30db");
+    let mut s2 =
+        Session::start(dir2.path(), 1, Arc::new(MixedBackend { app_amp: 1036.0 })).unwrap();
+    s2.set_silence_warn_ms(120.0);
+    s2.add_source(SourceSpec::Microphone, "Microphone").unwrap();
+    s2.add_source(
+        SourceSpec::Application {
+            pid: 3456,
+            extra_pids: vec![],
+        },
+        "Discord",
+    )
+    .unwrap();
+    ms(220);
+    let snap_ok = s2.snapshot();
+    let app_ok = snap_ok.sources.iter().find(|x| x.id == "app:3456").unwrap();
+    assert!(!app_ok.silent_warning);
+    assert!(app_ok.level >= recorder::session::SIGNAL_THRESHOLD);
+    s2.stop().unwrap();
+}
+
+#[test]
+fn disjoint_extra_pids_capture_and_merge_levels_without_false_silence_warning() {
+    use recorder::capture::{CaptureContext, SharedState, TrackStatus};
+    use recorder::journal::Entry;
+    use recorder::session::CaptureBackend;
+    use recorder::track::TrackWriter;
+    use std::sync::atomic::Ordering;
+
+    struct DisjointBackend;
+    impl CaptureBackend for DisjointBackend {
+        fn run(
+            &self,
+            spec: SourceSpec,
+            track: String,
+            ctx: Arc<CaptureContext>,
+            state: SharedState,
+        ) {
+            // Primary PID 1000 is silent; extra PID 2000 and Microphone have audio.
+            let silent = matches!(spec, SourceSpec::Application { pid: 1000, .. });
+            let kind = match spec {
+                SourceSpec::Microphone => "mic",
+                SourceSpec::Application { .. } => "process-loopback",
+                _ => "tone",
+            };
+            let offset_ms = ctx.now_ms();
+            ctx.journal
+                .lock()
+                .unwrap()
+                .append(&Entry::TrackStart {
+                    track: track.clone(),
+                    source: kind.into(),
+                    pid: match spec {
+                        SourceSpec::Application { pid, .. } => Some(pid),
+                        _ => None,
+                    },
+                    include_tree: None,
+                    offset_ms,
+                })
+                .unwrap();
+            if let Ok(mut s) = state.lock() {
+                s.status = TrackStatus::Running;
+                s.offset_ms = offset_ms;
+            }
+            let mut writer = TrackWriter::new(
+                &track,
+                &ctx.out_dir,
+                ctx.journal.clone(),
+                offset_ms,
+                SAMPLE_RATE,
+                ctx.seg_samples,
+            )
+            .unwrap();
+            let step = 2.0 * std::f64::consts::PI * 440.0 / f64::from(SAMPLE_RATE);
+            let mut produced = 0u64;
+            let mut buf = Vec::new();
+            while !ctx.stop.load(Ordering::Relaxed) {
+                let due = ((ctx.now_ms() - offset_ms) * f64::from(SAMPLE_RATE) / 1000.0) as u64;
+                if due > produced {
+                    buf.clear();
+                    for n in produced..due {
+                        buf.push(if silent {
+                            0
+                        } else {
+                            (f64::sin(step * n as f64) * 8_000.0) as i16
+                        });
+                    }
+                    produced = due;
+                    ctx.note_peak(&buf);
+                    writer.push(&buf).unwrap();
+                }
+                sleep(Duration::from_millis(5));
+            }
+            let total = writer.finish().unwrap();
+            ctx.journal
+                .lock()
+                .unwrap()
+                .append(&Entry::TrackEnd {
+                    track,
+                    total_samples: total,
+                    end_offset_ms: ctx.now_ms(),
+                })
+                .unwrap();
+            if let Ok(mut s) = state.lock() {
+                s.stored_samples = total;
+                s.status = TrackStatus::Stopped;
+            }
+        }
+    }
+
+    let dir = TempDir::new("disjoint-extra-pids");
+    let mut s = Session::start(dir.path(), 1, Arc::new(DisjointBackend)).unwrap();
+    s.set_silence_warn_ms(120.0);
+    s.add_source(SourceSpec::Microphone, "Microphone").unwrap();
+    s.add_source(
+        SourceSpec::Application {
+            pid: 1000,
+            extra_pids: vec![2000],
+        },
+        "Discord",
+    )
+    .unwrap();
+
+    ms(220);
+    // Session::levels() must include audio from the extra PID.
+    let combined_levels = s.levels();
+    assert!(combined_levels.peak > 0.5);
+
+    // snapshot() must merge levels from extra PID and NOT trigger a false silence warning.
+    let snap = s.snapshot();
+    let app = snap
+        .sources
+        .iter()
+        .find(|x| x.id == "app:1000,2000")
+        .unwrap();
+    assert!(app.level > 0.5);
+    assert!(app.levels.peak > 0.5);
+    assert!(!app.silent_warning);
+
+    // Removing the grouped source stops both tracks cleanly.
+    s.remove_source("app:1000,2000").unwrap();
+    s.stop().unwrap();
+
+    let recovered = recover(dir.path()).unwrap();
+    let app_tracks: Vec<&str> = recovered
+        .tracks
+        .iter()
+        .filter(|t| t.source == "process-loopback")
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(app_tracks, vec!["pid-1000", "pid-2000"]);
+}
+
+#[test]
+fn extra_track_panic_cleans_up_on_remove_source_and_allows_readd() {
+    use recorder::capture::{CaptureContext, SharedState, TrackStatus};
+    use recorder::session::CaptureBackend;
+    use std::sync::atomic::Ordering;
+
+    struct PanicExtraBackend;
+    impl CaptureBackend for PanicExtraBackend {
+        fn run(
+            &self,
+            spec: SourceSpec,
+            _track: String,
+            ctx: Arc<CaptureContext>,
+            state: SharedState,
+        ) {
+            if matches!(spec, SourceSpec::Application { pid: 2000, .. }) {
+                if let Ok(mut s) = state.lock() {
+                    s.status = TrackStatus::Running;
+                    s.offset_ms = ctx.now_ms();
+                }
+                while !ctx.stop.load(Ordering::Relaxed) {
+                    sleep(Duration::from_millis(5));
+                }
+                panic!("simulated extra track panic");
+            }
+            if let Ok(mut s) = state.lock() {
+                s.status = TrackStatus::Running;
+                s.offset_ms = ctx.now_ms();
+            }
+            while !ctx.stop.load(Ordering::Relaxed) {
+                sleep(Duration::from_millis(5));
+            }
+            if let Ok(mut s) = state.lock() {
+                s.status = TrackStatus::Stopped;
+            }
+        }
+    }
+
+    let dir = TempDir::new("extra-panic");
+    let mut s = Session::start(dir.path(), 1, Arc::new(PanicExtraBackend)).unwrap();
+    let id = "app:1000,2000";
+    s.add_source(SourceSpec::parse(id).unwrap(), "Discord")
+        .unwrap();
+    ms(50);
+
+    // Extra track panics on stop_and_join; remove_source must still mark the source ended
+    // so it can be re-added without SourceAlreadyAdded.
+    s.remove_source(id).unwrap();
+    let snap = s.snapshot();
+    assert_eq!(snap.sources[0].phase, "ended");
+    s.add_source(SourceSpec::parse(id).unwrap(), "Discord")
+        .unwrap();
+    s.remove_source(id).unwrap();
+    s.stop().unwrap();
+}
