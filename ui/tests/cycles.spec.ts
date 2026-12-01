@@ -386,6 +386,170 @@ test.describe("draft editor on the mock backend", () => {
     ).toHaveCount(0);
   });
 
+  test("pointer dragging with real mouse events reorders within a section and moves across sections, plus buttons and Alt+Arrow", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 1500 });
+    await page.goto(DRAFT);
+    const thrusterList = page.getByRole("list", { name: "Items of Thruster tests" });
+    const items = thrusterList.locator("li.item");
+    const firstText = (await items.nth(0).locator(".item-text").textContent())!.trim();
+    const secondText = (await items.nth(1).locator(".item-text").textContent())!.trim();
+
+    // Real mouse drag: drag first item below second item in the same section.
+    const handleBox = await items.nth(0).locator(".drag-handle").boundingBox();
+    const secondBox = await items.nth(1).boundingBox();
+    expect(handleBox).toBeTruthy();
+    expect(secondBox).toBeTruthy();
+    await page.mouse.move(
+      handleBox!.x + handleBox!.width / 2,
+      handleBox!.y + handleBox!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      secondBox!.x + secondBox!.width / 2,
+      secondBox!.y + secondBox!.height * 0.75,
+      { steps: 10 },
+    );
+    await expect(items.nth(1)).toHaveClass(/item-drop-after/);
+    await page.mouse.up();
+
+    await expect(items.nth(0).locator(".item-text")).toHaveText(secondText);
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    // Move up button restores order.
+    await items
+      .nth(1)
+      .getByRole("button", { name: `Move up: ${firstText}` })
+      .click();
+    await expect(items.nth(0).locator(".item-text")).toHaveText(firstText);
+
+    // Alt+ArrowDown moves it down again.
+    await items.nth(0).locator(".drag-handle").focus();
+    await page.keyboard.press("Alt+ArrowDown");
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    // Dropping an item on its own upper half or on the lower half of the item above it is a no-op.
+    const selfBox = await items.nth(1).boundingBox();
+    const selfHandle = await items.nth(1).locator(".drag-handle").boundingBox();
+    const aboveBox = await items.nth(0).boundingBox();
+    expect(selfBox && selfHandle && aboveBox).toBeTruthy();
+    await page.mouse.move(
+      selfHandle!.x + selfHandle!.width / 2,
+      selfHandle!.y + selfHandle!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(selfBox!.x + selfBox!.width / 2, selfBox!.y + selfBox!.height * 0.25, {
+      steps: 6,
+    });
+    await page.mouse.up();
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    const selfHandle2 = await items.nth(1).locator(".drag-handle").boundingBox();
+    await page.mouse.move(
+      selfHandle2!.x + selfHandle2!.width / 2,
+      selfHandle2!.y + selfHandle2!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      aboveBox!.x + aboveBox!.width / 2,
+      aboveBox!.y + aboveBox!.height * 0.75,
+      {
+        steps: 6,
+      },
+    );
+    await page.mouse.up();
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    // Real mouse drag across sections into Follow-ups.
+    const movedHandle = await items.nth(1).locator(".drag-handle").boundingBox();
+    const targetHead = await page
+      .getByRole("region", { name: "Follow-ups" })
+      .locator(".column-head")
+      .boundingBox();
+    expect(movedHandle).toBeTruthy();
+    expect(targetHead).toBeTruthy();
+    await page.mouse.move(
+      movedHandle!.x + movedHandle!.width / 2,
+      movedHandle!.y + movedHandle!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      targetHead!.x + targetHead!.width / 2,
+      targetHead!.y + targetHead!.height / 2,
+      { steps: 12 },
+    );
+    await page.mouse.up();
+
+    await expect(
+      page
+        .getByRole("list", { name: "Items of Follow-ups" })
+        .getByRole("button", { name: firstText, exact: true }),
+    ).toBeVisible();
+  });
+
+  test("sections cap at 5 items and Show all opens a full-screen modal over the page", async ({
+    page,
+  }) => {
+    await page.goto(DRAFT);
+    const followUps = page.getByRole("region", { name: "Follow-ups" });
+    for (let i = 1; i <= 5; i += 1) {
+      await followUps.getByRole("button", { name: "Add item to Follow-ups" }).click();
+      const form = followUps.getByRole("form", { name: "Add item to Follow-ups" });
+      await form.getByLabel("Text of the new item").fill(`Extra follow-up ${i}`);
+      await form.getByRole("button", { name: "Add", exact: true }).click();
+    }
+
+    const list = followUps.getByRole("list", { name: "Items of Follow-ups" });
+    await expect(list.locator("li.item")).toHaveCount(5);
+    const showAll = followUps.getByRole("button", { name: /Show all \(/ });
+    await expect(showAll).toBeVisible();
+    await showAll.click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator("li.item")).toHaveCount(8);
+
+    // Reorder inside the Show all modal using pointer drag and Move up/down.
+    const modalItems = dialog.locator("li.item");
+    const firstModalText = (await modalItems.nth(0).locator(".item-text").textContent())!.trim();
+    const secondModalText = (await modalItems.nth(1).locator(".item-text").textContent())!.trim();
+    const mHandle = await modalItems.nth(0).locator(".drag-handle").boundingBox();
+    const mSecond = await modalItems.nth(1).boundingBox();
+    expect(mHandle && mSecond).toBeTruthy();
+    await page.mouse.move(mHandle!.x + mHandle!.width / 2, mHandle!.y + mHandle!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(mSecond!.x + mSecond!.width / 2, mSecond!.y + mSecond!.height * 0.75, {
+      steps: 8,
+    });
+    await expect(modalItems.nth(1)).toHaveClass(/item-drop-after/);
+    await page.mouse.up();
+    await expect(modalItems.nth(0).locator(".item-text")).toHaveText(secondModalText);
+    await expect(modalItems.nth(1).locator(".item-text")).toHaveText(firstModalText);
+    await modalItems
+      .nth(1)
+      .getByRole("button", { name: `Move up: ${firstModalText}` })
+      .click();
+    await expect(modalItems.nth(0).locator(".item-text")).toHaveText(firstModalText);
+
+    // Tab focus trap keeps focus inside the modal.
+    const closeBtn = dialog.getByRole("button", { name: "Close", exact: true });
+    await closeBtn.focus();
+    await page.keyboard.press("Tab");
+    const activeInside = await dialog.evaluate((el) => el.contains(document.activeElement));
+    expect(activeInside).toBe(true);
+
+    // Escape in AddItemForm inside the modal closes only the form, not the modal.
+    await dialog.getByRole("button", { name: "Add item to Follow-ups" }).click();
+    await expect(dialog.getByRole("form", { name: "Add item to Follow-ups" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog.getByRole("form", { name: "Add item to Follow-ups" })).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  });
+
   test("the source popover shows quote, speaker, time and match, and jumps to the transcript", async ({
     page,
   }) => {

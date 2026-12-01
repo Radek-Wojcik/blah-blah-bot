@@ -174,6 +174,14 @@ export function PublishPanel(props: {
   const sent = targetsSent(ops);
   const allSent = targets.length > 0 && targets.every((t) => sent.has(t));
   const notionAvailable = plan?.targets.some((t) => t.target === "notion" && t.available) ?? false;
+  const activeTargets = plan ? plan.targets.filter((t) => t.mode !== null) : [];
+  const isAutomatic =
+    activeTargets.length > 0 &&
+    activeTargets.every((t) => t.mode === "auto" || t.mode === "off") &&
+    activeTargets.some((t) => t.mode === "auto");
+  const showPublishingControls = plan !== null && !isAutomatic;
+  const showManualPublish =
+    plan !== null && (!isAutomatic || (!allSent && !locked && targets.length > 0));
   const canPublish =
     plan !== null &&
     targets.length > 0 &&
@@ -183,22 +191,29 @@ export function PublishPanel(props: {
     blockers.length === 0;
 
   return (
-    <section className="panel quiet publish-panel" aria-label="Publishing">
+    <section
+      className="panel quiet publish-panel"
+      aria-label={
+        isAutomatic ? (allSent ? "What was published" : "What will happen") : "Publishing"
+      }
+    >
       <div className="panel-body">
-        <div className="publish-head">
-          <h3 className="sub-head tight">Publishing</h3>
-          {plan?.repo.github && (
-            <span className="chip" title="The GitHub repository the report goes to">
-              {plan.repo.github} · {plan.repo.visibility}
-            </span>
-          )}
-          {plan?.summary.discordMode === "bot" && (
-            <span className="chip">
-              {plan.summary.discordThread ? "Discord bot · thread" : "Discord bot"}
-            </span>
-          )}
-          {locked && <span className="chip chip-locked">Draft locked</span>}
-        </div>
+        {showPublishingControls && (
+          <div className="publish-head">
+            <h3 className="sub-head tight">Publishing</h3>
+            {plan.repo.github && (
+              <span className="chip" title="The GitHub repository the report goes to">
+                {plan.repo.github} · {plan.repo.visibility}
+              </span>
+            )}
+            {plan.summary.discordMode === "bot" && (
+              <span className="chip">
+                {plan.summary.discordThread ? "Discord bot · thread" : "Discord bot"}
+              </span>
+            )}
+            {locked && <span className="chip chip-locked">Draft locked</span>}
+          </div>
+        )}
 
         {offline && (
           <div className="banner banner-offline" role="status">
@@ -221,7 +236,7 @@ export function PublishPanel(props: {
           </p>
         )}
 
-        {plan && (
+        {showPublishingControls && (
           <ul className="targets-list" aria-label="Targets">
             {plan.targets.map((t) => (
               <TargetRow
@@ -239,9 +254,15 @@ export function PublishPanel(props: {
 
         {plan && (
           <>
-            <h4 className="sub-head tight">
-              {allSent ? "What was published" : "What will happen"}
-            </h4>
+            {isAutomatic ? (
+              <h3 className="sub-head tight">
+                {allSent ? "What was published" : "What will happen"}
+              </h3>
+            ) : (
+              <h4 className="sub-head tight">
+                {allSent ? "What was published" : "What will happen"}
+              </h4>
+            )}
             {lines.length === 0 ? (
               <p className="empty">Nothing: there is nothing to publish with these rules.</p>
             ) : (
@@ -303,26 +324,30 @@ export function PublishPanel(props: {
           </>
         )}
 
-        <div className="actions publish-actions">
-          <button
-            className="btn btn-record"
-            disabled={!canPublish}
-            onClick={() => (needsConfirm ? setConfirming(true) : publish(targets))}
-          >
-            Publish
-          </button>
-          {locked && notionAvailable && (
-            <button
-              className="btn btn-ghost"
-              type="button"
-              disabled={busy || hasNewDraft}
-              title="Update exported Notion pages with current mapped fields while keeping manual status changes and skipping trashed pages."
-              onClick={reexportNotion}
-            >
-              Re-export tasks
-            </button>
-          )}
-        </div>
+        {(showManualPublish || (locked && notionAvailable)) && (
+          <div className="actions publish-actions">
+            {showManualPublish && (
+              <button
+                className="btn btn-record"
+                disabled={!canPublish}
+                onClick={() => (needsConfirm ? setConfirming(true) : publish(targets))}
+              >
+                Publish
+              </button>
+            )}
+            {locked && notionAvailable && (
+              <button
+                className="btn btn-ghost"
+                type="button"
+                disabled={busy || hasNewDraft}
+                title="Update exported Notion pages with current mapped fields while keeping manual status changes and skipping trashed pages."
+                onClick={reexportNotion}
+              >
+                Re-export tasks
+              </button>
+            )}
+          </div>
+        )}
 
         {ops.length > 0 && (
           <Outbox

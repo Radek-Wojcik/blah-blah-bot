@@ -138,6 +138,8 @@ export function moveTargets(draft: Draft, item: DraftItem): DraftSection[] {
   return draft.sections.filter((_, i) => i !== at);
 }
 
+export const SECTION_ITEM_LIMIT = 5;
+
 /**
  * The item a dropped item goes in front of. The backend only accepts a neighbour that is in the
  * target section itself (an item without a section is shown in the last one but is not "in" it),
@@ -150,6 +152,32 @@ export function dropBefore(
 ): string | undefined {
   if (over === null || over.id === moving.id) return undefined;
   return over.section === targetSectionId ? over.id : undefined;
+}
+
+/**
+ * Target arguments for moving an item one step up (`-1`) or down (`1`) within its section,
+ * or `null` when the move is not possible (fixed layout or already at the boundary).
+ */
+export function reorderTarget(
+  column: DraftColumn,
+  itemIndex: number,
+  delta: -1 | 1,
+): { sectionId: string; beforeItemId: string | undefined } | null {
+  if (column.id === null) return null;
+  const to = itemIndex + delta;
+  if (to < 0 || to >= column.items.length) return null;
+  const moving = column.items[itemIndex];
+  if (delta === -1) {
+    return {
+      sectionId: column.id,
+      beforeItemId: dropBefore(column.id, column.items[itemIndex - 1], moving),
+    };
+  }
+  const afterNext = column.items[itemIndex + 2] ?? null;
+  return {
+    sectionId: column.id,
+    beforeItemId: dropBefore(column.id, afterNext, moving),
+  };
 }
 
 // ----- editing the sections --------------------------------------------------------------

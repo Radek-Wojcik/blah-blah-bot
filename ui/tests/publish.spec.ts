@@ -471,6 +471,44 @@ test.describe("publishing on the mock backend", () => {
     ).not.toBeChecked();
   });
 
+  test("Automatic project hides Publishing switches and keeps What will happen", async ({
+    page,
+  }) => {
+    // Set both global GitHub and project Discord to Automatic so the project is fully Automatic.
+    await page.goto(`${MAIN}&page=settings&tab=publishing`);
+    await page.getByRole("button", { name: /Per-project publishing rules/ }).click();
+    await page
+      .getByRole("radiogroup", { name: "GitHub, all projects publishing rule" })
+      .getByRole("radio", { name: "Automatic" })
+      .click();
+    await page
+      .getByRole("radiogroup", { name: "Discord, project Nomad rover publishing rule" })
+      .getByRole("radio", { name: "Automatic" })
+      .click();
+
+    await page.getByRole("button", { name: "Projects", exact: true }).click();
+    await page
+      .getByRole("article", { name: "Project Nomad rover" })
+      .getByRole("button", { name: "Open project" })
+      .click();
+    await page
+      .getByRole("list", { name: "Meetings list" })
+      .getByRole("listitem")
+      .filter({ hasText: "ORBIT weekly sync" })
+      .getByRole("button", { name: "Open" })
+      .click();
+    const whatWillHappen = page.getByRole("region", { name: "What will happen" });
+    await expect(whatWillHappen).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Publishing" })).toHaveCount(0);
+    await expect(whatWillHappen.getByRole("list", { name: "Targets" })).toHaveCount(0);
+    await expect(whatWillHappen.getByRole("list", { name: "What will happen" })).toBeVisible();
+    // Public repo confirmation / manual Publish still works when needed.
+    await whatWillHappen.getByRole("button", { name: "Publish", exact: true }).click();
+    const confirmDialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole("button", { name: "Cancel" }).click();
+  });
+
   test("project settings offer Use global setting and a new target starts on it", async ({
     page,
   }) => {
