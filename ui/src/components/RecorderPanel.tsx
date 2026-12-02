@@ -55,7 +55,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const state = useRecordingState();
   const recording = state.status === "recording";
   const levels = useRecordingLevels(recording);
-  const sources = useSources(recording);
+  const { sources, refreshing: sourcesRefreshing, refresh: refreshSources } = useSources(recording);
 
   const [lastKeys, setLastKeys] = useState<string[] | null>(null);
   const [choice, setChoice] = useState<Set<string> | null>(null);
@@ -377,14 +377,38 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       <div className="panel quiet grow recorder-sources">
         <div className="panel-body recorder-sources-scroll">
           {recording ? (
-            <ul className="source-list" aria-label="Recorded sources">
-              {state.sources.map((s) => (
-                <ActiveRow key={s.id} source={s} onRemove={() => run(backend.removeSource(s.id))} />
-              ))}
-            </ul>
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  marginBottom: 6,
+                  color: "var(--muted)",
+                  fontSize: "0.7em",
+                  letterSpacing: "0.25em",
+                  textTransform: "uppercase",
+                }}
+              >
+                <span>Sources</span>
+                <RefreshSourcesButton refreshing={sourcesRefreshing} onRefresh={refreshSources} />
+              </div>
+              <ul className="source-list" aria-label="Recorded sources">
+                {state.sources.map((s) => (
+                  <ActiveRow
+                    key={s.id}
+                    source={s}
+                    onRemove={() => run(backend.removeSource(s.id))}
+                  />
+                ))}
+              </ul>
+            </>
           ) : (
-            <fieldset className="picker">
-              <legend>Sources</legend>
+            <fieldset className="picker" aria-labelledby="picker-sources-label">
+              <legend style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span id="picker-sources-label">Sources</span>
+                <RefreshSourcesButton refreshing={sourcesRefreshing} onRefresh={refreshSources} />
+              </legend>
               {groupSources(sources).map((section) => (
                 <div
                   key={section.id}
@@ -432,6 +456,12 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
             ))}
           </select>
         </div>
+      )}
+
+      {recording && (
+        <p className="pick-hint">
+          To add a new browser tab mid-recording, start capture from the browser extension first.
+        </p>
       )}
 
       {recording &&
@@ -499,6 +529,53 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         )}
       </div>
     </div>
+  );
+}
+
+function RefreshSourcesButton(props: { refreshing: boolean; onRefresh: () => void }) {
+  const { refreshing, onRefresh } = props;
+  return (
+    <button
+      type="button"
+      className="icon-btn"
+      aria-label="Refresh sources"
+      aria-busy={refreshing}
+      title={refreshing ? "Refreshing sources…" : "Refresh sources"}
+      aria-disabled={refreshing}
+      onClick={() => {
+        if (!refreshing) onRefresh();
+      }}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "2px 4px",
+        fontSize: "1em",
+        opacity: refreshing ? 0.55 : 1,
+      }}
+    >
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        aria-hidden="true"
+        data-spinning={refreshing ? "true" : "false"}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        style={{
+          transform: refreshing ? "rotate(180deg)" : "none",
+          transition: "transform 0.35s ease",
+        }}
+      >
+        <path d="M13.5 8a5.5 5.5 0 0 0-9.6-3.7L2.5 5.7" />
+        <path d="M2.5 2.5v3.2h3.2" />
+        <path d="M2.5 8a5.5 5.5 0 0 0 9.6 3.7l1.4-1.4" />
+        <path d="M13.5 13.5v-3.2h-3.2" />
+      </svg>
+    </button>
   );
 }
 
