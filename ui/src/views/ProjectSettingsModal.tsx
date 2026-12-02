@@ -1488,8 +1488,8 @@ export function ProjectSettingsModal({
                             The name of a secret in the Windows Credential Manager, written
                             cred:name. Store the bot token in Settings &gt; Connectors.
                           </small>
-                          <FieldProblems issues={issues} path="targets.discord.bot.token" />
                         </label>
+                        <FieldProblems issues={issues} path="targets.discord.bot.token" />
                         <div className="form-row">
                           <label>
                             Server (guild) id
@@ -1499,7 +1499,6 @@ export function ProjectSettingsModal({
                               placeholder="111111111111111111"
                               onChange={(e) => patchBot({ guild: e.target.value })}
                             />
-                            <FieldProblems issues={issues} path="targets.discord.bot.guild" />
                           </label>
                           <label>
                             Channel id
@@ -1509,9 +1508,10 @@ export function ProjectSettingsModal({
                               placeholder="222222222222222222"
                               onChange={(e) => patchBot({ channel: e.target.value })}
                             />
-                            <FieldProblems issues={issues} path="targets.discord.bot.channel" />
                           </label>
                         </div>
+                        <FieldProblems issues={issues} path="targets.discord.bot.guild" />
+                        <FieldProblems issues={issues} path="targets.discord.bot.channel" />
                         <label className="check">
                           <input
                             type="checkbox"

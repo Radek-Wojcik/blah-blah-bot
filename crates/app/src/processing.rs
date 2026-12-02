@@ -1189,9 +1189,11 @@ impl Processing {
                 never
             };
             if !never_started {
-                self.apply_llm_to_existing_job(meeting_id, &options)?;
-                self.refresh_skip_vision(meeting_id)?;
+                // One lock for the whole update: nothing can see the job half refreshed.
+                let skip = should_skip_vision(&self.settings_snapshot());
                 let store = self.store.lock().map_err(poisoned)?;
+                apply_llm_to_job(&store, meeting_id, &options)?;
+                set_skip_vision(&store, meeting_id, skip)?;
                 store.set_job_dismissed(meeting_id, false)?;
             }
             // If a previous auto-process attempt persisted a failed job, reset failed stages so
@@ -1720,13 +1722,6 @@ impl Processing {
                 &cycle,
             );
         }
-    }
-
-    /// A job keeps its options, but the screenshot setting of now applies when it runs again.
-    fn refresh_skip_vision(&self, meeting_id: &str) -> IpcResult<()> {
-        let skip = should_skip_vision(&self.settings_snapshot());
-        let store = self.store.lock().map_err(poisoned)?;
-        set_skip_vision(&store, meeting_id, skip)
     }
 
     /// Re-plan LLM/project preferences, verify setup readiness, refresh `skip_vision`, and reset
