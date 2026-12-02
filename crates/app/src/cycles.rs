@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use cycle_store::schema::is_identifier;
 use cycle_store::{
-    Cycle, CycleEntry, DiscordBot, DiscordRef, DiscordTarget, GithubTarget, GlossaryEntry,
-    IssueCache, LanguageSetting, Languages, NotionProperties, NotionTarget, Participant,
-    PublishMode, Repo, ReportMode, Template, TemplateSection, Topic, TopicStatus, ValidationIssue,
+    learn_project_style, merge_manual_sections, Cycle, CycleEntry, DiscordBot, DiscordRef,
+    DiscordTarget, Draft, GithubTarget, GlossaryEntry, IssueCache, LanguageSetting, Languages,
+    NotionProperties, NotionTarget, Participant, ProjectStyle, PublishMode, Repo, ReportMode,
+    Section, StyleSection, Template, TemplateSection, Topic, TopicStatus, ValidationIssue,
 };
 use queue::context::{CycleData, CycleSource};
 use queue::RunError;
@@ -88,6 +89,70 @@ pub struct GlossaryDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleSectionDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub render_empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectStyleDto {
+    #[serde(default)]
+    pub sections: Vec<StyleSectionDto>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_style: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned_from: Vec<String>,
+}
+
+impl From<&ProjectStyle> for ProjectStyleDto {
+    fn from(s: &ProjectStyle) -> Self {
+        Self {
+            sections: s
+                .sections
+                .iter()
+                .map(|sec| StyleSectionDto {
+                    id: sec.id.clone(),
+                    title: sec.title.clone(),
+                    description: sec.description.clone(),
+                    manual: sec.manual,
+                    render_empty: sec.render_empty,
+                })
+                .collect(),
+            item_style: s.item_style.clone(),
+            learned_from: s.learned_from.clone(),
+        }
+    }
+}
+
+impl From<ProjectStyleDto> for ProjectStyle {
+    fn from(d: ProjectStyleDto) -> Self {
+        Self {
+            sections: d
+                .sections
+                .into_iter()
+                .map(|sec| StyleSection {
+                    id: sec.id,
+                    title: sec.title,
+                    description: sec.description,
+                    manual: sec.manual,
+                    render_empty: sec.render_empty,
+                })
+                .collect(),
+            item_style: d.item_style,
+            learned_from: d.learned_from,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReportDto {
     pub default_mode: ReportMode,
@@ -95,6 +160,14 @@ pub struct ReportDto {
     pub instruction: String,
     /// Meeting type to template name.
     pub by_type: BTreeMap<String, String>,
+    /// Whether Auto mode applies the learned project style.
+    pub follow_style: bool,
+    /// Learned report structure of the project; absent when not yet learned or reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<ProjectStyleDto>,
+    /// Set by "Reset style": saving then clears the style instead of keeping the stored one.
+    #[serde(skip_serializing)]
+    pub reset_style: bool,
 }
 
 impl Default for ReportDto {
@@ -105,6 +178,9 @@ impl Default for ReportDto {
             default_template: r.default_template,
             instruction: r.instruction,
             by_type: r.by_type,
+            follow_style: r.follow_style,
+            style: r.style.as_ref().map(Into::into),
+            reset_style: false,
         }
     }
 }
@@ -296,6 +372,9 @@ impl From<&Cycle> for CycleDto {
                 default_template: c.report.default_template.clone(),
                 instruction: c.report.instruction.clone(),
                 by_type: c.report.by_type.clone(),
+                follow_style: c.report.follow_style,
+                style: c.report.style.as_ref().map(Into::into),
+                reset_style: false,
             },
             targets: TargetsDto {
                 github: c.targets.github.as_ref().map(|t| GithubTargetDto {
@@ -362,6 +441,12 @@ impl From<CycleDto> for Cycle {
                 default_template: d.report.default_template,
                 instruction: d.report.instruction,
                 by_type: d.report.by_type,
+                follow_style: d.report.follow_style,
+                style: d
+                    .report
+                    .style
+                    .map(Into::into)
+                    .filter(|s: &ProjectStyle| !s.is_empty()),
             },
             targets: cycle_store::Targets {
                 github: d.targets.github.map(|t| GithubTarget {
@@ -908,7 +993,19 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
     dto: CycleDto,
 ) -> IpcResult<SaveCycleResult> {
     let located = locate_or_err(repos, &dto.id)?;
+    let reset_style = dto.report.reset_style;
     let mut cycle: Cycle = dto.into();
+    // The style is learned in the background and the form never edits it, so a form opened
+    // earlier must not overwrite a newer stored style. Only an explicit reset clears it.
+    cycle.report.style = if reset_style {
+        None
+    } else {
+        located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.report.style.clone())
+    };
     cycle.name = cycle.name.trim().to_string();
     for p in &mut cycle.participants {
         p.name = p.name.trim().to_string();
@@ -947,6 +1044,165 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
         warnings,
         details: Some(details_of(&refreshed)?),
     })
+}
+
+/// Persists manual section edits from "Edit sections" (`before` -> `after`) into the project's
+/// `cycle.yaml` style so manually added sections carry over to later meetings. Returns `true`
+/// when `cycle.yaml` was updated.
+pub fn record_manual_sections(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    before: &[Section],
+    after: &[Section],
+) -> IpcResult<bool> {
+    let Some(located) = locate(repos, cycle_id)? else {
+        return Ok(false);
+    };
+    let Some(mut cycle) = located.entry.cycle.clone() else {
+        return Ok(false);
+    };
+    let updated = merge_manual_sections(cycle.report.style.as_ref(), before, after);
+    if updated == cycle.report.style {
+        return Ok(false);
+    }
+    cycle.report.style = updated;
+    located.repo.save_cycle(&cycle)?;
+    Ok(true)
+}
+
+/// The meeting directories (relative to the meetings root) of the locked (approved or
+/// published) meetings of `cycle_id`, as the local store knows them. Touches only the store,
+/// so a caller can release its lock before the files are read.
+pub fn locked_meeting_dirs(store: &Store, cycle_id: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(meetings) = store.list_meetings_by_cycle(cycle_id) {
+        for m in meetings {
+            if publishers::flow::is_locked(store, &m.id).unwrap_or(false) {
+                out.push((m.id.clone(), m.dir.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Updates the project's learned `report.style` in `cycle.yaml` from the last 3
+/// approved/published meetings of `cycle_id` (starting with `current_draft`). `locked` comes
+/// from `locked_meeting_dirs`. Reads only structured `meeting.json` / `draft.json` files,
+/// never rendered Markdown.
+pub fn learn_style_from_meeting(
+    repos: &[CycleRepoSetting],
+    locked: &[(String, String)],
+    meeting_root: &Path,
+    cycle_id: &str,
+    current_draft: &Draft,
+) -> IpcResult<bool> {
+    // The style is only learned from and for Auto reports.
+    if current_draft.mode != ReportMode::Auto {
+        return Ok(false);
+    }
+    let Some(located) = locate(repos, cycle_id)? else {
+        return Ok(false);
+    };
+    let Some(mut cycle) = located.entry.cycle.clone() else {
+        return Ok(false);
+    };
+
+    let mut drafts: Vec<Draft> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(current_draft.meeting_id.clone());
+
+    // Collect other published meetings from the local store (locked/published drafts) and from
+    // the repository's published meetings directory.
+    let mut candidates: Vec<(String, String, Draft)> = Vec::new();
+    for (id, dir) in locked {
+        if seen.contains(id) {
+            continue;
+        }
+        let files = queue::draft::DraftFiles::new(&meeting_root.join(dir));
+        if let Ok(d) = files.load() {
+            if d.mode == ReportMode::Auto && seen.insert(d.meeting_id.clone()) {
+                candidates.push((d.date.clone(), d.meeting_id.clone(), d));
+            }
+        }
+    }
+    if let Ok(repo_meetings) = located
+        .repo
+        .meetings_dir_at(cycle.meetings_path(), &cycle.id)
+    {
+        if let Ok(entries) = std::fs::read_dir(&repo_meetings) {
+            let mut folders: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            folders.sort();
+            for folder in folders {
+                let file = folder.join("meeting.json");
+                if !file.is_file() {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let Ok(d) = Draft::from_json_str(&text) else {
+                    continue;
+                };
+                if d.cycle != cycle_id
+                    || d.mode != ReportMode::Auto
+                    || !seen.insert(d.meeting_id.clone())
+                {
+                    continue;
+                }
+                let folder_name = folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                candidates.push((d.date.clone(), folder_name, d));
+            }
+        }
+    }
+
+    // Newest meeting first; the meeting being published wins a tie on the date, and an older
+    // meeting published late does not displace newer ones from the window.
+    candidates.push((
+        current_draft.date.clone(),
+        String::new(),
+        current_draft.clone(),
+    ));
+    drafts.clear();
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            let (ca, cb) = (
+                a.2.meeting_id == current_draft.meeting_id,
+                b.2.meeting_id == current_draft.meeting_id,
+            );
+            cb.cmp(&ca).then_with(|| b.1.cmp(&a.1))
+        })
+    });
+    for (_, _, d) in candidates {
+        drafts.push(d);
+    }
+
+    let updated = learn_project_style(&drafts, cycle.report.style.as_ref());
+    if updated == cycle.report.style {
+        return Ok(false);
+    }
+    cycle.report.style = updated;
+    located.repo.save_cycle(&cycle)?;
+    Ok(true)
+}
+
+/// Clears the learned/manual `report.style` in `cycle.yaml` for `cycle_id`.
+#[cfg(test)]
+pub fn reset_project_style(repos: &[CycleRepoSetting], cycle_id: &str) -> IpcResult<bool> {
+    let located = locate_or_err(repos, cycle_id)?;
+    let Some(mut cycle) = located.entry.cycle.clone() else {
+        return Ok(false);
+    };
+    if cycle.report.style.is_none() {
+        return Ok(false);
+    }
+    cycle.report.style = None;
+    located.repo.save_cycle(&cycle)?;
+    Ok(true)
 }
 
 /// Sets the publish rule of one target of a cycle (`targets.<target>.publish` of
@@ -4254,5 +4510,164 @@ targets:
         assert_eq!(err.code, "busy");
         assert_eq!(err.message, "Stop the recording first");
         assert!(ensure_project_idle(&lab.store, "OTHER", false).is_ok());
+    }
+
+    #[test]
+    fn project_style_learns_from_last_three_meetings_persists_manual_sections_and_resets() {
+        let lab = Lab::new();
+        let make_draft = |id: &str, date: &str, secs: Vec<(&str, &str)>| {
+            let mut d = Draft {
+                version: 1,
+                meeting_id: id.into(),
+                cycle: "NOMAD".into(),
+                date: date.into(),
+                language: cycle_store::Language::En,
+                mode: ReportMode::Auto,
+                template: None,
+                meeting_type: None,
+                sections: secs
+                    .into_iter()
+                    .map(|(sid, title)| Section {
+                        id: sid.into(),
+                        title: title.into(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                summary: "Summary.".into(),
+                short_title: None,
+                short_title_edited: false,
+                items: vec![],
+                status_proposals: vec![],
+                warnings: vec![],
+                key_screenshots: vec![],
+            };
+            d.items.push(cycle_store::Item {
+                id: "i001".into(),
+                item_type: cycle_store::ItemType::Note,
+                text: format!("Note from {id}"),
+                assignee: None,
+                assignees: vec![],
+                assign_everyone: false,
+                assignee_name: None,
+                due: None,
+                certainty: cycle_store::Certainty {
+                    assignee: cycle_store::CertaintyLevel::Unknown,
+                    due: cycle_store::CertaintyLevel::Unknown,
+                },
+                section: d.sections.first().map(|s| s.id.clone()),
+                relates_to: None,
+                source: None,
+                edited: false,
+            });
+            d
+        };
+
+        // Create the project and seed 3 earlier published meetings in the repo's meetings dir.
+        create_cycle(lab.repos(), &lab.repos()[0], "NOMAD", "Nomad").unwrap();
+        let repo = Repo::open(&lab.repos()[0].path).unwrap();
+        let cycle = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        let c: Cycle = cycle.into();
+        let mdir = repo.meetings_dir_at(c.meetings_path(), &c.id).unwrap();
+        for (folder, id, date, sec) in [
+            ("2026-11-01", "m1", "2026-11-01", ("legacy", "Legacy")),
+            ("2026-11-08", "m2", "2026-11-08", ("budget", "Budget")),
+            ("2026-11-15", "m3", "2026-11-15", ("risks", "Risks")),
+        ] {
+            let dir = mdir.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let d = make_draft(id, date, vec![sec]);
+            std::fs::write(
+                dir.join("meeting.json"),
+                serde_json::to_string_pretty(&d.to_value()).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Publish m4: learns from m4, m3, m2 (ignores m1, the 4th oldest).
+        let m4 = make_draft("m4", "2026-11-22", vec![("progress", "Progress")]);
+        assert!(learn_style_from_meeting(
+            lab.repos(),
+            &locked_meeting_dirs(&lab.store, "NOMAD"),
+            lab.dir.path(),
+            "NOMAD",
+            &m4,
+        )
+        .unwrap());
+        let details = get_cycle(lab.repos(), "NOMAD").unwrap();
+        let style = details.cycle.report.style.as_ref().unwrap();
+        assert_eq!(style.learned_from, vec!["m4", "m3", "m2"]);
+        let ids: Vec<&str> = style.sections.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["progress", "risks", "budget"]);
+
+        // Manual section added via Edit sections persists across later meetings.
+        let before = vec![Section {
+            id: "progress".into(),
+            title: "Progress".into(),
+            description: String::new(),
+        }];
+        let after = vec![
+            Section {
+                id: "progress".into(),
+                title: "Progress".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "custom-qa".into(),
+                title: "QA checklist".into(),
+                description: String::new(),
+            },
+        ];
+        assert!(record_manual_sections(lab.repos(), "NOMAD", &before, &after).unwrap());
+        let m5 = make_draft("m5", "2026-11-29", vec![("progress", "Progress")]);
+        assert!(learn_style_from_meeting(
+            lab.repos(),
+            &locked_meeting_dirs(&lab.store, "NOMAD"),
+            lab.dir.path(),
+            "NOMAD",
+            &m5,
+        )
+        .unwrap());
+        let details = get_cycle(lab.repos(), "NOMAD").unwrap();
+        let style = details.cycle.report.style.as_ref().unwrap();
+        assert!(
+            style
+                .sections
+                .iter()
+                .any(|s| s.id == "custom-qa" && s.manual),
+            "{style:?}"
+        );
+
+        // Saving a form (with a stale or missing style) keeps the stored style.
+        let stored = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        assert!(stored.report.style.is_some());
+        let mut dto = stored.clone();
+        dto.report.style = None;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        assert_eq!(
+            get_cycle(lab.repos(), "NOMAD").unwrap().cycle.report.style,
+            stored.report.style
+        );
+        let mut dto = stored.clone();
+        dto.report.style = Some(ProjectStyleDto::default());
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        assert_eq!(
+            get_cycle(lab.repos(), "NOMAD").unwrap().cycle.report.style,
+            stored.report.style
+        );
+
+        // An explicit reset clears it, even when the form still carries a style.
+        let mut dto = stored;
+        dto.report.reset_style = true;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        let details = get_cycle(lab.repos(), "NOMAD").unwrap();
+        assert!(details.cycle.report.style.is_none());
+        assert!(!reset_project_style(lab.repos(), "NOMAD").unwrap());
+
+        // Switching follow_style off persists in cycle.yaml.
+        let mut dto = details.cycle;
+        dto.report.follow_style = false;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        let reloaded = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        assert!(!reloaded.report.follow_style);
     }
 }

@@ -172,6 +172,37 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         value["owner_participant_id"] = json!(owner_id);
     }
 
+    // Only in Auto mode when follow_style is on and the project has a learned/manual style.
+    if mode == ReportMode::Auto && cycle.report.follow_style {
+        if let Some(style) = cycle.report.style.as_ref().filter(|s| !s.is_empty()) {
+            let style_sections: Vec<Value> = style
+                .sections
+                .iter()
+                .map(|s| {
+                    let mut obj = json!({
+                        "id": s.id,
+                        "title": s.title,
+                    });
+                    if !s.description.is_empty() {
+                        obj["description"] = json!(s.description);
+                    }
+                    if s.manual {
+                        obj["manual"] = json!(true);
+                    }
+                    if s.render_empty {
+                        obj["render_empty"] = json!(true);
+                    }
+                    obj
+                })
+                .collect();
+            let mut ps = json!({ "sections": style_sections });
+            if !style.item_style.trim().is_empty() {
+                ps["item_style"] = json!(style.item_style);
+            }
+            value["project_style"] = ps;
+        }
+    }
+
     let issues = schema::validate(Schema::Context, &value);
     if !issues.is_empty() {
         return Err(CycleError::invalid("project context", issues));
@@ -1095,5 +1126,54 @@ mod tests {
         req.owner_participant_id = Some("outsider");
         let ctx_other = build_context(&req).unwrap();
         assert!(ctx_other.value.get("owner_participant_id").is_none());
+    }
+
+    #[test]
+    fn auto_mode_includes_project_style_when_follow_style_is_on_and_omits_when_off() {
+        use crate::style::{ProjectStyle, StyleSection};
+        let mut c = cycle();
+        c.report.default_mode = ReportMode::Auto;
+        c.report.style = Some(ProjectStyle {
+            sections: vec![
+                StyleSection {
+                    id: "progress".into(),
+                    title: "Progress".into(),
+                    description: String::new(),
+                    manual: false,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "risks".into(),
+                    title: "Risks".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: false,
+                },
+            ],
+            item_style: "Concise bullet items (~8 words).".into(),
+            learned_from: vec!["m1".into()],
+        });
+
+        // Follow style ON (default): included in Auto mode.
+        let ctx = build_context(&ContextRequest::new(&c, "2026-11-20")).unwrap();
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        assert_eq!(ctx.value["project_style"]["sections"][0]["id"], "progress");
+        assert_eq!(ctx.value["project_style"]["sections"][1]["manual"], true);
+        assert_eq!(
+            ctx.value["project_style"]["item_style"],
+            "Concise bullet items (~8 words)."
+        );
+
+        // Follow style OFF: omitted from context.
+        c.report.follow_style = false;
+        let ctx_off = build_context(&ContextRequest::new(&c, "2026-11-20")).unwrap();
+        assert!(ctx_off.value.get("project_style").is_none());
+
+        // Fixed mode with follow_style ON: omitted from context.
+        c.report.follow_style = true;
+        let mut req_fixed = ContextRequest::new(&c, "2026-11-20");
+        req_fixed.mode = Some(ReportMode::Fixed);
+        let ctx_fixed = build_context(&req_fixed).unwrap();
+        assert!(ctx_fixed.value.get("project_style").is_none());
     }
 }
