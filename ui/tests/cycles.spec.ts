@@ -159,7 +159,7 @@ test.describe("projects and project settings on the mock backend", () => {
     await modal.locator("details.advanced-section > summary").click();
     await modal.getByLabel("Default report mode", { exact: true }).selectOption("by-type");
     await expect(
-      modal.getByText("The meeting type picks a template of the project."),
+      modal.getByText("The meeting type picks a template of the project automatically."),
     ).toBeVisible();
     await modal.getByRole("button", { name: "Add meeting type" }).click();
     await modal.getByLabel("Meeting type 4", { exact: true }).fill("weekly");
@@ -200,7 +200,9 @@ test.describe("recorder panel report selection on the mock backend", () => {
     await expect(start).toBeDisabled();
 
     await page.getByLabel("Report mode", { exact: true }).selectOption("by-type");
-    await expect(page.getByText("The meeting type picks a template of the project.")).toBeVisible();
+    await expect(
+      page.getByText("The meeting type picks a template of the project automatically."),
+    ).toBeVisible();
     await page.getByLabel("Meeting type").selectOption("");
     await expect(start).toBeDisabled();
     await page.getByLabel("Meeting type").selectOption("budget");
@@ -261,7 +263,7 @@ test.describe("draft editor on the mock backend", () => {
     await page.goto(`${MAIN}&page=queue`);
     await page.getByRole("button", { name: "Open the draft of ORBIT weekly sync" }).click();
     await expect(page.getByRole("heading", { name: "Draft" })).toBeVisible();
-    await expect(page.getByLabel("Report mode")).toHaveValue("auto");
+    await expect(page.getByLabel("Report mode", { exact: true })).toHaveValue("auto");
   });
 
   test("shows the sections, the markers and the summary", async ({ page }) => {
@@ -631,7 +633,7 @@ test.describe("draft editor on the mock backend", () => {
 
   test("the report mode changes the layout, not the items", async ({ page }) => {
     await page.goto(DRAFT);
-    await page.getByLabel("Report mode").selectOption("fixed");
+    await page.getByLabel("Report mode", { exact: true }).selectOption("fixed");
     await expect(page.getByText(/groups items by type/)).toBeVisible();
     await expect(
       page.getByLabel("Sections", { exact: true }).getByRole("region", { name: "Decisions" }),
@@ -640,10 +642,10 @@ test.describe("draft editor on the mock backend", () => {
     await expect(page.getByLabel(/^Move to section:/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Edit sections" })).toHaveCount(0);
 
-    await page.getByLabel("Report mode").selectOption("by-type");
+    await page.getByLabel("Report mode", { exact: true }).selectOption("by-type");
     await page.getByLabel("Meeting type").selectOption("budget");
     await expect(page.getByLabel("Meeting type")).toHaveValue("budget");
-    await page.getByLabel("Report mode").selectOption("template");
+    await page.getByLabel("Report mode", { exact: true }).selectOption("template");
     await page.getByLabel("Template", { exact: true }).selectOption("budget-review");
     await expect(page.getByLabel("Template", { exact: true })).toHaveValue("budget-review");
     // The items are the same, so nothing counts as edited by the mode change.

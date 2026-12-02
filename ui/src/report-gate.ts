@@ -9,12 +9,23 @@ import type {
 
 export const REPORT_MODES: ReportMode[] = ["fixed", "template", "auto", "by-type"];
 
-/** One line each: what the mode does. Shown in the recorder and in the project settings. */
+/** One sentence each: what the mode does. Shown in the recorder, draft editor and project settings. */
 export const MODE_HELP: Record<ReportMode, string> = {
   fixed: "Built-in sections: decisions, tasks, open topics, notes, ideas and budgets.",
   template: "Sections come from a template of the project; the model puts each item in one.",
-  auto: "The model proposes the sections for this meeting; you can change them in the draft.",
-  "by-type": "The meeting type picks a template of the project.",
+  auto: "The model proposes sections for this meeting and reuses the project's learned style when available.",
+  "by-type": "The meeting type picks a template of the project automatically.",
+};
+
+/** One concrete example per report mode, shown in report mode help popovers. */
+export const MODE_EXAMPLES: Record<ReportMode, string> = {
+  auto: "Example: a recurring sprint sync learns sections like Progress, Blockers and Next steps from your last 3 meetings.",
+  fixed:
+    "Example: every meeting uses the same headings (Decisions, Tasks, Open topics, Notes, Ideas, Budgets).",
+  template:
+    "Example: every meeting uses your custom 'review' template with Progress and Risks sections.",
+  "by-type":
+    "Example: choosing 'budget' uses the budget-review template, while 'technical' uses the default template.",
 };
 
 export const MODE_NAMES: Record<ReportMode, string> = {

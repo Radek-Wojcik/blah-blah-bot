@@ -890,6 +890,7 @@ impl Publishing {
             )
             .map_err(start_error)?
         };
+        self.learn_project_style(&loaded);
         self.wake();
         self.env.outbox_changed();
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
@@ -1008,8 +1009,37 @@ impl Publishing {
             )
             .map_err(start_error)?
         };
+        self.learn_project_style(&loaded);
         self.env.outbox_changed();
         Ok(outcome.ops.iter().filter(|(_, created)| *created).count())
+    }
+
+    /// Learns the project's report style from the last 3 approved/published meetings
+    /// (including this one) and persists it into `cycle.yaml`. Best-effort: never fails
+    /// publishing if the style update cannot be written.
+    fn learn_project_style(&self, loaded: &Loaded) {
+        let repos = self.env.repos();
+        let root = (self.env.root)();
+        // The store lock covers only the database reads; the files are read without it.
+        let locked = {
+            let store = lock(&self.store);
+            crate::cycles::locked_meeting_dirs(&store, &loaded.draft.cycle)
+        };
+        match crate::cycles::learn_style_from_meeting(
+            &repos,
+            &locked,
+            &root,
+            &loaded.draft.cycle,
+            &loaded.draft,
+        ) {
+            Ok(true) => self.env.repo_changed(&loaded.draft.cycle),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                cycle = %loaded.draft.cycle,
+                error = %e.message,
+                "could not update project report style after publishing"
+            ),
+        }
     }
 
     // ----- the public repository ----------------------------------------------------------------

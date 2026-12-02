@@ -182,6 +182,19 @@ function normalize(dto: CycleDto): CycleDto {
   c.report.byType = Object.fromEntries(
     Object.entries(c.report.byType).sort(([a], [b]) => a.localeCompare(b)),
   );
+  if (c.report.followStyle === undefined) c.report.followStyle = true;
+  // Like the backend: an explicit reset clears the style whatever the form still carries.
+  const reset = c.report.resetStyle === true;
+  delete c.report.resetStyle;
+  if (
+    reset ||
+    c.report.style === null ||
+    (c.report.style !== undefined &&
+      (c.report.style.sections?.length ?? 0) === 0 &&
+      !c.report.style.itemStyle?.trim())
+  ) {
+    delete c.report.style;
+  }
   if (c.targets.discord && !c.targets.discord.template) delete c.targets.discord.template;
   const notion = c.targets.notion;
   if (notion) {
@@ -204,7 +217,13 @@ function emptyCycle(id: string, name: string): CycleDto {
     languages: { asr: "auto", output: "auto" },
     participants: [],
     glossary: [],
-    report: { defaultMode: "fixed", defaultTemplate: "default", instruction: "", byType: {} },
+    report: {
+      defaultMode: "fixed",
+      defaultTemplate: "default",
+      instruction: "",
+      byType: {},
+      followStyle: true,
+    },
     targets: {},
   };
 }
@@ -236,6 +255,7 @@ export function demoCycle(): CycleDto {
       defaultTemplate: "default",
       instruction: "Group tasks by person, keep it short.",
       byType: { budget: "budget-review", casual: "default", technical: "default" },
+      followStyle: true,
     },
     targets: {
       // GitHub follows the global rule; Discord keeps its own, as a project from before the global
@@ -521,6 +541,9 @@ export function createCycleStore(): CycleStore {
     saveCycle: (dto) => {
       const e = entryOf(dto.id);
       const cycle = normalize(dto);
+      // Like the backend: a form without a style does not wipe the stored one.
+      if (dto.report.resetStyle !== true && !cycle.report.style && e.cycle.report.style)
+        cycle.report.style = structuredClone(e.cycle.report.style);
       const issues = validateCycle(cycle, [...e.templates.keys()]);
       if (issues.length > 0) return { saved: false, issues, warnings: [], details: null };
       e.cycle = cycle;

@@ -123,7 +123,7 @@ test.describe("publishing on the mock backend", () => {
     await expect(page.getByText("This draft is locked.")).toBeVisible();
     await expect(page.getByRole("button", { name: /^Delete:/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Approve #12" })).toBeDisabled();
-    await expect(page.getByLabel("Report mode")).toBeDisabled();
+    await expect(page.getByLabel("Report mode", { exact: true })).toBeDisabled();
     await expect(page.getByRole("button", { name: /^Add item/ })).toHaveCount(0);
   });
 
@@ -1228,7 +1228,7 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
 
     // Draft is editable (not locked), and the Publishing panel disables GitHub with the hint and queues nothing.
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
-    await expect(page.getByLabel("Report mode")).toBeEnabled();
+    await expect(page.getByLabel("Report mode", { exact: true })).toBeEnabled();
     await expect(panel(page)).toContainText("Connect a GitHub repository first");
     await expect(rule(page, "GitHub").getByRole("radio", { name: "Automatic" })).toBeDisabled();
     await expect(panel(page).getByRole("checkbox", { name: /Publish to GitHub/ })).toBeDisabled();

@@ -428,3 +428,219 @@ def test_validate_items_drops_generic_speaker_labels(label):
     reduce.validate_items([it], context_doc())
     assert it["assignee_name"] is None
     assert it["certainty"]["assignee"] == "unknown"
+
+
+def test_project_style_reaches_prompts_and_keeps_manual_sections():
+    from bbb_worker import prompts
+
+    style = {
+        "sections": [
+            {"id": "progress", "title": "Progress", "description": "Done since last week"},
+            {"id": "risks", "title": "Risks", "manual": True},
+        ],
+        "item_style": "Concise bullet items (~8 words); tasks include assignees.",
+    }
+    ctx = {
+        "version": 1,
+        "cycle": "NOMAD",
+        "name": "Nomad",
+        "meeting_date": "2026-11-20",
+        "participants": [],
+        "glossary": [],
+        "instruction": "",
+        "output_language": "en",
+        "mode": "auto",
+        "template": None,
+        "meeting_type": None,
+        "sections": [],
+        "open_topics": [],
+        "open_issues": [],
+        "previous_items": [],
+        "project_style": style,
+    }
+
+    ext_prompt = prompts.extract_user(ctx, "00:00:01 Alex: Let's ship it.")
+    assert "Project report style" in ext_prompt
+    assert "Concise bullet items" in ext_prompt
+    # Extraction gets the item phrasing only; the section list is for the reduce step.
+    assert "risks: Risks" not in ext_prompt
+    assert "progress: Progress" not in ext_prompt
+
+    sec_prompt = prompts.sections_user(
+        [{"id": "i001", "type": "note", "text": "Finished testing"}],
+        "",
+        project_style=style,
+    )
+    assert "Project report style" in sec_prompt
+    assert "progress: Progress" in sec_prompt
+    assert "risks: Risks [manual]" in sec_prompt
+
+    # Even when the meeting has no items, manual sections persist in Auto mode.
+    empty_sections, _ = reduce.layout(None, [], ctx, "en")
+    assert [s["id"] for s in empty_sections] == ["risks"]
+
+    # When the model proposes sections omitting the manual one, it is still kept in style order.
+    merged = reduce._apply_project_style_sections(
+        [
+            {"id": "extra", "title": "Extra", "description": ""},
+            {"id": "progress", "title": "Progress", "description": ""},
+        ],
+        style,
+    )
+    assert [s["id"] for s in merged] == ["progress", "risks", "extra"]
+
+    # Without project_style, prompts do not include the project style block.
+    ctx_no_style = dict(ctx)
+    ctx_no_style.pop("project_style")
+    assert "Project report style" not in prompts.extract_user(ctx_no_style, "00:00:01 Alex: hi")
+    assert "Project report style" not in prompts.sections_user(
+        [{"id": "i001", "type": "note", "text": "hi"}], ""
+    )
+
+
+def test_project_style_null_values_do_not_raise_or_print_none():
+    from bbb_worker import prompts
+
+    assert prompts._project_style_lines({"sections": None, "item_style": None}) == []
+    lines = prompts._project_style_lines(
+        {"sections": [{"id": "a", "title": None, "description": None}, {"id": None, "title": "T"}]}
+    )
+    assert lines == []
+    assert reduce._apply_project_style_sections([], {"sections": None}) == []
+    out = reduce._apply_project_style_sections(
+        [], {"sections": [{"id": "risks", "title": None, "manual": True}]}
+    )
+    assert out == [{"id": "risks", "title": "risks", "description": ""}]
+
+
+def test_manual_section_matches_proposed_section_by_title():
+    style = {"sections": [{"id": "risks", "title": "Risks", "manual": True}]}
+    out = reduce._apply_project_style_sections(
+        [{"id": "risk-list", "title": "risks", "description": ""}], style
+    )
+    assert [s["id"] for s in out] == ["risk-list"]
+
+
+def test_extract_prompt_skips_project_style_outside_auto_mode():
+    from bbb_worker import prompts
+
+    ctx = {
+        "meeting_date": "2026-11-20",
+        "participants": [],
+        "glossary": [],
+        "instruction": "",
+        "mode": "template",
+        "sections": [],
+        "open_topics": [],
+        "open_issues": [],
+        "previous_items": [],
+        "project_style": {"item_style": "Short bullets."},
+    }
+    assert "Project report style" not in prompts.extract_user(ctx, "00:00:01 Alex: hi")
+
+
+class _Calls:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.users = []
+
+    def __call__(self, backend, *, system, user, schema, name, max_tokens, **kw):
+        self.users.append((name, user))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class _Done:
+    def __init__(self, data):
+        self.data = data
+
+
+def _style_ctx(mode="auto"):
+    return {
+        "mode": mode,
+        "instruction": "",
+        "sections": [],
+        "project_style": {
+            "sections": [
+                {"id": "progress", "title": "Progress"},
+                {"id": "risks", "title": "Risks", "manual": True},
+            ],
+            "item_style": "Short.",
+        },
+    }
+
+
+def _items(n):
+    return [
+        {"id": f"i{k:03d}", "type": "note", "text": f"note {k}", "section": None} for k in range(n)
+    ]
+
+
+def test_propose_sections_multi_batch_lets_later_batches_fill_manual_sections(monkeypatch):
+    n = reduce.prompts.SECTION_BATCH + 5
+    items = _items(n)
+    first = _Done(
+        {
+            "sections": [{"id": "progress", "title": "Progress", "description": ""}],
+            "assignments": [],
+        }
+    )
+    batch_replies = [
+        _Done({"assignments": [{"item": it["id"], "section": "risks"} for it in group]})
+        for group in reduce.chunks(items, reduce.prompts.SECTION_BATCH)
+    ]
+    calls = _Calls([first, *batch_replies])
+    monkeypatch.setattr(reduce.llm_client, "complete_json", calls)
+    sections = reduce.propose_sections(None, items, _style_ctx(), "en")
+    assert [s["id"] for s in sections] == ["progress", "risks"]
+    assert all(it["section"] == "risks" for it in items)
+    assert "risks: Risks" in calls.users[1][1]
+
+
+def test_layout_fallback_keeps_manual_sections(monkeypatch):
+    items = _items(2)
+    calls = _Calls([llm_client.LlmError("boom")])
+    monkeypatch.setattr(reduce.llm_client, "complete_json", calls)
+    sections, note = reduce.layout(object(), items, _style_ctx(), "en")
+    assert "model failed" in note
+    assert "risks" in [s["id"] for s in sections]
+
+
+def test_layout_and_propose_skip_project_style_outside_auto(monkeypatch):
+    items = _items(1)
+    done = _Done(
+        {
+            "sections": [{"id": "a", "title": "A", "description": ""}],
+            "assignments": [{"item": "i000", "section": "a"}],
+        }
+    )
+    calls = _Calls([done])
+    monkeypatch.setattr(reduce.llm_client, "complete_json", calls)
+    sections = reduce.propose_sections(None, items, _style_ctx("by_type"), "en")
+    assert [s["id"] for s in sections] == ["a"]
+    assert "Project report style" not in calls.users[0][1]
+
+
+def test_propose_sections_single_batch_keeps_assignment_to_manual_section(monkeypatch):
+    items = _items(2)
+    done = _Done(
+        {
+            "sections": [{"id": "progress", "title": "Progress", "description": ""}],
+            "assignments": [
+                {"item": "i000", "section": "progress"},
+                {"item": "i001", "section": "risks"},
+            ],
+        }
+    )
+    monkeypatch.setattr(reduce.llm_client, "complete_json", _Calls([done]))
+    sections = reduce.propose_sections(None, items, _style_ctx(), "en")
+    assert [s["id"] for s in sections] == ["progress", "risks"]
+    assert [it["section"] for it in items] == ["progress", "risks"]
+
+
+def test_missing_mode_fails_closed_for_project_style():
+    ctx = _style_ctx()
+    del ctx["mode"]
+    assert reduce._style_of(ctx) is None
