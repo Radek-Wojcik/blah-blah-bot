@@ -310,7 +310,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     }
     ensure_ux_schema(conn)?;
     ensure_people_schema(conn)?;
-    ensure_integrations_schema(conn)
+    ensure_integrations_schema(conn)?;
+    ensure_continuation_schema(conn)
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -469,6 +470,26 @@ fn ensure_integrations_schema(conn: &Connection) -> Result<()> {
             extra TEXT NOT NULL DEFAULT '{}',
             updated_unix_ms INTEGER NOT NULL,
             PRIMARY KEY (meeting_id, target, ref_key)
+        );",
+    )?;
+    Ok(())
+}
+
+/// Idempotently ensures the continuation-recording schema (`meetings.needs_reprocess` and
+/// `meeting_continuations`) exists.
+fn ensure_continuation_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "meetings", "needs_reprocess")? {
+        conn.execute(
+            "ALTER TABLE meetings ADD COLUMN needs_reprocess INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meeting_continuations (
+            meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            offset_ms REAL NOT NULL,
+            started_unix_ms INTEGER NOT NULL,
+            PRIMARY KEY (meeting_id, offset_ms)
         );",
     )?;
     Ok(())

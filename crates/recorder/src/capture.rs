@@ -324,6 +324,8 @@ pub struct CaptureContext {
     pub packet_seq: AtomicU32,
     /// Performance counter value (100 ns units) that is time 0 of the session clock.
     pub clock_start_hns: u64,
+    /// Offset in milliseconds added to the session clock (non-zero for continuation sessions).
+    pub base_offset_ms: f64,
     /// Set to true to ask every capture thread to finish.
     pub stop: AtomicBool,
     /// Journal that receives the entries of every track.
@@ -353,6 +355,25 @@ impl CaptureContext {
         seg_samples: u64,
         drift_correction: bool,
     ) -> Self {
+        Self::new_with_offset(
+            clock_start_hns,
+            0.0,
+            journal,
+            out_dir,
+            seg_samples,
+            drift_correction,
+        )
+    }
+
+    /// Create a fresh [`CaptureContext`] for one track with a session-clock `base_offset_ms`.
+    pub fn new_with_offset(
+        clock_start_hns: u64,
+        base_offset_ms: f64,
+        journal: Arc<Mutex<Journal>>,
+        out_dir: PathBuf,
+        seg_samples: u64,
+        drift_correction: bool,
+    ) -> Self {
         Self {
             peak: AtomicU32::new(0),
             envelope_peak: AtomicU32::new(0),
@@ -364,6 +385,7 @@ impl CaptureContext {
             bars: Self::empty_bars(),
             packet_seq: AtomicU32::new(0),
             clock_start_hns,
+            base_offset_ms: base_offset_ms.max(0.0),
             stop: AtomicBool::new(false),
             journal,
             out_dir,
@@ -475,12 +497,12 @@ impl CaptureContext {
 
     /// Milliseconds on the session clock now.
     pub fn now_ms(&self) -> f64 {
-        hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
+        self.base_offset_ms + hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
     }
 
     /// Convert a WASAPI packet timestamp (100 ns, performance counter base).
     pub fn ts_to_ms(&self, hns: u64) -> f64 {
-        (hns as f64 - self.clock_start_hns as f64) / 10_000.0
+        self.base_offset_ms + (hns as f64 - self.clock_start_hns as f64) / 10_000.0
     }
 }
 

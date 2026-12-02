@@ -192,3 +192,57 @@ def test_speaker_for_word_10k_turns_is_fast():
     merge_elapsed = time.perf_counter() - t1
     assert merge_elapsed < 2.0
     assert len(doc["segments"]) > 0
+
+
+def test_merge_continuation_tracks_with_offset_and_marker():
+    tracks = [
+        {"name": "mic", "source": "microphone"},
+        {"name": "pid-10", "source": "process-loopback"},
+        {"name": "mic-2", "source": "microphone"},
+        {"name": "pid-10-2", "source": "process-loopback"},
+    ]
+    asr_docs = {
+        "mic": asr(word(" First", 500, 1200), word(" part", 1250, 1800)),
+        "pid-10": asr(word(" Reply", 2000, 2800)),
+        "mic-2": asr(word(" Second", 10_500, 11_200), word(" part", 11_250, 11_900)),
+        "pid-10-2": asr(word(" Continued", 12_100, 12_900)),
+    }
+    diar = {
+        "pid-10": [(1900, 3000, "SPEAKER_00")],
+        "pid-10-2": [(12_000, 13_000, "SPEAKER_00")],
+    }
+    doc = transcript.merge("m-cont", tracks, asr_docs, diar, continuations=[10_000.0])
+    schema.validate("transcript", doc)
+    assert doc["continuations"] == [10_000]
+    assert [s["text"] for s in doc["segments"]] == [
+        "First part",
+        "Reply",
+        "Second part",
+        "Continued",
+    ]
+    assert [s["start_ms"] for s in doc["segments"]] == [500, 2000, 10_500, 12_100]
+    # Both microphone tracks share the single `user` speaker entry.
+    assert doc["segments"][0]["speaker"] == "user"
+    assert doc["segments"][2]["speaker"] == "user"
+    user_speakers = [sp for sp in doc["speakers"] if sp["id"] == "user"]
+    assert len(user_speakers) == 1
+
+
+def test_remote_speakers_of_a_continuation_track_are_separate_from_the_first_part():
+    # Documented limitation: diarization runs per track, so the same remote person in the
+    # original and the continued recording gets two speaker entries (docs/LIMITATIONS.md).
+    tracks = [
+        {"name": "pid-10", "source": "process-loopback"},
+        {"name": "pid-10-2", "source": "process-loopback"},
+    ]
+    asr_docs = {
+        "pid-10": asr(word(" Hello", 500, 1200)),
+        "pid-10-2": asr(word(" Again", 10_500, 11_200)),
+    }
+    diar = {
+        "pid-10": [(0, 2000, "SPEAKER_00")],
+        "pid-10-2": [(10_000, 12_000, "SPEAKER_00")],
+    }
+    doc = transcript.merge("m-cont", tracks, asr_docs, diar, continuations=[10_000.0])
+    assert [s["speaker"] for s in doc["segments"]] == ["pid-10:SPEAKER_00", "pid-10-2:SPEAKER_00"]
+    assert len(doc["speakers"]) == 2

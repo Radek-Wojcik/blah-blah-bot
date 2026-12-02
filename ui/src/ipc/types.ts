@@ -24,6 +24,10 @@ export interface MeetingSummary {
   cycleId?: string | null;
   /** Post-recording warning when an application track yielded almost no speech. */
   audioWarning?: string | null;
+  /** True when an already-processed meeting received a continuation recording and needs reprocessing. */
+  needsReprocess?: boolean;
+  /** True when this meeting is the newest meeting in its project (eligible for continuation). */
+  isLatestInProject?: boolean;
 }
 
 export interface TrackInfo {
@@ -93,6 +97,7 @@ export interface RecordingState {
   elapsedMs: number;
   sources: ActiveSource[];
   screenshotCount: number;
+  continuing?: boolean;
 }
 
 /** Live 12-bar audio energy levels emitted while recording (dB-normalized 0..1). */
@@ -255,6 +260,10 @@ export type IpcErrorCode =
   | "not_ready"
   | "already_queued"
   | "job_running"
+  | "processing_active"
+  | "no_recording"
+  | "not_latest"
+  | "needs_recovery"
   | "invalid"
   | "not_found"
   | "duplicate"
@@ -330,6 +339,13 @@ export interface StartRecordingRequest {
   report?: ReportChoice;
   /** For the widget: when `report` is absent use the last one (still checked by the backend). */
   useLastReport?: boolean;
+}
+
+export interface ContinueRecordingRequest {
+  meetingId: string;
+  sourceIds: string[];
+  /** Must be true to safely abort an actively processing job for this meeting. */
+  abortProcessing?: boolean;
 }
 
 /** A selection as fractions (0 to 1) of the frozen screenshot shown in the overlay. */
@@ -444,6 +460,8 @@ export interface TranscriptData {
   speakers: TranscriptSpeaker[];
   segments: TranscriptSegment[];
   screenshots: ScreenshotDescription[];
+  /** Session-clock offsets (ms) where continuation recordings started. */
+  continuations?: number[];
 }
 
 /** `text: null` restores the recognized text. */

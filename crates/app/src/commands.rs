@@ -11,7 +11,10 @@ use crate::hotkeys;
 use crate::ipc::{self, IpcError, IpcResult, MeetingDetails, MeetingSummary};
 use crate::overlay;
 use crate::processing::Processing;
-use crate::recording_dto::{RecordingLevelsDto, RecordingState, SourceInfo, StartRecordingRequest};
+use crate::recording::ContinuationAction;
+use crate::recording_dto::{
+    ContinueRecordingRequest, RecordingLevelsDto, RecordingState, SourceInfo, StartRecordingRequest,
+};
 use crate::settings::Settings;
 use crate::state::AppState;
 
@@ -190,6 +193,43 @@ pub fn start_recording(
     Ok(())
 }
 
+/// Continue recording into the newest meeting of a project.
+/// Async with `spawn_blocking` because aborting an active processing job waits for the worker
+/// process tree to exit cleanly.
+#[tauri::command]
+pub async fn continue_recording(app: AppHandle, req: ContinueRecordingRequest) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.recorder.validate_continuation(&req.meeting_id)?;
+        let root = state.recordings_root()?;
+        let action = state.processing().prepare_for_continuation(
+            &root,
+            &req.meeting_id,
+            req.abort_processing,
+        )?;
+        let chosen = req.source_ids.clone();
+        // Start recording first: a failed start must not cost the user a queued or running job.
+        state
+            .recorder
+            .continue_meeting(&root, &req.meeting_id, req.source_ids, action)?;
+        if let Err(e) = state
+            .processing()
+            .commit_continuation(&req.meeting_id, action)
+        {
+            tracing::warn!(error = %e.message, "could not update the queue for a continuation");
+        }
+        state.browser().begin_recording(&chosen);
+        state.browser().sync_recording(state.recorder.meeting_id());
+        emit_meetings_changed(&app);
+        if let Some(s) = state.recorder.tick() {
+            emit_state(&app, &s);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
 /// Outcome of automatic post-stop processing during [`finish_recording_stop_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopAutoProcessOutcome {
@@ -204,9 +244,46 @@ pub(crate) enum StopAutoProcessOutcome {
 /// Runs automatic processing synchronously **before** emitting idle state and meetings-changed
 /// so a manual Process click cannot race with auto-enqueue, and any persisted failure is already
 /// visible in Queue/Meetings on the very first refresh.
+#[cfg(test)]
 pub(crate) fn finish_recording_stop_with<FKey, FReady, FEmitState, FEmitMeetings, FEmitFailed>(
     processing: &Arc<Processing>,
     meeting_id: String,
+    key_present: FKey,
+    check_ready: FReady,
+    on_idle: FEmitState,
+    on_meetings_changed: FEmitMeetings,
+    on_auto_process_failed: FEmitFailed,
+) -> StopAutoProcessOutcome
+where
+    FKey: Fn(&str) -> bool,
+    FReady: FnOnce(&JobOptions) -> IpcResult<()>,
+    FEmitState: FnMut(&RecordingState),
+    FEmitMeetings: FnMut(),
+    FEmitFailed: FnMut(&AutoProcessFailedDto),
+{
+    finish_recording_stop_with_continuation(
+        processing,
+        meeting_id,
+        None,
+        key_present,
+        check_ready,
+        on_idle,
+        on_meetings_changed,
+        on_auto_process_failed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_recording_stop_with_continuation<
+    FKey,
+    FReady,
+    FEmitState,
+    FEmitMeetings,
+    FEmitFailed,
+>(
+    processing: &Arc<Processing>,
+    meeting_id: String,
+    continuation: Option<ContinuationAction>,
     key_present: FKey,
     check_ready: FReady,
     mut on_idle: FEmitState,
@@ -220,7 +297,13 @@ where
     FEmitMeetings: FnMut(),
     FEmitFailed: FnMut(&AutoProcessFailedDto),
 {
-    let outcome = match processing.auto_process_after_stop(&meeting_id, key_present, check_ready) {
+    let auto_res = match continuation {
+        Some(action) => {
+            processing.finish_continuation_stop(&meeting_id, action, key_present, check_ready)
+        }
+        None => processing.auto_process_after_stop(&meeting_id, key_present, check_ready),
+    };
+    let outcome = match auto_res {
         Ok(true) => {
             tracing::info!(
                 meeting = %meeting_id,
@@ -254,13 +337,19 @@ where
 /// Finalize a stopped recording across every stop path (main UI, tray widget, global hotkey):
 /// sync the browser bridge, cancel any screenshot overlay, enqueue automatic processing when
 /// `process_after_recording == ProcessAfter::Now`, and then emit idle state + meetings refresh.
-pub(crate) fn finish_recording_stop(app: &AppHandle, state: &AppState, meeting_id: String) {
+pub(crate) fn finish_recording_stop(
+    app: &AppHandle,
+    state: &AppState,
+    meeting_id: String,
+    continuation: Option<ContinuationAction>,
+) {
     state.browser().sync_recording(None);
     overlay::cancel(app);
     let id_for_ready = meeting_id.clone();
-    finish_recording_stop_with(
+    finish_recording_stop_with_continuation(
         state.processing(),
         meeting_id,
+        continuation,
         |name| crate::secrets::get(name).is_some(),
         |job| crate::setup_commands::ensure_ready(state, &id_for_ready, job),
         |s| emit_state(app, s),
@@ -275,8 +364,8 @@ pub(crate) fn finish_recording_stop(app: &AppHandle, state: &AppState, meeting_i
 pub async fn stop_recording(app: AppHandle) -> IpcResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let meeting_id = state.recorder.stop()?;
-        finish_recording_stop(&app, state.inner(), meeting_id);
+        let (meeting_id, continuation) = state.recorder.stop_with_continuation()?;
+        finish_recording_stop(&app, state.inner(), meeting_id, continuation);
         Ok(())
     })
     .await

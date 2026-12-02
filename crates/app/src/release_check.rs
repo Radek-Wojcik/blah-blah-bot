@@ -274,6 +274,7 @@ fn a_meeting_is_committed_and_pushed_to_a_new_branch_with_the_token_from_the_env
             topics: None,
             message: "Release check {folder}",
             auth: Some(&auth),
+            update_folder: None,
         },
     )
     .expect("the commit is built and pushed");

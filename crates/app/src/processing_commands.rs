@@ -74,6 +74,8 @@ pub struct TranscriptData {
     pub speakers: Vec<TranscriptSpeakerDto>,
     pub segments: Vec<TranscriptSegmentDto>,
     pub screenshots: Vec<ScreenshotDescriptionDto>,
+    #[serde(default)]
+    pub continuations: Vec<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,9 +109,15 @@ pub async fn process_meeting(
     id: String,
     options: Option<ProcessOptions>,
 ) -> IpcResult<()> {
-    // A published meeting keeps the draft that was published: running the pipeline again
-    // would replace it.
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &id))?;
+    // A published meeting keeps the draft that was published unless a continuation recording
+    // was appended (`needs_reprocess`), in which case reprocessing is allowed and unlocks it.
+    state.with_store_ipc(|s| {
+        if s.meeting_needs_reprocess(&id).unwrap_or(false) {
+            Ok(())
+        } else {
+            crate::draft_commands::ensure_draft_unlocked(s, &id)
+        }
+    })?;
     let mut job = JobOptions::default();
     let mut requested = None;
     if let Some(o) = options {
@@ -152,7 +160,13 @@ pub fn set_queue_gpu_override(
 
 #[tauri::command]
 pub fn force_process(state: State<'_, AppState>, meeting_id: String) -> IpcResult<JobView> {
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &meeting_id))?;
+    state.with_store_ipc(|s| {
+        if s.meeting_needs_reprocess(&meeting_id).unwrap_or(false) {
+            Ok(())
+        } else {
+            crate::draft_commands::ensure_draft_unlocked(s, &meeting_id)
+        }
+    })?;
     state.processing().force_process(&meeting_id)
 }
 
@@ -246,6 +260,7 @@ pub fn get_transcript(state: State<'_, AppState>, id: String) -> IpcResult<Trans
             })
             .collect(),
         screenshots,
+        continuations: view.continuations,
     })
 }
 

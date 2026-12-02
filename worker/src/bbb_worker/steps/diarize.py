@@ -131,6 +131,13 @@ def run(manifest: Manifest) -> None:
 
     total_tracks = len(tracks)
     for index, track in enumerate(tracks):
+        existing_out = out_dir / f"{track.name}.json"
+        if existing_out.is_file() and any(
+            not (manifest.meeting_dir / rel).is_file() for rel in track.segments
+        ):
+            done_frac = 0.05 + 0.93 * ((index + 1) / total_tracks)
+            protocol.progress("diarize", min(0.98, done_frac), f"track {track.name} reused")
+            continue
         audio = load_track_audio(manifest, track)
         turns: list[dict[str, Any]] = []
         embeddings: list[list[float]] = []

@@ -559,7 +559,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     return voicesData(id);
   }
   /** Jobs advanced by the timer, in order. The seeded demo jobs stay frozen. */
-  const driven: string[] = [];
+  let driven: string[] = [];
   let currentJob: string | null = null;
   let jobTimer: ReturnType<typeof setInterval> | null = null;
   const queueListeners = new Set<{ cb: (s: QueueState) => void }>();
@@ -701,10 +701,32 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   };
   const emitQueue = () => queueListeners.forEach((l) => l.cb(queueSnapshot()));
 
+  const isLatestInProject = (m: MeetingSummary): boolean => {
+    const cid = m.cycleId !== undefined ? m.cycleId : cycleOf(m.id);
+    if (!cid) return false;
+    let latest: MeetingSummary | null = null;
+    for (const item of meetings) {
+      const itemCid = item.cycleId !== undefined ? item.cycleId : cycleOf(item.id);
+      if (itemCid !== cid) continue;
+      if (
+        latest === null ||
+        item.startedUnixMs > latest.startedUnixMs ||
+        (item.startedUnixMs === latest.startedUnixMs && item.id > latest.id)
+      ) {
+        latest = item;
+      }
+    }
+    return latest?.id === m.id;
+  };
+
+  let continuingMode:
+    "none" | "removed_queued" | "aborted_processing" | "already_processed" | null = null;
+
   const withJob = (m: MeetingSummary): MeetingSummary => ({
     ...m,
     job: jobs.find((j) => j.meetingId === m.id)?.state ?? null,
     cycleId: m.cycleId !== undefined ? m.cycleId : cycleOf(m.id),
+    isLatestInProject: isLatestInProject(m),
     ...(opts.audioWarning && m.id === "m5"
       ? {
           audioWarning:
@@ -825,13 +847,20 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     };
   }
 
-  function begin(sourceIds: string[], elapsed = 0) {
+  function begin(
+    sourceIds: string[],
+    elapsed = 0,
+    meetingIdOverride?: string,
+    continuing = false,
+    initialShots = 0,
+  ) {
     state = {
       status: "recording",
-      meetingId: `m${meetings.length + 1}`,
+      meetingId: meetingIdOverride ?? `m${meetings.length + 1}`,
       elapsedMs: elapsed,
-      sources: sourceIds.map((id) => active(id, 0)),
-      screenshotCount: 0,
+      sources: sourceIds.map((id) => active(id, elapsed)),
+      screenshotCount: initialShots,
+      continuing,
     };
     timer = setInterval(() => {
       const elapsedMs = state.elapsedMs + rate;
@@ -994,6 +1023,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       // The gate comes first, like in `start_recording`: no cycle and mode, no recording.
       const report = cycles.resolveChoice(req.report, req.useLastReport ?? false);
       if (state.status === "recording") fail("already_recording", "Already recording");
+      continuingMode = null;
       begin(req.sourceIds);
       if (state.meetingId !== null) reports.set(state.meetingId, report);
       cycles.setLastReport({
@@ -1003,34 +1033,98 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         meetingType: report.meetingType,
       });
     },
+    continueRecording: async (req) => {
+      if (state.status === "recording") fail("already_recording", "Already recording");
+      const target = meetings.find((m) => m.id === req.meetingId);
+      if (!target) fail("not_found", "Meeting not found");
+      if (target.trackCount <= 0) fail("no_recording", "This meeting has no recording to continue");
+      if (!isLatestInProject(target)) {
+        fail("not_latest", "Only the newest meeting in a project can be continued");
+      }
+      if (req.sourceIds.length === 0) fail("source_not_found", "Choose at least one source");
+      const existingJob = jobs.find((j) => j.meetingId === req.meetingId);
+      let mode: "none" | "removed_queued" | "aborted_processing" | "already_processed" = "none";
+      if (existingJob) {
+        const allPending = existingJob.stages.every((s) => s.status === "pending");
+        const allDone = existingJob.stages.every((s) => s.status === "done");
+        if (allPending) {
+          jobs = jobs.filter((j) => j.meetingId !== req.meetingId);
+          driven = driven.filter((id) => id !== req.meetingId);
+          emitQueue();
+          mode = "removed_queued";
+        } else if (allDone) {
+          mode = "already_processed";
+        } else {
+          if (!req.abortProcessing) {
+            fail("processing_active", "Stop processing and continue recording?");
+          }
+          if (currentJob === req.meetingId) currentJob = null;
+          jobs = jobs.filter((j) => j.meetingId !== req.meetingId);
+          driven = driven.filter((id) => id !== req.meetingId);
+          emitQueue();
+          mode = "aborted_processing";
+        }
+      }
+      continuingMode = mode;
+      const baseOffset = target.durationMs ?? 0;
+      meetings = meetings.map((m) => (m.id === req.meetingId ? { ...m, state: "recording" } : m));
+      begin(req.sourceIds, baseOffset, req.meetingId, true, target.screenshotCount);
+      emitMeetings();
+    },
     stopRecording: async () => {
       if (state.status !== "recording") fail("not_recording", "Not recording");
       if (timer) clearInterval(timer);
       if (levelsTimer) clearInterval(levelsTimer);
       levelsTimer = null;
       const stoppedId = state.meetingId ?? `m${meetings.length + 1}`;
-      meetings = [
-        meeting(
-          stoppedId,
-          "Untitled meeting",
-          DEMO_NOW,
-          state.elapsedMs,
-          "stopped",
-          state.sources.length,
-          state.screenshotCount,
-          null,
-          null,
-          cycleOf(stoppedId),
-        ),
-        ...meetings,
-      ];
-      state = { status: "idle", meetingId: null, elapsedMs: 0, sources: [], screenshotCount: 0 };
+      const wasContinuing = continuingMode;
+      continuingMode = null;
+      if (wasContinuing !== null) {
+        meetings = meetings.map((m) =>
+          m.id === stoppedId
+            ? {
+                ...m,
+                state: "stopped",
+                durationMs: Math.max(m.durationMs ?? 0, state.elapsedMs),
+                trackCount: m.trackCount + state.sources.length,
+                screenshotCount: state.screenshotCount,
+                needsReprocess: wasContinuing === "already_processed" ? true : m.needsReprocess,
+              }
+            : m,
+        );
+      } else {
+        meetings = [
+          meeting(
+            stoppedId,
+            "Untitled meeting",
+            DEMO_NOW,
+            state.elapsedMs,
+            "stopped",
+            state.sources.length,
+            state.screenshotCount,
+            null,
+            null,
+            cycleOf(stoppedId),
+          ),
+          ...meetings,
+        ];
+      }
+      state = {
+        status: "idle",
+        meetingId: null,
+        elapsedMs: 0,
+        sources: [],
+        screenshotCount: 0,
+        continuing: false,
+      };
       let failedEvt: AutoProcessFailedEvent | null = null;
-      if (
-        processing.processAfterRecording === "now" &&
-        cycleOf(stoppedId) !== null &&
-        !jobs.some((j) => j.meetingId === stoppedId)
-      ) {
+      const shouldAutoProcess =
+        wasContinuing === "aborted_processing" ||
+        (processing.processAfterRecording === "now" && cycleOf(stoppedId) !== null);
+      if (wasContinuing === "already_processed" && processing.processAfterRecording === "now") {
+        jobs = jobs.filter((j) => j.meetingId !== stoppedId);
+      }
+      if (shouldAutoProcess && !jobs.some((j) => j.meetingId === stoppedId)) {
         try {
           await backend.processMeeting(stoppedId);
         } catch (err) {

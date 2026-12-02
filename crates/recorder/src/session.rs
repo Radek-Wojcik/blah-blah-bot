@@ -546,12 +546,15 @@ pub struct Session {
     dir: PathBuf,
     journal: Arc<Mutex<Journal>>,
     clock_start_hns: u64,
+    base_offset_ms: f64,
     seg_samples: u64,
     started_unix_ms: u64,
     sources: Vec<ActiveSource>,
     used_names: HashSet<String>,
     next_screenshot: u32,
     silence_warn_ms: f64,
+    /// `(started_unix_ms, offset_ms)` of a continuation whose marker is not journaled yet.
+    pending_continuation: Option<(u64, f64)>,
 }
 
 impl Session {
@@ -576,12 +579,59 @@ impl Session {
             dir: dir.to_path_buf(),
             journal: Arc::new(Mutex::new(journal)),
             clock_start_hns: qpc_now_hns(),
+            base_offset_ms: 0.0,
             seg_samples,
             started_unix_ms,
             sources: Vec::new(),
             used_names: HashSet::new(),
             next_screenshot: 1,
             silence_warn_ms: SILENCE_WARN_MS,
+            pending_continuation: None,
+        })
+    }
+
+    /// Continue recording into an existing meeting folder `dir` starting at `base_offset_ms` on
+    /// the meeting timeline. Existing track names are reserved so new tracks never overwrite
+    /// earlier segments, and `next_screenshot` starts after earlier screenshots.
+    pub fn resume(
+        dir: &Path,
+        segment_seconds: u32,
+        backend: Arc<dyn CaptureBackend>,
+        base_offset_ms: f64,
+        existing_track_names: impl IntoIterator<Item = String>,
+        next_screenshot: u32,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let base_offset_ms = base_offset_ms.max(0.0);
+        let journal_path = dir.join(JOURNAL_FILE_NAME);
+        let had_journal =
+            journal_path.is_file() && std::fs::metadata(&journal_path).is_ok_and(|m| m.len() > 0);
+        let mut journal = Journal::create(&journal_path)?;
+        let seg_samples = segment_samples(segment_seconds, SAMPLE_RATE);
+        let started_unix_ms = unix_ms();
+        if !had_journal {
+            journal.append(&Entry::SessionStart {
+                started_unix_ms,
+                sample_rate: SAMPLE_RATE,
+                segment_samples: seg_samples,
+                format: "pcm_s16le_mono_16k".into(),
+            })?;
+        }
+        // The marker is journaled once the first source runs, so a start that fails leaves no
+        // phantom continuation behind.
+        Ok(Self {
+            backend,
+            dir: dir.to_path_buf(),
+            journal: Arc::new(Mutex::new(journal)),
+            clock_start_hns: qpc_now_hns(),
+            base_offset_ms,
+            seg_samples,
+            started_unix_ms,
+            sources: Vec::new(),
+            used_names: existing_track_names.into_iter().collect(),
+            next_screenshot: next_screenshot.max(1),
+            silence_warn_ms: SILENCE_WARN_MS,
+            pending_continuation: Some((started_unix_ms, base_offset_ms)),
         })
     }
 
@@ -600,7 +650,8 @@ impl Session {
 
     /// Milliseconds on the session clock.
     pub fn now_ms(&self) -> f64 {
-        crate::timeline::hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
+        self.base_offset_ms
+            + crate::timeline::hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
     }
 
     fn unique_track_name(&mut self, spec: &SourceSpec) -> String {
@@ -630,8 +681,9 @@ impl Session {
             return Err(SessionError::SourceAlreadyAdded(spec.id()));
         }
         let track = self.unique_track_name(&spec);
-        let ctx = Arc::new(CaptureContext::new(
+        let ctx = Arc::new(CaptureContext::new_with_offset(
             self.clock_start_hns,
+            self.base_offset_ms,
             self.journal.clone(),
             self.dir.clone(),
             self.seg_samples,
@@ -655,8 +707,9 @@ impl Session {
                     extra_pids: vec![],
                 };
                 let ep_track = self.unique_track_name(&ep_spec);
-                let ep_ctx = Arc::new(CaptureContext::new(
+                let ep_ctx = Arc::new(CaptureContext::new_with_offset(
                     self.clock_start_hns,
+                    self.base_offset_ms,
                     self.journal.clone(),
                     self.dir.clone(),
                     self.seg_samples,
@@ -693,6 +746,31 @@ impl Session {
                     handle: Some(ep_handle),
                     error_logged: false,
                 });
+            }
+        }
+        if let Some((started_unix_ms, offset_ms)) = self.pending_continuation.take() {
+            let appended = self
+                .journal
+                .lock()
+                .map_err(|_| RecorderError::LockPoisoned("journal"))
+                .and_then(|mut j| {
+                    j.append(&Entry::ContinuationStart {
+                        started_unix_ms,
+                        offset_ms,
+                    })
+                });
+            if let Err(e) = appended {
+                ctx.stop.store(true, Ordering::Relaxed);
+                for prev in &mut extra {
+                    prev.ctx.stop.store(true, Ordering::Relaxed);
+                }
+                let _ = handle.join();
+                for prev in &mut extra {
+                    if let Some(h) = prev.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+                return Err(e.into());
             }
         }
         self.sources.push(ActiveSource {
@@ -1021,5 +1099,107 @@ mod tests {
         assert_eq!(snap_a.detail.as_deref(), Some("Removed"));
 
         session.stop().unwrap();
+    }
+
+    #[test]
+    fn a_resumed_session_without_a_started_source_leaves_no_continuation_marker() {
+        let dir = test_tmp::TestDir::new("session-resume-no-marker");
+        let mut first = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        first
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(100));
+        let first_ms = first.stop().unwrap();
+
+        let second = Session::resume(
+            dir.path(),
+            1,
+            Arc::new(ToneBackend),
+            first_ms,
+            vec!["tone-440".to_string()],
+            1,
+        )
+        .unwrap();
+        second.stop().unwrap();
+        assert!(recover(dir.path()).unwrap().continuations.is_empty());
+    }
+
+    #[test]
+    fn resume_appends_tracks_screenshots_and_continuation_marker_with_offset() {
+        let dir = test_tmp::TestDir::new("session-resume-continuation");
+        let mut first = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        first
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(200));
+        let (shot1, shot1_ms) = first.next_screenshot().unwrap();
+        sleep(Duration::from_millis(100));
+        let first_duration_ms = first.stop().unwrap();
+        assert!(first_duration_ms >= 200.0);
+
+        let after_first = recover(dir.path()).unwrap();
+        assert!(after_first.clean);
+        assert_eq!(after_first.tracks.len(), 1);
+        assert_eq!(after_first.tracks[0].name, "tone-440");
+        assert!(after_first.continuations.is_empty());
+
+        let existing_names: Vec<String> =
+            after_first.tracks.iter().map(|t| t.name.clone()).collect();
+        let next_shot = (after_first.screenshots.len() as u32) + 1;
+        let mut second = Session::resume(
+            dir.path(),
+            1,
+            Arc::new(ToneBackend),
+            first_duration_ms,
+            existing_names,
+            next_shot,
+        )
+        .unwrap();
+        second
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        second
+            .add_source(SourceSpec::Tone { hz: 880 }, "Tone B")
+            .unwrap();
+        sleep(Duration::from_millis(200));
+        let (shot2, shot2_ms) = second.next_screenshot().unwrap();
+        sleep(Duration::from_millis(100));
+        let total_duration_ms = second.stop().unwrap();
+
+        assert!(total_duration_ms > first_duration_ms + 150.0);
+        assert_ne!(shot1, shot2);
+        assert!(shot2_ms >= first_duration_ms);
+        assert!(shot1_ms < first_duration_ms);
+
+        let recovered = recover(dir.path()).unwrap();
+        assert!(recovered.clean);
+        assert_eq!(recovered.continuations.len(), 1);
+        assert!((recovered.continuations[0] - first_duration_ms).abs() < 1.0);
+        assert_eq!(recovered.tracks.len(), 3);
+        let t1 = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440")
+            .unwrap();
+        let t2 = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440-2")
+            .unwrap();
+        let t3 = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-880")
+            .unwrap();
+        assert!(t1.offset_ms < 100.0);
+        assert!(t2.offset_ms >= first_duration_ms);
+        assert!(t3.offset_ms >= first_duration_ms);
+        assert!(t1.total_samples > 0);
+        assert!(t2.total_samples > 0);
+        assert!(t3.total_samples > 0);
+        assert_eq!(recovered.screenshots.len(), 2);
+        assert_eq!(recovered.screenshots[0].0, shot1);
+        assert_eq!(recovered.screenshots[1].0, shot2);
+        assert!(recovered.screenshots[1].1 >= first_duration_ms);
     }
 }

@@ -213,6 +213,7 @@ def merge(
     tracks: list[dict[str, Any]],
     asr: dict[str, dict[str, Any]],
     diarization: dict[str, list[Turn]],
+    continuations: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Build the transcript document.
 
@@ -268,13 +269,16 @@ def merge(
         seg["id"] = i
     dominant = max(languages, key=lambda k: languages[k]) if languages else "und"
     keys = ("id", "track", "speaker", "start_ms", "end_ms", "text", "words")
-    return {
+    doc: dict[str, Any] = {
         "version": 1,
         "meeting_id": meeting_id,
         "language": dominant,
         "speakers": list(speakers.values()),
         "segments": [{k: seg[k] for k in keys} for seg in all_segments],
     }
+    if continuations:
+        doc["continuations"] = sorted(max(0, round(float(c))) for c in continuations)
+    return doc
 
 
 def context_around(

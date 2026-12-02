@@ -309,10 +309,20 @@ export function Main() {
                   returnCycleId: route.cycleId,
                 })
               }
+              onContinueMeeting={(target) =>
+                navigate({ page: "record", meetingId: null, continueTarget: target })
+              }
               onOpenSetup={openSetup}
             />
           )}
-          {page === "record" && <RecordView />}
+          {page === "record" && (
+            <RecordView
+              continueTarget={route.continueTarget ?? null}
+              onClearContinue={() =>
+                setHistory((h) => pushRoute(h, { page: "record", meetingId: null }))
+              }
+            />
+          )}
           {page === "queue" && (
             <QueueView
               onOpenDraft={(id) =>
@@ -337,6 +347,9 @@ export function Main() {
                 }
               }}
               onOpenQueue={() => setPage("queue")}
+              onContinueMeeting={(target) =>
+                navigate({ page: "record", meetingId: null, continueTarget: target })
+              }
             />
           )}
           {page === "settings" && (

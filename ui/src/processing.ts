@@ -80,11 +80,46 @@ export function isJobActive(state: JobState | null | undefined): boolean {
 export function canProcess(meeting: MeetingSummary, recordingMeetingId: string | null): boolean {
   if (meeting.state === "recording" || meeting.state === "recoverable") return false;
   if (recordingMeetingId !== null && recordingMeetingId === meeting.id) return false;
+  if (meeting.needsReprocess === true) {
+    const job = meeting.job ?? null;
+    return job === null || job === "done";
+  }
   if (meeting.job === "done" && (Boolean(meeting.reportUrl) || meeting.publishLocked === true)) {
     return false;
   }
   const job = meeting.job ?? null;
   return job === null || job === "done";
+}
+
+/** Gap threshold (24 hours) after which continuing a meeting shows an age warning. */
+export const CONTINUATION_GAP_WARN_MS = 24 * 60 * 60 * 1000;
+
+/** Whether continuing needs the "stop processing" confirmation: a job that is mid-pipeline. */
+export function jobNeedsAbortPrompt(job: MeetingSummary["job"]): boolean {
+  return job === "running" || job === "waiting";
+}
+
+/** Whether a meeting is eligible to show the Continue button (newest in project, has a recording, not recording, not awaiting crash recovery). */
+export function canShowContinueButton(
+  meeting: Pick<MeetingSummary, "trackCount" | "state" | "isLatestInProject">,
+  isNewestInProject: boolean,
+): boolean {
+  const isLatest = meeting.isLatestInProject ?? isNewestInProject;
+  return (
+    isLatest &&
+    meeting.trackCount > 0 &&
+    meeting.state !== "recording" &&
+    meeting.state !== "recoverable"
+  );
+}
+
+/** Whether more than 24 hours have passed since the meeting ended. */
+export function isContinuationGapLong(
+  meeting: Pick<MeetingSummary, "startedUnixMs" | "durationMs">,
+  nowMs: number = Date.now(),
+): boolean {
+  const endedAt = meeting.startedUnixMs + (meeting.durationMs ?? 0);
+  return nowMs - endedAt > CONTINUATION_GAP_WARN_MS;
 }
 
 const SPEAKER_PALETTE = ["#ff2a6d", "#fcee0a", "#05ffa1", "#b388ff", "#ff9e4a", "#4d9fff"];
@@ -107,27 +142,36 @@ export function speakerColors(speakers: TranscriptSpeaker[]): Record<string, str
 
 export type TimelineItem =
   | { kind: "segment"; segment: TranscriptSegment }
-  | { kind: "screenshot"; screenshot: ScreenshotDescription };
+  | { kind: "screenshot"; screenshot: ScreenshotDescription }
+  | { kind: "continuation"; offsetMs: number };
 
 /**
- * Segments in time order with every screenshot inserted before the first segment that
- * starts after the screenshot was taken (screenshots after the last segment go last).
+ * Segments in time order with every screenshot and continuation marker inserted before the first
+ * segment that starts at or after that offset (trailing markers/screenshots go last).
  */
 export function buildTimeline(
   segments: TranscriptSegment[],
   screenshots: ScreenshotDescription[],
+  continuations: number[] = [],
 ): TimelineItem[] {
   const segs = [...segments].sort((a, b) => a.startMs - b.startMs || a.id - b.id);
   const shots = [...screenshots].sort((a, b) => a.offsetMs - b.offsetMs);
+  const conts = [...continuations].sort((a, b) => a - b);
   const items: TimelineItem[] = [];
   let s = 0;
+  let c = 0;
   for (const segment of segs) {
+    while (c < conts.length && conts[c] <= segment.startMs) {
+      items.push({ kind: "continuation", offsetMs: conts[c] });
+      c += 1;
+    }
     while (s < shots.length && shots[s].offsetMs <= segment.startMs) {
       items.push({ kind: "screenshot", screenshot: shots[s] });
       s += 1;
     }
     items.push({ kind: "segment", segment });
   }
+  for (; c < conts.length; c += 1) items.push({ kind: "continuation", offsetMs: conts[c] });
   for (; s < shots.length; s += 1) items.push({ kind: "screenshot", screenshot: shots[s] });
   return items;
 }

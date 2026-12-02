@@ -26,6 +26,7 @@ def run(manifest: Manifest) -> None:
         [{"name": t.name, "source": t.source} for t in manifest.tracks],
         asr,
         diarization,
+        continuations=manifest.continuations,
     )
     schema.validate("transcript", doc)
     write_json(manifest.work_dir / "transcript.json", doc)

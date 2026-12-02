@@ -227,6 +227,7 @@ pub fn run() {
             commands::list_sources,
             commands::recording_state,
             commands::start_recording,
+            commands::continue_recording,
             commands::stop_recording,
             commands::add_source,
             commands::remove_source,

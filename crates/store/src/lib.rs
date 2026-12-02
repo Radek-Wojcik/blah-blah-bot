@@ -246,6 +246,68 @@ impl Store {
         Ok(row.map_or((false, false), |(e, a)| (e != 0, a != 0)))
     }
 
+    /// Marks whether an already-processed meeting has new continued audio that needs reprocessing.
+    pub fn set_meeting_needs_reprocess(&self, id: &str, needs: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET needs_reprocess = ?2 WHERE id = ?1",
+            params![id, i32::from(needs)],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a meeting has new continued audio waiting to be reprocessed.
+    pub fn meeting_needs_reprocess(&self, id: &str) -> Result<bool> {
+        let row: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT needs_reprocess FROM meetings WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some_and(|v| v != 0))
+    }
+
+    /// Record a continuation start offset on a meeting's timeline.
+    pub fn add_continuation(
+        &self,
+        meeting_id: &str,
+        offset_ms: f64,
+        started_unix_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meeting_continuations (meeting_id, offset_ms, started_unix_ms)
+             VALUES (?1, ?2, ?3)",
+            params![meeting_id, offset_ms, started_unix_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Continuation start offsets of a meeting, in chronological order (ms).
+    pub fn list_continuations(&self, meeting_id: &str) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offset_ms FROM meeting_continuations
+             WHERE meeting_id = ?1 ORDER BY offset_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Id of the newest meeting belonging to `cycle_id` (by `started_unix_ms DESC, id DESC`).
+    pub fn latest_meeting_in_cycle(&self, cycle_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM meetings
+                 WHERE cycle_id = ?1
+                 ORDER BY started_unix_ms DESC, id DESC
+                 LIMIT 1",
+                params![cycle_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Insert or update a track.
     pub fn upsert_track(&self, meeting_id: &str, t: &Track) -> Result<()> {
         self.conn.execute(

@@ -396,6 +396,21 @@ impl Github {
         known: Option<u64>,
         on_created: &mut dyn FnMut(u64),
     ) -> Result<IssueOutcome, HttpError> {
+        self.publish_issue_tracked_with_update(repo, spec, scan_first, known, false, on_created)
+    }
+
+    /// Like [`Github::publish_issue_tracked`], and when `update_existing` is `true` and an
+    /// issue carrying this item's marker already exists, updates its title, body and assignees
+    /// in place without creating a duplicate and without ever changing its open/closed state.
+    pub fn publish_issue_tracked_with_update(
+        &self,
+        repo: &RepoRef,
+        spec: &IssueSpec,
+        scan_first: bool,
+        known: Option<u64>,
+        update_existing: bool,
+        on_created: &mut dyn FnMut(u64),
+    ) -> Result<IssueOutcome, HttpError> {
         let label = label_of(&spec.cycle_id)?;
         let title = one_line(&defuse_mentions(&spec.title), TITLE_CHARS);
         if title.is_empty() {
@@ -409,24 +424,6 @@ impl Github {
         if existing.is_none() && scan_first {
             existing = self.find_issue_by_marker(repo, &marker)?;
         }
-        if let Some(found) = existing {
-            return Ok(IssueOutcome {
-                number: found.number,
-                url: found.url.unwrap_or_default(),
-                created: false,
-                assigned: found.assignee,
-                assignee_dropped: false,
-                due: DueOutcome::Existing,
-            });
-        }
-        // Where the due date goes: the field when the organisation has one, else the body.
-        let field = spec.due.as_ref().and_then(|_| self.due_field(repo));
-        let due_line = spec.due.is_some() && field.is_none();
-        let mut body = json!({
-            "title": title,
-            "body": issue_body(spec, due_line)?,
-            "labels": [label],
-        });
         let mut requested_logins: Vec<String> = Vec::new();
         if let Some(login) = &spec.assignee {
             let trimmed = login.trim();
@@ -444,6 +441,96 @@ impl Github {
                 requested_logins.push(trimmed.to_string());
             }
         }
+        if let Some(found) = existing {
+            if !update_existing {
+                return Ok(IssueOutcome {
+                    number: found.number,
+                    url: found.url.unwrap_or_default(),
+                    created: false,
+                    assigned: found.assignee,
+                    assignee_dropped: false,
+                    due: DueOutcome::Existing,
+                });
+            }
+            let field = spec.due.as_ref().and_then(|_| self.due_field(repo));
+            let due_line = spec.due.is_some() && field.is_none();
+            let mut patch_body = json!({
+                "title": title,
+                "body": issue_body(spec, due_line)?,
+            });
+            if !requested_logins.is_empty() {
+                patch_body["assignees"] = json!(requested_logins);
+            }
+            let patch_url = format!("{}/issues/{}", self.repo_path(repo), found.number);
+            let patched = match self.send_json(Request::patch_json(patch_url.clone(), &patch_body))
+            {
+                Err(e) if e.status == Some(422) && !requested_logins.is_empty() => {
+                    if let Some(fields) = patch_body.as_object_mut() {
+                        fields.remove("assignees");
+                    }
+                    self.send_json(Request::patch_json(patch_url, &patch_body))?
+                }
+                other => other?,
+            };
+            let url = patched
+                .get("html_url")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or(found.url)
+                .unwrap_or_default();
+            let returned_logins: Vec<String> = patched
+                .get("assignees")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(login_of).map(String::from).collect())
+                .unwrap_or_default();
+            let assigned = returned_logins.first().cloned().or(found.assignee);
+            let assignee_dropped = requested_logins.iter().any(|req| {
+                !returned_logins
+                    .iter()
+                    .any(|got| got.eq_ignore_ascii_case(req))
+            });
+            // A due date held in a custom field is not part of the body: write it there too.
+            let due = match (&spec.due, field) {
+                (Some(date), Some(field_id)) => {
+                    if self
+                        .set_due_field(repo, found.number, field_id, date)
+                        .is_ok()
+                    {
+                        DueOutcome::Field
+                    } else {
+                        // The field did not take it: write the line after all.
+                        let with_line = issue_body(spec, true)?;
+                        let patch = Request::patch_json(
+                            format!("{}/issues/{}", self.repo_path(repo), found.number),
+                            &json!({ "body": with_line }),
+                        );
+                        if self.send_json(patch).is_ok() {
+                            DueOutcome::Line
+                        } else {
+                            DueOutcome::Missing
+                        }
+                    }
+                }
+                (Some(_), None) => DueOutcome::Line,
+                (None, _) => DueOutcome::NotRequested,
+            };
+            return Ok(IssueOutcome {
+                number: found.number,
+                url,
+                created: false,
+                assigned,
+                assignee_dropped,
+                due,
+            });
+        }
+        // Where the due date goes: the field when the organisation has one, else the body.
+        let field = spec.due.as_ref().and_then(|_| self.due_field(repo));
+        let due_line = spec.due.is_some() && field.is_none();
+        let mut body = json!({
+            "title": title,
+            "body": issue_body(spec, due_line)?,
+            "labels": [label],
+        });
         if !requested_logins.is_empty() {
             body["assignees"] = json!(requested_logins);
         }

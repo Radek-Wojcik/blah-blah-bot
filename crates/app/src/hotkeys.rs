@@ -261,15 +261,20 @@ fn hotkey_error(text: &str, e: &dyn std::fmt::Display) -> IpcError {
 fn on_record_hotkey(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.recorder.is_recording() {
-        match state.recorder.stop() {
-            Ok(meeting_id) => {
+        match state.recorder.stop_with_continuation() {
+            Ok((meeting_id, continuation)) => {
                 // Run stop finalization off the global-shortcut thread so readiness probing
                 // never blocks the UI loop; idle/meetings events still fire only after
                 // automatic enqueue (or failure persistence) finishes.
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     let state = app_handle.state::<AppState>();
-                    crate::commands::finish_recording_stop(&app_handle, state.inner(), meeting_id);
+                    crate::commands::finish_recording_stop(
+                        &app_handle,
+                        state.inner(),
+                        meeting_id,
+                        continuation,
+                    );
                 });
             }
             Err(e) => tracing::error!(error = %e, "stop from hotkey failed"),

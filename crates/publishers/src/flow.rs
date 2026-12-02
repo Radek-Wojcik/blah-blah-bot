@@ -246,7 +246,12 @@ pub fn start(
         store.put_publication(&Publication {
             meeting_id: start.meeting_id.to_string(),
             cycle_id: start.cycle_id.to_string(),
-            folder: None,
+            // The folder is only reused for the same project and repository: elsewhere it
+            // would be written over a folder that belongs to another meeting.
+            folder: current
+                .as_ref()
+                .filter(|c| c.cycle_id == start.cycle_id && c.repo_key == start.repo_key)
+                .and_then(|c| c.folder.clone()),
             repo_key: start.repo_key.clone(),
             commit_sha: None,
             report_url: None,

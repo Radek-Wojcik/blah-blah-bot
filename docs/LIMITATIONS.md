@@ -37,6 +37,7 @@ These targets are missed in the Stage 8 regression run ([stage8-regression.md](.
 - **Many speakers.** Meetings were measured up to 16 speakers, with error rates of 21.3% and 27.4%. Automatic separation of more than about 8 voices from one mixed track is not promised. The requirement of up to 30 participants is an open gap (G4): separate source tracks, the participant list and voice profiles are the mitigations, not a solution.
 - Voice recognition was measured with synthetic voices: 100% of enrolled speech named correctly and no false accept among 16 new voices. On band-limited, noisy audio some different voices come close to the range of the same voice, so a suggestion should be checked (G1).
 - The speaker count cannot be bound from the project's participant list; it is not applied (G9).
+- **Continued recordings.** Speakers are separated per track, so a remote person who is heard in both the original recording and a continuation appears as two speakers until they are named or merged by hand. The microphone is always one speaker.
 - A meeting processed after its audio was deleted has no sample clips, so voices are named from the transcript.
 - The audio of a meeting is deleted after processing by default (turn on **Keep audio after processing** globally or per project to keep it). Once it is deleted, only the transcript can be corrected afterwards: the meeting cannot be transcribed, separated or matched against voices again from the audio, and no new sample clips can be cut. Audio is never deleted while a job is unfinished or failed.
 

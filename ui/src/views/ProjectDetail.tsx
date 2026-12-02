@@ -19,7 +19,14 @@ import { formatDateTimeUtc, formatDuration } from "../format";
 import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycleFacts, useMeetings, useRecordingState } from "../hooks";
 import type { Briefing, CycleDetails, MeetingSummary } from "../ipc/types";
-import { canProcess, jobStateLabel } from "../processing";
+import type { ContinueTarget } from "../navigation";
+import {
+  canProcess,
+  canShowContinueButton,
+  jobNeedsAbortPrompt,
+  isContinuationGapLong,
+  jobStateLabel,
+} from "../processing";
 import { taskCounts, tasksAsOf } from "../publish";
 import { ExternalLink } from "./ExternalLink";
 import { ImportMeetingModal } from "./ImportMeetingModal";
@@ -116,6 +123,14 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
       {meeting.job && (
         <span className={`badge badge-job-${meeting.job}`}>{jobStateLabel(meeting.job)}</span>
       )}
+      {meeting.needsReprocess && (
+        <span
+          className="badge badge-warn"
+          title="New continued audio was added to this meeting. Reprocess to update the transcript and report."
+        >
+          Needs reprocess
+        </span>
+      )}
       {meeting.speakersConfirmationNeeded && (
         <span
           className="badge badge-warn"
@@ -137,18 +152,22 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
 export function MeetingRowCard(props: {
   meeting: MeetingSummary;
   recordingMeetingId: string | null;
+  isLatestInProject?: boolean;
   onOpen: (meetingId: string) => void;
   onProcess: (meetingId: string) => void;
   onRequestReprocess?: (meeting: MeetingSummary) => void;
+  onContinue?: (meeting: MeetingSummary) => void;
   onRecover: (meetingId: string) => void;
   onDelete: (meetingId: string) => void;
 }) {
   const {
     meeting: m,
     recordingMeetingId,
+    isLatestInProject = false,
     onOpen,
     onProcess,
     onRequestReprocess,
+    onContinue,
     onRecover,
     onDelete,
   } = props;
@@ -157,7 +176,10 @@ export function MeetingRowCard(props: {
   const showSubtitle = Boolean(m.shortTitle?.trim() && m.shortTitle.trim() !== m.title);
   const safeUrl = isSafeHttpUrl(m.reportUrl) ? m.reportUrl : null;
   const isReprocess = m.job === "done";
-  const publishedLock = isReprocess && (Boolean(m.reportUrl) || m.publishLocked === true);
+  const publishedLock =
+    !m.needsReprocess && isReprocess && (Boolean(m.reportUrl) || m.publishLocked === true);
+  const showContinue = Boolean(onContinue) && canShowContinueButton(m, isLatestInProject);
+  const anotherRecordingRuns = recordingMeetingId !== null;
 
   return (
     <li className="cycle-row">
@@ -195,6 +217,18 @@ export function MeetingRowCard(props: {
         <button className="btn btn-small" type="button" onClick={() => onOpen(m.id)}>
           Open
         </button>
+        {showContinue && (
+          <button
+            className="btn btn-small"
+            type="button"
+            disabled={anotherRecordingRuns}
+            title="Continue recording into this meeting"
+            aria-label="Continue recording into this meeting"
+            onClick={() => onContinue?.(m)}
+          >
+            <span aria-hidden="true">&#9654;</span> Continue
+          </button>
+        )}
         {m.state === "recoverable" && (
           <button className="btn btn-small btn-stop" type="button" onClick={() => onRecover(m.id)}>
             Recover
@@ -259,6 +293,7 @@ export interface ProjectDetailViewProps {
   cycleId: string;
   onBack: () => void;
   onOpenMeeting: (meetingId: string) => void;
+  onContinueMeeting?: (target: ContinueTarget) => void;
   onOpenSetup?: (step?: StepId, reason?: string | null) => void;
 }
 
@@ -267,6 +302,7 @@ export function ProjectDetailView({
   cycleId,
   onBack,
   onOpenMeeting,
+  onContinueMeeting,
   onOpenSetup,
 }: ProjectDetailViewProps) {
   const backend = useBackend();
@@ -284,6 +320,11 @@ export function ProjectDetailView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [reprocessTarget, setReprocessTarget] = useState<MeetingSummary | null>(null);
+  const [continuePrompt, setContinuePrompt] = useState<{
+    meeting: MeetingSummary;
+    step: "abort" | "gap";
+    abortProcessing: boolean;
+  } | null>(null);
   const [importedMap, setImportedMap] = useState<Map<string, string>>(() => new Map());
   const [visibleMeetingsCount, setVisibleMeetingsCount] = useState(MEETINGS_PAGE_SIZE);
   const [dismissedTasks, setDismissedTasks] = useState<Set<string>>(() =>
@@ -743,14 +784,43 @@ export function ProjectDetailView({
         ) : (
           <>
             <ul className="cycle-rows" aria-label="Meetings list">
-              {visibleMeetings.map((m) => (
+              {visibleMeetings.map((m, idx) => (
                 <MeetingRowCard
                   key={m.id}
                   meeting={m}
-                  recordingMeetingId={recording.meetingId}
+                  recordingMeetingId={
+                    recording.status === "recording" ? (recording.meetingId ?? "active") : null
+                  }
+                  isLatestInProject={idx === 0}
                   onOpen={onOpenMeeting}
                   onProcess={processMeeting}
                   onRequestReprocess={setReprocessTarget}
+                  onContinue={
+                    onContinueMeeting
+                      ? (targetMeeting) => {
+                          if (jobNeedsAbortPrompt(targetMeeting.job)) {
+                            setContinuePrompt({
+                              meeting: targetMeeting,
+                              step: "abort",
+                              abortProcessing: false,
+                            });
+                          } else if (isContinuationGapLong(targetMeeting)) {
+                            setContinuePrompt({
+                              meeting: targetMeeting,
+                              step: "gap",
+                              abortProcessing: false,
+                            });
+                          } else {
+                            onContinueMeeting({
+                              meetingId: targetMeeting.id,
+                              title: targetMeeting.shortTitle?.trim() || targetMeeting.title,
+                              cycleId,
+                              abortProcessing: false,
+                            });
+                          }
+                        }
+                      : undefined
+                  }
                   onRecover={(id) => actOnMeeting(backend.recoverMeeting(id))}
                   onDelete={(id) => actOnMeeting(backend.deleteMeeting(id))}
                 />
@@ -827,6 +897,67 @@ export function ProjectDetailView({
               }}
             >
               Reprocess
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {continuePrompt && onContinueMeeting && (
+        <Modal
+          title={
+            continuePrompt.step === "abort"
+              ? "Stop processing and continue recording?"
+              : "Continue recording into an older meeting?"
+          }
+          onClose={() => setContinuePrompt(null)}
+        >
+          <p className="section-hint">
+            {continuePrompt.step === "abort" ? (
+              <>
+                <strong>{continuePrompt.meeting.shortTitle || continuePrompt.meeting.title}</strong>{" "}
+                is currently being processed. Stop processing safely and continue recording? The
+                combined recording will be processed from the beginning once you stop.
+              </>
+            ) : (
+              <>
+                More than 24 hours have passed since{" "}
+                <strong>{continuePrompt.meeting.shortTitle || continuePrompt.meeting.title}</strong>{" "}
+                ended. Are you sure you want to continue recording into this meeting instead of
+                starting a new one?
+              </>
+            )}
+          </p>
+          <div className="actions">
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => setContinuePrompt(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-record"
+              onClick={() => {
+                const { meeting: targetMeeting, step, abortProcessing } = continuePrompt;
+                if (step === "abort" && isContinuationGapLong(targetMeeting)) {
+                  setContinuePrompt({
+                    meeting: targetMeeting,
+                    step: "gap",
+                    abortProcessing: true,
+                  });
+                  return;
+                }
+                setContinuePrompt(null);
+                onContinueMeeting({
+                  meetingId: targetMeeting.id,
+                  title: targetMeeting.shortTitle?.trim() || targetMeeting.title,
+                  cycleId,
+                  abortProcessing: step === "abort" ? true : abortProcessing,
+                });
+              }}
+            >
+              {continuePrompt.step === "abort" ? "Stop and continue" : "Continue anyway"}
             </button>
           </div>
         </Modal>

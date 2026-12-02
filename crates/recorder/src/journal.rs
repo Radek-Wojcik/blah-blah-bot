@@ -106,6 +106,13 @@ pub enum Entry {
         /// Position on the session clock in milliseconds.
         offset_ms: f64,
     },
+    /// A continuation recording began on the existing meeting timeline.
+    ContinuationStart {
+        /// Wall-clock start time of the continuation, milliseconds since the Unix epoch.
+        started_unix_ms: u64,
+        /// Session-clock offset in milliseconds where the continuation starts.
+        offset_ms: f64,
+    },
     /// The session ended.
     SessionEnd {
         /// Length of the session in milliseconds.
@@ -282,6 +289,8 @@ pub struct Replay {
     pub tracks: BTreeMap<String, TrackReplay>,
     /// Screenshots as `(file, offset_ms)` in journal order.
     pub screenshots: Vec<(String, f64)>,
+    /// Session-clock offsets (ms) where continuation recordings started, in journal order.
+    pub continuations: Vec<f64>,
     /// True when a `session_end` entry was found.
     pub session_ended: bool,
     /// Session length declared by `session_end`.
@@ -312,10 +321,12 @@ pub fn replay<R: Read>(reader: R) -> Result<Replay> {
                 segment_samples,
                 format,
             } => {
-                r.started_unix_ms = started_unix_ms;
-                r.sample_rate = sample_rate;
-                r.segment_samples = segment_samples;
-                r.format = format;
+                if r.sample_rate == 0 {
+                    r.started_unix_ms = started_unix_ms;
+                    r.sample_rate = sample_rate;
+                    r.segment_samples = segment_samples;
+                    r.format = format;
+                }
             }
             Entry::TrackStart {
                 track,
@@ -373,6 +384,11 @@ pub fn replay<R: Read>(reader: R) -> Result<Replay> {
                 t.declared_total_samples = Some(total_samples);
             }
             Entry::Screenshot { file, offset_ms } => r.screenshots.push((file, offset_ms)),
+            Entry::ContinuationStart { offset_ms, .. } => {
+                r.continuations.push(offset_ms);
+                r.session_ended = false;
+                r.duration_ms = None;
+            }
             Entry::SessionEnd { duration_ms } => {
                 r.session_ended = true;
                 r.duration_ms = Some(duration_ms);

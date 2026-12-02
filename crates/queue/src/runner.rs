@@ -2,6 +2,7 @@
 //! audio cleanup run in Rust.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use store::{SampleRow, Store};
@@ -147,6 +148,26 @@ impl PipelineRunner {
 
 impl StageRunner for PipelineRunner {
     fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), RunError> {
+        self.run_inner(meeting_id, stage, None)
+    }
+
+    fn run_cancellable(
+        &self,
+        meeting_id: &str,
+        stage: Stage,
+        cancel: &AtomicBool,
+    ) -> Result<(), RunError> {
+        self.run_inner(meeting_id, stage, Some(cancel))
+    }
+}
+
+impl PipelineRunner {
+    fn run_inner(
+        &self,
+        meeting_id: &str,
+        stage: Stage,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), RunError> {
         let settings = (self.settings)();
         // Read what the stage needs, then release the store: a stage can run for an hour
         // and the UI must stay responsive meanwhile.
@@ -157,7 +178,7 @@ impl StageRunner for PipelineRunner {
         } else {
             None
         };
-        let (job, details, choice, context_ready) = {
+        let (job, details, continuations, choice, context_ready) = {
             let store = self
                 .store
                 .lock()
@@ -170,6 +191,9 @@ impl StageRunner for PipelineRunner {
                 .get_meeting(meeting_id)
                 .map_err(|e| RunError::new(e.to_string()))?
                 .ok_or_else(|| RunError::new("the meeting no longer exists"))?;
+            let continuations = store
+                .list_continuations(meeting_id)
+                .map_err(|e| RunError::new(e.to_string()))?;
             let choice = store
                 .get_llm_choice(meeting_id)
                 .map_err(|e| RunError::new(e.to_string()))?;
@@ -183,7 +207,7 @@ impl StageRunner for PipelineRunner {
                 context_ready =
                     self.prepare_context(&store, data, meeting_id, &settings.meeting_root)?;
             }
-            (job, details, choice, context_ready)
+            (job, details, continuations, choice, context_ready)
         };
         // Outside the store lock: reporting reads the queue state from the store.
         if let Some(message) = context_ready {
@@ -211,13 +235,15 @@ impl StageRunner for PipelineRunner {
                 if let Some(resolve) = &self.key_resolver {
                     cfg.llm_api_key = options.llm.as_ref().and_then(resolve);
                 }
-                worker::run_step_with(
+                let completed = worker::run_step_cancellable(
                     self.launcher.as_ref(),
                     &cfg,
                     &details,
+                    &continuations,
                     &settings.meeting_root,
                     &options,
                     step,
+                    cancel,
                     |ev| {
                         if let WorkerEvent::Progress {
                             fraction, message, ..
@@ -227,6 +253,9 @@ impl StageRunner for PipelineRunner {
                         }
                     },
                 )?;
+                if !completed {
+                    return Ok(());
+                }
                 tracing::info!(stage = stage.as_str(), step, "the worker finished");
                 if stage == Stage::Extract {
                     ensure_something_was_extracted(
@@ -289,6 +318,21 @@ impl StageRunner for PipelineRunner {
                             }
                         }
                     }
+                    if let Ok(store) = self.store.lock() {
+                        if store.meeting_needs_reprocess(meeting_id).unwrap_or(false) {
+                            let _ = store.set_meeting_needs_reprocess(meeting_id, false);
+                            // Unlock a previously published meeting so the updated draft can be
+                            // reviewed and re-published (updating the existing folder and issues).
+                            if let Ok(ops) = store.list_ops(Some(meeting_id)) {
+                                let now = now_ms();
+                                for op in ops {
+                                    if op.state == store::OpState::Done {
+                                        let _ = store.supersede_done_op(op.id, now);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -320,8 +364,11 @@ impl StageRunner for PipelineRunner {
                             cleanup::effective_retention(&store, meeting_id, settings.retention)
                                 .map_err(|e| RunError::new(e.to_string()))?;
                         cleanup::apply(&store, &job, &settings.meeting_root, retention)
-                            .map(|_| ())
-                            .map_err(|e| RunError::new(e.to_string()))
+                            .map_err(|e| RunError::new(e.to_string()))?;
+                        if store.meeting_needs_reprocess(meeting_id).unwrap_or(false) {
+                            let _ = store.set_meeting_needs_reprocess(meeting_id, false);
+                        }
+                        Ok(())
                     }
                 }
             }
