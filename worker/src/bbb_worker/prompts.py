@@ -78,8 +78,8 @@ the participants really agreed or committed to, in the schema above.
 - Lines marked (screenshot) describe what was shown on screen; use them for context and \
 names, and do not treat them as something a person said.
 - Be compact. One item per commitment or decision: never report the same agreed item twice \
-and do not split one commitment into several items. Keep `text` short (one sentence, at most \
-20 words) and do not restate the quote in it.
+and do not split one commitment into several items. Keep `text` short ({text_limit}) and do \
+not restate the quote in it.
 - A commitment is one person taking one action. Every time someone accepts or takes a task, \
 that is a commitment, even when the same action was already reported for another person or \
 with another due date earlier in the meeting: report each one as a separate item with its own \
@@ -90,24 +90,33 @@ speech: "zamówić moduł GNSS", "send the report to the client". Never use a no
 date out of `text`; they have their own fields. When the line only accepts ("Tak, zrobię to \
 do wtorku"), name the action from the request just before it, never "do it".
 - Write `text` and `summary` in {language}.
-- `summary` is two to four sentences about this window. In `summary` (and in non-task `text` \
+- `summary` is {window_sentences} about this window. In `summary` (and in non-task `text` \
 where who spoke matters), call named speakers by their exact name as written on the lines, \
 never by a general word like "participant", "speaker", "uczestnik" or "mówca". Keep unnamed \
 labels ("Speaker 2", "You" for the recorder) as written, and never invent a name.
+- Relevance: keep what matters for the project: key decisions and their reasons, numbers, \
+deadlines, people and their roles, and open questions. Leave out digressions, jokes, \
+technical hiccups of the call, small talk and trivia that have no bearing on the project (for \
+example a fly buzzing over someone's head), even when they were said aloud.
+- If the prompt contains project background (private notes of the application), use it only to \
+judge what matters and to spell names and terms. It is not a source of items and must never \
+be copied into `text` or `summary`.
 - If the window contains no items, return an empty list and still write the summary. \
 Always return `status_changes` too, empty when there is nothing to report.
 """
 
 SUMMARY_SYSTEM = """\
 You write the summary of a meeting from the summaries of its parts. Return JSON only. Write \
-{sentences} in {language}, without lists and without information that is not in the parts. Keep the names of people \
+{sentences} in {language}, without lists and without information that is not in the parts. \
+Keep what matters for the project (decisions and their reasons, numbers, deadlines, people, \
+open questions) and drop digressions and trivia. Keep the names of people \
 exactly as the parts write them, and never replace a name by a general word like "participant" \
 or "uczestnik". A speaker called "Speaker 2" or "You" has no known name: keep that label as it \
 is and do not invent a name."""
 
 SECTIONS_SYSTEM = """\
-You organise the items of a meeting report into sections. Return JSON only. Propose 3 to 7 \
-sections that group the items by theme, with short titles in {language}. A section id is \
+You organise the items of a meeting report into sections. Return JSON only. Propose \
+{section_range} sections that group the items by theme, with short titles in {language}. A section id is \
 lowercase letters, digits, hyphens or underscores and starts with a letter. Assign every item \
 to exactly one section by its item id."""
 
@@ -118,6 +127,56 @@ item to exactly one section by its item id."""
 
 def language_name(code: str) -> str:
     return NAMES.get(code, "English")
+
+
+STANDARD = "standard"
+LEVELS = ("short", STANDARD, "detailed")
+
+# Per detail level: the length of an item `text`, the sentences of a window summary, the
+# sentences of a part and the final meeting summary, and the number of sections.
+_DETAIL: dict[str, dict[str, str]] = {
+    "short": {
+        "text_limit": "one short sentence, at most 12 words",
+        "window": "one or two sentences",
+        "part": "1 to 2 sentences",
+        "final": "2 to 3 sentences",
+        "sections": "2 to 4",
+    },
+    STANDARD: {
+        "text_limit": "one sentence, at most 20 words",
+        "window": "two to four sentences",
+        "part": "2 to 4 sentences",
+        "final": "3 to 6 sentences",
+        "sections": "3 to 7",
+    },
+    "detailed": {
+        "text_limit": "one or two sentences, at most 35 words, with the reason, number or "
+        "deadline when it was said",
+        "window": "four to six sentences",
+        "part": "4 to 6 sentences",
+        "final": "5 to 8 sentences",
+        "sections": "4 to 8",
+    },
+}
+
+# Extra guidance of the user part of the extraction prompt, only for the non-default levels.
+_DETAIL_GUIDANCE = {
+    "short": (
+        "Report detail level: short. Report only the key decisions, tasks with an owner and "
+        "the open questions; leave out supporting detail."
+    ),
+    "detailed": (
+        "Report detail level: detailed. Besides decisions and tasks, report the reasons of "
+        "decisions, figures, deadlines, the people involved and the open questions, as long as "
+        "they matter for the project."
+    ),
+}
+
+
+def detail_of(context: dict[str, Any] | None) -> str:
+    """The report detail level of a context; anything unknown reads as the default."""
+    level = (context or {}).get("detail_level")
+    return level if level in LEVELS else STANDARD
 
 
 def calendar_text(meeting_date: str, days: int = CALENDAR_DAYS) -> str:
@@ -135,10 +194,15 @@ TRANSCRIPT_BEGIN = "<<<TRANSCRIPT BEGIN>>>"
 TRANSCRIPT_END = "<<<TRANSCRIPT END>>>"
 
 
-def extract_system(language: str) -> str:
+def extract_system(language: str, detail: str = STANDARD) -> str:
+    rules = _DETAIL.get(detail, _DETAIL[STANDARD])
     return (
         EXTRACT_SYSTEM.format(
-            language=language_name(language), begin=TRANSCRIPT_BEGIN, end=TRANSCRIPT_END
+            language=language_name(language),
+            begin=TRANSCRIPT_BEGIN,
+            end=TRANSCRIPT_END,
+            text_limit=rules["text_limit"],
+            window_sentences=rules["window"],
         )
         + assignment.EXTRACT_ASSIGNMENT_PROMPT_RULES
         + "\n"
@@ -153,6 +217,10 @@ def _fence_safe(text: str) -> str:
 def _clip(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+clip_text = _clip
+fence_safe = _fence_safe
 
 
 def _previous(items: list[dict[str, Any]]) -> list[str]:
@@ -211,6 +279,33 @@ def _project_style_lines(project_style: dict[str, Any], *, with_sections: bool =
     return lines
 
 
+PROJECT_MEMORY_TITLE = (
+    "Project background (private notes of the application; use them only to judge what matters "
+    "and to spell names and terms, and never copy them into your output):"
+)
+_MEMORY_PARTS = (
+    ("goal", "Goal and assumptions"),
+    ("roles", "Roles of people"),
+    ("glossary", "Terms and abbreviations"),
+    ("topics", "Ongoing topics"),
+    ("decisions", "Key decisions"),
+)
+
+
+def project_memory_block(memory: dict[str, Any] | None) -> str | None:
+    """The hidden project memory as a prompt block, or None when there is nothing to say."""
+    if not memory:
+        return None
+    lines: list[str] = []
+    for key, label in _MEMORY_PARTS:
+        value = memory.get(key)
+        raw = [value] if isinstance(value, str) else list(value or [])
+        entries = [_fence_safe(_clip(str(e), CORRECTION_TEXT_CHARS)) for e in raw if str(e).strip()]
+        if entries:
+            lines.append(f"{label}: " + "; ".join(entries))
+    return _block(PROJECT_MEMORY_TITLE, lines) if lines else None
+
+
 def speakers_block(roster: Sequence[tuple[str, str]]) -> str:
     """The speakers of a window and how each is known, as one compact line for the user part of
     the extraction prompt. `roster` is (label, status) as `windows.roster` gives it."""
@@ -250,6 +345,12 @@ def extract_user(
     ]
     if context["instruction"].strip():
         parts.append("Instruction from the cycle:\n" + context["instruction"].strip())
+    memory_block = project_memory_block(context.get("project_memory"))
+    if memory_block:
+        parts.append(memory_block)
+    guidance = _DETAIL_GUIDANCE.get(detail_of(context))
+    if guidance:
+        parts.append(guidance)
     # Extraction only gets the item phrasing, and only in Auto mode: the section list is for the
     # reduce step, where it cannot make the model skip facts that do not fit a section.
     if context.get("project_style") and context.get("mode") == "auto":
@@ -294,16 +395,24 @@ def extract_user(
     return "\n\n".join(parts)
 
 
-def summary_system(language: str, final: bool) -> str:
-    sentences = "3 to 6 sentences" if final else "2 to 4 sentences"
+def summary_system(language: str, final: bool, detail: str = STANDARD) -> str:
+    rules = _DETAIL.get(detail, _DETAIL[STANDARD])
+    sentences = rules["final"] if final else rules["part"]
     return SUMMARY_SYSTEM.format(sentences=sentences, language=language_name(language))
 
 
-def summary_user(summaries: list[str], people: Sequence[str] = ()) -> str:
+def summary_user(
+    summaries: list[str],
+    people: Sequence[str] = (),
+    memory: dict[str, Any] | None = None,
+) -> str:
     head = ""
+    memory_block = project_memory_block(memory)
+    if memory_block:
+        head = memory_block + "\n\n"
     if people:
         names = ", ".join(_fence_safe(_clip(p, SPEAKER_LABEL_CHARS)) for p in people)
-        head = f"People in the meeting (use these names): {names}\n\n"
+        head += f"People in the meeting (use these names): {names}\n\n"
     return (
         head
         + "Summaries of the parts, in time order:\n"
@@ -311,8 +420,9 @@ def summary_user(summaries: list[str], people: Sequence[str] = ()) -> str:
     )
 
 
-def sections_system(language: str) -> str:
-    return SECTIONS_SYSTEM.format(language=language_name(language))
+def sections_system(language: str, detail: str = STANDARD) -> str:
+    rules = _DETAIL.get(detail, _DETAIL[STANDARD])
+    return SECTIONS_SYSTEM.format(language=language_name(language), section_range=rules["sections"])
 
 
 def item_lines(items: list[dict[str, Any]]) -> str:
@@ -325,10 +435,14 @@ def sections_user(
     items: list[dict[str, Any]],
     instruction: str,
     project_style: dict[str, Any] | None = None,
+    memory: dict[str, Any] | None = None,
 ) -> str:
     parts: list[str] = []
     if instruction.strip():
         parts.append(f"Instruction from the cycle:\n{instruction.strip()}")
+    memory_block = project_memory_block(memory)
+    if memory_block:
+        parts.append(memory_block)
     if project_style:
         style_lines = _project_style_lines(project_style)
         if style_lines:

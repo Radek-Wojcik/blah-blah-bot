@@ -23,7 +23,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .. import assignment, dedup, draft, lang, llm_client, prompts, protocol, schema
+from .. import assignment, dedup, draft, lang, llm_client, project_memory, prompts, protocol, schema
 from ..manifest import Manifest
 from ..windows import format_clock, named_people
 from . import extract, read_json
@@ -432,11 +432,12 @@ def summarize_once(
     language: str,
     final: bool,
     people: Sequence[str] = (),
+    context: dict[str, Any] | None = None,
 ) -> str:
     done = llm_client.complete_json(
         backend,
-        system=prompts.summary_system(language, final),
-        user=prompts.summary_user(parts, people),
+        system=prompts.summary_system(language, final, prompts.detail_of(context)),
+        user=prompts.summary_user(parts, people, (context or {}).get("project_memory")),
         schema=SUMMARY_SCHEMA,
         name="summary",
         max_tokens=SUMMARY_TOKENS,
@@ -450,9 +451,11 @@ def summarize(
     language: str,
     on_call: Callable[[], None] = lambda: None,
     people: Sequence[str] = (),
+    context: dict[str, Any] | None = None,
 ) -> str:
     """Window summaries to one meeting summary; many windows are reduced in groups first.
-    `people` are the names of the speakers that have one; the model is told to keep them."""
+    `people` are the names of the speakers that have one; the model is told to keep them.
+    `context` gives the detail level and the project memory (both optional)."""
     level = [s for s in summaries if s.strip()]
     if len(level) <= 1:
         return level[0] if level else ""
@@ -461,11 +464,15 @@ def summarize(
         next_level: list[str] = []
         for group in chunks(level, prompts.SUMMARY_GROUP):
             on_call()
-            next_level.append(summarize_once(backend, group, language, final=False, people=people))
+            next_level.append(
+                summarize_once(
+                    backend, group, language, final=False, people=people, context=context
+                )
+            )
             on_call()
         level = next_level
     on_call()
-    result = summarize_once(backend, level, language, final=True, people=people)
+    result = summarize_once(backend, level, language, final=True, people=people, context=context)
     on_call()
     return result
 
@@ -700,8 +707,13 @@ def propose_sections(
     project_style = _style_of(context)
     done = llm_client.complete_json(
         backend,
-        system=prompts.sections_system(language),
-        user=prompts.sections_user(sample, context["instruction"], project_style=project_style),
+        system=prompts.sections_system(language, prompts.detail_of(context)),
+        user=prompts.sections_user(
+            sample,
+            context["instruction"],
+            project_style=project_style,
+            memory=context.get("project_memory"),
+        ),
         schema=SECTIONS_SCHEMA,
         name="sections",
         max_tokens=SECTIONS_TOKENS,
@@ -827,7 +839,9 @@ def build_draft(
 
     on_call()
     try:
-        summary = summarize(backend, [w["summary"] for w in results], language, on_call, people)
+        summary = summarize(
+            backend, [w["summary"] for w in results], language, on_call, people, context
+        )
     except llm_client.LlmError as e:
         summary = fallback_summary([w["summary"] for w in results])
         warnings.append(
@@ -913,7 +927,18 @@ def run(manifest: Manifest) -> None:
     with backend_cm as backend:
         people = speaker_names(work) if backend is not None else []
         doc, note = build_draft(manifest, context, language, backend, windows_doc, on_call, people)
-    target = draft.write_draft(work, doc)
+        # The draft comes first. The memory proposal is a bonus: it uses a backend that is
+        # already open, belongs to draft.json only (a draft.new.json may be discarded) and
+        # never fails the step.
+        target = draft.write_draft(work, doc)
+        if backend is not None and "project_memory" in context and target.name == draft.DRAFT:
+            try:
+                on_call()
+                project_memory.write_proposal(
+                    work, project_memory.propose(backend, context, doc, language)
+                )
+            except Exception:  # noqa: BLE001 - the memory is a bonus and never fails the step
+                project_memory.discard(work)
     if target.name == draft.DRAFT_NEW:
         protocol.progress(STEP, 1.0, f"{draft.DRAFT} has edits; wrote {draft.DRAFT_NEW} instead")
     else:

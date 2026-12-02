@@ -58,6 +58,13 @@ pub fn create_cycle(
     Ok(details)
 }
 
+/// "Reset project memory": forgets what the application learned about the project. The
+/// content of the memory is never sent to the UI, so this only reports whether it existed.
+#[tauri::command]
+pub fn reset_project_memory(state: State<'_, AppState>, cycle_id: String) -> IpcResult<bool> {
+    cycles::reset_project_memory(&state.recordings_root()?, &cycle_id)
+}
+
 /// Saves `cycle.yaml` when it is valid; otherwise returns the issues and writes nothing.
 #[tauri::command]
 pub fn save_cycle(

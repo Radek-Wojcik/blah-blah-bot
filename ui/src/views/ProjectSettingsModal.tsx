@@ -21,6 +21,7 @@ import type {
   CycleIssue,
   CycleParticipant,
   CycleRepoView,
+  DetailLevel,
   DetectedModels,
   DiscordBotCheck,
   DiscordBotTarget,
@@ -44,6 +45,7 @@ import { DiscordInviteBox } from "./DiscordInviteBox";
 import { DiscordParticipantPicker } from "./DiscordParticipantPicker";
 import { Modal } from "./Modal";
 import { NotionTargetFields } from "./NotionTargetFields";
+import { ProjectMemorySection } from "./ProjectMemorySection";
 import { RuleChoice } from "./RuleChoice";
 import { TemplateEditor } from "./TemplateEditor";
 
@@ -1000,6 +1002,21 @@ export function ProjectSettingsModal({
                 />
               </label>
 
+              <label>
+                Report detail level
+                <select
+                  aria-label="Report detail level"
+                  value={cycle.report.detailLevel ?? "standard"}
+                  onChange={(e) => setReport({ detailLevel: e.target.value as DetailLevel })}
+                >
+                  <option value="short">Short: key decisions, tasks and open questions</option>
+                  <option value="standard">Standard</option>
+                  <option value="detailed">
+                    Detailed: also reasons, numbers, deadlines and people
+                  </option>
+                </select>
+              </label>
+
               <div className="project-style-box" aria-label="Project style">
                 <div className="field-label-row">
                   <h4 className="field-head" style={{ margin: 0 }}>
@@ -1076,6 +1093,8 @@ export function ProjectSettingsModal({
                   );
                 })()}
               </div>
+
+              <ProjectMemorySection cycleId={cycleId} />
 
               <details className="advanced-section">
                 <summary>Advanced</summary>

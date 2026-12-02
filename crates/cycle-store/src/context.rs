@@ -12,6 +12,7 @@ use crate::cycle::Cycle;
 use crate::draft::{Draft, ItemType, LanguageSetting, ReportMode};
 use crate::error::{CycleError, Result, ValidationIssue};
 use crate::issues::{IssueLink, OpenIssue};
+use crate::memory::ProjectMemory;
 use crate::schema::{self, Schema};
 use crate::template::Template;
 use crate::time::is_iso_date;
@@ -55,6 +56,8 @@ pub struct ContextRequest<'a> {
     pub exclude_meeting_id: Option<&'a str>,
     /// Participant id in `cycle.participants` marked as "This is me / owner", when present.
     pub owner_participant_id: Option<&'a str>,
+    /// The hidden project memory, background for the model only (never published).
+    pub project_memory: Option<&'a ProjectMemory>,
     pub max_previous_items: usize,
     pub max_corrections: usize,
 }
@@ -76,6 +79,7 @@ impl<'a> ContextRequest<'a> {
             previous_dirs: &[],
             exclude_meeting_id: None,
             owner_participant_id: None,
+            project_memory: None,
             max_previous_items: DEFAULT_MAX_PREVIOUS_ITEMS,
             max_corrections: DEFAULT_MAX_CORRECTIONS,
         }
@@ -160,6 +164,7 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         "open_topics": open_topics,
         "open_issues": open_issues,
         "previous_items": previous_items,
+        "detail_level": cycle.report.detail_level,
     });
     // Only when there are some: a cycle without corrections gets the context it always had.
     if !corrections.is_empty() {
@@ -170,6 +175,11 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         .filter(|id| cycle.participants.iter().any(|p| p.id == *id))
     {
         value["owner_participant_id"] = json!(owner_id);
+    }
+
+    // Only when there is some: a project without memory gets the context it always had.
+    if let Some(memory) = req.project_memory.filter(|m| !m.is_empty()) {
+        value["project_memory"] = memory.to_context_value();
     }
 
     // Only in Auto mode when follow_style is on and the project has a learned/manual style.
@@ -1175,5 +1185,52 @@ mod tests {
         req_fixed.mode = Some(ReportMode::Fixed);
         let ctx_fixed = build_context(&req_fixed).unwrap();
         assert!(ctx_fixed.value.get("project_style").is_none());
+    }
+    #[test]
+    fn detail_level_defaults_to_standard_and_project_memory_is_optional() {
+        use crate::cycle::DetailLevel;
+        let mut c = cycle();
+        let ctx = build_context(&ContextRequest::new(&c, "2026-11-20")).unwrap();
+        assert_eq!(ctx.value["detail_level"], "standard");
+        assert!(ctx.value.get("project_memory").is_none());
+
+        c.report.detail_level = DetailLevel::Detailed;
+        let memory = ProjectMemory {
+            goal: "Build a rover".into(),
+            decisions: vec!["Use CAN bus".into()],
+            ..ProjectMemory::default()
+        };
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.project_memory = Some(&memory);
+        let ctx = build_context(&req).unwrap();
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        assert_eq!(ctx.value["detail_level"], "detailed");
+        assert_eq!(
+            ctx.value["project_memory"],
+            json!({"goal": "Build a rover", "decisions": ["Use CAN bus"]})
+        );
+
+        // An empty memory leaves the context as it always was.
+        let empty = ProjectMemory::default();
+        req.project_memory = Some(&empty);
+        assert!(build_context(&req)
+            .unwrap()
+            .value
+            .get("project_memory")
+            .is_none());
+    }
+
+    #[test]
+    fn cycle_yaml_without_detail_level_reads_standard_and_standard_is_not_written() {
+        use crate::cycle::DetailLevel;
+        let c = Cycle::new("NOMAD", "Nomad rover");
+        assert_eq!(c.report.detail_level, DetailLevel::Standard);
+        assert!(!c.to_yaml().unwrap().contains("detail_level"));
+        let mut short = Cycle::new("NOMAD", "Nomad rover");
+        short.report.detail_level = DetailLevel::Short;
+        let yaml = short.to_yaml().unwrap();
+        assert!(yaml.contains("detail_level: short"), "{yaml}");
+        let back = Cycle::from_yaml_str(&yaml).unwrap();
+        assert_eq!(back.report.detail_level, DetailLevel::Short);
     }
 }

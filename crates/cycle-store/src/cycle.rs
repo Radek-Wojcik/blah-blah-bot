@@ -52,6 +52,22 @@ pub struct GlossaryEntry {
     pub hint: Option<String>,
 }
 
+/// How much detail a report has: the project setting "Short / Standard / Detailed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetailLevel {
+    Short,
+    #[default]
+    Standard,
+    Detailed,
+}
+
+impl DetailLevel {
+    pub fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
@@ -71,6 +87,10 @@ pub struct Report {
     /// Learned report structure (section order, names, manual sections, item style).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<ProjectStyle>,
+    /// How much detail the report has. Left out of the file while Standard, so existing
+    /// files keep their bytes.
+    #[serde(default, skip_serializing_if = "DetailLevel::is_standard")]
+    pub detail_level: DetailLevel,
 }
 
 fn default_template_name() -> String {
@@ -86,6 +106,7 @@ impl Default for Report {
             by_type: BTreeMap::new(),
             follow_style: true,
             style: None,
+            detail_level: DetailLevel::Standard,
         }
     }
 }

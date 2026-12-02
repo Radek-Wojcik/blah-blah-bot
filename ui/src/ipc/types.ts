@@ -664,6 +664,9 @@ export interface VoicesData {
 // ---------- Stage 4: cycles, report modes, language-model backends, drafts ----------
 
 export type ReportMode = "fixed" | "template" | "auto" | "by-type";
+
+/** How much detail the reports of a project have. */
+export type DetailLevel = "short" | "standard" | "detailed";
 export type LanguageSetting = "auto" | "pl" | "en";
 export type PublishMode = "auto" | "on-approval" | "off";
 
@@ -858,6 +861,8 @@ export interface CycleDto {
     style?: ProjectStyleDto | null;
     /** Set by "Reset style" so that saving clears the stored style (it is otherwise kept). */
     resetStyle?: boolean;
+    /** Report detail level (default "standard" when absent). */
+    detailLevel?: DetailLevel;
   };
   targets: CycleTargets;
 }

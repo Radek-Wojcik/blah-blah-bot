@@ -183,6 +183,7 @@ function normalize(dto: CycleDto): CycleDto {
     Object.entries(c.report.byType).sort(([a], [b]) => a.localeCompare(b)),
   );
   if (c.report.followStyle === undefined) c.report.followStyle = true;
+  if (c.report.detailLevel === undefined) c.report.detailLevel = "standard";
   // Like the backend: an explicit reset clears the style whatever the form still carries.
   const reset = c.report.resetStyle === true;
   delete c.report.resetStyle;

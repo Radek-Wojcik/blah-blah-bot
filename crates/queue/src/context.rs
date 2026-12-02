@@ -220,6 +220,9 @@ pub fn prepare_context_with(
     req.exclude_meeting_id = Some(meeting_id);
     let owner_cycle_id = resolve_owner_cycle_participant_id(store, cycle_id, &data.cycle)?;
     req.owner_participant_id = owner_cycle_id.as_deref();
+    // The hidden project memory (local only; a missing or corrupt file starts fresh).
+    let memory = cycle_store::memory::load_or_seed(env.meeting_root, cycle_id, &data.cycle.name);
+    req.project_memory = Some(&memory);
     let context = build_context(&req).map_err(|e| RunError::new(format!("context: {e}")))?;
 
     write_atomic(
@@ -526,6 +529,36 @@ mod tests {
         assert_eq!(ctx["output_language"], "pl");
         assert_eq!(ctx["participants"][0]["id"], "alex");
         assert_eq!(ctx["meeting_date"], "2026-11-13");
+    }
+
+    #[test]
+    fn the_hidden_project_memory_reaches_the_context_and_a_corrupt_file_starts_fresh() {
+        let lab = lab();
+        lab.meeting("m1", NOON, Some("TEAM"));
+        // No memory file: the project starts from its name.
+        prepare_context(&lab.store, &source(), &lab.env(), "m1").unwrap();
+        let ctx = read(&lab.work("m1").join(CONTEXT_FILE));
+        assert!(cycle_store::schema::validate(Schema::Context, &ctx).is_empty());
+        assert_eq!(ctx["project_memory"]["goal"], "Project: Team.");
+        assert_eq!(ctx["detail_level"], "standard");
+
+        let memory = cycle_store::ProjectMemory {
+            goal: "Build a rover".into(),
+            roles: vec!["Alex: lead".into()],
+            ..Default::default()
+        };
+        cycle_store::memory::save(lab.root.path(), "TEAM", &memory).unwrap();
+        prepare_context(&lab.store, &source(), &lab.env(), "m1").unwrap();
+        let ctx = read(&lab.work("m1").join(CONTEXT_FILE));
+        assert_eq!(ctx["project_memory"]["goal"], "Build a rover");
+        assert_eq!(ctx["project_memory"]["roles"][0], "Alex: lead");
+
+        // A corrupt file never fails the preparation.
+        let path = cycle_store::memory::memory_path(lab.root.path(), "TEAM").unwrap();
+        fs::write(path, "{ not json").unwrap();
+        prepare_context(&lab.store, &source(), &lab.env(), "m1").unwrap();
+        let ctx = read(&lab.work("m1").join(CONTEXT_FILE));
+        assert_eq!(ctx["project_memory"]["goal"], "Project: Team.");
     }
 
     #[test]

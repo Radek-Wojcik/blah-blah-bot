@@ -82,6 +82,7 @@ export function createTauriBackend(): Backend {
     getCycle: (cycleId) => invoke("get_cycle", { cycleId }),
     createCycle: (id, name, repoId) => invoke("create_cycle", { id, name, repoId }),
     saveCycle: (cycle) => invoke("save_cycle", { cycle }),
+    resetProjectMemory: (cycleId) => invoke("reset_project_memory", { cycleId }),
     deleteProject: (cycleId, deleteMeetings, deleteFolder) =>
       invoke("delete_project", { cycleId, deleteMeetings, deleteFolder }),
     listTemplates: (cycleId) => invoke("list_templates", { cycleId }),
