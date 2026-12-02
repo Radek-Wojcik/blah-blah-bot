@@ -23,7 +23,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .. import dedup, draft, lang, llm_client, prompts, protocol, schema
+from .. import assignment, dedup, draft, lang, llm_client, prompts, protocol, schema
 from ..manifest import Manifest
 from ..windows import format_clock, named_people
 from . import extract, read_json
@@ -213,6 +213,19 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
     warnings: list[dict[str, Any]] = []
     links = {t["id"] for t in context["open_topics"]} | {i["id"] for i in context["open_issues"]}
     for it in items:
+        # Handle multi-assignee, assign_everyone, and inflected/diminutive participant names.
+        hints = assignment.normalize_item_assignees(it, context["participants"])
+        if it.get("type", "task") == "task":
+            warnings.extend(hints)
+        if it.get("assign_everyone") or len(it.get("assignees") or []) > 1:
+            it["assignee_name"] = None
+            if it["due"] is not None and not valid_due(it["due"], context["meeting_date"]):
+                it["due"] = None
+            if it["due"] is None:
+                it["certainty"]["due"] = "unknown"
+            if it["relates_to"] not in links:
+                it["relates_to"] = None
+            continue
         asked = it["assignee"]
         asked_name = _clean_assignee_name(it.get("assignee_name"))
         it["assignee"] = resolve_assignee(asked, context["participants"])
@@ -245,6 +258,35 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
         if it["relates_to"] not in links:
             it["relates_to"] = None
     return warnings
+
+
+def current_assignee_hints(
+    hints: list[dict[str, Any]], items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Window hints that still apply after deduplication: the task they point at survived
+    and still has no owner or only a doubtful one (a duplicate may have supplied a stated
+    owner); each hint appears once."""
+    by_span = {
+        (it["source"]["t_start_ms"], it["source"]["t_end_ms"]): it
+        for it in items
+        if it["type"] == "task"
+    }
+    kept: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for hint in hints:
+        span = (hint.get("t_start_ms"), hint.get("t_end_ms"))
+        it = by_span.get(span)
+        if it is None:
+            continue
+        owned = bool(it["assignee"] or it.get("assignees") or it.get("assign_everyone"))
+        if owned and it["certainty"]["assignee"] == "stated":
+            continue
+        ident = (span, hint["message"])
+        if ident in seen:
+            continue
+        seen.add(ident)
+        kept.append(hint)
+    return kept
 
 
 def number_items(items: list[dict[str, Any]]) -> None:
@@ -702,6 +744,10 @@ def draft_item(raw: dict[str, Any]) -> dict[str, Any]:
         "source": dict(raw["source"]),
         "edited": False,
     }
+    if raw.get("assignees") and len(raw["assignees"]) > 1:
+        item["assignees"] = list(raw["assignees"])
+    if raw.get("assign_everyone"):
+        item["assign_everyone"] = True
     if raw.get("assignee_name") is not None:
         item["assignee_name"] = raw["assignee_name"]
     return item
@@ -733,8 +779,10 @@ def build_draft(
     results = windows_doc["windows"]
     raw_items = [it for w in results for it in w["items"]]
     warnings = [wa for w in results for wa in w["warnings"] if wa["code"] == "window_skipped"]
+    hints = [wa for w in results for wa in w["warnings"] if wa["code"] == "assignee_unknown"]
     items = dedup.merge_duplicates(raw_items)
-    warnings += validate_items(items, context)
+    validated = validate_items(items, context)
+    warnings += current_assignee_hints(hints, items) + validated
     number_items(items)
 
     on_call()

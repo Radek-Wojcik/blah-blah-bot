@@ -126,14 +126,15 @@ def test_items_are_validated_against_the_context(tmp_path):
     assert mount["relates_to"] == "#12"
     assert by_text["Use aluminium profiles"]["relates_to"] is None  # unknown link
     bob = by_text["Bob sends the invoice"]
-    assert bob["assignee"] is None and bob["certainty"]["assignee"] == "unknown"
+    assert bob["assignee"] is None and bob["assignee_name"] == "Bob"
+    assert bob["certainty"]["assignee"] == "stated"
     assert bob["due"] == "2026-11-18" and bob["certainty"]["due"] == "stated"
     old = by_text["Sam checks the schedule"]
     assert old["assignee"] == "sam" and old["due"] is None
     assert old["certainty"] == {"assignee": "stated", "due": "unknown"}
     codes = [w["code"] for w in doc["warnings"]]
     assert codes.count("assignee_unknown") == 1
-    assert "bob" in next(w for w in doc["warnings"] if w["code"] == "assignee_unknown")["message"]
+    assert "Bob" in next(w for w in doc["warnings"] if w["code"] == "assignee_unknown")["message"]
 
 
 def test_summary_is_reduced_in_groups_for_many_windows(tmp_path):

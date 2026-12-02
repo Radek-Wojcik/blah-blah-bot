@@ -87,6 +87,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
   const [profiles, setProfiles] = useState<GlobalVoiceProfile[] | null>(null);
   const [cycles, setCycles] = useState<CycleListItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [ownerBusy, setOwnerBusy] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [sortBy, setSortBy] = useState<SortMode>("name");
@@ -514,6 +515,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                       <div className="person-main">
                         <div className="person-name-row">
                           <span className="person-name">{p.name}</span>
+                          {p.isOwner && <span className="badge badge-ok">Owner</span>}
                           <div className="person-tags">
                             {orderedProjects.length > 0 ? (
                               <>
@@ -574,11 +576,32 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                             )}
                           </div>
                         </div>
-                        <span className="person-meta">
-                          {p.sampleCount === 0
-                            ? "No voice learned yet"
-                            : `${p.sampleCount} ${p.sampleCount === 1 ? "sample" : "samples"}`}
-                        </span>
+                        <div className="person-meta-row">
+                          <span className="person-meta">
+                            {p.sampleCount === 0
+                              ? "No voice learned yet"
+                              : `${p.sampleCount} ${p.sampleCount === 1 ? "sample" : "samples"}`}
+                          </span>
+                          <label
+                            className="person-owner-toggle"
+                            title="Used for first-person tasks when no speaker is recognized"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(p.isOwner)}
+                              disabled={ownerBusy}
+                              aria-label={`This is me (owner): ${p.name}`}
+                              onChange={(e) => {
+                                const nextId = e.target.checked ? p.id : null;
+                                setOwnerBusy(true);
+                                void act(backend.setOwnerVoiceProfile(nextId)).finally(() =>
+                                  setOwnerBusy(false),
+                                );
+                              }}
+                            />
+                            <span>This is me (owner)</span>
+                          </label>
+                        </div>
                       </div>
                       <div className="person-actions">
                         {p.hasSampleClip ? (

@@ -20,6 +20,11 @@
         "properties": { "id": { "type": "string", "minLength": 1 }, "name": { "type": "string", "minLength": 1 } }
       }
     },
+    "owner_participant_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Participant id of the app owner (This is me) in this project, when marked and present. Optional."
+    },
     "glossary": {
       "type": "array",
       "items": {
