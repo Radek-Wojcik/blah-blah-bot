@@ -43,9 +43,9 @@ The **Projects** view is the home screen of the application. Each project repres
   1. Choose **Automatic local workspace** or **Connect existing repository** (local folder or Git remote URL), then enter the project name and ID.
   2. Set default output language, default report mode, optional GitHub repository link, optional Discord webhook secret reference, and optional **Local Folder Auto-Save** for `.md` notes.
 - **Project workspace (`ProjectDetail`):**
-  - **What to discuss next:** Open topics and briefing status (`Refresh` pulls the remote repository).
-  - **Action items & Tasks:** Urgent tasks sorted by overdue/due date, plus **All tasks** and **Sync GitHub issues** to inspect open and closed GitHub issues.
-  - **Meetings list:** All recordings and imported meetings belonging to the project.
+  - **What to discuss next:** Numbered open discussion topics (first 5 visible with **Show more**) and briefing status (`Refresh` pulls the remote repository).
+  - **Tasks:** Single numbered task panel with checkboxes, colour-coded **Open** / **Done** badges, issue numbers, a limit of 5 visible tasks with **Show more**, removable rows, automatically collapsed **Done** list (limit 10, scrollable), plus **All tasks** and **Sync GitHub issues** to inspect open and closed GitHub issues.
+  - **Meetings list:** Single-column list of recordings and imported meetings belonging to the project, newest first (10 visible initially with **Show more**).
 - **Import existing media (`+ Add meeting`):** Opens `ImportMeetingModal` to ingest an external audio or video file (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.mkv`, `.webm`, etc.):
   - **Audio only:** Extracts and chunks audio into 60-second 16 kHz mono WAV segments.
   - **Audio + Visual Slides:** Extracts audio and detects key slide changes from the video track into timestamped screenshots.
@@ -59,7 +59,7 @@ You can record from either the **Record** tab in the Main UI or the compact **Tr
 - **Live metering & controls:** Both views show a 12-bar live audio waveform equalizer (`WaveformEq`), elapsed time, active sources, and a **Screenshot** button.
 - **Source picker:** Sources are grouped into **Microphone**, **Applications** (desktop apps with active audio sessions, filtering out `AudioSrv`), and **Browser** (tabs captured via the Chrome extension, or `Chrome (whole browser)` fallback).
 - **Dynamic sources:** Add or remove sources mid-recording; tracks stay aligned on the session clock.
-- **Report gate:** Choose the target project, report mode, template/meeting type, and output language before recording starts.
+- **Report gate & briefing:** Choose the target project, report mode, template/meeting type, and output language before recording starts. Use **Open briefing** to jump to the project workspace, or review the selected project's **What to discuss next** and **Tasks** directly in the **Project briefing** panel below the recorder.
 - **Region screenshots:** Press the global hotkey (`Ctrl+Alt+Shift+F10` by default) to freeze the desktop, drag a rectangle, and save a timestamped PNG.
 - **Crash recovery & wake lock:** Audio writes in 60-second segments alongside an append-only journal. Crashed recordings appear as **Needs recovery** and can be recovered with at most the in-progress segment lost. A `SystemWakeLock` keeps the computer awake while recording or while jobs are scheduled/processing.
 

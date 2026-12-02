@@ -9,7 +9,17 @@ import { Main } from "./Main";
 import { MeetingDetailView } from "./MeetingDetail";
 import { Modal } from "./Modal";
 import { ProcessPrompt } from "./ProcessPrompt";
-import { formatEta, nextLocalMidnightMs, QueueView, startOfLocalDayMs } from "./Queue";
+import {
+  formatEta,
+  nextLocalMidnightMs,
+  parseLocalDateTimeMs,
+  QueueView,
+  roundUpToFiveMinutesMs,
+  scheduleInOneHourMs,
+  scheduleTonight22Ms,
+  scheduleTomorrow08Ms,
+  startOfLocalDayMs,
+} from "./Queue";
 import { RecordView } from "./RecordView";
 import { Widget } from "./Widget";
 
@@ -31,14 +41,6 @@ async function setInputValue(el: HTMLInputElement, value: string) {
   await act(async () => {
     setter.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-}
-
-async function setSelectValue(el: HTMLSelectElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
-  await act(async () => {
-    setter.call(el, value);
     el.dispatchEvent(new Event("change", { bubbles: true }));
   });
 }
@@ -76,15 +78,31 @@ describe("RecordView", () => {
     expect(host.textContent).toContain("Ctrl+Alt+Shift+F9");
     expect(host.textContent).toContain("Ctrl+Alt+Shift+F10");
 
-    // Open briefing button calls openBriefing for selected project.
+    // Open briefing is a proper styled button (not link-btn) and calls openBriefing for selected project.
+    // "New project…" link is removed from Record view, and project picker shows project names only (no IDs).
+    expect(host.textContent).not.toContain("New project");
+    const projectSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Project"]')!;
+    const optionTexts = Array.from(projectSelect.options).map((o) => o.textContent ?? "");
+    expect(optionTexts).toContain("Nomad rover");
+    expect(optionTexts.some((t) => t.includes("NOMAD"))).toBe(false);
+
     const openBriefingBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "Open briefing",
     ) as HTMLButtonElement;
     expect(openBriefingBtn).not.toBeUndefined();
+    expect(openBriefingBtn.classList.contains("btn")).toBe(true);
+    expect(openBriefingBtn.classList.contains("link-btn")).toBe(false);
     await act(async () => {
       openBriefingBtn.click();
     });
     expect(briefingSpy).toHaveBeenCalledWith("NOMAD");
+
+    // Separate briefing panel under the recording section shows topics and urgent tasks for the selected project.
+    const briefingSection = host.querySelector('section[aria-label="Project briefing"]');
+    expect(briefingSection).not.toBeNull();
+    expect(briefingSection?.textContent).toContain("Briefing · Nomad rover");
+    expect(briefingSection?.textContent).toContain("Decide the rover wheel size");
+    expect(briefingSection?.textContent).toContain("Order the battery pack");
 
     // Open tip HelpPopover.
     const helpBtn = host.querySelector(
@@ -494,7 +512,7 @@ describe("QueueView", () => {
     await flush();
     expect(setOverrideSpy).toHaveBeenLastCalledWith(null);
 
-    // Verify English schedule picker + wake lock note + scheduleJob call on waiting job.
+    // Verify prefilled schedule date/time fields + wake lock note + scheduleJob call on waiting job.
     const waitingCard = host.querySelector('article[aria-label="Budget check-in"]') as HTMLElement;
     expect(waitingCard.textContent).toContain("PC stays awake (monitors may turn off)");
 
@@ -502,21 +520,22 @@ describe("QueueView", () => {
       '[role="group"][aria-label="Schedule date and time for Budget check-in"]',
     ) as HTMLElement;
     expect(picker).not.toBeNull();
-    const yearSelect = picker.querySelector('select[aria-label="Year"]') as HTMLSelectElement;
-    const monthSelect = picker.querySelector('select[aria-label="Month"]') as HTMLSelectElement;
-    const daySelect = picker.querySelector('select[aria-label="Day"]') as HTMLSelectElement;
-    const hourSelect = picker.querySelector('select[aria-label="Hour"]') as HTMLSelectElement;
-    const minuteSelect = picker.querySelector('select[aria-label="Minute"]') as HTMLSelectElement;
-    expect(Array.from(monthSelect.options).map((o) => o.textContent)).toContain("December");
+    const dateInput = picker.querySelector('input[aria-label="Schedule date"]') as HTMLInputElement;
+    const timeInput = picker.querySelector(
+      'input[aria-label="Schedule time (24h)"]',
+    ) as HTMLInputElement;
+    expect(dateInput).not.toBeNull();
+    expect(timeInput).not.toBeNull();
+    expect(dateInput.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(timeInput.value).toMatch(/^\d{2}:\d{2}$/);
 
-    const targetYear = String(new Date().getFullYear());
-    const targetLocal = `${targetYear}-12-01T22:30`;
-    const expectedMs = new Date(targetLocal).getTime();
-    await setSelectValue(yearSelect, targetYear);
-    await setSelectValue(monthSelect, "12");
-    await setSelectValue(daySelect, "01");
-    await setSelectValue(hourSelect, "22");
-    await setSelectValue(minuteSelect, "30");
+    const futureDate = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const targetDate = `${futureDate.getFullYear()}-${pad2(futureDate.getMonth() + 1)}-${pad2(futureDate.getDate())}`;
+    const targetTime = "22:30";
+    const expectedMs = parseLocalDateTimeMs(targetDate, targetTime)!;
+    await setInputValue(dateInput, targetDate);
+    await setInputValue(timeInput, targetTime);
 
     const scheduleBtn = Array.from(waitingCard.querySelectorAll("button")).find(
       (b) => b.textContent === "Schedule",
@@ -848,6 +867,232 @@ describe("QueueView", () => {
     const meetings = await backend.listMeetings();
     expect(meetings.some((m) => m.id === "m5")).toBe(true);
     expect(meetings.some((m) => m.id === "m2")).toBe(true);
+  });
+
+  it("shows Clear all to the left of Show finished only when enabled and dismisses finished/failed after confirmation", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const dismissSpy = vi.spyOn(backend, "dismissJob");
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    // Hidden when "Show finished" is off.
+    expect(host.querySelector(".queue-clear-all")).toBeNull();
+
+    const toggle = host.querySelector(
+      '.queue-show-finished input[type="checkbox"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      toggle.click();
+    });
+    await flush();
+
+    // Appears to the left of "Show finished" when enabled.
+    const controls = host.querySelector(".page-head-controls") as HTMLElement;
+    const clearBtn = controls.querySelector(".queue-clear-all") as HTMLButtonElement;
+    const showFinishedLabel = controls.querySelector(".queue-show-finished") as HTMLElement;
+    expect(clearBtn).not.toBeNull();
+    expect(clearBtn.textContent).toBe("Clear all");
+    expect(
+      Boolean(
+        clearBtn.compareDocumentPosition(showFinishedLabel) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ),
+    ).toBe(true);
+
+    // Clicking opens confirmation modal; Cancel keeps entries.
+    await act(async () => {
+      clearBtn.click();
+    });
+    await flush();
+    const dialog1 = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog1).not.toBeNull();
+    expect(dialog1.textContent).toContain("Clear finished jobs");
+    const cancelBtn = Array.from(dialog1.querySelectorAll("button")).find(
+      (b) => b.textContent === "Cancel",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    await flush();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(dismissSpy).not.toHaveBeenCalled();
+
+    // Confirming dismisses all visible finished and failed jobs, keeping active ones and meetings.
+    await act(async () => {
+      clearBtn.click();
+    });
+    await flush();
+    const dialog2 = host.querySelector('[role="dialog"]') as HTMLElement;
+    const confirmBtn = Array.from(dialog2.querySelectorAll("button")).find(
+      (b) => b.textContent === "Clear all",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flush(6);
+
+    expect(dismissSpy).toHaveBeenCalledWith("m5");
+    expect(dismissSpy).toHaveBeenCalledWith("m2");
+    expect(dismissSpy).not.toHaveBeenCalledWith("m4");
+    expect(dismissSpy).not.toHaveBeenCalledWith("m3");
+    expect(host.querySelector('article[aria-label="ORBIT weekly sync"]')).toBeNull();
+    expect(host.querySelector('article[aria-label="Ground station planning"]')).toBeNull();
+    expect(host.querySelector('article[aria-label="Thruster review"]')).not.toBeNull();
+    expect(host.querySelector('article[aria-label="Budget check-in"]')).not.toBeNull();
+
+    // Turning off "Show finished" hides "Clear all" again.
+    await act(async () => {
+      toggle.click();
+    });
+    await flush();
+    expect(host.querySelector(".queue-clear-all")).toBeNull();
+  });
+
+  it("excludes finished entries older than 7 days even when Show finished is on (fake clock)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeNow = new Date(2026, 11, 10, 12, 0, 0).getTime();
+      vi.setSystemTime(fakeNow);
+      const dayMs = 24 * 60 * 60 * 1000;
+
+      const backend = createMockBackend({ clockRate: 0 });
+      const doneTemplate = (await backend.queueState()).jobs.find((j) => j.state === "done")!;
+      vi.spyOn(backend, "queueState").mockResolvedValue({
+        gpuOverride: null,
+        jobs: [
+          {
+            ...doneTemplate,
+            meetingId: "done-2d",
+            title: "Two days old",
+            finishedUnixMs: fakeNow - 2 * dayMs,
+          },
+          {
+            ...doneTemplate,
+            meetingId: "done-8d",
+            title: "Eight days old",
+            finishedUnixMs: fakeNow - 8 * dayMs,
+          },
+        ],
+      });
+
+      await act(async () => {
+        root.render(
+          <BackendProvider value={backend}>
+            <QueueView />
+          </BackendProvider>,
+        );
+      });
+      await flush(6);
+
+      expect(host.querySelector('article[aria-label="Two days old"]')).toBeNull();
+      expect(host.querySelector('article[aria-label="Eight days old"]')).toBeNull();
+
+      const toggle = host.querySelector(
+        '.queue-show-finished input[type="checkbox"]',
+      ) as HTMLInputElement;
+      await act(async () => {
+        toggle.click();
+      });
+      await flush();
+
+      expect(host.querySelector('article[aria-label="Two days old"]')).not.toBeNull();
+      expect(host.querySelector('article[aria-label="Eight days old"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prefills schedule start rounded up to 5 min, applies quick buttons, and rejects past times", async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeNow = new Date(2026, 11, 2, 14, 12, 15).getTime();
+      vi.setSystemTime(fakeNow);
+
+      expect(roundUpToFiveMinutesMs(fakeNow)).toBe(new Date(2026, 11, 2, 14, 15, 0).getTime());
+      expect(roundUpToFiveMinutesMs(new Date(2026, 11, 2, 14, 15, 0).getTime())).toBe(
+        new Date(2026, 11, 2, 14, 20, 0).getTime(),
+      );
+      expect(scheduleInOneHourMs(fakeNow)).toBe(new Date(2026, 11, 2, 15, 12, 0).getTime());
+      expect(scheduleTonight22Ms(fakeNow)).toBe(new Date(2026, 11, 2, 22, 0, 0).getTime());
+      expect(scheduleTonight22Ms(new Date(2026, 11, 2, 22, 30, 0).getTime())).toBe(
+        new Date(2026, 11, 3, 22, 0, 0).getTime(),
+      );
+      expect(scheduleTomorrow08Ms(fakeNow)).toBe(new Date(2026, 11, 3, 8, 0, 0).getTime());
+
+      const backend = createMockBackend({ clockRate: 0 });
+      const scheduleSpy = vi.spyOn(backend, "scheduleJob");
+
+      await act(async () => {
+        root.render(
+          <BackendProvider value={backend}>
+            <QueueView />
+          </BackendProvider>,
+        );
+      });
+      await flush(6);
+
+      const waitingCard = host.querySelector(
+        'article[aria-label="Budget check-in"]',
+      ) as HTMLElement;
+      const dateInput = waitingCard.querySelector(
+        'input[aria-label="Schedule date"]',
+      ) as HTMLInputElement;
+      const timeInput = waitingCard.querySelector(
+        'input[aria-label="Schedule time (24h)"]',
+      ) as HTMLInputElement;
+
+      // Prefilled with current time rounded up to 5 minutes.
+      expect(dateInput.value).toBe("2026-12-02");
+      expect(timeInput.value).toBe("14:15");
+
+      // Quick buttons update date & time fields.
+      const quickBtn = (label: string) =>
+        Array.from(waitingCard.querySelectorAll("button")).find(
+          (b) => b.textContent === label,
+        ) as HTMLButtonElement;
+
+      await act(async () => {
+        quickBtn("In 1 hour").click();
+      });
+      expect(dateInput.value).toBe("2026-12-02");
+      expect(timeInput.value).toBe("15:12");
+
+      await act(async () => {
+        quickBtn("Tonight 22:00").click();
+      });
+      expect(dateInput.value).toBe("2026-12-02");
+      expect(timeInput.value).toBe("22:00");
+
+      await act(async () => {
+        quickBtn("Tomorrow 08:00").click();
+      });
+      expect(dateInput.value).toBe("2026-12-03");
+      expect(timeInput.value).toBe("08:00");
+
+      // Past time is rejected with an alert message.
+      await setInputValue(dateInput, "2026-12-02");
+      await setInputValue(timeInput, "13:00");
+      const scheduleBtn = Array.from(waitingCard.querySelectorAll("button")).find(
+        (b) => b.textContent === "Schedule",
+      ) as HTMLButtonElement;
+      await act(async () => {
+        scheduleBtn.click();
+      });
+      await flush();
+
+      expect(scheduleSpy).not.toHaveBeenCalled();
+      expect(waitingCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "Scheduled time must be in the future.",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("omits position badge on running job and updates waiting badges live when head finishes", async () => {

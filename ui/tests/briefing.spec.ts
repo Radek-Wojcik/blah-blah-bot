@@ -18,12 +18,14 @@ test.describe("project briefing on the mock backend", () => {
     // The clone is updated in the background; the date moves from the last pull to today.
     await expect(page.locator(".brief-status")).toHaveText(/^State as of 2026-11-13\./);
     await expect(
-      page.getByRole("region", { name: "Action items and tasks" }).locator(".chip"),
-    ).toHaveText("7 open tasks, 2 overdue · 2 open topics");
+      page.getByRole("region", { name: "Tasks", exact: true }).locator(".chip"),
+    ).toHaveText("7 open tasks, 2 overdue");
 
-    // Top 5 urgent tasks are shown first (overdue, then earliest due date).
-    const top = page.getByRole("list", { name: "Top action items" }).getByRole("listitem");
+    // Top 5 urgent tasks are shown first (overdue, then earliest due date), numbered 1..5.
+    const top = page.getByRole("list", { name: "Open tasks" }).getByRole("listitem");
     await expect(top).toHaveCount(5);
+    await expect(top.nth(0)).toContainText("1.");
+    await expect(top.nth(0)).toContainText("Open");
     await expect(top.nth(0)).toContainText("Order the battery pack");
     await expect(top.nth(0)).toContainText("Jan Demo · Overdue by 3 days (2026-11-10) · Issue #12");
     await expect(top.nth(1)).toContainText("Prepare the test plan for the field trip");
@@ -39,7 +41,7 @@ test.describe("project briefing on the mock backend", () => {
 
     // Remaining tasks without due dates are inside the collapsible overflow.
     await page.getByText("Show 2 more tasks").click();
-    const extra = page.getByRole("list", { name: "More action items" });
+    const extra = page.getByRole("list", { name: "More tasks" });
     await expect(extra).toContainText("Ask the supplier about the delivery date");
     await expect(extra).toContainText("Unassigned · No due date");
     await expect(extra).toContainText("Check the GNSS antenna placement");
@@ -55,7 +57,7 @@ test.describe("project briefing on the mock backend", () => {
     await page.getByText("Done (1)").click();
     await expect(
       page
-        .getByRole("region", { name: "Action items and tasks" })
+        .getByRole("region", { name: "Tasks", exact: true })
         .getByRole("list", { name: "Done tasks" }),
     ).toContainText("Order the battery");
 
@@ -66,7 +68,7 @@ test.describe("project briefing on the mock backend", () => {
   test("opens directly by its address", async ({ page }) => {
     await page.goto(`${MAIN}&page=project&cycle=NOMAD`);
     await expect(page.getByRole("heading", { name: "Nomad rover", level: 2 })).toBeVisible();
-    await expect(page.getByRole("list", { name: "Top action items" })).toContainText(
+    await expect(page.getByRole("list", { name: "Open tasks" })).toContainText(
       "Overdue by 1 day (2026-11-12)",
     );
 
@@ -95,7 +97,7 @@ test.describe("project briefing on the mock backend", () => {
     );
     await expect(status).toHaveClass(/brief-stale/);
     await expect(page.getByText("No open discussion topics right now.")).toBeVisible();
-    await expect(page.getByText("No open action items for this project.")).toBeVisible();
+    await expect(page.getByText("No open tasks for this project.")).toBeVisible();
   });
 
   test("a local repository has nothing to update", async ({ page }) => {

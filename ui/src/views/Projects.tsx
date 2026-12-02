@@ -178,8 +178,8 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
               <li key={c.id}>
                 <article className="panel" aria-label={`Project ${c.name}`}>
                   <div className="panel-body">
-                    <h3 className="card-title">
-                      {c.name} <span className="cycle-id">{c.id}</span>
+                    <h3 className="card-title" title={`Project ID: ${c.id}`}>
+                      {c.name}
                       {c.offline && <span className="badge badge-job-failed">Offline</span>}
                       {!c.valid && <span className="badge badge-job-failed">Needs fixing</span>}
                     </h3>

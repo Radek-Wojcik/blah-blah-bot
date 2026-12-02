@@ -126,6 +126,25 @@ export function ProjectSettingsModal({
   const [botChecking, setBotChecking] = useState(false);
   const [botCheck, setBotCheck] = useState<DiscordBotCheck | null>(null);
   const [botCheckError, setBotCheckError] = useState<string | null>(null);
+  const [copiedProjectId, setCopiedProjectId] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    },
+    [],
+  );
+  const copyProjectId = async (id: string) => {
+    try {
+      if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(id);
+      setCopiedProjectId(true);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopiedProjectId(false), 1800);
+    } catch {
+      setCopiedProjectId(false);
+    }
+  };
 
   const projectIdInputId = useId();
   const reportFolderInputId = useId();
@@ -476,7 +495,7 @@ export function ProjectSettingsModal({
   };
 
   return (
-    <Modal title={`Project Settings · ${cycle?.name ?? cycleId}`} onClose={onClose} wide>
+    <Modal title={`Project Settings · ${cycle?.name ?? "Project"}`} onClose={onClose} wide>
       <div className="pane-toggle" role="tablist" aria-label="Project settings sections">
         <button
           type="button"
@@ -715,16 +734,6 @@ export function ProjectSettingsModal({
           {tab === "people" && (
             <>
               <div className="form-row">
-                <div className="field-block">
-                  <div className="field-label-row">
-                    <label htmlFor={projectIdInputId}>Project ID</label>
-                    <HelpPopover
-                      title="Project ID"
-                      text="The folder name in the repository and issue label prefix. It cannot be renamed after creation."
-                    />
-                  </div>
-                  <input id={projectIdInputId} value={cycle.id} readOnly aria-readonly="true" />
-                </div>
                 <label>
                   Project name
                   <input
@@ -735,6 +744,28 @@ export function ProjectSettingsModal({
                   <FieldProblems issues={issues} path="name" />
                 </label>
               </div>
+              <details className="brief-done" style={{ marginTop: 0 }}>
+                <summary>Advanced</summary>
+                <div className="field-block">
+                  <div className="field-label-row">
+                    <label htmlFor={projectIdInputId}>Project ID</label>
+                    <HelpPopover
+                      title="Project ID"
+                      text="The internal folder name in the repository and issue label prefix. It cannot be renamed after creation."
+                    />
+                  </div>
+                  <span className="path-row">
+                    <input id={projectIdInputId} value={cycle.id} readOnly aria-readonly="true" />
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      onClick={() => void copyProjectId(cycle.id)}
+                    >
+                      {copiedProjectId ? "Copied" : "Copy"}
+                    </button>
+                  </span>
+                </div>
+              </details>
 
               <h4 className="field-head">Participants</h4>
               <p className="section-hint">

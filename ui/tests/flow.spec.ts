@@ -16,9 +16,9 @@ test.describe("briefing to detected call to recording with a tab to processing",
       .click();
     await expect(page.getByRole("heading", { name: "Nomad rover", level: 2 })).toBeVisible();
     await expect(
-      page.getByRole("region", { name: "Action items and tasks" }).locator(".chip"),
-    ).toHaveText("7 open tasks, 2 overdue · 2 open topics");
-    await expect(page.getByRole("list", { name: "Top action items" })).toContainText(
+      page.getByRole("region", { name: "Tasks", exact: true }).locator(".chip"),
+    ).toHaveText("7 open tasks, 2 overdue");
+    await expect(page.getByRole("list", { name: "Open tasks" })).toContainText(
       "Order the battery pack",
     );
 

@@ -3329,6 +3329,48 @@ textarea {
 .brief-done-text {
   text-decoration: line-through;
 }
+.brief-done-scroll {
+  max-height: 22rem;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.task-index {
+  flex: 0 0 auto;
+  min-width: 1.75em;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  text-align: right;
+  margin-right: 4px;
+}
+.task-check {
+  margin-right: 6px;
+}
+.task-issue-num {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--cyan);
+  text-decoration: none;
+}
+a.task-issue-num:hover {
+  text-decoration: underline;
+}
+.task-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.task-remove-btn {
+  opacity: 0.72;
+}
+.task-remove-btn:hover,
+.task-remove-btn:focus-visible {
+  opacity: 1;
+}
+.record-briefing-panel {
+  margin-top: var(--gap);
+}
 
 /* ---------- UX Overhaul: Fullscreen Responsive Grids & Shared Components ---------- */
 
@@ -3779,6 +3821,63 @@ textarea {
   letter-spacing: normal;
 }
 
+.schedule-dt-header {
+  color: var(--text);
+  background: var(--panel-2);
+  padding: 2px 6px;
+  font-weight: 600;
+  width: fit-content;
+}
+
+.schedule-dt-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.schedule-dt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+}
+
+.gate-new .schedule-dt-field-label {
+  color: var(--text);
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.gate-new .schedule-dt-input {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  padding: 0.45em 0.6em;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+  color-scheme: dark;
+}
+
+.gate-new .schedule-dt-input:hover,
+.gate-new .schedule-dt-input:focus {
+  border-color: var(--cyan);
+}
+
+.schedule-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.schedule-quick-btn {
+  font-size: 0.78rem;
+  padding: 0.25em 0.65em;
+}
+
 /* UnsavedBar */
 .unsaved-bar {
   display: flex;
@@ -3868,27 +3967,12 @@ textarea {
 
 /* ---------- Wide windows (1500px and up) ---------- */
 
-/* Meeting rows flow into several columns instead of one very long line. */
+/* Meeting rows flow into several columns where wide layout is explicitly enabled. */
 .cycle-rows-wide {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 640px), 1fr));
   gap: 6px var(--gap);
   align-items: start;
-}
-
-/* The Tasks panel sits under the two top panels on a medium window. */
-.project-top-grid > :nth-child(3) {
-  grid-column: 1 / -1;
-}
-
-@media (min-width: 1900px) {
-  /* Three panels side by side; the Tasks panel joins the row. */
-  .project-top-grid {
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
-  }
-  .project-top-grid > :nth-child(3) {
-    grid-column: auto;
-  }
 }
 
 .prefs-col-stack {

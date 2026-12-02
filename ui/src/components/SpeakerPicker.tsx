@@ -54,6 +54,7 @@ export function projectBadgeStyle(projectId: string): {
 export function filterSpeakerOptions(
   options: readonly SpeakerOption[],
   query: string,
+  projectNames?: ReadonlyMap<string, string>,
 ): SpeakerOption[] {
   const tokens = query
     .trim()
@@ -65,7 +66,8 @@ export function filterSpeakerOptions(
     tokens.length === 0
       ? [...options]
       : options.filter((opt) => {
-          const haystack = `${opt.name} ${opt.projects.join(" ")}`.toLowerCase();
+          const projectLabels = opt.projects.map((p) => projectNames?.get(p) ?? p);
+          const haystack = `${opt.name} ${projectLabels.join(" ")}`.toLowerCase();
           return tokens.every((tok) => haystack.includes(tok));
         });
 
@@ -93,6 +95,8 @@ function samePlacement(a: PopoverPlacement | null, b: PopoverPlacement): boolean
 export function SpeakerPicker(props: {
   voiceLabel: string;
   currentProjectId: string | null;
+  currentProjectName?: string | null;
+  projectNames?: ReadonlyMap<string, string>;
   options: readonly SpeakerOption[];
   selectedId: string | null;
   selectedLabel: string | null;
@@ -104,6 +108,8 @@ export function SpeakerPicker(props: {
   const {
     voiceLabel,
     currentProjectId,
+    currentProjectName,
+    projectNames,
     options,
     selectedId,
     selectedLabel,
@@ -217,7 +223,10 @@ export function SpeakerPicker(props: {
     };
   }, [open, closePicker]);
 
-  const filtered = useMemo(() => filterSpeakerOptions(options, query), [options, query]);
+  const filtered = useMemo(
+    () => filterSpeakerOptions(options, query, projectNames),
+    [options, query, projectNames],
+  );
   const visible = filtered.slice(0, visibleCount);
   const remaining = Math.max(0, filtered.length - visible.length);
 
@@ -319,8 +328,9 @@ export function SpeakerPicker(props: {
                   key={proj}
                   className="badge speaker-project-badge"
                   style={projectBadgeStyle(proj)}
+                  title={`Project ID: ${proj}`}
                 >
-                  {proj}
+                  {projectNames?.get(proj) ?? "Project"}
                 </span>
               ))
             ) : (
@@ -394,7 +404,11 @@ export function SpeakerPicker(props: {
                 aria-labelledby={`${baseId}-current`}
               >
                 <div id={`${baseId}-current`} className="speaker-picker-group-label">
-                  {currentProjectId ? `Project: ${currentProjectId}` : "Current project"}
+                  {currentProjectName
+                    ? `Project: ${currentProjectName}`
+                    : currentProjectId
+                      ? `Project: ${projectNames?.get(currentProjectId) ?? "current"}`
+                      : "Current project"}
                 </div>
                 <ul role="none">{currentGroup.map(renderRow)}</ul>
               </div>

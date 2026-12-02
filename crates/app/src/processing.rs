@@ -42,6 +42,10 @@ const WAIT_POLL: Duration = Duration::from_secs(5);
 const GPU_WAIT_POLL: Duration = Duration::from_secs(1);
 /// Minimum time between two queue events caused by progress lines.
 const EVENT_THROTTLE: Duration = Duration::from_millis(250);
+/// Finished or failed queue entries older than this are purged from the queue table.
+pub const JOB_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Interval between periodic queue-history cleanups.
+const DAILY_PURGE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn next_driver_poll(counting_down: bool, earliest_schedule_wait: Option<Duration>) -> Duration {
     let base = if counting_down {
@@ -552,6 +556,7 @@ pub struct Processing {
     /// The last queue state sent to the UI, as JSON; unchanged states are not sent again.
     last_queue_json: Mutex<String>,
     driver_running: Arc<AtomicBool>,
+    purge_thread_started: AtomicBool,
     models_busy: Arc<AtomicBool>,
     /// Keys of the models being downloaded while `models_busy` is set.
     models_active: Arc<Mutex<Vec<String>>>,
@@ -707,6 +712,7 @@ impl Processing {
             ),
             last_queue_json: Mutex::new(String::new()),
             driver_running: Arc::default(),
+            purge_thread_started: AtomicBool::new(false),
             models_busy: Arc::default(),
             models_active: Arc::default(),
             models_cancel: Arc::default(),
@@ -766,6 +772,7 @@ impl Processing {
             ),
             last_queue_json: Mutex::new(String::new()),
             driver_running: Arc::default(),
+            purge_thread_started: AtomicBool::new(false),
             models_busy: Arc::default(),
             models_active: Arc::default(),
             models_cancel: Arc::default(),
@@ -1061,8 +1068,11 @@ impl Processing {
         }
     }
 
-    /// Resume jobs interrupted by a crash or exit. Call once at start.
+    /// Resume jobs interrupted by a crash or exit, purge expired queue entries, and start the
+    /// daily cleanup schedule. Call once at start.
     pub fn resume_interrupted(self: &Arc<Self>) {
+        self.purge_expired_jobs();
+        self.start_daily_purge();
         match self.supervisor.recover() {
             Ok(v) if !v.is_empty() => {
                 tracing::warn!(count = v.len(), "resuming interrupted processing");
@@ -1070,6 +1080,57 @@ impl Processing {
             }
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "could not recover the queue"),
+        }
+    }
+
+    /// Remove finished or failed job rows older than 7 days from the queue table (meetings,
+    /// recording files, and drafts are never touched). Returns the number of rows removed.
+    pub fn purge_expired_jobs(&self) -> usize {
+        self.purge_expired_jobs_at(queue::now_ms())
+    }
+
+    /// Same as [`Self::purge_expired_jobs`], using an explicit timestamp for deterministic tests.
+    pub fn purge_expired_jobs_at(&self, now_ms: i64) -> usize {
+        let cutoff = now_ms.saturating_sub(JOB_RETENTION_MS);
+        let deleted = match self.store.lock() {
+            Ok(store) => match store.purge_expired_jobs(cutoff) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::error!(error = %e, "could not purge expired queue jobs");
+                    return 0;
+                }
+            },
+            Err(_) => return 0,
+        };
+        if deleted > 0 {
+            tracing::info!(count = deleted, "purged expired queue jobs");
+            self.emit_queue();
+        }
+        deleted
+    }
+
+    /// Start the once-a-day cleanup thread if it is not already running.
+    fn start_daily_purge(self: &Arc<Self>) {
+        if self.purge_thread_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        if let Err(e) = std::thread::Builder::new()
+            .name("queue-purge".into())
+            .spawn(move || Self::daily_purge_loop(weak, DAILY_PURGE_INTERVAL, queue::now_ms))
+        {
+            tracing::error!(error = %e, "could not start the daily queue purge thread");
+            self.purge_thread_started.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn daily_purge_loop(weak: std::sync::Weak<Self>, interval: Duration, clock: impl Fn() -> i64) {
+        loop {
+            std::thread::sleep(interval);
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            this.purge_expired_jobs_at(clock());
         }
     }
 
@@ -4013,5 +4074,154 @@ mod tests {
         let clamped = ps.voice_settings_with_threshold(0.55);
         assert_eq!(clamped.thresholds.accept, 0.55);
         assert_eq!(clamped.thresholds.suggest, 0.55);
+    }
+
+    #[test]
+    fn purge_expired_jobs_at_respects_seven_day_cutoff_and_preserves_meeting_files_and_draft() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let day0 = 100 * DAY_MS;
+
+        let dir = test_tmp::TestDir::new("proc-purge-expired");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+
+        // Create meeting folders with recording audio and draft files on disk.
+        let done_dir = dir.path().join("m-done");
+        std::fs::create_dir_all(&done_dir).unwrap();
+        let rec_file = done_dir.join("mic.wav");
+        let draft_file = done_dir.join("draft.json");
+        std::fs::write(&rec_file, b"audio-bytes").unwrap();
+        std::fs::write(&draft_file, b"{\"summary\":\"kept\"}").unwrap();
+
+        {
+            let s = store.lock().unwrap();
+            for id in ["m-done", "m-failed", "m-queued"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: day0,
+                    duration_ms: Some(1_000),
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+                s.create_job(id, &stage_names, "{}", day0).unwrap();
+            }
+            for st in &stage_names {
+                s.set_stage_status("m-done", st, StageStatus::Done, None, day0)
+                    .unwrap();
+            }
+            s.set_stage_status(
+                "m-failed",
+                stage_names[0],
+                StageStatus::Failed,
+                Some("boom"),
+                day0,
+            )
+            .unwrap();
+        }
+
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+
+        // Day 6: nothing is purged yet.
+        assert_eq!(proc.purge_expired_jobs_at(day0 + 6 * DAY_MS), 0);
+        let q6 = proc.queue_state().unwrap();
+        assert!(q6.jobs.iter().any(|j| j.meeting_id == "m-done"));
+        assert!(q6.jobs.iter().any(|j| j.meeting_id == "m-failed"));
+        assert!(q6.jobs.iter().any(|j| j.meeting_id == "m-queued"));
+
+        // Day 7 + 1 ms: finished and failed jobs are removed from queue_state and store;
+        // queued job, meeting rows, recording files, and draft remain untouched.
+        assert_eq!(proc.purge_expired_jobs_at(day0 + JOB_RETENTION_MS + 1), 2);
+        let q7 = proc.queue_state().unwrap();
+        assert!(!q7.jobs.iter().any(|j| j.meeting_id == "m-done"));
+        assert!(!q7.jobs.iter().any(|j| j.meeting_id == "m-failed"));
+        assert!(q7.jobs.iter().any(|j| j.meeting_id == "m-queued"));
+
+        let s = store.lock().unwrap();
+        assert!(s.get_job("m-done").unwrap().is_none());
+        assert!(s.get_job("m-failed").unwrap().is_none());
+        assert!(s.get_meeting("m-done").unwrap().is_some());
+        assert!(s.get_meeting("m-failed").unwrap().is_some());
+        assert!(rec_file.is_file());
+        assert!(draft_file.is_file());
+    }
+
+    #[test]
+    fn daily_purge_loop_runs_with_fake_clock_and_stops_when_dropped() {
+        use std::sync::atomic::AtomicI64;
+
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let day0 = 100 * DAY_MS;
+
+        let dir = test_tmp::TestDir::new("proc-daily-purge-loop");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m-exp".into(),
+                title: "Expiring".into(),
+                started_unix_ms: day0,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m-exp".into(),
+            })
+            .unwrap();
+            s.create_job("m-exp", &stage_names, "{}", day0).unwrap();
+            for st in &stage_names {
+                s.set_stage_status("m-exp", st, StageStatus::Done, None, day0)
+                    .unwrap();
+            }
+        }
+
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        let fake_now = Arc::new(AtomicI64::new(day0 + 6 * DAY_MS));
+        let weak = Arc::downgrade(&proc);
+        let clock_ref = fake_now.clone();
+        let handle = std::thread::spawn(move || {
+            Processing::daily_purge_loop(weak, Duration::from_millis(10), move || {
+                clock_ref.load(Ordering::SeqCst)
+            });
+        });
+
+        // At day 6 the job must remain.
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(store.lock().unwrap().get_job("m-exp").unwrap().is_some());
+
+        // Advance the fake clock past 7 days: the next tick purges the job row.
+        fake_now.store(day0 + 8 * DAY_MS, Ordering::SeqCst);
+        let mut purged = false;
+        for _ in 0..50 {
+            if store.lock().unwrap().get_job("m-exp").unwrap().is_none() {
+                purged = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            purged,
+            "daily_purge_loop should purge once fake clock passes 7 days"
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_meeting("m-exp")
+            .unwrap()
+            .is_some());
+
+        // Dropping Processing causes the loop to exit cleanly.
+        drop(proc);
+        handle.join().unwrap();
     }
 }
