@@ -496,6 +496,8 @@ export interface Backend {
   autoDetectModels(): Promise<DetectedModels>;
   /** List all voice profiles across all projects with project memberships and sample clip state. */
   listAllVoiceProfiles(): Promise<GlobalVoiceProfile[]>;
+  /** Mark at most one voice profile as "This is me / owner" (or pass null to clear). */
+  setOwnerVoiceProfile(participantId: string | null): Promise<void>;
   /** Read a participant's preserved sample clip WAV bytes. */
   voiceProfileSampleClip(participantId: string): Promise<number[]>;
   /** Manually enroll a 15-30 s voice sample for a participant. */

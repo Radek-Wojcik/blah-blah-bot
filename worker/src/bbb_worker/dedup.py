@@ -45,6 +45,11 @@ def close_in_time(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _owner_key(item: dict[str, Any]) -> str | None:
+    if item.get("assign_everyone"):
+        return "__everyone__"
+    assignees = item.get("assignees") or []
+    if len(assignees) > 1:
+        return ",".join(sorted(a.strip().casefold() for a in assignees if isinstance(a, str)))
     if item["assignee"] is not None:
         return item["assignee"].casefold()
     name = item.get("assignee_name")
@@ -72,7 +77,12 @@ def is_duplicate(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 def _completeness(item: dict[str, Any]) -> tuple[bool, int, float, int]:
     name = item.get("assignee_name")
-    has_owner = item["assignee"] is not None or (isinstance(name, str) and bool(name.strip()))
+    has_owner = (
+        bool(item.get("assign_everyone"))
+        or bool(item.get("assignees"))
+        or item["assignee"] is not None
+        or (isinstance(name, str) and bool(name.strip()))
+    )
     filled = has_owner + (item["due"] is not None)
     return (item["source"]["verified"], filled, item["source"]["match"], len(item["text"]))
 
@@ -101,22 +111,45 @@ def merge_group(group: list[dict[str, Any]]) -> dict[str, Any]:
         "source": dict(ranked[0]["source"]),
     }
     for other in ranked[1:]:
-        _merge_field(winner, other, "assignee")
-        if winner["assignee"] is not None:
+        winner_owned = bool(
+            winner.get("assign_everyone")
+            or winner.get("assignees")
+            or winner["assignee"] is not None
+            or winner.get("assignee_name")
+        )
+        if winner.get("assign_everyone"):
+            pass
+        elif not winner_owned and other.get("assign_everyone"):
+            winner["assign_everyone"] = True
+            winner["assignee"] = None
+            winner["assignees"] = []
             winner["assignee_name"] = None
-        elif winner.get("assignee_name") is None and other.get("assignee_name") is not None:
-            winner["assignee_name"] = other["assignee_name"]
-            winner["certainty"]["assignee"] = best_certainty(
-                winner["certainty"]["assignee"], other["certainty"]["assignee"]
-            )
-        elif (
-            winner.get("assignee_name") is not None
-            and other.get("assignee_name") is not None
-            and winner["assignee_name"].casefold() == other["assignee_name"].casefold()
-        ):
-            winner["certainty"]["assignee"] = best_certainty(
-                winner["certainty"]["assignee"], other["certainty"]["assignee"]
-            )
+            winner["certainty"]["assignee"] = other["certainty"]["assignee"]
+        elif not winner_owned and other.get("assignees"):
+            winner["assignees"] = list(other["assignees"])
+            winner["assignee"] = winner["assignees"][0]
+            winner["assignee_name"] = None
+            winner["certainty"]["assignee"] = other["certainty"]["assignee"]
+        elif winner.get("assignees"):
+            # A set of owners is never mixed with a single one from a duplicate.
+            pass
+        else:
+            _merge_field(winner, other, "assignee")
+            if winner["assignee"] is not None:
+                winner["assignee_name"] = None
+            elif winner.get("assignee_name") is None and other.get("assignee_name") is not None:
+                winner["assignee_name"] = other["assignee_name"]
+                winner["certainty"]["assignee"] = best_certainty(
+                    winner["certainty"]["assignee"], other["certainty"]["assignee"]
+                )
+            elif (
+                winner.get("assignee_name") is not None
+                and other.get("assignee_name") is not None
+                and winner["assignee_name"].casefold() == other["assignee_name"].casefold()
+            ):
+                winner["certainty"]["assignee"] = best_certainty(
+                    winner["certainty"]["assignee"], other["certainty"]["assignee"]
+                )
         _merge_field(winner, other, "due")
         if winner["relates_to"] is None:
             winner["relates_to"] = other["relates_to"]

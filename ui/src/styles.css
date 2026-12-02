@@ -1877,6 +1877,21 @@ body.overlay-body::after {
 .person-project-menu-item:focus-visible {
   background: rgba(255, 255, 255, 0.08);
 }
+.person-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.person-owner-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85em;
+  cursor: pointer;
+}
+
 .person-meta {
   color: var(--muted);
   font-family: var(--font-mono);

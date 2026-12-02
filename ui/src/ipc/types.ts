@@ -1640,6 +1640,7 @@ export interface GlobalVoiceProfile {
   sampleCount: number;
   updatedUnixMs: number;
   hasSampleClip: boolean;
+  isOwner?: boolean;
 }
 
 // ----- Stage 7: Notion and the Discord bot ------------------------------------------------------

@@ -27,6 +27,7 @@ pub struct GlobalVoiceProfileDto {
     pub sample_count: u32,
     pub updated_unix_ms: i64,
     pub has_sample_clip: bool,
+    pub is_owner: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -991,6 +992,7 @@ pub fn list_all_voice_profiles_in(
             sample_count: p.sample_count,
             updated_unix_ms,
             has_sample_clip,
+            is_owner: p.is_owner,
         });
     }
     Ok(out)
@@ -1148,6 +1150,22 @@ pub fn list_all_voice_profiles(
     let repos = state.cycle_repos();
     let root = state.recordings_root()?;
     state.with_store_ipc(|s| list_all_voice_profiles_in(&repos, s, &root))
+}
+
+pub fn set_owner_voice_profile_in(store: &Store, participant_id: Option<&str>) -> IpcResult<()> {
+    let updated = store.set_owner_participant(participant_id)?;
+    if !updated {
+        return Err(IpcError::new("not_found", "voice profile not found"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_owner_voice_profile(
+    state: State<'_, AppState>,
+    participant_id: Option<String>,
+) -> IpcResult<()> {
+    state.with_store_ipc(|s| set_owner_voice_profile_in(s, participant_id.as_deref()))
 }
 
 #[tauri::command]
@@ -2412,5 +2430,30 @@ mod tests {
         let after = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
         assert!(after.all_confirmed);
         assert!(after.voices[0].confirmed);
+    }
+
+    #[test]
+    fn set_owner_voice_profile_marks_at_most_one_profile() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let p1 = create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Radek").unwrap();
+        let p2 = create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Patryk").unwrap();
+
+        set_owner_voice_profile_in(&lab.store, Some(&p1.id)).unwrap();
+        let list = list_all_voice_profiles_in(lab.repos(), &lab.store, lab.dir.path()).unwrap();
+        assert!(list.iter().find(|p| p.id == p1.id).unwrap().is_owner);
+        assert!(!list.iter().find(|p| p.id == p2.id).unwrap().is_owner);
+
+        set_owner_voice_profile_in(&lab.store, Some(&p2.id)).unwrap();
+        let list = list_all_voice_profiles_in(lab.repos(), &lab.store, lab.dir.path()).unwrap();
+        assert!(!list.iter().find(|p| p.id == p1.id).unwrap().is_owner);
+        assert!(list.iter().find(|p| p.id == p2.id).unwrap().is_owner);
+
+        set_owner_voice_profile_in(&lab.store, None).unwrap();
+        let list = list_all_voice_profiles_in(lab.repos(), &lab.store, lab.dir.path()).unwrap();
+        assert!(list.iter().all(|p| !p.is_owner));
+
+        let err = set_owner_voice_profile_in(&lab.store, Some("does-not-exist")).unwrap_err();
+        assert_eq!(err.code, "not_found");
     }
 }
