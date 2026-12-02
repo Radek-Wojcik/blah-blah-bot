@@ -549,6 +549,62 @@ def _sample(items: list[dict[str, Any]], size: int) -> list[dict[str, Any]]:
     return [items[int(i * step)] for i in range(size)]
 
 
+def _apply_project_style_sections(
+    sections: list[dict[str, str]],
+    project_style: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Order `sections` to follow `project_style` and ensure every manual section in the style
+    is kept in the draft structure even when it has no items."""
+    if not project_style:
+        return sections
+    style_sections = project_style.get("sections") or []
+    if not style_sections:
+        return sections
+    by_id = {s["id"]: dict(s) for s in sections}
+    by_title = {
+        str(s.get("title") or "").strip().casefold(): s["id"]
+        for s in sections
+        if str(s.get("title") or "").strip()
+    }
+    ordered: list[dict[str, str]] = []
+    used: set[str] = set()
+    for st in style_sections:
+        sid = str(st.get("id") or "").strip()
+        if not sid:
+            continue
+        title = str(st.get("title") or "").strip() or sid
+        if sid not in by_id and st.get("manual"):
+            # The model may have proposed the same section under another slug.
+            sid = by_title.get(title.casefold(), sid)
+        if sid in used:
+            continue
+        if sid in by_id:
+            ordered.append(by_id[sid])
+            used.add(sid)
+        elif st.get("manual"):
+            ordered.append(
+                {
+                    "id": sid,
+                    "title": title,
+                    "description": str(st.get("description") or "").strip(),
+                }
+            )
+            used.add(sid)
+    for s in sections:
+        if s["id"] not in used:
+            ordered.append(dict(s))
+            used.add(s["id"])
+    return ordered
+
+
+def _style_of(context: dict[str, Any]) -> dict[str, Any] | None:
+    """The project style of the context, only in Auto mode (the structure of the other modes
+    comes from the template or the fixed layout)."""
+    if context.get("mode") != "auto":
+        return None
+    return context.get("project_style") or None
+
+
 def propose_sections(
     backend: llm_client.Backend,
     items: list[dict[str, Any]],
@@ -559,10 +615,11 @@ def propose_sections(
     sampled for the sections and then assigned in batches."""
     batch = prompts.SECTION_BATCH
     sample = items if len(items) <= batch else _sample(items, batch)
+    project_style = _style_of(context)
     done = llm_client.complete_json(
         backend,
         system=prompts.sections_system(language),
-        user=prompts.sections_user(sample, context["instruction"]),
+        user=prompts.sections_user(sample, context["instruction"], project_style=project_style),
         schema=SECTIONS_SCHEMA,
         name="sections",
         max_tokens=SECTIONS_TOKENS,
@@ -571,6 +628,9 @@ def propose_sections(
     ids = {s["id"] for s in sections}
     if len(ids) != len(sections):
         raise llm_client.LlmError("the proposed sections have duplicate ids")
+    # Manual sections join the list first, so assignments to them are not dropped.
+    sections = _apply_project_style_sections(sections, project_style)
+    ids = {s["id"] for s in sections}
     if len(items) <= batch:
         _apply_assignments(items, done.data["assignments"], ids)
         return sections
@@ -608,8 +668,10 @@ def layout(
         return [dict(s) for s in context["sections"]], "template sections"
     for it in items:
         it["section"] = None
+    project_style = _style_of(context)
     if not items:
-        return [], "no items"
+        manual_only = _apply_project_style_sections([], project_style)
+        return manual_only, "no items"
     try:
         assert backend is not None
         sections = propose_sections(backend, items, context, language)
@@ -618,7 +680,10 @@ def layout(
         for it in items:
             it["section"] = None
         draft.assign_by_type(items)
-        return draft.type_sections(items, language), "sections by type (the model failed)"
+        fallback = _apply_project_style_sections(
+            draft.type_sections(items, language), project_style
+        )
+        return fallback, "sections by type (the model failed)"
 
 
 # Step -----------------------------------------------------------------------------------

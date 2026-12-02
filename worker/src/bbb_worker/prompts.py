@@ -188,6 +188,27 @@ def _block(title: str, lines: list[str], empty: str = "none") -> str:
     return f"{title}\n" + ("\n".join(lines) if lines else empty)
 
 
+def _project_style_lines(
+    project_style: dict[str, Any], *, with_sections: bool = True
+) -> list[str]:
+    """Compact lines describing the project's learned report style for prompt guidance."""
+    lines: list[str] = []
+    item_style = str(project_style.get("item_style") or "").strip()
+    if item_style:
+        lines.append(f"Item style: {_fence_safe(_clip(item_style, CORRECTION_TEXT_CHARS))}")
+    for sec in (project_style.get("sections") or []) if with_sections else []:
+        sid = _fence_safe(_clip(str(sec.get("id") or "").strip(), SPEAKER_LABEL_CHARS))
+        title = _fence_safe(_clip(str(sec.get("title") or "").strip(), SPEAKER_LABEL_CHARS))
+        if not sid or not title:
+            continue
+        desc = _fence_safe(_clip(str(sec.get("description") or "").strip(), PREVIOUS_TEXT_CHARS))
+        tail = f" ({desc})" if desc else ""
+        if sec.get("manual"):
+            tail += " [manual]"
+        lines.append(f"- {sid}: {title}{tail}")
+    return lines
+
+
 def speakers_block(roster: Sequence[tuple[str, str]]) -> str:
     """The speakers of a window and how each is known, as one compact line for the user part of
     the extraction prompt. `roster` is (label, status) as `windows.roster` gives it."""
@@ -227,6 +248,17 @@ def extract_user(
     ]
     if context["instruction"].strip():
         parts.append("Instruction from the cycle:\n" + context["instruction"].strip())
+    # Extraction only gets the item phrasing, and only in Auto mode: the section list is for the
+    # reduce step, where it cannot make the model skip facts that do not fit a section.
+    if context.get("project_style") and context.get("mode") == "auto":
+        style_lines = _project_style_lines(context["project_style"], with_sections=False)
+        if style_lines:
+            parts.append(
+                _block(
+                    "Project report style (guidance for phrasing):",
+                    style_lines,
+                )
+            )
     parts += [
         _block("Open topics (ids for relates_to and status_changes):", topics),
         _block("Open issues (ids for relates_to and status_changes):", issues),
@@ -282,9 +314,26 @@ def item_lines(items: list[dict[str, Any]]) -> str:
     )
 
 
-def sections_user(items: list[dict[str, Any]], instruction: str) -> str:
-    head = f"Instruction from the cycle:\n{instruction.strip()}\n\n" if instruction.strip() else ""
-    return head + "Items:\n" + item_lines(items)
+def sections_user(
+    items: list[dict[str, Any]],
+    instruction: str,
+    project_style: dict[str, Any] | None = None,
+) -> str:
+    parts: list[str] = []
+    if instruction.strip():
+        parts.append(f"Instruction from the cycle:\n{instruction.strip()}")
+    if project_style:
+        style_lines = _project_style_lines(project_style)
+        if style_lines:
+            parts.append(
+                _block(
+                    "Project report style (follow this section order and naming unless the "
+                    "meeting clearly needs different sections; keep [manual] sections):",
+                    style_lines,
+                )
+            )
+    parts.append("Items:\n" + item_lines(items))
+    return "\n\n".join(parts)
 
 
 def assign_user(items: list[dict[str, Any]], sections: list[dict[str, Any]]) -> str:

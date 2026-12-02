@@ -1097,6 +1097,180 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
     expect(adv.open).toBe(true);
     expect(adv.querySelectorAll("button.help-popover-btn").length).toBeGreaterThanOrEqual(3);
+
+    // Open Default report mode HelpPopover and verify all 4 modes with examples are shown.
+    const modeHelpBtn = adv.querySelector<HTMLButtonElement>(
+      'button[aria-label="Help: Default report mode"]',
+    )!;
+    expect(modeHelpBtn).not.toBeNull();
+    await act(async () => {
+      modeHelpBtn.click();
+    });
+    await flush();
+    const popover = document.querySelector(".help-popover-card")!;
+    expect(popover).not.toBeNull();
+    for (const label of ["Auto:", "Fixed:", "Template:", "By type:"]) {
+      expect(popover.textContent).toContain(label);
+    }
+    expect(popover.textContent).toContain("Example:");
+  });
+
+  it("shows project style preview, Follow project style switch, and Reset style button", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const details = await backend.getCycle("NOMAD");
+    const seeded = structuredClone(details.cycle!);
+    seeded.report.followStyle = true;
+    seeded.report.style = {
+      sections: [
+        { id: "progress", title: "Progress", manual: false },
+        { id: "risks", title: "Risks", manual: true },
+      ],
+      itemStyle: "Concise bullet items (~8 words).",
+      learnedFrom: ["m1", "m2", "m3"],
+    };
+    await backend.saveCycle(seeded);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+    });
+    await flush();
+
+    await act(async () => {
+      findButton("Report & Templates").click();
+    });
+    await flush();
+
+    const styleBox = host.querySelector('[aria-label="Project style"]')!;
+    expect(styleBox).not.toBeNull();
+    expect(styleBox.textContent).toContain("Progress");
+    expect(styleBox.textContent).toContain("Risks");
+    expect(styleBox.textContent).toContain("manual");
+    expect(styleBox.textContent).toContain("Learned from 3 meetings.");
+
+    const followToggle = host.querySelector<HTMLInputElement>(
+      'input[aria-label="Follow project style"]',
+    )!;
+    expect(followToggle.checked).toBe(true);
+
+    // Toggle Follow project style off and reset style.
+    await act(async () => {
+      followToggle.click();
+    });
+    await flush();
+    expect(followToggle.checked).toBe(false);
+
+    const resetBtn = findButton("Reset style");
+    expect(resetBtn.disabled).toBe(false);
+    await act(async () => {
+      resetBtn.click();
+    });
+    await flush();
+    expect(styleBox.textContent).toContain("No project style learned yet");
+    expect(findButton("Reset style").disabled).toBe(true);
+
+    // Save changes and verify persisted state.
+    await act(async () => {
+      findButton("Save project settings").click();
+    });
+    await flush();
+    const after = await backend.getCycle("NOMAD");
+    expect(after.cycle?.report.followStyle).toBe(false);
+    expect(after.cycle?.report.style).toBeUndefined();
+  });
+
+  async function openReportSettings(backend: Backend) {
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      findButton("Report & Templates").click();
+    });
+    await flush();
+  }
+
+  it("treats a project from an older file without style fields as following an empty style", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const details = await backend.getCycle("NOMAD");
+    const seeded = structuredClone(details.cycle!);
+    delete seeded.report.followStyle;
+    delete seeded.report.style;
+    await backend.saveCycle(seeded);
+
+    await openReportSettings(backend);
+    const styleBox = host.querySelector('[aria-label="Project style"]')!;
+    expect(
+      host.querySelector<HTMLInputElement>('input[aria-label="Follow project style"]')!.checked,
+    ).toBe(true);
+    expect(styleBox.textContent).toContain("No project style learned yet");
+    expect(findButton("Reset style").disabled).toBe(true);
+  });
+
+  it("marks sections that are shown when empty and tolerates a style without sections", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const details = await backend.getCycle("NOMAD");
+    const seeded = structuredClone(details.cycle!);
+    seeded.report.style = {
+      sections: [{ id: "risks", title: "Risks", manual: true, renderEmpty: true }],
+      itemStyle: "",
+      learnedFrom: [],
+    };
+    await backend.saveCycle(seeded);
+
+    await openReportSettings(backend);
+    const styleBox = host.querySelector('[aria-label="Project style"]')!;
+    expect(styleBox.textContent).toContain("show when empty");
+    expect(styleBox.querySelector("ol li")).not.toBeNull();
+    expect(findButton("Reset style").disabled).toBe(false);
+  });
+
+  it("shows a style with only an item style when its sections are missing or null", async () => {
+    for (const sections of [undefined, null]) {
+      const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+      const details = await backend.getCycle("NOMAD");
+      const seeded = structuredClone(details.cycle!);
+      seeded.report.style = { sections, itemStyle: "Concise bullet items." };
+      await backend.saveCycle(seeded);
+
+      await openReportSettings(backend);
+      const styleBox = host.querySelector('[aria-label="Project style"]')!;
+      expect(styleBox.textContent).toContain("Concise bullet items.");
+      expect(styleBox.querySelector("ol")).toBeNull();
+      expect(findButton("Reset style").disabled).toBe(false);
+      await act(async () => {
+        root.unmount();
+      });
+      root = createRoot(host);
+    }
+  });
+
+  it("clears the stored style when saved with the reset flag", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const details = await backend.getCycle("NOMAD");
+    const seeded = structuredClone(details.cycle!);
+    seeded.report.style = { sections: [{ id: "risks", title: "Risks" }], itemStyle: "x" };
+    await backend.saveCycle(seeded);
+    const again = structuredClone((await backend.getCycle("NOMAD")).cycle!);
+    again.report.resetStyle = true;
+    await backend.saveCycle(again);
+    expect((await backend.getCycle("NOMAD")).cycle?.report.style).toBeUndefined();
   });
 });
 

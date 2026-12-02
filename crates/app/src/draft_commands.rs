@@ -8,7 +8,8 @@ use std::path::Path;
 
 use cycle_store::{
     Certainty, Cycle, Decision, Draft, Item, ItemType, Language, Participant, ProposedStatus,
-    ReportMode, Section, Source, StatusProposal, Template, Variant, Warning, WarningCode,
+    RenderOptions, ReportMode, Section, Source, StatusProposal, Template, Variant, Warning,
+    WarningCode,
 };
 use queue::draft::{self as ops, DraftError, DraftFiles, ItemPatch, NewItem};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -365,6 +366,16 @@ pub(crate) fn render(
     variant: Variant,
 ) -> IpcResult<(String, Option<String>)> {
     let participants = participants_of(located);
+    let project_style = located
+        .and_then(|l| l.entry.cycle.as_ref())
+        .filter(|c| c.report.follow_style && draft.mode == ReportMode::Auto)
+        .and_then(|c| c.report.style.clone());
+    let opts = RenderOptions {
+        title: ops::default_title(draft, draft.language),
+        variant,
+        project_style,
+        ..RenderOptions::default()
+    };
     let wanted = located.and_then(|l| {
         let cycle = l.entry.cycle.as_ref()?;
         let name = template_name(cycle, draft);
@@ -374,7 +385,8 @@ pub(crate) fn render(
     if let Some((name, result)) = wanted {
         match result {
             Ok(t) => {
-                match ops::render_report(draft, &participants, &t.body, draft.language, variant) {
+                match ops::render_report_with(draft, &participants, &t.body, draft.language, &opts)
+                {
                     Ok(text) => return Ok((text, None)),
                     Err(e) => warning = Some(format!("template {name} cannot be used: {e}")),
                 }
@@ -383,7 +395,7 @@ pub(crate) fn render(
         }
     }
     let body = Template::builtin_default().body;
-    let text = ops::render_report(draft, &participants, &body, draft.language, variant)
+    let text = ops::render_report_with(draft, &participants, &body, draft.language, &opts)
         .map_err(draft_error)?;
     Ok((text, warning))
 }
@@ -582,30 +594,48 @@ pub fn add_proposal(
 }
 
 /// Replaces the sections (rename, add, remove, reorder). A section without an id gets one
-/// made from its title.
+/// made from its title. Manually added sections also become part of the project style in
+/// `cycle.yaml` so they persist to later meetings of the project.
 pub fn set_sections(
     repos: &[CycleRepoSetting],
     meeting_dir: &Path,
     sections: Vec<SectionDto>,
 ) -> IpcResult<DraftView> {
-    edit(repos, meeting_dir, |d| {
-        let mut scratch = d.clone();
-        scratch.sections = sections
-            .iter()
-            .filter(|s| !s.id.is_empty())
-            .map(to_section)
-            .collect();
-        let mut out = Vec::with_capacity(sections.len());
-        for s in &sections {
-            let mut section = to_section(s);
-            if section.id.is_empty() {
-                section.id = ops::section_id_for(&scratch, &section.title);
-                scratch.sections.push(section.clone());
+    let mut style_update: Option<(String, Vec<Section>, Vec<Section>)> = None;
+    let files = DraftFiles::new(meeting_dir);
+    files
+        .edit(|d| {
+            let before = d.sections.clone();
+            let mut scratch = d.clone();
+            scratch.sections = sections
+                .iter()
+                .filter(|s| !s.id.is_empty())
+                .map(to_section)
+                .collect();
+            let mut out = Vec::with_capacity(sections.len());
+            for s in &sections {
+                let mut section = to_section(s);
+                if section.id.is_empty() {
+                    section.id = ops::section_id_for(&scratch, &section.title);
+                    scratch.sections.push(section.clone());
+                }
+                out.push(section);
             }
-            out.push(section);
+            ops::set_sections(d, out.clone()).map(|_| ())?;
+            if d.mode == ReportMode::Auto {
+                style_update = Some((d.cycle.clone(), before, out));
+            }
+            Ok(())
+        })
+        .map_err(draft_error)?;
+    // The style is written before the view is built, so the preview shows the new section.
+    if let Some((cycle_id, before, after)) = style_update {
+        if let Err(e) = cycles::record_manual_sections(repos, &cycle_id, &before, &after) {
+            tracing::warn!(cycle = %cycle_id, error = %e.message, "could not update project style from manual sections");
         }
-        ops::set_sections(d, out).map(|_| ())
-    })
+    }
+    let draft = files.load().map_err(draft_error)?;
+    view_of(repos, meeting_dir, &draft, &files)
 }
 
 fn to_section(s: &SectionDto) -> Section {
@@ -803,6 +833,9 @@ pub fn set_draft_sections(
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
     let view = set_sections(&state.cycle_repos(), &dir, sections);
+    if view.is_ok() {
+        let _ = app.emit(crate::cycle_commands::EVENT_CYCLES, ());
+    }
     after(&app, &meeting_id, view)
 }
 

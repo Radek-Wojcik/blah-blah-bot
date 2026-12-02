@@ -19,6 +19,7 @@
 use crate::cycle::Participant;
 use crate::draft::{CertaintyLevel, Draft, Item, ItemType, Language, ReportMode};
 use crate::error::ValidationIssue;
+use crate::style::ProjectStyle;
 use crate::template::{tokenize, Placeholder, Token};
 
 /// Marker appended to items whose quote could not be verified.
@@ -47,6 +48,9 @@ pub struct RenderOptions {
     /// `<@&id>` for a role) instead of `@Name`, and mention syntax in text that came from the
     /// model or the transcript is defused, so only the mentions made here can reach anybody.
     pub discord_mentions: bool,
+    /// Optional project style applied in Auto mode to preserve section order and explicit
+    /// empty-section rendering rules (`render_empty`).
+    pub project_style: Option<ProjectStyle>,
 }
 
 impl Default for RenderOptions {
@@ -57,6 +61,7 @@ impl Default for RenderOptions {
             transcript_link: "transcript.md".to_string(),
             report_link: "report.md".to_string(),
             discord_mentions: false,
+            project_style: None,
         }
     }
 }
@@ -315,6 +320,83 @@ impl Renderer<'_> {
                         "## {}\n\n{list}",
                         section.heading(self.draft.language)
                     ));
+                }
+            }
+            // An Auto draft without sections of its own still shows the manual sections the
+            // project wants rendered when empty.
+            if self.draft.mode == ReportMode::Auto && self.draft.sections.is_empty() {
+                if let Some(style) = &self.opts.project_style {
+                    let placeholder = match self.draft.language {
+                        Language::En => "_None._",
+                        Language::Pl => "_Brak._",
+                    };
+                    for st in style.sections.iter().filter(|s| s.render_empty) {
+                        blocks.push(format!("## {}\n\n{placeholder}", self.plain(&st.title)));
+                    }
+                }
+            }
+        } else if self.draft.mode == ReportMode::Auto {
+            if let Some(style) = &self.opts.project_style {
+                let empty_placeholder = match self.draft.language {
+                    Language::En => "_None._",
+                    Language::Pl => "_Brak._",
+                };
+                let mut rendered_draft_idx = vec![false; self.draft.sections.len()];
+                for style_sec in &style.sections {
+                    if let Some(idx) = self
+                        .draft
+                        .sections
+                        .iter()
+                        .position(|s| s.id == style_sec.id)
+                    {
+                        rendered_draft_idx[idx] = true;
+                        let section = &self.draft.sections[idx];
+                        let list = self.list(
+                            self.draft
+                                .items
+                                .iter()
+                                .filter(|i| self.section_index(i) == Some(idx)),
+                        );
+                        if !list.is_empty() {
+                            blocks.push(format!("## {}\n\n{list}", self.plain(&section.title)));
+                        } else if style_sec.render_empty {
+                            blocks.push(format!(
+                                "## {}\n\n{empty_placeholder}",
+                                self.plain(&section.title)
+                            ));
+                        }
+                    } else if style_sec.render_empty {
+                        blocks.push(format!(
+                            "## {}\n\n{empty_placeholder}",
+                            self.plain(&style_sec.title)
+                        ));
+                    }
+                }
+                for (idx, section) in self.draft.sections.iter().enumerate() {
+                    if rendered_draft_idx[idx] {
+                        continue;
+                    }
+                    let list = self.list(
+                        self.draft
+                            .items
+                            .iter()
+                            .filter(|i| self.section_index(i) == Some(idx)),
+                    );
+                    if !list.is_empty() {
+                        blocks.push(format!("## {}\n\n{list}", self.plain(&section.title)));
+                    }
+                }
+            } else {
+                for (idx, section) in self.draft.sections.iter().enumerate() {
+                    let list = self.list(
+                        self.draft
+                            .items
+                            .iter()
+                            .filter(|i| self.section_index(i) == Some(idx)),
+                    );
+                    if !list.is_empty() {
+                        blocks.push(format!("## {}\n\n{list}", self.plain(&section.title)));
+                    }
                 }
             }
         } else {
@@ -1246,5 +1328,204 @@ mod tests {
         );
         assert!(chat.contains("(Everyone, due ?)"), "{chat}");
         assert!(!chat.contains("@everyone"), "{chat}");
+    }
+
+    fn style_sec(
+        id: &str,
+        title: &str,
+        manual: bool,
+        render_empty: bool,
+    ) -> crate::style::StyleSection {
+        crate::style::StyleSection {
+            id: id.into(),
+            title: title.into(),
+            description: String::new(),
+            manual,
+            render_empty,
+        }
+    }
+
+    fn sec(id: &str, title: &str) -> Section {
+        Section {
+            id: id.into(),
+            title: title.into(),
+            description: String::new(),
+        }
+    }
+
+    fn style_of(sections: Vec<crate::style::StyleSection>) -> crate::style::ProjectStyle {
+        crate::style::ProjectStyle {
+            sections,
+            item_style: String::new(),
+            learned_from: vec![],
+        }
+    }
+
+    #[test]
+    fn render_empty_manual_section_missing_from_draft_uses_localized_placeholder() {
+        let mut i1 = item("i1", ItemType::Note, "Finished test");
+        i1.section = Some("progress".into());
+        let mut d = draft(vec![i1]);
+        d.mode = ReportMode::Auto;
+        d.sections = vec![sec("progress", "Progress")];
+        let o = RenderOptions {
+            project_style: Some(style_of(vec![
+                style_sec("progress", "Progress", false, false),
+                style_sec("risks", "Risks", true, true),
+            ])),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Risks\n\n_None._"), "{md}");
+        d.language = Language::Pl;
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Risks\n\n_Brak._"), "{md}");
+    }
+
+    #[test]
+    fn auto_draft_without_sections_still_renders_manual_empty_sections() {
+        let mut d = draft(vec![item("i1", ItemType::Note, "A note")]);
+        d.mode = ReportMode::Auto;
+        let o = RenderOptions {
+            project_style: Some(style_of(vec![style_sec("risks", "Risks", true, true)])),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Risks\n\n_None._"), "{md}");
+        assert!(md.contains("A note"), "{md}");
+    }
+
+    #[test]
+    fn draft_sections_outside_style_keep_their_items() {
+        let mut i1 = item("i1", ItemType::Note, "Extra topic note");
+        i1.section = Some("extra".into());
+        let mut d = draft(vec![i1]);
+        d.mode = ReportMode::Auto;
+        d.sections = vec![sec("extra", "Extra")];
+        let o = RenderOptions {
+            project_style: Some(style_of(vec![style_sec(
+                "progress", "Progress", false, false,
+            )])),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Extra"), "{md}");
+        assert!(md.contains("Extra topic note"), "{md}");
+    }
+
+    #[test]
+    fn project_style_is_ignored_outside_auto_mode_and_when_absent() {
+        let mut i1 = item("i1", ItemType::Note, "Alpha note");
+        i1.section = Some("a".into());
+        let mut i2 = item("i2", ItemType::Note, "Beta note");
+        i2.section = Some("b".into());
+        let mut d = draft(vec![i1, i2]);
+        d.sections = vec![sec("a", "Alpha"), sec("b", "Beta")];
+        let styled = RenderOptions {
+            project_style: Some(style_of(vec![
+                style_sec("b", "Beta", false, false),
+                style_sec("a", "Alpha", false, false),
+                style_sec("risks", "Risks", true, true),
+            ])),
+            ..opts()
+        };
+        d.mode = ReportMode::Template;
+        let md = render(&d, &people(), "{sections}", &styled).unwrap();
+        assert!(
+            md.find("## Alpha").unwrap() < md.find("## Beta").unwrap(),
+            "{md}"
+        );
+        assert!(!md.contains("## Risks"), "{md}");
+        d.mode = ReportMode::Auto;
+        let md = render(&d, &people(), "{sections}", &opts()).unwrap();
+        assert!(
+            md.find("## Alpha").unwrap() < md.find("## Beta").unwrap(),
+            "{md}"
+        );
+        assert!(!md.contains("## Risks"), "{md}");
+    }
+
+    #[test]
+    fn auto_mode_renderer_orders_by_project_style_and_applies_empty_section_rule() {
+        use crate::style::{ProjectStyle, StyleSection};
+        let mut i1 = item("i1", ItemType::Note, "Finished motor bench test");
+        i1.section = Some("progress".into());
+        let mut i2 = item("i2", ItemType::Decision, "Use 24V bus");
+        i2.section = Some("decisions".into());
+
+        let mut d = draft(vec![i1, i2]);
+        d.mode = ReportMode::Auto;
+        d.sections = vec![
+            Section {
+                id: "decisions".into(),
+                title: "Decisions".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "progress".into(),
+                title: "Progress".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "risks".into(),
+                title: "Risks".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "blockers".into(),
+                title: "Blockers".into(),
+                description: String::new(),
+            },
+        ];
+
+        let style = ProjectStyle {
+            sections: vec![
+                StyleSection {
+                    id: "progress".into(),
+                    title: "Progress".into(),
+                    description: String::new(),
+                    manual: false,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "risks".into(),
+                    title: "Risks".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "blockers".into(),
+                    title: "Blockers".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: true,
+                },
+                StyleSection {
+                    id: "decisions".into(),
+                    title: "Decisions".into(),
+                    description: String::new(),
+                    manual: false,
+                    render_empty: false,
+                },
+            ],
+            item_style: String::new(),
+            learned_from: vec![],
+        };
+
+        let styled_opts = RenderOptions {
+            project_style: Some(style),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &styled_opts).unwrap();
+        // Progress comes before Decisions per project style.
+        assert!(
+            md.find("## Progress").unwrap() < md.find("## Decisions").unwrap(),
+            "{md}"
+        );
+        // Empty manual section with render_empty=false is omitted from Markdown.
+        assert!(!md.contains("## Risks"), "{md}");
+        // Empty manual section with render_empty=true is rendered with placeholder.
+        assert!(md.contains("## Blockers\n\n_None._"), "{md}");
     }
 }

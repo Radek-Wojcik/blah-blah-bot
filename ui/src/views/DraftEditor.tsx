@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
+import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
 import {
   type DraftColumn,
   ITEM_TYPES,
@@ -519,6 +520,7 @@ export function DraftEditor(props: {
             ))}
           </select>
         </label>
+        <ReportModeHelpPopover title="Report mode" />
         {draft.mode === "template" && (
           <label className="inline-field">
             Template

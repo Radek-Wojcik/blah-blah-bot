@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { useBackend } from "../backend-context";
 import { BrowseButton } from "../components/BrowseButton";
 import { HelpPopover } from "../components/HelpPopover";
+import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
 import { cycleIdError, newCycleError } from "../cycles";
 import { errorMessage } from "../hooks";
 import type {
@@ -430,9 +431,7 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
           <div className="field-block">
             <div className="field-label-row">
               <label htmlFor={defaultModeId}>Default report mode</label>
-              <HelpPopover title="Default report mode" recommended="Auto">
-                <p>{MODE_HELP[defaultReportMode]}</p>
-              </HelpPopover>
+              <ReportModeHelpPopover title="Default report mode" recommended="Auto" />
             </div>
             <select
               id={defaultModeId}

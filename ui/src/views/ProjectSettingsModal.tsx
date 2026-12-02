@@ -3,6 +3,7 @@ import { useBackend } from "../backend-context";
 import { AudioRetentionHelp } from "../components/AudioRetentionHelp";
 import { BrowseButton } from "../components/BrowseButton";
 import { HelpPopover } from "../components/HelpPopover";
+import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
 import {
   type TypeRow,
   duplicateTypes,
@@ -968,6 +969,83 @@ export function ProjectSettingsModal({
                 />
               </label>
 
+              <div className="project-style-box" aria-label="Project style">
+                <div className="field-label-row">
+                  <h4 className="field-head" style={{ margin: 0 }}>
+                    Project style
+                  </h4>
+                  <HelpPopover
+                    title="Project style"
+                    text="Auto mode learns the section order, names and item phrasing from your last 3 approved or published meetings (plus any sections you add manually in Edit sections) and reuses them for later meetings."
+                    recommended="On"
+                  />
+                </div>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    aria-label="Follow project style"
+                    checked={cycle.report.followStyle ?? true}
+                    onChange={(e) => setReport({ followStyle: e.target.checked })}
+                  />
+                  <span>Follow project style</span>
+                </label>
+                {(() => {
+                  const style = cycle.report.style;
+                  const hasSections = Boolean(style && (style.sections?.length ?? 0) > 0);
+                  const hasItemStyle = Boolean(style?.itemStyle?.trim());
+                  const hasStyle = hasSections || hasItemStyle;
+                  const learnedCount = style?.learnedFrom?.length ?? 0;
+                  return (
+                    <>
+                      {hasStyle && style ? (
+                        <div className="style-preview" aria-label="Project style preview">
+                          {hasSections && (
+                            <ol className="style-sections-list" aria-label="Project style sections">
+                              {(style.sections ?? []).map((sec) => (
+                                <li key={sec.id}>
+                                  <div className="style-section-row">
+                                    <strong>{sec.title}</strong>
+                                    {sec.manual && <span className="chip">manual</span>}
+                                    {sec.renderEmpty && (
+                                      <span className="chip">show when empty</span>
+                                    )}
+                                    {sec.description && (
+                                      <span className="muted"> — {sec.description}</span>
+                                    )}
+                                  </div>
+                                </li>
+                              ))}
+                            </ol>
+                          )}
+                          {hasItemStyle && <small className="muted">{style.itemStyle}</small>}
+                          {learnedCount > 0 && (
+                            <small className="muted">
+                              Learned from {learnedCount}{" "}
+                              {learnedCount === 1 ? "meeting" : "meetings"}.
+                            </small>
+                          )}
+                        </div>
+                      ) : (
+                        <small className="muted">
+                          No project style learned yet. Approve or publish a meeting, or customize
+                          sections in a draft, to build it.
+                        </small>
+                      )}
+                      <div className="actions" style={{ marginTop: "0.4rem" }}>
+                        <button
+                          className="btn btn-small btn-ghost"
+                          type="button"
+                          disabled={!hasStyle}
+                          onClick={() => setReport({ style: null, resetStyle: true })}
+                        >
+                          Reset style
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
               <details className="advanced-section">
                 <summary>Advanced</summary>
                 <div className="form" style={{ marginTop: "0.75rem" }}>
@@ -975,11 +1053,7 @@ export function ProjectSettingsModal({
                     <div className="field-block">
                       <div className="field-label-row">
                         <label htmlFor="project-default-mode">Default report mode</label>
-                        <HelpPopover
-                          title="Default report mode"
-                          text="Controls how the AI structures each report: Fixed uses the built-in format, Template uses a custom section layout, and Auto picks based on the meeting type. Leave on Auto unless you want every meeting in this project to use one fixed layout."
-                          recommended="Auto"
-                        />
+                        <ReportModeHelpPopover title="Default report mode" recommended="Auto" />
                       </div>
                       <select
                         id="project-default-mode"

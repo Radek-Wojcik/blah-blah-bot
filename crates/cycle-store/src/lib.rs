@@ -25,6 +25,7 @@ pub mod publish;
 pub mod render;
 pub mod repo;
 pub mod schema;
+pub mod style;
 pub mod template;
 pub mod time;
 pub mod topics;
@@ -65,6 +66,9 @@ pub use repo::{
     check_remote_url, CycleEntry, PullOutcome, PullReport, Repo, RepoState, RepoStatus,
 };
 pub use schema::Schema;
+pub use style::{
+    learn_project_style, merge_manual_sections, ProjectStyle, StyleSection, MAX_STYLE_MEETINGS,
+};
 pub use template::{
     create_default_template, list_templates, parse_template, read_template, validate_body,
     validate_template, write_template, Template, TemplateSection, DEFAULT_TEMPLATE_TEXT,

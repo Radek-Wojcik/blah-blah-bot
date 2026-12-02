@@ -4213,3 +4213,45 @@ textarea {
 .collapsible-body {
   margin-top: 10px;
 }
+
+/* Project report style (R3-D) */
+.project-style-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.style-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.style-sections-list {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.style-sections-list li {
+  display: list-item;
+  margin-bottom: 0.25rem;
+}
+
+.style-sections-list .style-section-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.mode-help-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
