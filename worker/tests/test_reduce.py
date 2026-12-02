@@ -498,7 +498,6 @@ def test_project_style_reaches_prompts_and_keeps_manual_sections():
     )
 
 
-
 def test_project_style_null_values_do_not_raise_or_print_none():
     from bbb_worker import prompts
 
@@ -575,8 +574,7 @@ def _style_ctx(mode="auto"):
 
 def _items(n):
     return [
-        {"id": f"i{k:03d}", "type": "note", "text": f"note {k}", "section": None}
-        for k in range(n)
+        {"id": f"i{k:03d}", "type": "note", "text": f"note {k}", "section": None} for k in range(n)
     ]
 
 
@@ -584,7 +582,10 @@ def test_propose_sections_multi_batch_lets_later_batches_fill_manual_sections(mo
     n = reduce.prompts.SECTION_BATCH + 5
     items = _items(n)
     first = _Done(
-        {"sections": [{"id": "progress", "title": "Progress", "description": ""}], "assignments": []}
+        {
+            "sections": [{"id": "progress", "title": "Progress", "description": ""}],
+            "assignments": [],
+        }
     )
     batch_replies = [
         _Done({"assignments": [{"item": it["id"], "section": "risks"} for it in group]})

@@ -188,9 +188,7 @@ def _block(title: str, lines: list[str], empty: str = "none") -> str:
     return f"{title}\n" + ("\n".join(lines) if lines else empty)
 
 
-def _project_style_lines(
-    project_style: dict[str, Any], *, with_sections: bool = True
-) -> list[str]:
+def _project_style_lines(project_style: dict[str, Any], *, with_sections: bool = True) -> list[str]:
     """Compact lines describing the project's learned report style for prompt guidance."""
     lines: list[str] = []
     item_style = str(project_style.get("item_style") or "").strip()
