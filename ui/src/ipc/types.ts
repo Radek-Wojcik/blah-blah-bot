@@ -825,6 +825,21 @@ export interface CycleTargets {
 }
 
 /** `cycle.yaml` as the editor sees it. */
+export interface StyleSectionDto {
+  id: string;
+  title: string;
+  description?: string | null;
+  manual?: boolean;
+  renderEmpty?: boolean;
+}
+
+export interface ProjectStyleDto {
+  /** Optional like in the file schema; an older or hand-edited file may leave it out or null. */
+  sections?: StyleSectionDto[] | null;
+  itemStyle?: string | null;
+  learnedFrom?: string[] | null;
+}
+
 export interface CycleDto {
   id: string;
   name: string;
@@ -837,6 +852,12 @@ export interface CycleDto {
     instruction: string;
     /** Meeting type to template name. */
     byType: Record<string, string>;
+    /** Whether Auto mode applies the learned project style (default true). */
+    followStyle?: boolean;
+    /** Learned report structure of the project, or null/undefined when empty or reset. */
+    style?: ProjectStyleDto | null;
+    /** Set by "Reset style" so that saving clears the stored style (it is otherwise kept). */
+    resetStyle?: boolean;
   };
   targets: CycleTargets;
 }

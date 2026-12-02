@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useBackend } from "../backend-context";
 import { BrowseButton } from "../components/BrowseButton";
 import { HelpPopover } from "../components/HelpPopover";
+import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
 import { errorMessage } from "../hooks";
 import type { LanguageSetting, MeetingDetails, ReportDefaults, ReportMode } from "../ipc/types";
 import { MODE_NAMES, REPORT_MODES } from "../report-gate";
@@ -169,9 +170,13 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
         )}
 
         <div className="form-row">
-          <label>
-            Report mode
+          <div className="field-block">
+            <div className="field-label-row">
+              <label htmlFor="import-report-mode">Report mode</label>
+              <ReportModeHelpPopover title="Report mode" />
+            </div>
             <select
+              id="import-report-mode"
               aria-label="Report mode"
               value={reportMode}
               onChange={(e) => setReportMode(e.target.value as ReportMode)}
@@ -182,7 +187,7 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
                 </option>
               ))}
             </select>
-          </label>
+          </div>
 
           <label>
             Output language

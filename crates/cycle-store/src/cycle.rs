@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::draft::{LanguageSetting, ReportMode};
 use crate::error::{CycleError, Result, ValidationIssue};
 use crate::schema::{self, is_identifier, is_windows_reserved_name, Schema};
+use crate::style::{style_semantic_issues, ProjectStyle};
 
 /// Name of the template every new cycle gets.
 pub const DEFAULT_TEMPLATE_NAME: &str = "default";
@@ -63,6 +64,13 @@ pub struct Report {
     /// Meeting type to template name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_type: BTreeMap<String, String>,
+    /// Whether Auto report mode applies the learned project style. Left out of the file while
+    /// true, so existing files keep their bytes.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub follow_style: bool,
+    /// Learned report structure (section order, names, manual sections, item style).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<ProjectStyle>,
 }
 
 fn default_template_name() -> String {
@@ -76,6 +84,8 @@ impl Default for Report {
             default_template: default_template_name(),
             instruction: String::new(),
             by_type: BTreeMap::new(),
+            follow_style: true,
+            style: None,
         }
     }
 }
@@ -461,6 +471,9 @@ impl Cycle {
                     "the status a new page gets is required when a status property is set",
                 ));
             }
+        }
+        if let Some(style) = &self.report.style {
+            issues.extend(style_semantic_issues(style));
         }
         issues
     }
@@ -1131,5 +1144,53 @@ targets:
         ));
         assert!(repo_path_problem("meetings/NUL").is_some());
         assert!(repo_path_problem("meetings/com3.txt").is_some());
+    }
+
+    #[test]
+    fn old_cycle_yaml_without_style_loads_with_follow_style_on_and_preserves_bytes() {
+        let cycle = Cycle::from_yaml_str(FULL).unwrap();
+        assert!(cycle.report.follow_style);
+        assert!(cycle.report.style.is_none());
+        let yaml = cycle.to_yaml().unwrap();
+        assert!(!yaml.contains("follow_style"), "{yaml}");
+        assert!(!yaml.contains("style:"), "{yaml}");
+    }
+
+    #[test]
+    fn project_style_and_follow_style_round_trip_and_reject_duplicate_sections() {
+        use crate::style::{ProjectStyle, StyleSection};
+        let mut cycle = Cycle::new("NOMAD", "Nomad");
+        cycle.report.default_mode = ReportMode::Auto;
+        cycle.report.follow_style = false;
+        cycle.report.style = Some(ProjectStyle {
+            sections: vec![
+                StyleSection {
+                    id: "progress".into(),
+                    title: "Progress".into(),
+                    description: "Completed work".into(),
+                    manual: false,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "risks".into(),
+                    title: "Risks".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: true,
+                },
+            ],
+            item_style: "Concise bullet items (~7 words).".into(),
+            learned_from: vec!["m3".into(), "m2".into(), "m1".into()],
+        });
+        let yaml = cycle.to_yaml().unwrap();
+        assert!(yaml.contains("follow_style: false"), "{yaml}");
+        let back = Cycle::from_yaml_str(&yaml).unwrap();
+        assert_eq!(back, cycle);
+
+        // Duplicate section ids in style are rejected.
+        let mut dup = cycle.clone();
+        dup.report.style.as_mut().unwrap().sections[1].id = "progress".into();
+        let err = dup.to_yaml().unwrap_err();
+        assert!(err.issues().iter().any(|i| i.message.contains("duplicate")));
     }
 }
