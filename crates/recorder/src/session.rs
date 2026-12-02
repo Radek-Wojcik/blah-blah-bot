@@ -375,9 +375,38 @@ struct ActiveSource {
     handle: Option<JoinHandle<()>>,
     extra: Vec<ExtraTrack>,
     machine: SourceMachine,
+    removing: bool,
     level: f32,
     levels: AudioLevels,
     last_signal_ms: Option<f64>,
+}
+
+/// Capture threads detached from a removed source so callers can join them without holding a
+/// session mutex.
+#[must_use = "dropping this without calling join() leaves the detached capture threads unjoined"]
+pub struct RemovingSource {
+    threads: Vec<(String, SharedState, JoinHandle<()>, bool)>,
+}
+
+impl RemovingSource {
+    /// Wait for every capture thread of the removed source to finish and record any panic.
+    pub fn join(self) {
+        for (track, state, handle, is_extra) in self.threads {
+            if handle.join().is_err() {
+                let msg = if is_extra {
+                    tracing::error!(track = %track, "extra capture thread panicked");
+                    "extra capture thread panicked"
+                } else {
+                    tracing::error!(track = %track, "capture thread panicked");
+                    "capture thread panicked"
+                };
+                if let Ok(mut s) = state.lock() {
+                    s.status = TrackStatus::Failed;
+                    s.error = Some(msg.into());
+                }
+            }
+        }
+    }
 }
 
 fn effective_track_status(
@@ -437,31 +466,25 @@ impl ActiveSource {
         self.machine.observe(combined);
     }
 
-    fn stop_and_join(&mut self) {
+    fn detach_handles(&mut self) -> RemovingSource {
         self.ctx.stop.store(true, Ordering::Relaxed);
         for ex in &mut self.extra {
             ex.ctx.stop.store(true, Ordering::Relaxed);
         }
+        let mut threads = Vec::with_capacity(1 + self.extra.len());
         if let Some(h) = self.handle.take() {
-            if h.join().is_err() {
-                tracing::error!(track = %self.track, "capture thread panicked");
-                if let Ok(mut s) = self.state.lock() {
-                    s.status = TrackStatus::Failed;
-                    s.error = Some("capture thread panicked".into());
-                }
-            }
+            threads.push((self.track.clone(), self.state.clone(), h, false));
         }
         for ex in &mut self.extra {
             if let Some(h) = ex.handle.take() {
-                if h.join().is_err() {
-                    tracing::error!(track = %ex.track, "extra capture thread panicked");
-                    if let Ok(mut s) = ex.state.lock() {
-                        s.status = TrackStatus::Failed;
-                        s.error = Some("extra capture thread panicked".into());
-                    }
-                }
+                threads.push((ex.track.clone(), ex.state.clone(), h, true));
             }
         }
+        RemovingSource { threads }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.detach_handles().join();
         self.observe();
     }
 }
@@ -681,6 +704,7 @@ impl Session {
             handle: Some(handle),
             extra,
             machine: SourceMachine::new(),
+            removing: false,
             level: 0.0,
             levels: AudioLevels::default(),
             last_signal_ms: None,
@@ -688,20 +712,34 @@ impl Session {
         Ok(track)
     }
 
-    /// Stop recording one source; the others continue.
-    pub fn remove_source(&mut self, id: &str) -> std::result::Result<(), SessionError> {
+    /// Request removal of one source and detach its capture threads so the caller can join
+    /// them without holding a lock on the session. Call [`RemovingSource::join`] and then
+    /// [`Session::refresh`] to observe the final state.
+    pub fn begin_remove_source(
+        &mut self,
+        id: &str,
+    ) -> std::result::Result<RemovingSource, SessionError> {
         self.refresh();
         let src = self
             .sources
             .iter_mut()
-            .find(|s| s.spec.id() == id && s.machine.is_active())
+            .find(|s| s.spec.id() == id && s.machine.is_active() && !s.removing)
             .ok_or_else(|| SessionError::SourceNotFound(id.to_string()))?;
         src.machine.request_remove()?;
-        src.stop_and_join();
+        src.removing = true;
+        Ok(src.detach_handles())
+    }
+
+    /// Stop recording one source; the others continue.
+    pub fn remove_source(&mut self, id: &str) -> std::result::Result<(), SessionError> {
+        let removing = self.begin_remove_source(id)?;
+        removing.join();
+        self.refresh();
         Ok(())
     }
 
-    fn refresh(&mut self) {
+    /// Re-read capture thread states into each source's state machine.
+    pub fn refresh(&mut self) {
         for s in &mut self.sources {
             s.observe();
         }
@@ -878,5 +916,110 @@ impl Drop for Session {
                 ex.ctx.stop.store(true, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::recover;
+    use std::thread::sleep;
+
+    #[test]
+    fn remove_source_mid_recording_preserves_other_track_and_offsets() {
+        let dir = test_tmp::TestDir::new("session-remove-offset");
+        let mut session = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        session
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(250));
+
+        let before_add_ms = session.now_ms();
+        session
+            .add_source(SourceSpec::Tone { hz: 880 }, "Tone B")
+            .unwrap();
+        sleep(Duration::from_millis(250));
+
+        let before_remove_ms = session.now_ms();
+        session.remove_source("tone:440").unwrap();
+        let snap = session.snapshot();
+        let snap_a = snap.sources.iter().find(|s| s.id == "tone:440").unwrap();
+        let snap_b = snap.sources.iter().find(|s| s.id == "tone:880").unwrap();
+        assert_eq!(snap_a.phase, "ended");
+        assert_eq!(snap_a.detail.as_deref(), Some("Removed"));
+        assert_eq!(snap_b.phase, "recording");
+        assert!(
+            snap_b.offset_ms >= before_add_ms && snap_b.offset_ms - before_add_ms < 100.0,
+            "expected tone:880 offset near {before_add_ms}, got {}",
+            snap_b.offset_ms
+        );
+
+        sleep(Duration::from_millis(300));
+        let duration_ms = session.stop().unwrap();
+
+        let recovered = recover(dir.path()).unwrap();
+        assert!(recovered.clean);
+        assert_eq!(recovered.tracks.len(), 2);
+
+        let track_a = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440")
+            .unwrap();
+        let track_b = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-880")
+            .unwrap();
+
+        assert!(track_a.ended && track_b.ended);
+        assert!(track_a.problems.is_empty() && track_b.problems.is_empty());
+        assert!(
+            track_a.offset_ms < 100.0,
+            "initial track should start near 0ms, got {}",
+            track_a.offset_ms
+        );
+        assert!(
+            track_b.offset_ms >= before_add_ms && track_b.offset_ms - before_add_ms < 100.0,
+            "mid-recording track offset {} vs add time {before_add_ms}",
+            track_b.offset_ms
+        );
+        assert!(
+            track_a.end_offset_ms < before_remove_ms + 150.0
+                && track_a.end_offset_ms < track_b.end_offset_ms - 150.0,
+            "removed track should end early: a_end={}, b_end={}, remove_at={before_remove_ms}",
+            track_a.end_offset_ms,
+            track_b.end_offset_ms
+        );
+        assert!(
+            track_b.end_offset_ms > duration_ms - 150.0,
+            "remaining track should record until stop: b_end={}, duration={duration_ms}",
+            track_b.end_offset_ms
+        );
+    }
+
+    #[test]
+    fn begin_remove_source_detaches_thread_and_rejects_duplicate_remove() {
+        let dir = test_tmp::TestDir::new("session-detach-remove");
+        let mut session = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        session
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(120));
+
+        let removing = session.begin_remove_source("tone:440").unwrap();
+        assert!(matches!(
+            session.begin_remove_source("tone:440"),
+            Err(SessionError::SourceNotFound(_))
+        ));
+
+        removing.join();
+        session.refresh();
+        let snap = session.snapshot();
+        let snap_a = snap.sources.iter().find(|s| s.id == "tone:440").unwrap();
+        assert_eq!(snap_a.phase, "ended");
+        assert_eq!(snap_a.detail.as_deref(), Some("Removed"));
+
+        session.stop().unwrap();
     }
 }

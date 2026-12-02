@@ -242,8 +242,11 @@ export function RecordView() {
               )}
             </div>
             <p className="section-hint">
-              You can add or remove audio sources and capture region screenshots at any point while
-              recording is active.
+              You can add or remove microphones, applications, system audio, and captured browser
+              tabs while recording is active. Sources refresh automatically, or use the refresh
+              button next to Sources. Uncaptured browser tabs must be started from the browser
+              extension before they can be added live. You can also capture region screenshots at
+              any time.
             </p>
           </div>
         </aside>

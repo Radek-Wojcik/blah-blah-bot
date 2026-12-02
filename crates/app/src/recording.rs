@@ -2,7 +2,7 @@
 //! journal and answers what the widget shows.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use recorder::recovery::{recover, RecoveredMeeting};
 use recorder::session::{CaptureBackend, Session, SessionError, SessionSnapshot, SourceSpec};
@@ -130,6 +130,21 @@ pub struct Recorder {
     backend: Arc<dyn CaptureBackend>,
     demo: bool,
     active: Mutex<Option<Active>>,
+    /// Number of `remove_source` calls currently joining detached capture threads outside `active`.
+    removing_inflight: (Mutex<usize>, Condvar),
+}
+
+struct RemovalInflightGuard<'a>(&'a (Mutex<usize>, Condvar));
+
+impl Drop for RemovalInflightGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
 }
 
 fn to_dto(meeting_id: &str, screenshots: u32, snap: SessionSnapshot) -> RecordingState {
@@ -175,6 +190,22 @@ impl Recorder {
             backend,
             demo,
             active: Mutex::new(None),
+            removing_inflight: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn begin_removal_inflight(&self) -> RemovalInflightGuard<'_> {
+        let (lock, _) = &self.removing_inflight;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        RemovalInflightGuard(&self.removing_inflight)
+    }
+
+    fn wait_for_removals_inflight(&self) {
+        let (lock, cvar) = &self.removing_inflight;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -352,6 +383,7 @@ impl Recorder {
             .lock_active()?
             .take()
             .ok_or_else(|| IpcError::new("not_recording", "Not recording"))?;
+        self.wait_for_removals_inflight();
         let dir = active.session.dir().to_path_buf();
         active
             .session
@@ -399,11 +431,21 @@ impl Recorder {
     }
 
     pub fn remove_source(&self, id: &str) -> IpcResult<()> {
+        let (removing, _inflight) = {
+            let mut guard = self.lock_active()?;
+            let a = guard
+                .as_mut()
+                .ok_or_else(|| IpcError::new("not_recording", "Not recording"))?;
+            let removing = a.session.begin_remove_source(id).map_err(session_error)?;
+            let inflight = self.begin_removal_inflight();
+            (removing, inflight)
+        };
+        removing.join();
         let mut guard = self.lock_active()?;
-        let a = guard
-            .as_mut()
-            .ok_or_else(|| IpcError::new("not_recording", "Not recording"))?;
-        a.session.remove_source(id).map_err(session_error)
+        if let Some(a) = guard.as_mut() {
+            a.session.refresh();
+        }
+        Ok(())
     }
 
     /// Current time on the session clock, if a recording is running.
@@ -664,5 +706,233 @@ mod tests {
                 .title,
             "Ola Standup"
         );
+    }
+
+    #[test]
+    fn add_and_remove_tone_source_mid_recording_tracks_offset_and_ends_only_removed_track() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-live-sources");
+
+        assert_eq!(
+            recorder.add_source("tone:440").unwrap_err().code,
+            "not_recording"
+        );
+        assert_eq!(
+            recorder.remove_source("tone:220").unwrap_err().code,
+            "not_recording"
+        );
+
+        let req = StartRecordingRequest {
+            title: None,
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder
+            .start(root.path(), req, ReportSettings::default())
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let before_add_ms = recorder.now_ms().unwrap();
+        recorder.add_source("tone:440").unwrap();
+        assert_eq!(
+            recorder.add_source("tone:440").unwrap_err().code,
+            "source_already_added"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let state = recorder.tick().unwrap();
+        let mic = state.sources.iter().find(|s| s.id == "tone:220").unwrap();
+        let added = state.sources.iter().find(|s| s.id == "tone:440").unwrap();
+        assert_eq!(mic.status, SourceStatus::Recording);
+        assert_eq!(added.status, SourceStatus::Recording);
+        assert!(
+            added.offset_ms >= before_add_ms && added.offset_ms - before_add_ms < 100.0,
+            "expected added track offset near {before_add_ms}, got {}",
+            added.offset_ms
+        );
+
+        let before_remove_ms = recorder.now_ms().unwrap();
+        recorder.remove_source("tone:220").unwrap();
+        let after_remove = recorder.tick().unwrap();
+        let mic_after = after_remove
+            .sources
+            .iter()
+            .find(|s| s.id == "tone:220")
+            .unwrap();
+        let added_after = after_remove
+            .sources
+            .iter()
+            .find(|s| s.id == "tone:440")
+            .unwrap();
+        assert_eq!(mic_after.status, SourceStatus::Ended);
+        assert_eq!(mic_after.detail.as_deref(), Some("Removed"));
+        assert_eq!(added_after.status, SourceStatus::Recording);
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let id = recorder.stop().unwrap();
+
+        let guard = store.lock().unwrap();
+        let details = guard.get_meeting(&id).unwrap().unwrap();
+        assert_eq!(details.tracks.len(), 2);
+        let mic_track = details
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-220")
+            .unwrap();
+        let added_track = details
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440")
+            .unwrap();
+        assert!(mic_track.ended && added_track.ended);
+        assert!(
+            mic_track.offset_ms < 100.0,
+            "initial track offset {}",
+            mic_track.offset_ms
+        );
+        assert!(
+            added_track.offset_ms >= before_add_ms && added_track.offset_ms - before_add_ms < 100.0,
+            "added track offset {} vs {before_add_ms}",
+            added_track.offset_ms
+        );
+        let mic_end = mic_track.end_offset_ms.unwrap();
+        let added_end = added_track.end_offset_ms.unwrap();
+        assert!(
+            mic_end < before_remove_ms + 150.0 && mic_end < added_end - 150.0,
+            "removed track should stop before continuing track: mic_end={mic_end}, added_end={added_end}, remove_at={before_remove_ms}"
+        );
+    }
+
+    /// Capture backend whose thread, after observing `stop`, blocks until released.
+    struct GateBackend {
+        entered_stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl CaptureBackend for GateBackend {
+        fn run(
+            &self,
+            _spec: SourceSpec,
+            _track: String,
+            ctx: Arc<recorder::capture::CaptureContext>,
+            state: recorder::capture::SharedState,
+        ) {
+            use recorder::capture::TrackStatus;
+            use std::sync::atomic::Ordering;
+            if let Ok(mut s) = state.lock() {
+                s.status = TrackStatus::Running;
+            }
+            while !ctx.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Some(tx) = self.entered_stop_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            if let Ok(mut s) = state.lock() {
+                s.status = TrackStatus::Stopped;
+            }
+        }
+    }
+
+    #[test]
+    fn stop_waits_for_an_active_remove_source_to_finish() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend = Arc::new(GateBackend {
+            entered_stop_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Arc::new(Recorder::new(store, backend, true));
+        let root = test_tmp::TestDir::new("recording-stop-vs-remove");
+        let req = StartRecordingRequest {
+            title: None,
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder
+            .start(root.path(), req, ReportSettings::default())
+            .unwrap();
+
+        let r1 = recorder.clone();
+        let remover = std::thread::spawn(move || r1.remove_source("tone:220"));
+        // The removal is in flight: its capture thread is blocked until released.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture thread should observe stop");
+
+        let r2 = recorder.clone();
+        let stopper = std::thread::spawn(move || r2.stop());
+        // `stop` has taken the active session once `is_recording` turns false; from then on it
+        // can only be waiting for the removal (nothing else holds it up).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while recorder.is_recording() {
+            assert!(Instant::now() < deadline, "stop did not take the session");
+            std::thread::yield_now();
+        }
+        assert!(!stopper.is_finished(), "stop must wait for the removal");
+
+        release_tx.send(()).unwrap();
+        remover.join().unwrap().unwrap();
+        let meeting_id = stopper.join().unwrap().unwrap();
+        assert!(!meeting_id.is_empty());
+        assert!(!recorder.is_recording());
+    }
+
+    #[test]
+    fn remove_source_releases_active_lock_while_joining_capture_thread() {
+        use std::sync::mpsc;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend = Arc::new(GateBackend {
+            entered_stop_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Arc::new(Recorder::new(store, backend, true));
+        let root = test_tmp::TestDir::new("recording-remove-unlock");
+
+        let req = StartRecordingRequest {
+            title: None,
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder
+            .start(root.path(), req, ReportSettings::default())
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let rec_clone = recorder.clone();
+        let remover = std::thread::spawn(move || rec_clone.remove_source("tone:220"));
+
+        // Wait until the capture thread has observed `stop` and is blocked before exiting.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("capture thread should observe stop");
+
+        // While `remove_source` is joining the blocked capture thread, `Recorder::active` must
+        // not be locked: read operations return immediately without deadlocking.
+        assert!(recorder.is_recording());
+        assert!(recorder.levels().is_some());
+
+        release_tx.send(()).unwrap();
+        remover.join().unwrap().unwrap();
+
+        let state = recorder.tick().unwrap();
+        assert_eq!(state.sources[0].status, SourceStatus::Ended);
+        assert_eq!(state.sources[0].detail.as_deref(), Some("Removed"));
+        recorder.stop().unwrap();
     }
 }

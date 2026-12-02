@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBackend } from "./backend-context";
 import { isIpcError } from "./ipc/tauri";
 import type {
@@ -140,17 +140,96 @@ export function useQueue(): QueueState | null {
   return queue;
 }
 
-export function useSources(refreshKey: unknown): SourceInfo[] {
+/** Interval between automatic source list polls while the window is visible. */
+export const SOURCES_POLL_INTERVAL_MS = 5_000;
+
+export function useSources(refreshKey: unknown): {
+  sources: SourceInfo[];
+  refreshing: boolean;
+  refresh: () => void;
+} {
   const backend = useBackend();
   const [sources, setSources] = useState<SourceInfo[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const seqRef = useRef(0);
+  const inflightRef = useRef(0);
+  const mountedRef = useRef(true);
+
   useEffect(() => {
-    let cancelled = false;
-    void backend.listSources().then((s) => !cancelled && setSources(s));
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
     };
-  }, [backend, refreshKey]);
-  return sources;
+  }, []);
+
+  const load = useCallback(
+    (showLoading: boolean) => {
+      const seq = ++seqRef.current;
+      if (showLoading) setRefreshing(true);
+      inflightRef.current += 1;
+      void backend
+        .listSources()
+        .then((s) => {
+          if (mountedRef.current && seq === seqRef.current) setSources(s);
+        })
+        .catch(() => {})
+        .finally(() => {
+          inflightRef.current -= 1;
+          if (mountedRef.current && seq === seqRef.current) setRefreshing(false);
+        });
+    },
+    [backend],
+  );
+
+  const refresh = useCallback(() => {
+    load(true);
+  }, [load]);
+
+  useEffect(() => {
+    // `load(false)` never sets state synchronously: only the async result does.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    load(false);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      stopTimer();
+      timer = setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        // Skip a tick while the previous listing is still pending so calls never pile up.
+        if (inflightRef.current > 0) return;
+        load(false);
+      }, SOURCES_POLL_INTERVAL_MS);
+    };
+
+    const isHidden = () => typeof document !== "undefined" && document.hidden;
+    if (!isHidden()) startTimer();
+
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        stopTimer();
+      } else {
+        load(false);
+        startTimer();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      stopTimer();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [load, refreshKey]);
+
+  return { sources, refreshing, refresh };
 }
 
 /** The cycles and repositories: loaded once, then again on every `cycles-changed` event. */
