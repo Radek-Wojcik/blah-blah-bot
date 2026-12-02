@@ -526,7 +526,12 @@ impl Dispatcher {
             Some(apply_topics(&local, &p.topics_add, &p.topics_set, &p.date))
         };
         let auth = self.git_auth(&ctx);
-        let message = format!("Add meeting {}/{{folder}}", p.cycle);
+        let existing_folder = self.publication(op)?.and_then(|pub_row| pub_row.folder);
+        let message = if existing_folder.is_some() {
+            format!("Update meeting {}/{{folder}}", p.cycle)
+        } else {
+            format!("Add meeting {}/{{folder}}", p.cycle)
+        };
         let base_path = meetings_path(&ctx);
         let request = PublishRequest {
             cycle_id: &p.cycle,
@@ -536,6 +541,7 @@ impl Dispatcher {
             topics: topics.as_deref(),
             message: &message,
             auth: auth.as_ref(),
+            update_folder: existing_folder.as_deref(),
         };
         let published =
             cycle_store::publish::publish_meeting_observed(&ctx.repo, &request, &mut |attempt| {
@@ -663,9 +669,19 @@ impl Dispatcher {
                 tracing::warn!(error = %e, "the number of a created issue was not stored");
             }
         };
-        let outcome =
-            github.publish_issue_tracked(&identity.repo, &spec, true, known, &mut on_created)?;
-        if outcome.created {
+        // Same signal as the commit: the meeting already has a published folder.
+        let is_republish = self
+            .publication(op)?
+            .is_some_and(|row| row.folder.is_some());
+        let outcome = github.publish_issue_tracked_with_update(
+            &identity.repo,
+            &spec,
+            true,
+            known,
+            is_republish,
+            &mut on_created,
+        )?;
+        if outcome.created || is_republish {
             self.env.sleep(WRITE_PACING);
         }
         Ok(json!({

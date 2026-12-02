@@ -6,6 +6,7 @@ import type {
   Briefing,
   BridgeStatus,
   CloudPreview,
+  ContinueRecordingRequest,
   Corrections,
   CycleDetails,
   CycleDto,
@@ -105,6 +106,7 @@ export interface Backend {
   listSources(): Promise<SourceInfo[]>;
   recordingState(): Promise<RecordingState>;
   startRecording(req: StartRecordingRequest): Promise<void>;
+  continueRecording(req: ContinueRecordingRequest): Promise<void>;
   stopRecording(): Promise<void>;
   addSource(sourceId: string): Promise<void>;
   removeSource(sourceId: string): Promise<void>;

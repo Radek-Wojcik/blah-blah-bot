@@ -513,6 +513,7 @@ fn a_crash_while_running_resumes_without_a_second_commit() {
                 topics: None,
                 message: "Add meeting {folder}",
                 auth: None,
+                update_folder: None,
             },
         )
         .unwrap();
@@ -695,4 +696,103 @@ fn no_secret_ends_up_in_a_file_a_log_or_the_database() {
             assert!(!all.contains(secret.as_str()), "{all}");
         }
     }
+}
+
+#[test]
+fn republishing_continued_meeting_updates_in_place_without_duplicates_or_closing_open_tasks() {
+    let lab = Lab::new(LabOptions::default());
+    // First publish: creates folder `2026-11-13` and two issues (`i1`, `i2`).
+    publish(&lab, &GITHUB);
+    lab.run_until_settled(4);
+    assert_eq!(lab.github.issues(REPO).len(), 2);
+    assert!(lab
+        .remote_paths()
+        .contains(&"meetings/NOMAD/2026-11-13/report.md".to_string()));
+    let first_issue_1 = lab
+        .github
+        .issues(REPO)
+        .into_iter()
+        .find(|i| i.title == "Design the mount")
+        .unwrap();
+    let first_issue_2 = lab
+        .github
+        .issues(REPO)
+        .into_iter()
+        .find(|i| i.title == "Order the wheels")
+        .unwrap();
+    assert!(first_issue_1.open);
+    assert!(first_issue_2.open);
+
+    // Simulate continuation reprocessing: supersede done ops so the meeting can be re-published.
+    {
+        let store = lab.store.lock().unwrap();
+        let now = lab.env.now_ms();
+        for op in store.list_ops(Some(MEETING)).unwrap() {
+            if op.state == OpState::Done {
+                store.supersede_done_op(op.id, now).unwrap();
+            }
+        }
+    }
+    assert!(!publishers::flow::is_locked(&lab.store.lock().unwrap(), MEETING).unwrap());
+
+    // Republish with updated title for `i1`, a new task `i4`, and without `i2` (which the user
+    // already opened — it must NOT be closed).
+    let updated_draft = lab_draft(
+        vec![
+            task(
+                "i1",
+                "Design the mount (updated after continuation)",
+                Some("alex"),
+                Some("2026-11-22"),
+            ),
+            task("i4", "Verify continuation audio", Some("sam"), None),
+        ],
+        vec![],
+    );
+    lab.publish(&updated_draft, Trigger::Explicit, &GITHUB, &anchors())
+        .expect("republish");
+    lab.run_until_settled(4);
+
+    // Commit updated the SAME folder `2026-11-13` (no `2026-11-13-2` duplicate).
+    let paths = lab.remote_paths();
+    assert!(paths.contains(&"meetings/NOMAD/2026-11-13/report.md".to_string()));
+    assert!(
+        !paths.iter().any(|p| p.contains("2026-11-13-2")),
+        "must not create a duplicate meeting folder: {paths:?}"
+    );
+    let last_msg = git(&lab.remote, &["log", "-1", "--format=%s", "main"]);
+    assert!(
+        last_msg.contains("Update meeting NOMAD/2026-11-13"),
+        "expected update commit message, got: {last_msg}"
+    );
+
+    // Issues: `i1` updated in place (same number, new title), `i2` still open (never closed),
+    // `i4` created -> 3 total issues, zero duplicates.
+    let issues = lab.github.issues(REPO);
+    assert_eq!(
+        issues.len(),
+        3,
+        "expected 3 issues (no duplicates): {:?}",
+        issues
+            .iter()
+            .map(|i| (i.number, &i.title, i.open))
+            .collect::<Vec<_>>()
+    );
+    let updated_i1 = issues
+        .iter()
+        .find(|i| i.number == first_issue_1.number)
+        .unwrap();
+    assert_eq!(
+        updated_i1.title,
+        "Design the mount (updated after continuation)"
+    );
+    assert!(updated_i1.open);
+    let kept_i2 = issues
+        .iter()
+        .find(|i| i.number == first_issue_2.number)
+        .unwrap();
+    assert!(kept_i2.open, "must never close open user tasks");
+    assert!(issues
+        .iter()
+        .any(|i| i.title == "Verify continuation audio"));
 }

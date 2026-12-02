@@ -3,6 +3,13 @@ export type MeetingTab = "draft" | "transcript" | "speakers";
 export type SettingsTab =
   "models" | "connectors" | "publishing" | "preferences" | "processing" | "voices";
 
+export interface ContinueTarget {
+  meetingId: string;
+  title: string;
+  cycleId: string;
+  abortProcessing: boolean;
+}
+
 export interface Route {
   page: Page;
   meetingId: string | null;
@@ -11,6 +18,7 @@ export interface Route {
   meetingTab?: MeetingTab;
   highlightMs?: number | null;
   settingsTab?: SettingsTab;
+  continueTarget?: ContinueTarget | null;
 }
 
 export interface HistoryState {
@@ -26,7 +34,8 @@ export function routesEqual(a: Route, b: Route): boolean {
     (a.returnCycleId ?? null) === (b.returnCycleId ?? null) &&
     (a.meetingTab ?? undefined) === (b.meetingTab ?? undefined) &&
     (a.highlightMs ?? null) === (b.highlightMs ?? null) &&
-    (a.settingsTab ?? undefined) === (b.settingsTab ?? undefined)
+    (a.settingsTab ?? undefined) === (b.settingsTab ?? undefined) &&
+    (a.continueTarget?.meetingId ?? null) === (b.continueTarget?.meetingId ?? null)
   );
 }
 

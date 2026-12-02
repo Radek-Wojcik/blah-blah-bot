@@ -1732,6 +1732,7 @@ mod tests {
                 sp("t:C", "Speaker 3"),
             ],
             segments: vec![],
+            continuations: vec![],
         };
         let names = speaker_names(&voices, &participants);
         apply_names(&mut view, &voices, &names);

@@ -274,6 +274,15 @@ pub fn check_llm_options(options: &JobOptions) -> Result<(), RunError> {
 /// The manifest the worker reads: tracks with their segments, screenshots and options.
 /// Fails for a cloud backend that is not confirmed (see [`check_llm_options`]).
 pub fn build_manifest(details: &MeetingDetails, options: &JobOptions) -> Result<Value, RunError> {
+    build_manifest_with_continuations(details, options, &[])
+}
+
+/// Like [`build_manifest`], also including continuation start offsets when present.
+pub fn build_manifest_with_continuations(
+    details: &MeetingDetails,
+    options: &JobOptions,
+    continuations: &[f64],
+) -> Result<Value, RunError> {
     check_llm_options(options)?;
     let tracks: Vec<Value> = details
         .tracks
@@ -298,13 +307,17 @@ pub fn build_manifest(details: &MeetingDetails, options: &JobOptions) -> Result<
         .iter()
         .map(|s| json!({ "file": s.file, "offset_ms": s.offset_ms }))
         .collect();
-    Ok(json!({
+    let mut doc = json!({
         "version": 1,
         "meeting_id": details.meeting.id,
         "tracks": tracks,
         "screenshots": screenshots,
         "options": options,
-    }))
+    });
+    if !continuations.is_empty() {
+        doc["continuations"] = json!(continuations);
+    }
+    Ok(doc)
 }
 
 /// Kill a process and everything it started (the worker may have a `llama-server` child).
@@ -754,7 +767,36 @@ pub fn run_step_with(
     step: &str,
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<(), RunError> {
-    let manifest = build_manifest(details, options)?;
+    run_step_cancellable(
+        launcher,
+        cfg,
+        details,
+        &[],
+        meeting_root,
+        options,
+        step,
+        None,
+        on_event,
+    )
+    .map(|_| ())
+}
+
+/// Like [`run_step_with`], passing continuation offsets to the manifest and supporting safe
+/// cancellation via `cancel` (which kills the worker process tree). Returns `Ok(true)` on
+/// normal completion and `Ok(false)` when cancelled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_step_cancellable(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    details: &MeetingDetails,
+    continuations: &[f64],
+    meeting_root: &Path,
+    options: &JobOptions,
+    step: &str,
+    cancel: Option<&AtomicBool>,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    let manifest = build_manifest_with_continuations(details, options, continuations)?;
     let meeting_dir = meeting_root.join(&details.meeting.dir);
     let work = meeting_dir.join("work");
     std::fs::create_dir_all(&work).map_err(|e| RunError::new(e.to_string()))?;
@@ -766,7 +808,7 @@ pub fn run_step_with(
     .map_err(|e| RunError::new(e.to_string()))?;
 
     let cmd = step_command(launcher, cfg, &manifest_path, &meeting_dir, options, step);
-    run_process(cmd, cfg.step_timeout, on_event).map(|_| ())
+    run_process_cancellable(cmd, cfg.step_timeout, cancel, on_event)
 }
 
 /// The worker step that implements a stage, if the stage is not done in Rust.

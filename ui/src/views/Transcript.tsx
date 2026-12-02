@@ -48,7 +48,7 @@ export function TranscriptView(props: {
     [data],
   );
   const timeline = useMemo(
-    () => (data ? buildTimeline(data.segments, data.screenshots) : []),
+    () => (data ? buildTimeline(data.segments, data.screenshots, data.continuations ?? []) : []),
     [data],
   );
 
@@ -126,7 +126,18 @@ export function TranscriptView(props: {
             </label>
           </div>
           <ol className="segments" aria-label="Transcript">
-            {timeline.map((item) => {
+            {timeline.map((item, idx) => {
+              if (item.kind === "continuation") {
+                return (
+                  <li
+                    key={`cont-${item.offsetMs}-${idx}`}
+                    className="shot-row continuation-divider"
+                    role="separator"
+                  >
+                    <span>Recording continued at {formatDuration(item.offsetMs)}</span>
+                  </li>
+                );
+              }
               if (item.kind === "screenshot") {
                 return (
                   <li key={`shot-${item.screenshot.file}`} className="shot-row">

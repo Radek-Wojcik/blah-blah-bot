@@ -90,6 +90,8 @@ pub struct RecordingState {
     pub elapsed_ms: f64,
     pub sources: Vec<ActiveSource>,
     pub screenshot_count: u32,
+    #[serde(default)]
+    pub continuing: bool,
 }
 
 impl RecordingState {
@@ -100,6 +102,7 @@ impl RecordingState {
             elapsed_ms: 0.0,
             sources: Vec::new(),
             screenshot_count: 0,
+            continuing: false,
         }
     }
 }
@@ -150,4 +153,14 @@ pub struct StartRecordingRequest {
     /// recording used (still checked against the cycle).
     #[serde(default)]
     pub use_last_report: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueRecordingRequest {
+    pub meeting_id: String,
+    pub source_ids: Vec<String>,
+    /// Must be `true` to safely abort an actively processing job for this meeting.
+    #[serde(default)]
+    pub abort_processing: bool,
 }

@@ -174,6 +174,7 @@ fn request<'a>(files: &'a [PublishFile], topics: Option<&'a [Topic]>) -> Publish
         topics,
         message: "Add meeting {folder}",
         auth: None,
+        update_folder: None,
     }
 }
 

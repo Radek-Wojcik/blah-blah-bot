@@ -247,9 +247,49 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
     return warnings
 
 
-def number_items(items: list[dict[str, Any]]) -> None:
-    for n, it in enumerate(items, 1):
-        it["id"] = f"i{n:03d}"
+def _norm(text: Any) -> str:
+    return " ".join(str(text or "").casefold().split())
+
+
+def previous_draft_items(work: Path) -> list[dict[str, Any]]:
+    """Items of the draft written by an earlier run, or none when there is no readable one."""
+    path = work / draft.DRAFT
+    try:
+        items = read_json(path)["items"] if path.exists() else []
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+
+
+def number_items(items: list[dict[str, Any]], previous: Sequence[dict[str, Any]] = ()) -> None:
+    """Give every item an id. An item that was in the previous draft keeps its id (matched by
+    text, then by quote), because published issues are keyed on it; new items get ids above
+    the highest earlier one."""
+    taken: set[str] = set()
+    for key in (
+        lambda i: _norm(i.get("text")),
+        lambda i: _norm((i.get("source") or {}).get("quote")),
+    ):
+        by_key: dict[str, list[str]] = {}
+        for old in previous:
+            if old["id"] not in taken and key(old):
+                by_key.setdefault(key(old), []).append(old["id"])
+        for it in items:
+            if "id" in it:
+                continue
+            ids = by_key.get(key(it))
+            if ids:
+                it["id"] = ids.pop(0)
+                taken.add(it["id"])
+    highest = 0
+    for old in previous:
+        match = re.fullmatch(r"i(\d+)", old["id"])
+        if match:
+            highest = max(highest, int(match.group(1)))
+    for it in items:
+        if "id" not in it:
+            highest += 1
+            it["id"] = f"i{highest:03d}"
 
 
 # Status proposals -----------------------------------------------------------------------
@@ -670,7 +710,7 @@ def build_draft(
     warnings = [wa for w in results for wa in w["warnings"] if wa["code"] == "window_skipped"]
     items = dedup.merge_duplicates(raw_items)
     warnings += validate_items(items, context)
-    number_items(items)
+    number_items(items, previous_draft_items(manifest.work_dir))
 
     on_call()
     try:

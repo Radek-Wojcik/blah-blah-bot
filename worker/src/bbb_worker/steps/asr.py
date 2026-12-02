@@ -80,6 +80,16 @@ def run(manifest: Manifest) -> None:
         track_span = 0.88 / total
         if index > 0:
             protocol.progress("asr", track_start, f"track {track.name}")
+        existing_out = out_dir / f"{track.name}.json"
+        if existing_out.is_file() and any(
+            not (manifest.meeting_dir / rel).is_file() for rel in track.segments
+        ):
+            protocol.progress(
+                "asr",
+                min(0.98, track_start + track_span),
+                f"track {track.name} reused",
+            )
+            continue
         audio = load_track_audio(manifest, track)
         duration_s = len(audio) / SAMPLE_RATE
         segments_out: list[dict[str, Any]] = []

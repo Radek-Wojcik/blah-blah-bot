@@ -39,6 +39,11 @@
         }
       }
     },
+    "continuations": {
+      "type": "array",
+      "description": "Session-clock offsets (ms) where continuation recordings started",
+      "items": { "type": "number", "minimum": 0 }
+    },
     "options": {
       "type": "object",
       "additionalProperties": false,

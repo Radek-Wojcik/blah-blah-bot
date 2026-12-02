@@ -65,7 +65,21 @@ pub fn persist(
     m: &RecoveredMeeting,
     state: MeetingState,
 ) -> store::Result<()> {
+    let existing_tracks_with_audio: std::collections::HashSet<String> = store
+        .get_meeting(meeting_id)?
+        .map(|d| {
+            d.tracks
+                .into_iter()
+                .filter(|t| t.total_samples.unwrap_or(0) > 0)
+                .map(|t| t.name)
+                .collect()
+        })
+        .unwrap_or_default();
     for t in &m.tracks {
+        // Keep metadata of earlier tracks whose raw audio was already cleaned up after processing.
+        if t.total_samples == 0 && existing_tracks_with_audio.contains(&t.name) {
+            continue;
+        }
         store.upsert_track(
             meeting_id,
             &Track {
@@ -100,7 +114,24 @@ pub fn persist(
             },
         )?;
     }
+    for &offset_ms in &m.continuations {
+        // The journal keeps only the offset; the meeting start plus the offset is the best
+        // estimate of the wall-clock start. An existing row (written when the continuation
+        // began) wins because the insert ignores duplicates.
+        store.add_continuation(
+            meeting_id,
+            offset_ms,
+            (m.started_unix_ms as f64 + offset_ms).round() as i64,
+        )?;
+    }
     store.set_meeting_state(meeting_id, state, Some(m.duration_ms.round() as i64))
+}
+
+/// Sequence number of a screenshot file such as `img/0007-00-01-02.png`.
+fn screenshot_seq(file: &str) -> Option<u32> {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 fn session_error(e: SessionError) -> IpcError {
@@ -117,10 +148,25 @@ fn session_error(e: SessionError) -> IpcError {
     }
 }
 
+/// Queue state of a meeting at the moment a continuation recording started, used to choose
+/// how post-stop processing behaves once the continuation finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuationAction {
+    /// Meeting had no active or completed processing job.
+    None,
+    /// Meeting was queued (not started yet) and was removed from the queue during continuation.
+    RemovedQueued,
+    /// Meeting was actively processing and the user confirmed aborting it; reprocess on stop.
+    AbortedProcessing,
+    /// Meeting was already processed; keep results visible and mark `needs_reprocess` on stop.
+    AlreadyProcessed,
+}
+
 struct Active {
     session: Session,
     meeting_id: String,
     screenshots: u32,
+    continuing: Option<ContinuationAction>,
     last: RecordingState,
 }
 
@@ -147,12 +193,18 @@ impl Drop for RemovalInflightGuard<'_> {
     }
 }
 
-fn to_dto(meeting_id: &str, screenshots: u32, snap: SessionSnapshot) -> RecordingState {
+fn to_dto(
+    meeting_id: &str,
+    screenshots: u32,
+    continuing: bool,
+    snap: SessionSnapshot,
+) -> RecordingState {
     RecordingState {
         status: RecordingStatus::Recording,
         meeting_id: Some(meeting_id.to_string()),
         elapsed_ms: snap.elapsed_ms,
         screenshot_count: screenshots,
+        continuing,
         sources: snap
             .sources
             .into_iter()
@@ -373,12 +425,204 @@ impl Recorder {
             session,
             meeting_id: id,
             screenshots: 0,
+            continuing: None,
             last: RecordingState::idle(),
         });
         Ok(())
     }
 
+    /// Validate that `meeting_id` is eligible to be continued: not already recording, exists,
+    /// has a recording (at least one track), belongs to a project, and is the newest meeting in
+    /// that project.
+    pub fn validate_continuation(&self, meeting_id: &str) -> IpcResult<()> {
+        if self.is_recording() {
+            return Err(IpcError::new(
+                "already_recording",
+                "A recording is already running",
+            ));
+        }
+        self.validate_continuation_meeting(meeting_id)
+    }
+
+    /// The meeting-level part of [`Recorder::validate_continuation`]; safe to call while the
+    /// caller holds the `active` lock.
+    fn validate_continuation_meeting(&self, meeting_id: &str) -> IpcResult<()> {
+        let (details, cycle_id, latest_id) = self.with_store(|s| {
+            let details = s.get_meeting(meeting_id)?;
+            let cycle_id = s
+                .get_report_settings(meeting_id)?
+                .and_then(|r| r.cycle_id)
+                .filter(|c| !c.trim().is_empty())
+                .or_else(|| {
+                    s.get_publication(meeting_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.cycle_id)
+                        .filter(|c| !c.trim().is_empty())
+                });
+            let latest_id = match cycle_id.as_deref() {
+                Some(cid) => s.latest_meeting_in_cycle(cid)?,
+                None => None,
+            };
+            Ok((details, cycle_id, latest_id))
+        })?;
+        let details = details.ok_or_else(|| IpcError::new("not_found", "Meeting not found"))?;
+        if details.meeting.state == MeetingState::Recording {
+            return Err(IpcError::new(
+                "already_recording",
+                "This meeting is currently being recorded",
+            ));
+        }
+        if details.meeting.state == MeetingState::Recoverable {
+            return Err(IpcError::new(
+                "needs_recovery",
+                "Recover this interrupted recording before continuing it",
+            ));
+        }
+        if details.tracks.is_empty() {
+            return Err(IpcError::new(
+                "no_recording",
+                "This meeting has no recording to continue",
+            ));
+        }
+        let Some(_cid) = cycle_id else {
+            return Err(IpcError::new(
+                "no_project",
+                "Only meetings belonging to a project can be continued",
+            ));
+        };
+        if latest_id.as_deref() != Some(meeting_id) {
+            return Err(IpcError::new(
+                "not_latest",
+                "Only the newest meeting in a project can be continued",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Continue recording into an existing meeting (the newest meeting of its project).
+    pub fn continue_meeting(
+        &self,
+        root: &Path,
+        meeting_id: &str,
+        source_ids: Vec<String>,
+        action: ContinuationAction,
+    ) -> IpcResult<()> {
+        let mut guard = self.lock_active()?;
+        if guard.is_some() {
+            return Err(IpcError::new(
+                "already_recording",
+                "A recording is already running",
+            ));
+        }
+        // Validate under the lock so nothing can start a recording between check and start.
+        self.validate_continuation_meeting(meeting_id)?;
+        let mut specs = Vec::new();
+        for id in &source_ids {
+            let spec = SourceSpec::parse(id)
+                .map_err(|e| IpcError::new("source_not_found", e.to_string()))?;
+            specs.push(spec);
+        }
+        specs.retain(|s| !matches!(s, SourceSpec::BrowserTab { .. }));
+        if specs.is_empty() {
+            return Err(IpcError::new(
+                "source_not_found",
+                "Choose at least one source",
+            ));
+        }
+        let labels = self.list_sources().unwrap_or_default();
+        let label_of = |id: &str| {
+            labels
+                .iter()
+                .find(|s| s.id == id)
+                .map_or_else(|| id.to_string(), |s| s.label.clone())
+        };
+
+        let details = self
+            .with_store(|s| s.get_meeting(meeting_id))?
+            .ok_or_else(|| IpcError::new("not_found", "Meeting not found"))?;
+        let base_offset_ms = details
+            .meeting
+            .duration_ms
+            .filter(|&d| d > 0)
+            .map(|d| d as f64)
+            .unwrap_or_else(|| {
+                details
+                    .tracks
+                    .iter()
+                    .filter_map(|t| t.end_offset_ms)
+                    .fold(0.0_f64, f64::max)
+            });
+        let mut existing_names: Vec<String> =
+            details.tracks.iter().map(|t| t.name.clone()).collect();
+        // A track of an earlier, failed start exists only in the journal: reserve its name too,
+        // or the retry would write over its segments.
+        if let Ok(journaled) = recover(&root.join(&details.meeting.dir)) {
+            for t in journaled.tracks {
+                if !existing_names.contains(&t.name) {
+                    existing_names.push(t.name);
+                }
+            }
+        }
+        let last_shot_seq = details
+            .screenshots
+            .iter()
+            .filter_map(|s| screenshot_seq(&s.file))
+            .max()
+            .unwrap_or(0);
+        let existing_shots = details.screenshots.len() as u32;
+        let dir = root.join(&details.meeting.dir);
+        let mut session = Session::resume(
+            &dir,
+            SEGMENT_SECONDS,
+            self.backend.clone(),
+            base_offset_ms,
+            existing_names,
+            last_shot_seq.max(existing_shots) + 1,
+        )
+        .map_err(|e| IpcError::new("io", e.to_string()))?;
+        // Start the sources first: a failure here must leave the meeting untouched.
+        for spec in specs {
+            let label = label_of(&spec.id());
+            if let Err(e) = session.add_source(spec, &label) {
+                let _ = session.stop();
+                return Err(session_error(e));
+            }
+        }
+        let started = recorder::sysutil::unix_ms();
+        if let Err(e) = self.with_store(|s| {
+            s.add_continuation(meeting_id, base_offset_ms, started as i64)?;
+            s.set_meeting_state(
+                meeting_id,
+                MeetingState::Recording,
+                details.meeting.duration_ms,
+            )
+        }) {
+            let _ = session.stop();
+            return Err(e);
+        }
+        tracing::info!(
+            meeting = %meeting_id,
+            base_offset_ms,
+            sources = source_ids.len(),
+            "continuation recording started"
+        );
+        *guard = Some(Active {
+            session,
+            meeting_id: meeting_id.to_string(),
+            screenshots: existing_shots,
+            continuing: Some(action),
+            last: RecordingState::idle(),
+        });
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     pub fn stop(&self) -> IpcResult<String> {
+        self.stop_with_continuation().map(|(id, _)| id)
+    }
+
+    pub fn stop_with_continuation(&self) -> IpcResult<(String, Option<ContinuationAction>)> {
         let active = self
             .lock_active()?
             .take()
@@ -391,8 +635,12 @@ impl Recorder {
             .map_err(|e| IpcError::new("io", e.to_string()))?;
         let recovered = recover(&dir).map_err(|e| IpcError::new("io", e.to_string()))?;
         self.with_store(|s| persist(s, &active.meeting_id, &recovered, MeetingState::Stopped))?;
-        tracing::info!(meeting = %active.meeting_id, "recording stopped");
-        Ok(active.meeting_id)
+        tracing::info!(
+            meeting = %active.meeting_id,
+            continuing = active.continuing.is_some(),
+            "recording stopped"
+        );
+        Ok((active.meeting_id, active.continuing))
     }
 
     pub fn add_source(&self, id: &str) -> IpcResult<()> {
@@ -488,7 +736,12 @@ impl Recorder {
     pub fn tick(&self) -> Option<RecordingState> {
         let mut guard = self.active.lock().ok()?;
         let a = guard.as_mut()?;
-        let state = to_dto(&a.meeting_id, a.screenshots, a.session.snapshot());
+        let state = to_dto(
+            &a.meeting_id,
+            a.screenshots,
+            a.continuing.is_some(),
+            a.session.snapshot(),
+        );
         a.last = state.clone();
         Some(state)
     }
@@ -934,5 +1187,296 @@ mod tests {
         assert_eq!(state.sources[0].status, SourceStatus::Ended);
         assert_eq!(state.sources[0].detail.as_deref(), Some("Removed"));
         recorder.stop().unwrap();
+    }
+
+    #[test]
+    fn continue_meeting_appends_audio_with_offset_and_enforces_latest_meeting_rules() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-continue-meeting");
+
+        let project = ReportSettings {
+            cycle_id: Some("PROJ-1".into()),
+            ..ReportSettings::default()
+        };
+
+        // Create an older meeting in PROJ-1 directly in the store.
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .create_meeting(&Meeting {
+                    id: "20261129-100000".into(),
+                    title: "Older".into(),
+                    started_unix_ms: 1_000,
+                    duration_ms: Some(5_000),
+                    state: MeetingState::Stopped,
+                    dir: "20261129-100000".into(),
+                })
+                .unwrap();
+            guard
+                .set_report_settings("20261129-100000", &project)
+                .unwrap();
+            guard
+                .upsert_track(
+                    "20261129-100000",
+                    &Track {
+                        name: "mic".into(),
+                        source: "microphone".into(),
+                        pid: None,
+                        offset_ms: 0.0,
+                        ended: true,
+                        end_offset_ms: Some(5_000.0),
+                        total_samples: Some(80_000),
+                    },
+                )
+                .unwrap();
+            // Create a meeting without any recording in PROJ-2.
+            guard
+                .create_meeting(&Meeting {
+                    id: "20261130-090000".into(),
+                    title: "No Audio".into(),
+                    started_unix_ms: 2_000,
+                    duration_ms: None,
+                    state: MeetingState::Stopped,
+                    dir: "20261130-090000".into(),
+                })
+                .unwrap();
+            guard
+                .set_report_settings(
+                    "20261130-090000",
+                    &ReportSettings {
+                        cycle_id: Some("PROJ-2".into()),
+                        ..ReportSettings::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        // Start & stop the newest meeting in PROJ-1.
+        let req = StartRecordingRequest {
+            title: Some("Latest".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder.start(root.path(), req, project).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let latest_id = recorder.stop().unwrap();
+
+        // Older meeting in the same project is rejected (`not_latest`).
+        assert_eq!(
+            recorder
+                .validate_continuation("20261129-100000")
+                .unwrap_err()
+                .code,
+            "not_latest"
+        );
+        // Meeting without recording is rejected (`no_recording`).
+        assert_eq!(
+            recorder
+                .validate_continuation("20261130-090000")
+                .unwrap_err()
+                .code,
+            "no_recording"
+        );
+        // Missing/deleted meeting is rejected (`not_found`).
+        assert_eq!(
+            recorder
+                .validate_continuation("deleted-id")
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+
+        let first_duration = store
+            .lock()
+            .unwrap()
+            .get_meeting(&latest_id)
+            .unwrap()
+            .unwrap()
+            .meeting
+            .duration_ms
+            .unwrap();
+        assert!(first_duration >= 150);
+
+        // Continue recording into the newest meeting with a different source.
+        recorder
+            .continue_meeting(
+                root.path(),
+                &latest_id,
+                vec!["tone:220".into(), "tone:440".into()],
+                ContinuationAction::AlreadyProcessed,
+            )
+            .unwrap();
+        let active_state = recorder.tick().unwrap();
+        assert!(active_state.continuing);
+        assert_eq!(active_state.meeting_id.as_deref(), Some(latest_id.as_str()));
+
+        // While recording, another continuation is rejected (`already_recording`).
+        assert_eq!(
+            recorder.validate_continuation(&latest_id).unwrap_err().code,
+            "already_recording"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let (stopped_id, action) = recorder.stop_with_continuation().unwrap();
+        assert_eq!(stopped_id, latest_id);
+        assert_eq!(action, Some(ContinuationAction::AlreadyProcessed));
+
+        let guard = store.lock().unwrap();
+        let details = guard.get_meeting(&latest_id).unwrap().unwrap();
+        assert!(details.meeting.duration_ms.unwrap() > first_duration + 100);
+        assert_eq!(details.tracks.len(), 3);
+        let conts = guard.list_continuations(&latest_id).unwrap();
+        assert_eq!(conts.len(), 1);
+        assert!((conts[0] - first_duration as f64).abs() < 2.0);
+    }
+
+    /// A stopped one-track meeting in project `PROJ-1`, ready to be continued.
+    fn stopped_meeting(recorder: &Recorder, root: &Path) -> String {
+        let project = ReportSettings {
+            cycle_id: Some("PROJ-1".into()),
+            ..ReportSettings::default()
+        };
+        let req = StartRecordingRequest {
+            title: Some("Base".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder.start(root, req, project).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        recorder.stop().unwrap()
+    }
+
+    #[test]
+    fn a_failed_continuation_start_leaves_the_meeting_stopped_and_untouched() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-continue-rollback");
+        let id = stopped_meeting(&recorder, root.path());
+
+        // The second source is a duplicate, so the start fails after the first one began.
+        let err = recorder
+            .continue_meeting(
+                root.path(),
+                &id,
+                vec!["tone:440".into(), "tone:440".into()],
+                ContinuationAction::None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "source_already_added");
+        assert!(!recorder.is_recording());
+        let guard = store.lock().unwrap();
+        let details = guard.get_meeting(&id).unwrap().unwrap();
+        assert_eq!(details.meeting.state, MeetingState::Stopped);
+        assert!(guard.list_continuations(&id).unwrap().is_empty());
+        drop(guard);
+
+        // The meeting can still be continued afterwards, and the retry must not reuse the
+        // track name of the failed start.
+        recorder
+            .continue_meeting(
+                root.path(),
+                &id,
+                vec!["tone:440".into()],
+                ContinuationAction::None,
+            )
+            .unwrap();
+        assert!(recorder.is_recording());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        recorder.stop_with_continuation().unwrap();
+        let guard = store.lock().unwrap();
+        let mut names: Vec<String> = guard
+            .get_meeting(&id)
+            .unwrap()
+            .unwrap()
+            .tracks
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["tone-220", "tone-440", "tone-440-2"]);
+        assert_eq!(guard.list_continuations(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_recording_cannot_be_continued_before_recovery() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-continue-recoverable");
+        let id = stopped_meeting(&recorder, root.path());
+        store
+            .lock()
+            .unwrap()
+            .set_meeting_state(&id, MeetingState::Recoverable, None)
+            .unwrap();
+        assert_eq!(
+            recorder.validate_continuation(&id).unwrap_err().code,
+            "needs_recovery"
+        );
+    }
+
+    #[test]
+    fn a_continuation_of_only_browser_tabs_is_refused() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store, Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-continue-tabs");
+        let id = stopped_meeting(&recorder, root.path());
+        let err = recorder
+            .continue_meeting(
+                root.path(),
+                &id,
+                vec!["tab:abc".into()],
+                ContinuationAction::None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "source_not_found");
+        assert!(!recorder.is_recording());
+    }
+
+    #[test]
+    fn screenshot_numbers_of_a_continuation_follow_the_highest_existing_number() {
+        use recorder::session::ToneBackend;
+        assert_eq!(screenshot_seq("img/0007-00-01-02.png"), Some(7));
+        assert_eq!(screenshot_seq("nothing.png"), None);
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-continue-shots");
+        let id = stopped_meeting(&recorder, root.path());
+        {
+            // Shots 1 and 3 exist (2 was deleted): the count is 2, the next number must be 4.
+            let guard = store.lock().unwrap();
+            for file in ["img/0001-00-00-01.png", "img/0003-00-00-03.png"] {
+                guard
+                    .add_screenshot(
+                        &id,
+                        &store::Screenshot {
+                            file: file.into(),
+                            offset_ms: 1000.0,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        recorder
+            .continue_meeting(
+                root.path(),
+                &id,
+                vec!["tone:440".into()],
+                ContinuationAction::None,
+            )
+            .unwrap();
+        let next = {
+            let guard = recorder.active.lock().unwrap();
+            guard.as_ref().unwrap().session.peek_screenshot_name(5000.0)
+        };
+        assert!(next.starts_with("img/0004-"), "{next}");
+        recorder.stop_with_continuation().unwrap();
     }
 }

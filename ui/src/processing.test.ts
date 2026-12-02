@@ -9,6 +9,10 @@ import type {
 import {
   buildTimeline,
   canProcess,
+  canShowContinueButton,
+  jobNeedsAbortPrompt,
+  CONTINUATION_GAP_WARN_MS,
+  isContinuationGapLong,
   isJobActive,
   jobStateLabel,
   percent,
@@ -87,6 +91,17 @@ describe("canProcess", () => {
   it("blocks reprocessing when other publications lock the draft", () => {
     expect(canProcess(meeting({ job: "done", publishLocked: true }), null)).toBe(false);
     expect(canProcess(meeting({ job: "done", publishLocked: false }), null)).toBe(true);
+    expect(
+      canProcess(
+        meeting({
+          job: "done",
+          publishLocked: true,
+          reportUrl: "https://example.com/r",
+          needsReprocess: true,
+        }),
+        null,
+      ),
+    ).toBe(true);
   });
   it("blocks queued, running, waiting and failed jobs", () => {
     for (const job of ["queued", "waiting", "running", "failed"] as const) {
@@ -148,7 +163,13 @@ describe("buildTimeline", () => {
   it("inserts screenshots at their time position", () => {
     const items = buildTimeline([seg(2, 5000), seg(1, 0), seg(3, 9000)], [shot(6000), shot(20000)]);
     expect(
-      items.map((i) => (i.kind === "segment" ? `s${i.segment.id}` : `p${i.screenshot.offsetMs}`)),
+      items.map((i) =>
+        i.kind === "segment"
+          ? `s${i.segment.id}`
+          : i.kind === "screenshot"
+            ? `p${i.screenshot.offsetMs}`
+            : "c",
+      ),
     ).toEqual(["s1", "s2", "p6000", "s3", "p20000"]);
   });
   it("puts a screenshot taken before the first segment first", () => {
@@ -196,5 +217,63 @@ describe("segmentAt", () => {
 
   it("has nothing for no segments", () => {
     expect(segmentAt([], 0)).toBeNull();
+  });
+});
+
+describe("continuation helpers", () => {
+  it("shows Continue only for newest meeting with tracks and not recording", () => {
+    expect(
+      canShowContinueButton({ trackCount: 2, state: "stopped", isLatestInProject: true }, false),
+    ).toBe(true);
+    expect(
+      canShowContinueButton({ trackCount: 2, state: "stopped", isLatestInProject: false }, true),
+    ).toBe(false);
+    expect(
+      canShowContinueButton({ trackCount: 0, state: "stopped", isLatestInProject: true }, true),
+    ).toBe(false);
+    expect(
+      canShowContinueButton({ trackCount: 2, state: "recording", isLatestInProject: true }, true),
+    ).toBe(false);
+    expect(
+      canShowContinueButton({ trackCount: 2, state: "recoverable", isLatestInProject: true }, true),
+    ).toBe(false);
+  });
+
+  it("detects gaps longer than 24 hours", () => {
+    const now = 10_000_000_000;
+    expect(
+      isContinuationGapLong(
+        { startedUnixMs: now - CONTINUATION_GAP_WARN_MS - 10_000, durationMs: 5_000 },
+        now,
+      ),
+    ).toBe(true);
+    expect(isContinuationGapLong({ startedUnixMs: now - 3600_000, durationMs: 600_000 }, now)).toBe(
+      false,
+    );
+  });
+
+  it("inserts continuation markers into timeline at the right offsets", () => {
+    const seg = (id: number, startMs: number): TranscriptSegment => ({
+      id,
+      track: "t",
+      speaker: "s",
+      startMs,
+      endMs: startMs + 500,
+      text: `s${id}`,
+      originalText: null,
+      excluded: false,
+    });
+    const timeline = buildTimeline([seg(1, 1000), seg(2, 15_000)], [], [10_000]);
+    expect(timeline.map((i) => i.kind)).toEqual(["segment", "continuation", "segment"]);
+  });
+});
+
+describe("jobNeedsAbortPrompt", () => {
+  it("asks for a running or waiting job only", () => {
+    expect(jobNeedsAbortPrompt("running")).toBe(true);
+    expect(jobNeedsAbortPrompt("waiting")).toBe(true);
+    expect(jobNeedsAbortPrompt("queued")).toBe(false);
+    expect(jobNeedsAbortPrompt("done")).toBe(false);
+    expect(jobNeedsAbortPrompt(null)).toBe(false);
   });
 });

@@ -1156,6 +1156,22 @@ impl Processing {
         let mut options = options;
         options.skip_vision = should_skip_vision(&self.settings_snapshot());
         let json = serde_json::to_string(&options).unwrap_or_else(|_| "{}".into());
+        // If an already-processed meeting received a continuation recording (`needs_reprocess`),
+        // replace the completed job so the full pipeline runs on the combined audio.
+        {
+            let store = self.store.lock().map_err(poisoned)?;
+            if store.meeting_needs_reprocess(meeting_id).unwrap_or(false) {
+                if let Some(existing) = store.get_job(meeting_id)? {
+                    let all_done = existing
+                        .stages
+                        .iter()
+                        .all(|s| s.status == StageStatus::Done);
+                    if all_done {
+                        store.delete_job(meeting_id)?;
+                    }
+                }
+            }
+        }
         let created = self
             .supervisor
             .enqueue(meeting_id, &json)
@@ -1225,6 +1241,160 @@ impl Processing {
         }
     }
 
+    /// Decide how the processing queue must change before a continuation recording starts into
+    /// `meeting_id`. Read-only: nothing is removed or aborted here, so a recording that fails
+    /// to start leaves the queue untouched. Call [`Processing::commit_continuation`] once the
+    /// recording is running.
+    /// - Queued (not started) or failed and stopped: the job is dropped on commit.
+    /// - Actively processing: returns `processing_active` unless `abort_processing` is true.
+    /// - Already processed: results stay visible until reprocessed.
+    pub fn prepare_for_continuation(
+        &self,
+        meeting_root: &Path,
+        meeting_id: &str,
+        abort_processing: bool,
+    ) -> IpcResult<crate::recording::ContinuationAction> {
+        use crate::recording::ContinuationAction;
+
+        // One snapshot under one lock: the decision below never mixes two reads.
+        let (job, results_dir) = {
+            let store = self.store.lock().map_err(poisoned)?;
+            let job = store.get_job(meeting_id)?;
+            let dir = store
+                .get_meeting(meeting_id)?
+                .map(|d| meeting_root.join(d.meeting.dir));
+            (job, dir)
+        };
+        let Some(job) = job else {
+            // A draft or transcript may exist on disk even when the job was purged.
+            let has_results = results_dir.is_some_and(|d| {
+                d.join("work").join("draft.json").is_file()
+                    || d.join("work").join("transcript.json").is_file()
+            });
+            return Ok(if has_results {
+                ContinuationAction::AlreadyProcessed
+            } else {
+                ContinuationAction::None
+            });
+        };
+        if job.stages.iter().all(|s| s.status == StageStatus::Pending) {
+            return Ok(ContinuationAction::RemovedQueued);
+        }
+        if job.stages.iter().all(|s| s.status == StageStatus::Done) {
+            return Ok(ContinuationAction::AlreadyProcessed);
+        }
+        let any_failed = job.stages.iter().any(|s| s.status == StageStatus::Failed);
+        let any_running = job.stages.iter().any(|s| s.status == StageStatus::Running);
+        if any_failed && !any_running {
+            // A stopped failed job: removed so the meeting is processed cleanly afterwards.
+            return Ok(ContinuationAction::RemovedQueued);
+        }
+        // Actively processing (running or mid-pipeline between stages).
+        if !abort_processing {
+            return Err(IpcError::new(
+                "processing_active",
+                "Stop processing and continue recording?",
+            ));
+        }
+        Ok(ContinuationAction::AbortedProcessing)
+    }
+
+    /// Apply the queue change planned by [`Processing::prepare_for_continuation`] after the
+    /// continuation recording has started. Aborting waits for a running stage to exit and
+    /// holds the supervisor's run lock, so no stage can start while the job is removed.
+    pub fn commit_continuation(
+        &self,
+        meeting_id: &str,
+        action: crate::recording::ContinuationAction,
+    ) -> IpcResult<()> {
+        use crate::recording::ContinuationAction;
+
+        // Mark the meeting for reprocessing now, not only at stop: after a crash during the
+        // continuation the combined audio must still be processable (a published draft is
+        // read-only otherwise).
+        {
+            let store = self.store.lock().map_err(poisoned)?;
+            if action == ContinuationAction::AlreadyProcessed
+                || crate::draft_commands::ensure_draft_unlocked(&store, meeting_id).is_err()
+            {
+                store.set_meeting_needs_reprocess(meeting_id, true)?;
+            }
+        }
+        if matches!(
+            action,
+            ContinuationAction::RemovedQueued | ContinuationAction::AbortedProcessing
+        ) {
+            self.supervisor
+                .abort_job(meeting_id)
+                .map_err(|e| IpcError::new("internal", e.to_string()))?;
+            self.emit_queue();
+        }
+        Ok(())
+    }
+
+    /// Post-stop handling when a continuation recording stops.
+    pub fn finish_continuation_stop<F, R>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        action: crate::recording::ContinuationAction,
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<bool>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
+        use crate::recording::ContinuationAction;
+
+        match action {
+            ContinuationAction::AlreadyProcessed => {
+                let settings_snap = self.settings_snapshot();
+                {
+                    let store = self.store.lock().map_err(poisoned)?;
+                    store.set_meeting_needs_reprocess(meeting_id, true)?;
+                    if settings_snap.process_after_recording == ProcessAfter::Now {
+                        // Drop the old finished job only; a job that is not fully done (for
+                        // example one started by hand meanwhile) must not be touched.
+                        let finished = store.get_job(meeting_id)?.is_some_and(|j| {
+                            j.stages.iter().all(|s| s.status == StageStatus::Done)
+                        });
+                        if finished {
+                            store.delete_job(meeting_id)?;
+                        }
+                    }
+                }
+                if settings_snap.process_after_recording == ProcessAfter::Now {
+                    self.auto_process_after_stop_inner(meeting_id, false, key_present, check_ready)
+                } else {
+                    self.emit_queue();
+                    Ok(false)
+                }
+            }
+            ContinuationAction::AbortedProcessing | ContinuationAction::RemovedQueued => {
+                // The abort started at the beginning of the continuation may still be running,
+                // or may have failed; repeating it is safe and makes sure the old job is gone
+                // before the combined recording is enqueued.
+                self.supervisor
+                    .abort_job(meeting_id)
+                    .map_err(|e| IpcError::new("internal", e.to_string()))?;
+                // Earlier results (a draft on disk) lock the meeting against processing
+                // unless it is marked for reprocessing.
+                {
+                    let store = self.store.lock().map_err(poisoned)?;
+                    if crate::draft_commands::ensure_draft_unlocked(&store, meeting_id).is_err() {
+                        store.set_meeting_needs_reprocess(meeting_id, true)?;
+                    }
+                }
+                // After an aborted run, reprocess the combined recording from scratch.
+                let force_now = action == ContinuationAction::AbortedProcessing;
+                self.auto_process_after_stop_inner(meeting_id, force_now, key_present, check_ready)
+            }
+            ContinuationAction::None => {
+                self.auto_process_after_stop_inner(meeting_id, false, key_present, check_ready)
+            }
+        }
+    }
+
     /// Automatically enqueue a stopped recording when `process_after_recording == ProcessAfter::Now`.
     ///
     /// Idempotent: if a job already exists for `meeting_id`, returns `Ok(false)` without modifying
@@ -1241,8 +1411,22 @@ impl Processing {
         F: Fn(&str) -> bool,
         R: FnOnce(&JobOptions) -> IpcResult<()>,
     {
+        self.auto_process_after_stop_inner(meeting_id, false, key_present, check_ready)
+    }
+
+    fn auto_process_after_stop_inner<F, R>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        force_now: bool,
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<bool>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
         let settings_snap = self.settings_snapshot();
-        if settings_snap.process_after_recording != ProcessAfter::Now {
+        if !force_now && settings_snap.process_after_recording != ProcessAfter::Now {
             return Ok(false);
         }
         let llm_settings = &settings_snap.llm;
@@ -1279,8 +1463,11 @@ impl Processing {
                 ));
             }
             let mut first_err: Option<IpcError> = None;
-            if let Err(e) = crate::draft_commands::ensure_draft_unlocked(&store, meeting_id) {
-                first_err = Some(e);
+            let needs_reprocess = store.meeting_needs_reprocess(meeting_id).unwrap_or(false);
+            if !needs_reprocess {
+                if let Err(e) = crate::draft_commands::ensure_draft_unlocked(&store, meeting_id) {
+                    first_err = Some(e);
+                }
             }
             if first_err.is_none() {
                 match llm::choose_llm(&store, meeting_id, llm_settings, None, &key_present) {
@@ -3448,6 +3635,195 @@ mod tests {
             matches!(q.jobs[0].state, JobState::Queued | JobState::Waiting),
             "job must be queued (or waiting for the idle gate)"
         );
+    }
+
+    #[test]
+    fn a_continuation_changes_the_queue_only_on_commit_and_unlocks_a_published_draft() {
+        use crate::recording::{ContinuationAction, Recorder};
+        use crate::recording_dto::StartRecordingRequest;
+        use recorder::session::ToneBackend;
+
+        let dir = test_tmp::TestDir::new("continuation-prepare-commit");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+        proc.modify_settings(|s| s.process_after_recording = ProcessAfter::Now)
+            .unwrap();
+        let req = StartRecordingRequest {
+            title: Some("Base".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        let report = store::ReportSettings {
+            cycle_id: Some("NOMAD".into()),
+            ..store::ReportSettings::default()
+        };
+        recorder.start(dir.path(), req, report).unwrap();
+        let id = recorder.stop().unwrap();
+
+        // A failed job whose draft was published: the meeting is locked until reprocessing.
+        {
+            let s = store.lock().unwrap();
+            let names: Vec<&str> = queue::STAGES.iter().map(|x| x.as_str()).collect();
+            s.create_job(&id, &names, "{}", 1).unwrap();
+            s.set_stage_status(&id, names[0], StageStatus::Failed, Some("boom"), 2)
+                .unwrap();
+            s.enqueue_op(
+                &store::NewOp {
+                    meeting_id: id.clone(),
+                    target: store::OutboxTarget::Issues,
+                    kind: store::OutboxKind::CreateIssue,
+                    op_key: "issue:i1".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                3,
+            )
+            .unwrap();
+            s.claim_next_op(4, &[]).unwrap().unwrap();
+            assert!(crate::draft_commands::ensure_draft_unlocked(&s, &id).is_err());
+        }
+
+        let action = proc
+            .prepare_for_continuation(dir.path(), &id, false)
+            .unwrap();
+        assert_eq!(action, ContinuationAction::RemovedQueued);
+        // Planning alone must not touch the job: the recording may still fail to start.
+        assert!(store.lock().unwrap().get_job(&id).unwrap().is_some());
+        proc.commit_continuation(&id, action).unwrap();
+        assert!(store.lock().unwrap().get_job(&id).unwrap().is_none());
+
+        let _ = proc.finish_continuation_stop(&id, action, |_| false, |_| Ok(()));
+        // (the result is not the point here: the planning may fail without a model key)
+        assert!(
+            store.lock().unwrap().meeting_needs_reprocess(&id).unwrap(),
+            "a published draft must be unlocked for the reprocessing after a continuation"
+        );
+    }
+
+    #[test]
+    fn a_running_job_needs_confirmation_and_is_left_alone_until_commit() {
+        use crate::recording::{ContinuationAction, Recorder};
+        use crate::recording_dto::StartRecordingRequest;
+        use recorder::session::ToneBackend;
+
+        let dir = test_tmp::TestDir::new("continuation-running-job");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let proc = Arc::new(Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        ));
+        let req = StartRecordingRequest {
+            title: Some("Base".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder
+            .start(dir.path(), req, store::ReportSettings::default())
+            .unwrap();
+        let id = recorder.stop().unwrap();
+        {
+            let s = store.lock().unwrap();
+            let names: Vec<&str> = queue::STAGES.iter().map(|x| x.as_str()).collect();
+            s.create_job(&id, &names, "{}", 1).unwrap();
+            s.set_stage_status(&id, names[0], StageStatus::Running, None, 2)
+                .unwrap();
+        }
+        let err = proc
+            .prepare_for_continuation(dir.path(), &id, false)
+            .unwrap_err();
+        assert_eq!(err.code, "processing_active");
+        let action = proc
+            .prepare_for_continuation(dir.path(), &id, true)
+            .unwrap();
+        assert_eq!(action, ContinuationAction::AbortedProcessing);
+        assert!(store.lock().unwrap().get_job(&id).unwrap().is_some());
+        proc.commit_continuation(&id, action).unwrap();
+        assert!(store.lock().unwrap().get_job(&id).unwrap().is_none());
+    }
+
+    /// A stopped meeting with a one-stage-running job.
+    fn meeting_with_running_job(
+        name: &str,
+    ) -> (
+        test_tmp::TestDir,
+        Arc<Mutex<Store>>,
+        Arc<Processing>,
+        String,
+    ) {
+        use crate::recording::Recorder;
+        use crate::recording_dto::StartRecordingRequest;
+        use recorder::session::ToneBackend;
+
+        let dir = test_tmp::TestDir::new(name);
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        proc.modify_settings(|s| s.process_after_recording = ProcessAfter::Now)
+            .unwrap();
+        let req = StartRecordingRequest {
+            title: Some("Base".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        let report = store::ReportSettings {
+            cycle_id: Some("NOMAD".into()),
+            ..store::ReportSettings::default()
+        };
+        recorder.start(dir.path(), req, report).unwrap();
+        let id = recorder.stop().unwrap();
+        {
+            let s = store.lock().unwrap();
+            let names: Vec<&str> = queue::STAGES.iter().map(|x| x.as_str()).collect();
+            s.create_job(&id, &names, "{}", 1).unwrap();
+            s.set_stage_status(&id, names[0], StageStatus::Running, None, 2)
+                .unwrap();
+        }
+        (dir, store, proc, id)
+    }
+
+    #[test]
+    fn stopping_before_the_abort_finished_still_drops_the_old_job() {
+        use crate::recording::ContinuationAction;
+        let (_dir, store, proc, id) = meeting_with_running_job("continuation-stop-early");
+        // `commit_continuation` never ran (or failed): the stop must still clear the old job.
+        let _ = proc.finish_continuation_stop(
+            &id,
+            ContinuationAction::AbortedProcessing,
+            |_| false,
+            |_| Ok(()),
+        );
+        let job = store.lock().unwrap().get_job(&id).unwrap();
+        assert!(
+            job.is_none_or(|j| j.stages[0].status != StageStatus::Running),
+            "the interrupted job must not survive the stop"
+        );
+    }
+
+    #[test]
+    fn committing_a_continuation_of_a_processed_meeting_marks_it_for_reprocessing_at_once() {
+        use crate::recording::ContinuationAction;
+        let (_dir, store, proc, id) = meeting_with_running_job("continuation-commit-flag");
+        assert!(!store.lock().unwrap().meeting_needs_reprocess(&id).unwrap());
+        proc.commit_continuation(&id, ContinuationAction::AlreadyProcessed)
+            .unwrap();
+        assert!(store.lock().unwrap().meeting_needs_reprocess(&id).unwrap());
     }
 
     #[test]

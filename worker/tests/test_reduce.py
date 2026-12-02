@@ -428,3 +428,35 @@ def test_validate_items_drops_generic_speaker_labels(label):
     reduce.validate_items([it], context_doc())
     assert it["assignee_name"] is None
     assert it["certainty"]["assignee"] == "unknown"
+
+
+def test_numbering_keeps_the_ids_of_items_of_the_previous_draft():
+    items = [
+        {"text": "Order the wheels", "source": {"quote": "q-a"}},
+        {"text": "Design the mount (reworded)", "source": {"quote": "q-b"}},
+        {"text": "Brand new task", "source": {"quote": "q-c"}},
+    ]
+    previous = [
+        {"id": "i002", "text": "order the  wheels", "source": {"quote": "other"}},
+        {"id": "i001", "text": "Design the mount", "source": {"quote": "q-b"}},
+        {"id": "i007", "text": "Dropped task", "source": {"quote": "q-z"}},
+    ]
+    reduce.number_items(items, previous)
+    assert [i["id"] for i in items] == ["i002", "i001", "i008"]
+
+
+def test_reprocessing_keeps_item_ids_although_the_list_is_renumbered(tmp_path):
+    with FakeLlm(handler()) as fake:
+        m = run_both(tmp_path, fake)
+        doc = read_draft(m)
+        count = len(doc["items"])
+        assert count > 1
+        # The published draft carries ids that differ from a fresh numbering.
+        for n, item in enumerate(doc["items"]):
+            item["id"] = f"i{count - n + 10:03d}"
+        before = {i["text"]: i["id"] for i in doc["items"]}
+        (m.work_dir / "draft.json").write_text(json.dumps(doc), encoding="utf-8")
+        (m.work_dir / draft.BASE_HASH).unlink()
+        reduce.run(m)
+    after = {i["text"]: i["id"] for i in read_draft(m)["items"]}
+    assert after == before

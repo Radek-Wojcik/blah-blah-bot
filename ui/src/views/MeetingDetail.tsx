@@ -2,11 +2,19 @@ import { useEffect, useState } from "react";
 import { useBackend } from "../backend-context";
 import { BackButton } from "../components/BackButton";
 import { formatDateTimeUtc, formatDuration } from "../format";
+import { useRecordingState } from "../hooks";
 import { isoDateUtc, noteFileName, useSaveNote } from "../note-export";
 import type { MeetingDetails } from "../ipc/types";
-import { jobStateLabel } from "../processing";
+import type { ContinueTarget } from "../navigation";
+import {
+  canShowContinueButton,
+  jobNeedsAbortPrompt,
+  isContinuationGapLong,
+  jobStateLabel,
+} from "../processing";
 import { DraftEditor } from "./DraftEditor";
 import { ExternalLink } from "./ExternalLink";
+import { Modal } from "./Modal";
 import { isSafeHttpUrl } from "./ProjectDetail";
 import { SpeakersView } from "./Speakers";
 import { TranscriptView } from "./Transcript";
@@ -20,6 +28,7 @@ export interface MeetingDetailViewProps {
   onTabChange?: (tab: MeetingDetailTab) => void;
   onBack: () => void;
   onOpenQueue: () => void;
+  onContinueMeeting?: (target: ContinueTarget) => void;
 }
 
 /**
@@ -33,12 +42,18 @@ export function MeetingDetailView({
   onTabChange,
   onBack,
   onOpenQueue,
+  onContinueMeeting,
 }: MeetingDetailViewProps) {
   const backend = useBackend();
+  const recording = useRecordingState();
   const [tab, setTab] = useState<MeetingDetailTab>(initialTab);
   const [prevInitialTab, setPrevInitialTab] = useState<MeetingDetailTab>(initialTab);
   const [jumpMs, setJumpMs] = useState<number | null>(highlightMs);
   const [details, setDetails] = useState<MeetingDetails | null>(null);
+  const [continuePrompt, setContinuePrompt] = useState<{
+    step: "abort" | "gap";
+    abortProcessing: boolean;
+  } | null>(null);
   const note = useSaveNote(meetingId);
 
   if (prevInitialTab !== initialTab) {
@@ -119,6 +134,17 @@ export function MeetingDetailView({
                     </span>
                   </>
                 )}
+                {summary.needsReprocess && (
+                  <>
+                    {" "}
+                    <span
+                      className="badge badge-warn"
+                      title="New continued audio was added to this meeting. Reprocess to update the transcript and report."
+                    >
+                      Needs reprocess
+                    </span>
+                  </>
+                )}
                 {summary.speakersConfirmationNeeded && (
                   <>
                     {" "}
@@ -138,6 +164,34 @@ export function MeetingDetailView({
         </div>
 
         <span className="head-actions">
+          {summary &&
+            summary.cycleId &&
+            onContinueMeeting &&
+            canShowContinueButton(summary, false) && (
+              <button
+                type="button"
+                className="btn btn-small"
+                disabled={recording.status === "recording"}
+                title="Continue recording into this meeting"
+                aria-label="Continue recording into this meeting"
+                onClick={() => {
+                  if (jobNeedsAbortPrompt(summary.job)) {
+                    setContinuePrompt({ step: "abort", abortProcessing: false });
+                  } else if (isContinuationGapLong(summary)) {
+                    setContinuePrompt({ step: "gap", abortProcessing: false });
+                  } else {
+                    onContinueMeeting({
+                      meetingId: summary.id,
+                      title: heading,
+                      cycleId: summary.cycleId!,
+                      abortProcessing: false,
+                    });
+                  }
+                }}
+              >
+                <span aria-hidden="true">&#9654;</span> Continue
+              </button>
+            )}
           {safeReportUrl && (
             <ExternalLink className="btn btn-small" href={safeReportUrl}>
               View on GitHub
@@ -158,6 +212,60 @@ export function MeetingDetailView({
         <p className="pick-warning" role="status">
           {summary.audioWarning}
         </p>
+      )}
+      {continuePrompt && summary && summary.cycleId && onContinueMeeting && (
+        <Modal
+          title={
+            continuePrompt.step === "abort"
+              ? "Stop processing and continue recording?"
+              : "Continue recording into an older meeting?"
+          }
+          onClose={() => setContinuePrompt(null)}
+        >
+          <p className="section-hint">
+            {continuePrompt.step === "abort" ? (
+              <>
+                <strong>{heading}</strong> is currently being processed. Stop processing safely and
+                continue recording? The combined recording will be processed from the beginning once
+                you stop.
+              </>
+            ) : (
+              <>
+                More than 24 hours have passed since <strong>{heading}</strong> ended. Are you sure
+                you want to continue recording into this meeting instead of starting a new one?
+              </>
+            )}
+          </p>
+          <div className="actions">
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => setContinuePrompt(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-small btn-record"
+              onClick={() => {
+                const { step, abortProcessing } = continuePrompt;
+                if (step === "abort" && isContinuationGapLong(summary)) {
+                  setContinuePrompt({ step: "gap", abortProcessing: true });
+                  return;
+                }
+                setContinuePrompt(null);
+                onContinueMeeting({
+                  meetingId: summary.id,
+                  title: heading,
+                  cycleId: summary.cycleId!,
+                  abortProcessing: step === "abort" ? true : abortProcessing,
+                });
+              }}
+            >
+              {continuePrompt.step === "abort" ? "Stop and continue" : "Continue anyway"}
+            </button>
+          </div>
+        </Modal>
       )}
       {note.savedPath && (
         <p className="valid-note" role="status">

@@ -125,6 +125,12 @@ pub struct MeetingSummary {
     /// Post-recording/processing warning when a selected application track yielded almost no speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_warning: Option<String>,
+    /// True when an already-processed meeting received a continuation recording and needs reprocessing.
+    #[serde(default)]
+    pub needs_reprocess: bool,
+    /// True when this meeting is the newest meeting in its project (eligible for continuation).
+    #[serde(default)]
+    pub is_latest_in_project: bool,
 }
 
 impl From<store::MeetingSummary> for MeetingSummary {
@@ -144,6 +150,8 @@ impl From<store::MeetingSummary> for MeetingSummary {
             publish_locked: false,
             speakers_confirmation_needed: false,
             audio_warning: None,
+            needs_reprocess: false,
+            is_latest_in_project: false,
         }
     }
 }
@@ -260,6 +268,10 @@ pub fn enrich_meeting_summary_with_speech(
     summary.short_title = read_draft_short_title(&recordings_root.join(dir));
     summary.report_url = publication.and_then(|p| p.report_url);
     summary.publish_locked = publishers::flow::is_locked(store, &summary.id).unwrap_or(false);
+    summary.needs_reprocess = store.meeting_needs_reprocess(&summary.id).unwrap_or(false);
+    summary.is_latest_in_project = summary.cycle_id.as_deref().is_some_and(|cid| {
+        store.latest_meeting_in_cycle(cid).ok().flatten().as_deref() == Some(summary.id.as_str())
+    });
     let owned_speech;
     let speech = match track_speech {
         Some(s) => s,

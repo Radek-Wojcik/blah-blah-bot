@@ -34,6 +34,7 @@ class Manifest:
     tracks: tuple[Track, ...]
     screenshots: tuple[tuple[str, float], ...]
     options: dict[str, Any]
+    continuations: tuple[float, ...] = ()
 
     @property
     def work_dir(self) -> Path:
@@ -56,6 +57,7 @@ def load(path: Path, meeting_dir: Path) -> Manifest:
         ),
         screenshots=tuple((s["file"], float(s["offset_ms"])) for s in doc["screenshots"]),
         options=doc["options"],
+        continuations=tuple(float(c) for c in doc.get("continuations", ())),
     )
 
 

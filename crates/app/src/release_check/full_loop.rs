@@ -430,6 +430,7 @@ impl Rig {
                 ),
                 segment(1, 900_000, "The antenna arrived, so that one is done."),
             ],
+            continuations: vec![],
         };
         std::fs::write(
             dir.join("work/transcript.json"),

@@ -15,6 +15,7 @@ export function createTauriBackend(): Backend {
     listSources: () => invoke("list_sources"),
     recordingState: () => invoke("recording_state"),
     startRecording: (req) => invoke("start_recording", { req }),
+    continueRecording: (req) => invoke("continue_recording", { req }),
     stopRecording: () => invoke("stop_recording"),
     addSource: (sourceId) => invoke("add_source", { sourceId }),
     removeSource: (sourceId) => invoke("remove_source", { sourceId }),

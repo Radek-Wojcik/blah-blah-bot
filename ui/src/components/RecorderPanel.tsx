@@ -30,6 +30,7 @@ import {
   toReportChoice,
   validateGate,
 } from "../report-gate";
+import type { ContinueTarget } from "../navigation";
 import { HelpPopover } from "./HelpPopover";
 import { WaveformEq } from "./WaveformEq";
 
@@ -40,6 +41,10 @@ export interface RecorderPanelProps {
   cycleId?: string;
   /** Optional callback when the user changes the selected project. */
   onCycleChange?: (cycleId: string) => void;
+  /** When set, starting a recording appends to this existing meeting instead of creating a new one. */
+  continueTarget?: ContinueTarget | null;
+  /** Called when the user cancels continuation mode or once the continuation recording starts. */
+  onClearContinue?: () => void;
   className?: string;
 }
 
@@ -50,7 +55,14 @@ export interface RecorderPanelProps {
  * timer, Screenshot button, and Record/Stop button.
  */
 export function RecorderPanel(props: RecorderPanelProps = {}) {
-  const { compact = false, cycleId: controlledCycleId, onCycleChange, className } = props;
+  const {
+    compact = false,
+    cycleId: controlledCycleId,
+    onCycleChange,
+    continueTarget = null,
+    onClearContinue,
+    className,
+  } = props;
   const backend = useBackend();
   const state = useRecordingState();
   const recording = state.status === "recording";
@@ -63,6 +75,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const [form, setForm] = useState<GateForm>(EMPTY_FORM);
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmAbort, setConfirmAbort] = useState(false);
   const [switchingSystem, setSwitchingSystem] = useState(false);
   const cycleSelectId = useId();
   const modeSelectId = useId();
@@ -151,8 +164,34 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
     void backend.saveLastSources(stableKeys).catch(() => {});
   };
 
+  const startContinuation = (abortProcessing: boolean) => {
+    if (!continueTarget) return;
+    setError(null);
+    setConfirmAbort(false);
+    backend
+      .continueRecording({
+        meetingId: continueTarget.meetingId,
+        sourceIds: [...picked],
+        abortProcessing,
+      })
+      .then(() => {
+        onClearContinue?.();
+      })
+      .catch((e) => {
+        if (isIpcError(e) && e.code === "processing_active") {
+          setConfirmAbort(true);
+          return;
+        }
+        setError(gateMessage(isIpcError(e) ? e.code : undefined, errorMessage(e)));
+      });
+  };
+
   const handleStartRecording = () => {
     setError(null);
+    if (continueTarget) {
+      startContinuation(continueTarget.abortProcessing);
+      return;
+    }
     const problem = validateGate(effectiveForm, defaults);
     if (problem !== null) {
       setError(problem);
@@ -194,7 +233,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         <div className="panel-body">
           <span className={recording ? "chip chip-live" : "chip"}>
             <span className={recording ? "dot dot-live" : "dot"} aria-hidden="true" />
-            {recording ? "Recording" : "Standby"}
+            {recording ? (state.continuing ? "Continuing" : "Recording") : "Standby"}
           </span>
           <div className="readout">
             <span
@@ -209,7 +248,31 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         </div>
       </div>
 
-      {!recording && (
+      {!recording && continueTarget && (
+        <div className="panel quiet" role="status">
+          <div
+            className="panel-body"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              flexWrap: "wrap",
+            }}
+          >
+            <span>
+              Continuing recording into <strong>{continueTarget.title}</strong>
+            </span>
+            {onClearContinue && (
+              <button type="button" className="btn btn-small btn-ghost" onClick={onClearContinue}>
+                Cancel
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!recording && !continueTarget && (
         <div className="panel quiet">
           <div className="panel-body">
             <div className="recorder-config-grid">
@@ -500,6 +563,23 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         </p>
       )}
 
+      {confirmAbort && (
+        <div className="panel quiet" role="alertdialog" aria-label="Stop processing">
+          <div className="panel-body">
+            <p>Stop processing and continue recording?</p>
+            <button type="button" className="btn btn-small" onClick={() => startContinuation(true)}>
+              Stop and continue
+            </button>{" "}
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => setConfirmAbort(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -521,10 +601,10 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
           <button
             type="button"
             className="btn btn-record"
-            disabled={picked.size === 0 || gateProblem !== null}
+            disabled={picked.size === 0 || (!continueTarget && gateProblem !== null)}
             onClick={handleStartRecording}
           >
-            Record
+            {continueTarget ? "Continue recording" : "Record"}
           </button>
         )}
       </div>

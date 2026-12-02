@@ -88,6 +88,9 @@ pub struct PublishRequest<'a> {
     /// The commit message; `{folder}` is replaced by the folder that was chosen.
     pub message: &'a str,
     pub auth: Option<&'a GitAuth>,
+    /// When set, updates this existing meeting folder in place instead of creating a new one
+    /// (used when republishing a continued meeting).
+    pub update_folder: Option<&'a str>,
 }
 
 /// What happened to the local branch after the commit.
@@ -579,6 +582,14 @@ fn validate(req: &PublishRequest) -> Result<(), PublishError> {
             "the meeting date must be YYYY-MM-DD",
         ));
     }
+    if let Some(folder) = req.update_folder {
+        if folder.is_empty() || folder.contains('/') || !valid_rel(folder) {
+            return Err(PublishError::permanent(format!(
+                "the meeting folder {:?} is not valid",
+                folder
+            )));
+        }
+    }
     if req.files.is_empty() {
         return Err(PublishError::permanent("there is nothing to publish"));
     }
@@ -666,28 +677,7 @@ fn build(
         blobs.push(sha);
     }
 
-    // The folder: the day, then -2, -3 ... against what the tip has.
-    let taken: BTreeSet<String> = match parent {
-        Some(p) => gi
-            .ok(&[
-                "ls-tree",
-                "--name-only",
-                p,
-                &format!("{}/{}/", req.base_path, req.cycle_id),
-            ])?
-            .lines()
-            .filter_map(|l| l.rsplit('/').next())
-            .map(String::from)
-            .collect(),
-        None => BTreeSet::new(),
-    };
-    let mut folder = req.date.to_string();
-    let mut n = 1;
-    loop {
-        if !taken.contains(&folder) {
-            break;
-        }
-        // The tip has this folder: is it ours, from an earlier run?
+    let folder = if let Some(existing_folder) = req.update_folder {
         let same = match parent {
             Some(p) => {
                 let mut all = true;
@@ -698,7 +688,7 @@ fn build(
                         "-q",
                         &format!(
                             "{p}:{}",
-                            meeting_path(req.base_path, req.cycle_id, &folder, &file.rel)
+                            meeting_path(req.base_path, req.cycle_id, existing_folder, &file.rel)
                         ),
                     ])?;
                     if there.as_deref() != Some(blob.as_str()) {
@@ -712,14 +702,72 @@ fn build(
         };
         if same {
             if let Some(p) = parent {
-                let dir = format!("{}/{}/{folder}", req.base_path, req.cycle_id);
+                let dir = format!("{}/{}/{existing_folder}", req.base_path, req.cycle_id);
                 let commit = last_commit_touching(&gi, p, &dir)?;
-                return Ok(Built::Existing { folder, commit });
+                return Ok(Built::Existing {
+                    folder: existing_folder.to_string(),
+                    commit,
+                });
             }
         }
-        n += 1;
-        folder = format!("{}-{n}", req.date);
-    }
+        existing_folder.to_string()
+    } else {
+        // The folder: the day, then -2, -3 ... against what the tip has.
+        let taken: BTreeSet<String> = match parent {
+            Some(p) => gi
+                .ok(&[
+                    "ls-tree",
+                    "--name-only",
+                    p,
+                    &format!("{}/{}/", req.base_path, req.cycle_id),
+                ])?
+                .lines()
+                .filter_map(|l| l.rsplit('/').next())
+                .map(String::from)
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        let mut folder = req.date.to_string();
+        let mut n = 1;
+        loop {
+            if !taken.contains(&folder) {
+                break;
+            }
+            // The tip has this folder: is it ours, from an earlier run?
+            let same = match parent {
+                Some(p) => {
+                    let mut all = true;
+                    for (file, blob) in req.files.iter().zip(&blobs) {
+                        let there = gi.try_ok(&[
+                            "rev-parse",
+                            "--verify",
+                            "-q",
+                            &format!(
+                                "{p}:{}",
+                                meeting_path(req.base_path, req.cycle_id, &folder, &file.rel)
+                            ),
+                        ])?;
+                        if there.as_deref() != Some(blob.as_str()) {
+                            all = false;
+                            break;
+                        }
+                    }
+                    all
+                }
+                None => false,
+            };
+            if same {
+                if let Some(p) = parent {
+                    let dir = format!("{}/{}/{folder}", req.base_path, req.cycle_id);
+                    let commit = last_commit_touching(&gi, p, &dir)?;
+                    return Ok(Built::Existing { folder, commit });
+                }
+            }
+            n += 1;
+            folder = format!("{}-{n}", req.date);
+        }
+        folder
+    };
 
     let mut entries: Vec<String> = Vec::new();
     for (file, blob) in req.files.iter().zip(&blobs) {

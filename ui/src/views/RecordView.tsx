@@ -22,19 +22,26 @@ import {
   onSettingsChanged,
 } from "../hotkeys";
 import type { Briefing, HotkeyStatus, Settings } from "../ipc/types";
+import type { ContinueTarget } from "../navigation";
+
+export interface RecordViewProps {
+  continueTarget?: ContinueTarget | null;
+  onClearContinue?: () => void;
+}
 
 /**
  * Dedicated Main UI recording screen with source selection, live audio levels,
  * project/report configuration, quick hotkey/source tips, and a live briefing
  * panel for the selected project.
  */
-export function RecordView() {
+export function RecordView(props: RecordViewProps = {}) {
+  const { continueTarget = null, onClearContinue } = props;
   const backend = useBackend();
   const [settings, setSettings] = useState<Settings | null>(null);
   const [savingHotkey, setSavingHotkey] = useState(false);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus | null>(null);
-  const [selectedCycleId, setSelectedCycleId] = useState<string>("");
+  const [selectedCycleId, setSelectedCycleId] = useState<string>(continueTarget?.cycleId ?? "");
   const [briefing, setBriefing] = useState<Briefing | null>(null);
   const [briefingRefreshing, setBriefingRefreshing] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
@@ -200,7 +207,13 @@ export function RecordView() {
       </div>
 
       <div className="queue-layout-grid">
-        <RecorderPanel compact={false} onCycleChange={setSelectedCycleId} />
+        <RecorderPanel
+          compact={false}
+          cycleId={continueTarget ? continueTarget.cycleId : undefined}
+          onCycleChange={setSelectedCycleId}
+          continueTarget={continueTarget}
+          onClearContinue={onClearContinue}
+        />
 
         <aside className="panel quiet" aria-label="Recording tips">
           <div className="panel-body">

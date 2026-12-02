@@ -290,6 +290,43 @@ fn a_publication_in_progress_keeps_its_snapshot() {
     );
 }
 
+/// Publishes, records a folder, cancels everything and starts again with `second`.
+fn republish_with(second: Start<'_>) -> Option<String> {
+    let s = store();
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    let started = start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    let mut row = s.get_publication(MEETING).unwrap().unwrap();
+    row.folder = Some("2026-11-13".into());
+    s.put_publication(&row).unwrap();
+    for (op, _) in &started {
+        s.cancel_op(op.id, 11).unwrap();
+    }
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/2");
+    start(&s, &second, &plan, 20).unwrap();
+    s.get_publication(MEETING).unwrap().unwrap().folder
+}
+
+#[test]
+fn a_republication_keeps_its_folder_only_in_the_same_project_and_repository() {
+    // Same project and repository: the folder is updated in place.
+    assert_eq!(
+        republish_with(begin("m/work/publish/2")).as_deref(),
+        Some("2026-11-13")
+    );
+    // Another project: the old folder name must not be reused, or it would be written over.
+    let other_cycle = Start {
+        cycle_id: "OTHER",
+        ..begin("m/work/publish/2")
+    };
+    assert_eq!(republish_with(other_cycle), None);
+    // Another repository: same.
+    let other_repo = Start {
+        repo_key: Some("github.com/owner/other".into()),
+        ..begin("m/work/publish/2")
+    };
+    assert_eq!(republish_with(other_repo), None);
+}
+
 // ----- the plan of topics.yaml -------------------------------------------------------------------
 
 mod topics_plan {
