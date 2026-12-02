@@ -1,36 +1,36 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useBackend } from "../backend-context";
-import { dueLabel, plural, sourceLabel, statusLine, summaryLine } from "../briefing";
+import { plural, statusLine } from "../briefing";
 import { BackButton } from "../components/BackButton";
+import {
+  BriefingTaskRow,
+  CollapsibleDoneList,
+  CycleIssueRow,
+  isSafeHttpUrl,
+  loadDismissedTasks,
+  saveDismissedTasks,
+  sortTasksByUrgency,
+  TASKS_INITIAL_LIMIT,
+  taskDismissKey,
+  tasksSummaryLine,
+  TopicList,
+} from "../components/BriefingPanels";
 import { formatDateTimeUtc, formatDuration } from "../format";
 import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycleFacts, useMeetings, useRecordingState } from "../hooks";
-import type { Briefing, BriefingTask, CycleDetails, CycleTask, MeetingSummary } from "../ipc/types";
+import type { Briefing, CycleDetails, MeetingSummary } from "../ipc/types";
 import { canProcess, jobStateLabel } from "../processing";
 import { taskCounts, tasksAsOf } from "../publish";
-import { CycleTasksView } from "./CycleTasks";
 import { ExternalLink } from "./ExternalLink";
 import { ImportMeetingModal } from "./ImportMeetingModal";
 import { Modal } from "./Modal";
 import { ProjectSettingsModal } from "./ProjectSettingsModal";
 
+export { isSafeHttpUrl };
+
 export type MeetingWithCycle = MeetingSummary;
 
-interface TaskWithOwner {
-  task: BriefingTask;
-  assignee: string;
-}
-
-/** Allow only http/https URLs before rendering external anchor hrefs. */
-export function isSafeHttpUrl(url: string | null | undefined): url is string {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
+const MEETINGS_PAGE_SIZE = 10;
 
 /**
  * Resolve each meeting's `cycleId` from `MeetingSummary.cycleId` when provided, falling back to
@@ -255,111 +255,6 @@ export function MeetingRowCard(props: {
   );
 }
 
-function sortTasksByUrgency(briefing: Briefing): TaskWithOwner[] {
-  const items: TaskWithOwner[] = [];
-  for (const g of briefing.groups) {
-    for (const task of g.tasks) {
-      items.push({ task, assignee: g.name });
-    }
-  }
-  return items.sort((a, b) => {
-    if (a.task.overdue !== b.task.overdue) return a.task.overdue ? -1 : 1;
-    if (a.task.due !== b.task.due) {
-      if (a.task.due === null) return 1;
-      if (b.task.due === null) return -1;
-      return a.task.due.localeCompare(b.task.due);
-    }
-    return a.task.text.localeCompare(b.task.text);
-  });
-}
-
-function TaskRow({
-  item,
-  today,
-  done,
-  onToggleDone,
-}: {
-  item: TaskWithOwner;
-  today: string;
-  done?: boolean;
-  onToggleDone?: (taskKey: string, nextDone: boolean) => void;
-}) {
-  const { task, assignee } = item;
-  const safeUrl = isSafeHttpUrl(task.url) ? task.url : null;
-  const closedText =
-    done && task.closedByMeeting ? `Closed by meeting ${task.closedByMeeting}` : null;
-  return (
-    <li className={task.overdue && !done ? "cycle-row brief-overdue" : "cycle-row"}>
-      <label className="check" style={{ marginRight: "0.5rem" }}>
-        <input
-          type="checkbox"
-          checked={Boolean(done)}
-          aria-label={`Mark "${task.text}" done`}
-          onChange={(e) => onToggleDone?.(task.id, e.target.checked)}
-        />
-      </label>
-      <div className="cycle-main">
-        <span className={done ? "cycle-name brief-done-text" : "cycle-name"}>{task.text}</span>
-        <span className="person-meta">
-          {assignee}
-          {" · "}
-          {done ? sourceLabel(task) : `${dueLabel(task, today)} · ${sourceLabel(task)}`}
-          {closedText && ` · ${closedText}`}
-        </span>
-      </div>
-      {safeUrl && (
-        <ExternalLink className="btn btn-small btn-ghost" href={safeUrl}>
-          Issue
-        </ExternalLink>
-      )}
-    </li>
-  );
-}
-
-function CycleIssueRow({
-  task,
-  done,
-  onToggleDone,
-}: {
-  task: CycleTask;
-  done: boolean;
-  onToggleDone?: (taskKey: string, nextDone: boolean) => void;
-}) {
-  const safeUrl = isSafeHttpUrl(task.url) ? task.url : null;
-  return (
-    <li className="cycle-row">
-      <label className="check" style={{ marginRight: "0.5rem" }}>
-        <input
-          type="checkbox"
-          checked={done}
-          aria-label={`Mark issue #${task.number} done`}
-          onChange={(e) => onToggleDone?.(`#${task.number}`, e.target.checked)}
-        />
-      </label>
-      <div className="cycle-main">
-        <span className={done ? "cycle-name brief-done-text" : "cycle-name"}>
-          <span className={done ? "badge badge-job-done" : "badge badge-job-running"}>
-            {done ? "Done" : "Open"}
-          </span>{" "}
-          #{task.number} {task.title}
-        </span>
-        {(task.assignee || task.meeting) && (
-          <span className="person-meta">
-            {[task.assignee, task.meeting ? `Meeting ${task.meeting}` : null]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        )}
-      </div>
-      {safeUrl && (
-        <ExternalLink className="btn btn-small btn-ghost" href={safeUrl}>
-          Issue
-        </ExternalLink>
-      )}
-    </li>
-  );
-}
-
 export interface ProjectDetailViewProps {
   cycleId: string;
   onBack: () => void;
@@ -367,7 +262,7 @@ export interface ProjectDetailViewProps {
   onOpenSetup?: (step?: StepId, reason?: string | null) => void;
 }
 
-/** Project workspace showing upcoming discussion topics, urgent tasks, and project meetings. */
+/** Project workspace showing upcoming discussion topics, tasks, and project meetings. */
 export function ProjectDetailView({
   cycleId,
   onBack,
@@ -390,8 +285,19 @@ export function ProjectDetailView({
   const [importOpen, setImportOpen] = useState(false);
   const [reprocessTarget, setReprocessTarget] = useState<MeetingSummary | null>(null);
   const [importedMap, setImportedMap] = useState<Map<string, string>>(() => new Map());
+  const [visibleMeetingsCount, setVisibleMeetingsCount] = useState(MEETINGS_PAGE_SIZE);
+  const [dismissedTasks, setDismissedTasks] = useState<Set<string>>(() =>
+    loadDismissedTasks(cycleId),
+  );
 
   const { cycleMap } = useMeetingCycles(meetings, importedMap);
+
+  const [prevCycleId, setPrevCycleId] = useState(cycleId);
+  if (prevCycleId !== cycleId) {
+    setPrevCycleId(cycleId);
+    setVisibleMeetingsCount(MEETINGS_PAGE_SIZE);
+    setDismissedTasks(loadDismissedTasks(cycleId));
+  }
 
   const loadCycleDetails = useCallback(() => {
     void backend
@@ -442,13 +348,64 @@ export function ProjectDetailView({
   }, [backend, cycleId, loadCycleDetails]);
 
   const projectMeetings = useMemo(
-    () => meetings.filter((m) => cycleMap[m.id] === cycleId),
+    () =>
+      meetings
+        .filter((m) => cycleMap[m.id] === cycleId)
+        .sort((a, b) => b.startedUnixMs - a.startedUnixMs),
     [meetings, cycleMap, cycleId],
   );
+  const visibleMeetings = projectMeetings.slice(0, visibleMeetingsCount);
+  const remainingMeetings = Math.max(0, projectMeetings.length - visibleMeetings.length);
 
-  const sortedTasks = useMemo(() => (briefing ? sortTasksByUrgency(briefing) : []), [briefing]);
-  const topTasks = sortedTasks.slice(0, 5);
-  const extraTasks = sortedTasks.slice(5);
+  const removeTaskFromList = useCallback(
+    (dismissKey: string) => {
+      setDismissedTasks((prev) => {
+        const next = new Set(prev);
+        next.add(dismissKey);
+        saveDismissedTasks(cycleId, next);
+        return next;
+      });
+    },
+    [cycleId],
+  );
+
+  const restoreRemovedTasks = useCallback(() => {
+    const empty = new Set<string>();
+    setDismissedTasks(empty);
+    saveDismissedTasks(cycleId, empty);
+  }, [cycleId]);
+
+  const sortedTasks = useMemo(
+    () =>
+      (briefing ? sortTasksByUrgency(briefing) : []).filter(
+        (item) => !dismissedTasks.has(taskDismissKey(item.task)),
+      ),
+    [briefing, dismissedTasks],
+  );
+  const overdueTasksCount = useMemo(
+    () => sortedTasks.filter((item) => item.task.overdue).length,
+    [sortedTasks],
+  );
+  const topTasks = sortedTasks.slice(0, TASKS_INITIAL_LIMIT);
+  const extraTasks = sortedTasks.slice(TASKS_INITIAL_LIMIT);
+
+  const visibleDoneBriefingTasks = useMemo(
+    () => (briefing ? briefing.done.filter((t) => !dismissedTasks.has(taskDismissKey(t))) : []),
+    [briefing, dismissedTasks],
+  );
+
+  const visibleOpenIssues = useMemo(
+    () => (tasks ? tasks.open.filter((t) => !dismissedTasks.has(`#${t.number}`)) : []),
+    [tasks, dismissedTasks],
+  );
+  const topOpenIssues = visibleOpenIssues.slice(0, TASKS_INITIAL_LIMIT);
+  const extraOpenIssues = visibleOpenIssues.slice(TASKS_INITIAL_LIMIT);
+
+  const visibleDoneIssues = useMemo(
+    () => (tasks ? tasks.done.filter((t) => !dismissedTasks.has(`#${t.number}`)) : []),
+    [tasks, dismissedTasks],
+  );
+
   const status = briefing ? statusLine(briefing, refreshing) : null;
 
   const toggleTaskDone = useCallback(
@@ -507,21 +464,20 @@ export function ProjectDetailView({
     }
   };
 
-  const title = details?.cycle.name ?? briefing?.cycleName ?? cycleId;
+  const title = details?.cycle.name ?? briefing?.cycleName ?? "Project";
 
   return (
     <>
       <div className="page-head">
         <div className="page-head-start">
           <BackButton label="Back to projects" onClick={onBack} />
-          <h2>
+          <h2 title={`Project ID: ${cycleId}`}>
             <span className="glitch" data-text={title}>
               {title}
             </span>
           </h2>
         </div>
         <span className="head-actions">
-          <span className="chip">{cycleId}</span>
           <button
             type="button"
             className="btn btn-small"
@@ -581,30 +537,19 @@ export function ProjectDetailView({
 
             {!briefing && !error && <p className="empty">Loading project briefing…</p>}
 
-            {briefing && briefing.topics.length === 0 && (
-              <p className="empty">No open discussion topics right now.</p>
-            )}
-
-            {briefing && briefing.topics.length > 0 && (
-              <ul className="cycle-rows" aria-label="Open topics">
-                {briefing.topics.map((t) => (
-                  <li key={t.id} className="cycle-row">
-                    <div className="cycle-main">
-                      <span className="cycle-name">{t.text}</span>
-                      <span className="person-meta">Raised in meeting {t.openedIn}</span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
+            {briefing && <TopicList topics={briefing.topics} />}
           </div>
         </section>
 
-        <section className="panel" aria-label="Action items and tasks">
+        <section className="panel" aria-label="Tasks">
           <div className="panel-body">
             <div className="publish-head">
-              <h3 className="sub-head">Action items &amp; Tasks</h3>
-              {briefing && <span className="chip">{summaryLine(briefing)}</span>}
+              <h3 className="sub-head">Tasks</h3>
+              {briefing && (
+                <span className="chip">
+                  {tasksSummaryLine(sortedTasks.length, overdueTasksCount)}
+                </span>
+              )}
               <span className="head-actions">
                 <button
                   type="button"
@@ -631,6 +576,15 @@ export function ProjectDetailView({
               </p>
             )}
 
+            {dismissedTasks.size > 0 && (
+              <p className="brief-status">
+                {plural(dismissedTasks.size, "task", "tasks")} hidden from list.{" "}
+                <button type="button" className="link-btn" onClick={restoreRemovedTasks}>
+                  Restore
+                </button>
+              </p>
+            )}
+
             {showAllTasks ? (
               !tasks ? (
                 <p className="empty">Loading GitHub issues…</p>
@@ -644,38 +598,64 @@ export function ProjectDetailView({
                   <p className="brief-status" role="status">
                     {tasks.repo} · {taskCounts(tasks)}. {tasksAsOf(tasks)}
                   </p>
-                  {tasks.open.length === 0 && tasks.done.length === 0 && (
+                  {visibleOpenIssues.length === 0 && visibleDoneIssues.length === 0 && (
                     <p className="empty">
                       No GitHub issues yet. Issues appear here after a meeting is published.
                     </p>
                   )}
-                  {tasks.open.length > 0 && (
-                    <ul className="cycle-rows" aria-label="Open GitHub issues">
-                      {tasks.open.map((t) => (
+                  {topOpenIssues.length > 0 && (
+                    <ol className="cycle-rows" aria-label="Open GitHub issues">
+                      {topOpenIssues.map((t, i) => (
                         <CycleIssueRow
                           key={t.number}
                           task={t}
+                          index={i + 1}
                           done={false}
                           onToggleDone={toggleTaskDone}
+                          onRemove={removeTaskFromList}
                         />
                       ))}
-                    </ul>
+                    </ol>
                   )}
-                  {tasks.done.length > 0 && (
-                    <details className="brief-done" open>
-                      <summary>Done ({tasks.done.length})</summary>
-                      <ul className="cycle-rows" aria-label="Done GitHub issues">
-                        {tasks.done.map((t) => (
+                  {extraOpenIssues.length > 0 && (
+                    <details className="brief-done">
+                      <summary>
+                        Show {extraOpenIssues.length} more{" "}
+                        {extraOpenIssues.length === 1 ? "task" : "tasks"}
+                      </summary>
+                      <ol
+                        className="cycle-rows"
+                        start={TASKS_INITIAL_LIMIT + 1}
+                        aria-label="More GitHub issues"
+                      >
+                        {extraOpenIssues.map((t, i) => (
                           <CycleIssueRow
                             key={t.number}
                             task={t}
-                            done
+                            index={TASKS_INITIAL_LIMIT + i + 1}
+                            done={false}
                             onToggleDone={toggleTaskDone}
+                            onRemove={removeTaskFromList}
                           />
                         ))}
-                      </ul>
+                      </ol>
                     </details>
                   )}
+                  <CollapsibleDoneList
+                    resetKey={cycleId}
+                    items={visibleDoneIssues}
+                    ariaLabel="Done GitHub issues"
+                    renderItem={(t, idx) => (
+                      <CycleIssueRow
+                        key={t.number}
+                        task={t}
+                        index={idx}
+                        done
+                        onToggleDone={toggleTaskDone}
+                        onRemove={removeTaskFromList}
+                      />
+                    )}
+                  />
                 </>
               )
             ) : (
@@ -683,20 +663,22 @@ export function ProjectDetailView({
                 {!briefing && !error && <p className="empty">Loading tasks…</p>}
 
                 {briefing && sortedTasks.length === 0 && (
-                  <p className="empty">No open action items for this project.</p>
+                  <p className="empty">No open tasks for this project.</p>
                 )}
 
                 {briefing && topTasks.length > 0 && (
-                  <ul className="cycle-rows" aria-label="Top action items">
-                    {topTasks.map((item) => (
-                      <TaskRow
+                  <ol className="cycle-rows" aria-label="Open tasks">
+                    {topTasks.map((item, i) => (
+                      <BriefingTaskRow
                         key={item.task.id}
                         item={item}
+                        index={i + 1}
                         today={briefing.today}
                         onToggleDone={toggleTaskDone}
+                        onRemove={removeTaskFromList}
                       />
                     ))}
-                  </ul>
+                  </ol>
                 )}
 
                 {briefing && extraTasks.length > 0 && (
@@ -704,49 +686,47 @@ export function ProjectDetailView({
                     <summary>
                       Show {extraTasks.length} more {extraTasks.length === 1 ? "task" : "tasks"}
                     </summary>
-                    <ul className="cycle-rows" aria-label="More action items">
-                      {extraTasks.map((item) => (
-                        <TaskRow
+                    <ol
+                      className="cycle-rows"
+                      start={TASKS_INITIAL_LIMIT + 1}
+                      aria-label="More tasks"
+                    >
+                      {extraTasks.map((item, i) => (
+                        <BriefingTaskRow
                           key={item.task.id}
                           item={item}
+                          index={TASKS_INITIAL_LIMIT + i + 1}
                           today={briefing.today}
                           onToggleDone={toggleTaskDone}
+                          onRemove={removeTaskFromList}
                         />
                       ))}
-                    </ul>
+                    </ol>
                   </details>
                 )}
 
-                {briefing && briefing.done.length > 0 && (
-                  <details className="brief-done">
-                    <summary>Done ({briefing.done.length})</summary>
-                    <ul className="cycle-rows" aria-label="Done tasks">
-                      {briefing.done.map((t) => (
-                        <TaskRow
-                          key={t.id}
-                          item={{ task: t, assignee: "Completed" }}
-                          today={briefing.today}
-                          done
-                          onToggleDone={toggleTaskDone}
-                        />
-                      ))}
-                    </ul>
-                  </details>
+                {briefing && (
+                  <CollapsibleDoneList
+                    resetKey={cycleId}
+                    items={visibleDoneBriefingTasks}
+                    ariaLabel="Done tasks"
+                    renderItem={(t, idx) => (
+                      <BriefingTaskRow
+                        key={t.id}
+                        item={{ task: t, assignee: "Completed" }}
+                        index={idx}
+                        today={briefing.today}
+                        done
+                        onToggleDone={toggleTaskDone}
+                        onRemove={removeTaskFromList}
+                      />
+                    )}
+                  />
                 )}
               </>
             )}
           </div>
         </section>
-        {details?.repoId && tasks?.repo && (
-          <section className="panel" aria-label="Tasks">
-            <div className="panel-body">
-              <div className="publish-head">
-                <h3 className="sub-head">Tasks</h3>
-              </div>
-              <CycleTasksView cycleId={cycleId} repoId={details.repoId} />
-            </div>
-          </section>
-        )}
       </div>
 
       <section aria-label="Project meetings">
@@ -761,20 +741,33 @@ export function ProjectDetailView({
             to import an audio or video file.
           </p>
         ) : (
-          <ul className="cycle-rows cycle-rows-wide" aria-label="Meetings list">
-            {projectMeetings.map((m) => (
-              <MeetingRowCard
-                key={m.id}
-                meeting={m}
-                recordingMeetingId={recording.meetingId}
-                onOpen={onOpenMeeting}
-                onProcess={processMeeting}
-                onRequestReprocess={setReprocessTarget}
-                onRecover={(id) => actOnMeeting(backend.recoverMeeting(id))}
-                onDelete={(id) => actOnMeeting(backend.deleteMeeting(id))}
-              />
-            ))}
-          </ul>
+          <>
+            <ul className="cycle-rows" aria-label="Meetings list">
+              {visibleMeetings.map((m) => (
+                <MeetingRowCard
+                  key={m.id}
+                  meeting={m}
+                  recordingMeetingId={recording.meetingId}
+                  onOpen={onOpenMeeting}
+                  onProcess={processMeeting}
+                  onRequestReprocess={setReprocessTarget}
+                  onRecover={(id) => actOnMeeting(backend.recoverMeeting(id))}
+                  onDelete={(id) => actOnMeeting(backend.deleteMeeting(id))}
+                />
+              ))}
+            </ul>
+            {remainingMeetings > 0 && (
+              <div className="actions" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-small btn-ghost"
+                  onClick={() => setVisibleMeetingsCount((n) => n + MEETINGS_PAGE_SIZE)}
+                >
+                  Show more ({remainingMeetings} remaining)
+                </button>
+              </div>
+            )}
+          </>
         )}
       </section>
 

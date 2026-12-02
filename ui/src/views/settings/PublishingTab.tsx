@@ -97,8 +97,8 @@ function ProjectPublishRules({
   return (
     <div className="panel quiet">
       <div className="panel-body">
-        <p className="token-state">
-          {cycle.name} <span className="person-meta">{cycle.id}</span>
+        <p className="token-state" title={`Project ID: ${cycle.id}`}>
+          {cycle.name}
         </p>
         <div className="rule-row">
           <span className="field-label">GitHub</span>

@@ -246,12 +246,14 @@ test.describe("publishing on the mock backend", () => {
       .getByRole("button", { name: "Open project" })
       .click();
     const tasks = page.getByRole("region", { name: "Tasks", exact: true });
+    await tasks.getByRole("button", { name: "All tasks" }).click();
     await expect(tasks).toContainText("demo-org/nomad-cycles · 3 open, 1 done");
     await expect(tasks).toContainText("As of 2026-11-12");
-    await tasks.getByRole("button", { name: "Refresh from GitHub" }).click();
+    await tasks.getByRole("button", { name: "Sync GitHub issues" }).click();
     await expect(tasks).toContainText("As of 2026-11-13");
-    const open = tasks.getByRole("list", { name: "Open tasks" });
-    const done = tasks.getByRole("list", { name: "Done tasks" });
+    const open = tasks.getByRole("list", { name: "Open GitHub issues" });
+    await tasks.getByText("Done (4)").click();
+    const done = tasks.getByRole("list", { name: "Done GitHub issues" });
     await expect(open.getByRole("listitem")).toHaveCount(4);
     await expect(done.getByRole("listitem")).toHaveCount(4);
     // #15 was closed by the colleague, #11 and #12 by the approved status changes.

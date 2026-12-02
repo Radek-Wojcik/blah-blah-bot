@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
+import { statusLine } from "../briefing";
+import {
+  BriefingTaskRow,
+  CollapsibleDoneList,
+  loadDismissedTasks,
+  sortTasksByUrgency,
+  taskDismissKey,
+  TASKS_INITIAL_LIMIT,
+  tasksSummaryLine,
+  TopicList,
+} from "../components/BriefingPanels";
 import { HelpPopover } from "../components/HelpPopover";
 import { HotkeyCapture } from "../components/HotkeyCapture";
 import { RecorderPanel } from "../components/RecorderPanel";
@@ -10,11 +21,12 @@ import {
   notifySettingsChanged,
   onSettingsChanged,
 } from "../hotkeys";
-import type { HotkeyStatus, Settings } from "../ipc/types";
+import type { Briefing, HotkeyStatus, Settings } from "../ipc/types";
 
 /**
  * Dedicated Main UI recording screen with source selection, live audio levels,
- * project/report configuration, and quick hotkey/source tips.
+ * project/report configuration, quick hotkey/source tips, and a live briefing
+ * panel for the selected project.
  */
 export function RecordView() {
   const backend = useBackend();
@@ -22,6 +34,11 @@ export function RecordView() {
   const [savingHotkey, setSavingHotkey] = useState(false);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus | null>(null);
+  const [selectedCycleId, setSelectedCycleId] = useState<string>("");
+  const [briefing, setBriefing] = useState<Briefing | null>(null);
+  const [briefingRefreshing, setBriefingRefreshing] = useState(false);
+  const [briefingError, setBriefingError] = useState<string | null>(null);
+  const [dismissedTasks, setDismissedTasks] = useState<Set<string>>(new Set());
 
   const loadHotkeyStatus = useCallback(() => {
     void backend
@@ -59,6 +76,94 @@ export function RecordView() {
     };
   }, [backend, loadSettings, loadHotkeyStatus]);
 
+  const requestSeq = useRef(0);
+
+  const loadBriefing = useCallback(
+    (cycleId: string, forcePull: boolean) => {
+      const seq = ++requestSeq.current;
+      if (!cycleId) {
+        setBriefing(null);
+        setBriefingError(null);
+        setBriefingRefreshing(false);
+        return;
+      }
+      setBriefingError(null);
+      setBriefingRefreshing(true);
+      void backend
+        .getBriefing(cycleId, forcePull)
+        .then((b) => {
+          if (seq === requestSeq.current) setBriefing(b);
+        })
+        .catch((e) => {
+          if (seq === requestSeq.current) setBriefingError(errorMessage(e));
+        })
+        .finally(() => {
+          if (seq === requestSeq.current) setBriefingRefreshing(false);
+        });
+    },
+    [backend],
+  );
+
+  const [prevCycleId, setPrevCycleId] = useState(selectedCycleId);
+  if (prevCycleId !== selectedCycleId) {
+    setPrevCycleId(selectedCycleId);
+    setBriefing(null);
+    setBriefingError(null);
+    setBriefingRefreshing(selectedCycleId !== "");
+    setDismissedTasks(selectedCycleId ? loadDismissedTasks(selectedCycleId) : new Set());
+  }
+
+  useEffect(() => {
+    if (!selectedCycleId) return;
+    let cancelled = false;
+    void backend
+      .getBriefing(selectedCycleId, false)
+      .then((cached) => {
+        if (!cancelled) setBriefing(cached);
+      })
+      .catch((e) => {
+        if (!cancelled) setBriefingError(errorMessage(e));
+      })
+      .finally(() => {
+        if (!cancelled) setBriefingRefreshing(false);
+      });
+    return () => {
+      cancelled = true;
+      requestSeq.current += 1;
+    };
+  }, [backend, selectedCycleId]);
+
+  const sortedTasks = useMemo(
+    () =>
+      briefing
+        ? sortTasksByUrgency(briefing).filter((i) => !dismissedTasks.has(taskDismissKey(i.task)))
+        : [],
+    [briefing, dismissedTasks],
+  );
+  const doneTasks = useMemo(
+    () => (briefing ? briefing.done.filter((t) => !dismissedTasks.has(taskDismissKey(t))) : []),
+    [briefing, dismissedTasks],
+  );
+  const overdueTasksCount = useMemo(
+    () => sortedTasks.filter((item) => item.task.overdue).length,
+    [sortedTasks],
+  );
+  const topTasks = sortedTasks.slice(0, TASKS_INITIAL_LIMIT);
+  const extraTasks = sortedTasks.slice(TASKS_INITIAL_LIMIT);
+  const briefingStatus = briefing ? statusLine(briefing, briefingRefreshing) : null;
+
+  const toggleTaskDone = useCallback(
+    (taskKey: string, nextDone: boolean) => {
+      if (!selectedCycleId) return;
+      setBriefingError(null);
+      void backend
+        .setTaskDone(selectedCycleId, taskKey, nextDone)
+        .catch((e) => setBriefingError(errorMessage(e)))
+        .finally(() => loadBriefing(selectedCycleId, false));
+    },
+    [backend, selectedCycleId, loadBriefing],
+  );
+
   const recordHotkey = settings?.recordHotkey ?? DEFAULT_RECORD_HOTKEY;
   const screenshotHotkey = settings?.screenshotHotkey ?? DEFAULT_SCREENSHOT_HOTKEY;
 
@@ -95,7 +200,7 @@ export function RecordView() {
       </div>
 
       <div className="queue-layout-grid">
-        <RecorderPanel compact={false} />
+        <RecorderPanel compact={false} onCycleChange={setSelectedCycleId} />
 
         <aside className="panel quiet" aria-label="Recording tips">
           <div className="panel-body">
@@ -143,6 +248,125 @@ export function RecordView() {
           </div>
         </aside>
       </div>
+
+      {selectedCycleId !== "" && (
+        <section className="panel record-briefing-panel" aria-label="Project briefing">
+          <div className="panel-body">
+            <div className="publish-head">
+              <h3 className="sub-head">
+                {briefing?.cycleName ? `Briefing · ${briefing.cycleName}` : "Project briefing"}
+              </h3>
+              {briefing?.offline && <span className="badge badge-job-failed">Offline</span>}
+              <span className="head-actions">
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  disabled={briefingRefreshing}
+                  onClick={() => loadBriefing(selectedCycleId, true)}
+                >
+                  {briefingRefreshing ? "Refreshing…" : "Refresh"}
+                </button>
+              </span>
+            </div>
+
+            {briefingStatus && (
+              <p
+                className={
+                  briefingStatus.tone === "stale" ? "brief-status brief-stale" : "brief-status"
+                }
+                role="status"
+              >
+                {briefingStatus.text}
+              </p>
+            )}
+
+            {briefingError && (
+              <p className="error" role="alert">
+                {briefingError}
+              </p>
+            )}
+
+            {!briefing && !briefingError && <p className="empty">Loading project briefing…</p>}
+
+            {briefing && (
+              <div className="project-top-grid" style={{ marginBottom: 0 }}>
+                <div>
+                  <h4 className="field-head" style={{ marginTop: 0 }}>
+                    What to discuss next
+                  </h4>
+                  <TopicList topics={briefing.topics} />
+                </div>
+
+                <div>
+                  <div className="publish-head">
+                    <h4 className="field-head" style={{ marginTop: 0 }}>
+                      Tasks
+                    </h4>
+                    <span className="chip">
+                      {tasksSummaryLine(sortedTasks.length, overdueTasksCount)}
+                    </span>
+                  </div>
+                  {sortedTasks.length === 0 ? (
+                    <p className="empty">No open tasks for this project.</p>
+                  ) : (
+                    <>
+                      <ol className="cycle-rows" aria-label="Urgent tasks">
+                        {topTasks.map((item, i) => (
+                          <BriefingTaskRow
+                            key={item.task.id}
+                            item={item}
+                            index={i + 1}
+                            today={briefing.today}
+                            onToggleDone={toggleTaskDone}
+                          />
+                        ))}
+                      </ol>
+                      {extraTasks.length > 0 && (
+                        <details className="brief-done">
+                          <summary>
+                            Show {extraTasks.length} more{" "}
+                            {extraTasks.length === 1 ? "task" : "tasks"}
+                          </summary>
+                          <ol
+                            className="cycle-rows"
+                            start={TASKS_INITIAL_LIMIT + 1}
+                            aria-label="More urgent tasks"
+                          >
+                            {extraTasks.map((item, i) => (
+                              <BriefingTaskRow
+                                key={item.task.id}
+                                item={item}
+                                index={TASKS_INITIAL_LIMIT + i + 1}
+                                today={briefing.today}
+                                onToggleDone={toggleTaskDone}
+                              />
+                            ))}
+                          </ol>
+                        </details>
+                      )}
+                    </>
+                  )}
+                  <CollapsibleDoneList
+                    resetKey={selectedCycleId}
+                    items={doneTasks}
+                    ariaLabel="Done briefing tasks"
+                    renderItem={(t, idx) => (
+                      <BriefingTaskRow
+                        key={t.id}
+                        item={{ task: t, assignee: "Completed" }}
+                        index={idx}
+                        today={briefing.today}
+                        done
+                        onToggleDone={toggleTaskDone}
+                      />
+                    )}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
     </>
   );
 }

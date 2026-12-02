@@ -78,15 +78,31 @@ describe("RecordView", () => {
     expect(host.textContent).toContain("Ctrl+Alt+Shift+F9");
     expect(host.textContent).toContain("Ctrl+Alt+Shift+F10");
 
-    // Open briefing button calls openBriefing for selected project.
+    // Open briefing is a proper styled button (not link-btn) and calls openBriefing for selected project.
+    // "New project…" link is removed from Record view, and project picker shows project names only (no IDs).
+    expect(host.textContent).not.toContain("New project");
+    const projectSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Project"]')!;
+    const optionTexts = Array.from(projectSelect.options).map((o) => o.textContent ?? "");
+    expect(optionTexts).toContain("Nomad rover");
+    expect(optionTexts.some((t) => t.includes("NOMAD"))).toBe(false);
+
     const openBriefingBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "Open briefing",
     ) as HTMLButtonElement;
     expect(openBriefingBtn).not.toBeUndefined();
+    expect(openBriefingBtn.classList.contains("btn")).toBe(true);
+    expect(openBriefingBtn.classList.contains("link-btn")).toBe(false);
     await act(async () => {
       openBriefingBtn.click();
     });
     expect(briefingSpy).toHaveBeenCalledWith("NOMAD");
+
+    // Separate briefing panel under the recording section shows topics and urgent tasks for the selected project.
+    const briefingSection = host.querySelector('section[aria-label="Project briefing"]');
+    expect(briefingSection).not.toBeNull();
+    expect(briefingSection?.textContent).toContain("Briefing · Nomad rover");
+    expect(briefingSection?.textContent).toContain("Decide the rover wheel size");
+    expect(briefingSection?.textContent).toContain("Order the battery pack");
 
     // Open tip HelpPopover.
     const helpBtn = host.querySelector(
