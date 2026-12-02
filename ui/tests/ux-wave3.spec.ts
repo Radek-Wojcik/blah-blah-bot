@@ -116,16 +116,40 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     const schedule = waitingJob.locator(
       '[role="group"][aria-label="Schedule date and time for Budget check-in"]',
     );
-    const year = String(new Date().getFullYear());
-    await schedule.getByLabel("Year", { exact: true }).selectOption(year);
-    await schedule.getByLabel("Month", { exact: true }).selectOption("11");
-    await schedule.getByLabel("Day", { exact: true }).selectOption("15");
-    await schedule.getByLabel("Hour", { exact: true }).selectOption("22");
-    await schedule.getByLabel("Minute", { exact: true }).selectOption("30");
+    await expect(schedule.getByLabel("Schedule date", { exact: true })).toHaveValue(
+      /^\d{4}-\d{2}-\d{2}$/,
+    );
+    await expect(schedule.getByLabel("Schedule time (24h)", { exact: true })).toHaveValue(
+      /^\d{2}:\d{2}$/,
+    );
+
+    // Reject a time in the past.
+    await schedule.getByLabel("Schedule date", { exact: true }).fill("2020-01-01");
+    await schedule.getByLabel("Schedule time (24h)", { exact: true }).fill("09:00");
+    await waitingJob.getByRole("button", { name: "Schedule", exact: true }).click();
+    await expect(waitingJob.getByRole("alert")).toContainText(
+      "Scheduled time must be in the future.",
+    );
+
+    // Use quick preset and schedule.
+    await waitingJob.getByRole("button", { name: "Tomorrow 08:00", exact: true }).click();
+    await expect(schedule.getByLabel("Schedule time (24h)", { exact: true })).toHaveValue("08:00");
     await waitingJob.getByRole("button", { name: "Schedule", exact: true }).click();
     await expect(waitingJob.getByText(/^Scheduled for /)).toBeVisible();
     await waitingJob.getByRole("button", { name: "Clear schedule" }).click();
     await expect(waitingJob.getByRole("button", { name: "Clear schedule" })).toHaveCount(0);
+
+    // N-34: Clear all appears only when Show finished is on, and clears finished/failed jobs.
+    await expect(page.getByRole("button", { name: "Clear all" })).toHaveCount(0);
+    await page.getByLabel("Show finished").check();
+    await expect(page.getByRole("button", { name: "Clear all" })).toBeVisible();
+    await page.getByRole("button", { name: "Clear all" }).click();
+    const confirmClear = page.getByRole("dialog", { name: "Clear finished jobs" });
+    await expect(confirmClear).toBeVisible();
+    await confirmClear.getByRole("button", { name: "Clear all" }).click();
+    await expect(confirmClear).toHaveCount(0);
+    await expect(page.getByRole("article", { name: "ORBIT weekly sync" })).toHaveCount(0);
+    await expect(page.getByRole("article", { name: "Ground station planning" })).toHaveCount(0);
 
     await waitingJob.getByRole("button", { name: "Force process", exact: true }).click();
     await expect(waitingJob.getByText("Processed", { exact: true })).toBeVisible({

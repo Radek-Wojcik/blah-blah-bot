@@ -70,14 +70,22 @@ test.describe("UI polish layout regressions", () => {
     expect(["auto", "scroll"]).toContain(metrics.contentOverflowY);
   });
 
-  test("schedule date/time disabled headers stay readable with high contrast in dark and light color schemes", async ({
+  test("schedule date/time header and inputs stay readable with high contrast in dark and light color schemes", async ({
     page,
   }) => {
     await page.goto("/?window=main&page=queue");
-    const monthHeader = page.locator('select[aria-label="Month"] option[value=""]').first();
-    await expect(monthHeader).toBeAttached();
+    const header = page.locator(".schedule-dt-header").first();
+    await expect(header).toBeVisible();
+    const input = page.locator(".schedule-dt-input").first();
+    await expect(input).toBeVisible();
+    const inputColors = await input.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { color: style.color, bg: style.backgroundColor, scheme: style.colorScheme };
+    });
+    expect(inputColors.scheme).toContain("dark");
+    expect(contrastRatio(inputColors.color, inputColors.bg)).toBeGreaterThanOrEqual(4.5);
 
-    const darkColors = await monthHeader.evaluate((el) => {
+    const darkColors = await header.evaluate((el) => {
       const style = getComputedStyle(el);
       return { color: style.color, bg: style.backgroundColor };
     });
@@ -86,7 +94,7 @@ test.describe("UI polish layout regressions", () => {
 
     // Emulate OS light color scheme: theme tokens remain readable.
     await page.emulateMedia({ colorScheme: "light" });
-    const osLightColors = await monthHeader.evaluate((el) => {
+    const osLightColors = await header.evaluate((el) => {
       const style = getComputedStyle(el);
       return { color: style.color, bg: style.backgroundColor };
     });
@@ -97,7 +105,7 @@ test.describe("UI polish layout regressions", () => {
       document.documentElement.style.setProperty("--text", "#111827");
       document.documentElement.style.setProperty("--panel-2", "#f3f4f6");
     });
-    const lightPaletteColors = await monthHeader.evaluate((el) => {
+    const lightPaletteColors = await header.evaluate((el) => {
       const style = getComputedStyle(el);
       return { color: style.color, bg: style.backgroundColor };
     });
