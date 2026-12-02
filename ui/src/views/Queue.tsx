@@ -562,6 +562,8 @@ function JobCard(props: {
                 <span
                   className="badge badge-queue-pos"
                   title={`Queue position ${job.queuePosition}`}
+                  role="img"
+                  aria-label={`Queue position ${job.queuePosition}`}
                 >
                   #{job.queuePosition}
                 </span>

@@ -207,7 +207,8 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
   const backend = useBackend();
   const { cycles, repos } = useCycles();
   const [secrets, setSecrets] = useState<PublishingSecrets | null>(null);
-  // Bumped when a GitHub token is stored or cleared in its field (see GithubConnect).
+  // Bumped when the github.com token is stored or cleared in its field (see GithubConnect);
+  // a GitHub Enterprise token does not touch the github.com sign-in.
   const [githubEpoch, setGithubEpoch] = useState(0);
   const [processing, setProcessing] = useState<ProcessingSettings | null>(null);
   const [extUrl, setExtUrl] = useState("");
@@ -420,7 +421,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                       backend
                         .setGithubToken(tok, h.api === "https://api.github.com" ? undefined : h.api)
                         .then(() => {
-                          setGithubEpoch((n) => n + 1);
+                          if (h.api === "https://api.github.com") setGithubEpoch((n) => n + 1);
                           return load();
                         })
                     }
@@ -428,7 +429,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                       backend
                         .clearGithubToken(h.api === "https://api.github.com" ? undefined : h.api)
                         .then(() => {
-                          setGithubEpoch((n) => n + 1);
+                          if (h.api === "https://api.github.com") setGithubEpoch((n) => n + 1);
                           return load();
                         })
                     }

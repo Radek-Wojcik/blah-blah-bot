@@ -225,6 +225,9 @@ test.describe("publishing on the mock backend", () => {
     }
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Delete:/ }).first()).toBeVisible();
+    // Wait on the state of every row, not on whichever row happens to be first while the
+    // list is still re-rendering.
+    await expect(outbox.getByRole("listitem").filter({ hasNotText: "Cancelled" })).toHaveCount(0);
     await expect(outbox.getByRole("listitem").first()).toContainText("Cancelled");
   });
 
