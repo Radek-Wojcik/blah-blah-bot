@@ -420,6 +420,141 @@ describe("ProjectsView and ProjectWizard", () => {
     );
     expect(host.textContent).toContain("7 open tasks");
   });
+
+  it("keeps the newest project list when an older reload answers last", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    let cyclesListener: (() => void) | null = null;
+    const makeCycle = (id: string, name: string) => ({
+      id,
+      name,
+      participants: [],
+      participantsCount: 0,
+      defaultMode: "fixed" as const,
+      repoId: "r-" + id,
+      repoPath: "/tmp/" + id,
+      valid: true,
+      issues: [],
+      stateAsOf: null,
+      offline: false,
+    });
+    const resolvers: ((v: ReturnType<typeof makeCycle>[]) => void)[] = [];
+    let calls = 0;
+    const backend: Backend = {
+      ...base,
+      listCycles: () => {
+        calls += 1;
+        if (calls === 1) return new Promise((resolve) => resolvers.push(resolve));
+        return Promise.resolve([makeCycle("A", "Alpha"), makeCycle("B", "Created later")]);
+      },
+      listMeetings: async () => [],
+      onCyclesChanged: async (cb) => {
+        cyclesListener = cb;
+        return () => {
+          cyclesListener = null;
+        };
+      },
+    } as Backend;
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    // The "created" event arrives while the first load is still in flight.
+    await act(async () => {
+      cyclesListener?.();
+    });
+    await flush();
+    expect(host.textContent).toContain("Created later");
+    // The slow, older answer must not wipe the new card.
+    await act(async () => {
+      resolvers[0]?.([makeCycle("A", "Alpha")]);
+    });
+    await flush();
+    expect(host.textContent).toContain("Created later");
+    expect(host.querySelectorAll("ul[aria-label='Projects'] > li").length).toBe(2);
+  });
+
+  it("repeats an unfinished first refresh when a cycles event replaces the running one", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    let cyclesListener: (() => void) | null = null;
+    let releaseFirst: () => void = () => {};
+    let refreshCalls = 0;
+    const cycle = {
+      id: "OFF",
+      name: "Remote project",
+      participants: [],
+      participantsCount: 0,
+      defaultMode: "fixed" as const,
+      repoId: "r",
+      repoPath: "/r",
+      valid: true,
+      issues: [],
+      stateAsOf: null,
+      offline: false,
+    };
+    const briefing = (count: number) => ({
+      cycleId: "OFF",
+      cycleName: "Remote project",
+      today: "2026-11-12",
+      openCount: count,
+      overdueCount: 0,
+      groups: [],
+      done: [],
+      topics: [],
+      hasRemote: true,
+      stateAsOf: null,
+      offline: false,
+      fromCache: false,
+      pull: null,
+      error: null,
+      warnings: [],
+    });
+    const getBriefing = vi.fn(async (_id: string, refresh: boolean) => {
+      if (!refresh) return briefing(1);
+      refreshCalls += 1;
+      if (refreshCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return briefing(1);
+      }
+      return briefing(9);
+    });
+    const backend: Backend = {
+      ...base,
+      listCycles: async () => [cycle],
+      listMeetings: async () => [],
+      getBriefing,
+      onCyclesChanged: async (cb) => {
+        cyclesListener = cb;
+        return () => {
+          cyclesListener = null;
+        };
+      },
+    } as Backend;
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(refreshCalls).toBe(1);
+    await act(async () => {
+      cyclesListener?.();
+    });
+    await flush();
+    releaseFirst();
+    await flush();
+    expect(refreshCalls).toBe(2);
+    expect(host.textContent).toContain("9 open tasks");
+  });
 });
 
 describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () => {
