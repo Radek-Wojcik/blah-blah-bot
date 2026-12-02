@@ -3779,6 +3779,63 @@ textarea {
   letter-spacing: normal;
 }
 
+.schedule-dt-header {
+  color: var(--text);
+  background: var(--panel-2);
+  padding: 2px 6px;
+  font-weight: 600;
+  width: fit-content;
+}
+
+.schedule-dt-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.schedule-dt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+}
+
+.gate-new .schedule-dt-field-label {
+  color: var(--text);
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.gate-new .schedule-dt-input {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  padding: 0.45em 0.6em;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+  color-scheme: dark;
+}
+
+.gate-new .schedule-dt-input:hover,
+.gate-new .schedule-dt-input:focus {
+  border-color: var(--cyan);
+}
+
+.schedule-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.schedule-quick-btn {
+  font-size: 0.78rem;
+  padding: 0.25em 0.65em;
+}
+
 /* UnsavedBar */
 .unsaved-bar {
   display: flex;

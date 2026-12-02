@@ -296,6 +296,36 @@ impl Store {
             params![meeting_id],
         )? > 0)
     }
+
+    /// Delete finished or failed job rows whose completion timestamp is strictly older than
+    /// `cutoff_unix_ms`. Active (running or queued/pending) jobs are never deleted.
+    /// Only rows in `jobs` (and cascading `job_stages`) are removed; meetings, recordings,
+    /// and drafts are untouched.
+    pub fn purge_expired_jobs(&self, cutoff_unix_ms: i64) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM jobs
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM job_stages js
+                 WHERE js.meeting_id = jobs.meeting_id AND js.status = 'running'
+             )
+             AND (
+                 EXISTS (
+                     SELECT 1 FROM job_stages js
+                     WHERE js.meeting_id = jobs.meeting_id AND js.status = 'failed'
+                 )
+                 OR NOT EXISTS (
+                     SELECT 1 FROM job_stages js
+                     WHERE js.meeting_id = jobs.meeting_id AND js.status = 'pending'
+                 )
+             )
+             AND COALESCE(
+                 (SELECT MAX(js.finished_unix_ms) FROM job_stages js WHERE js.meeting_id = jobs.meeting_id),
+                 jobs.updated_unix_ms
+             ) < ?1",
+            params![cutoff_unix_ms],
+        )?;
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +436,167 @@ mod tests {
         assert!(s.get_job("m1").unwrap().unwrap().dismissed);
         assert!(s.set_job_dismissed("m1", false).unwrap());
         assert!(!s.get_job("m1").unwrap().unwrap().dismissed);
+    }
+
+    #[test]
+    fn purge_expired_jobs_deletes_only_old_finished_and_failed_job_rows() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        const SEVEN_DAYS_MS: i64 = 7 * DAY_MS;
+
+        let s = Store::open_in_memory().unwrap();
+        let now_ms = 100 * DAY_MS;
+        let cutoff = now_ms - SEVEN_DAYS_MS;
+
+        for id in [
+            "old-done",
+            "old-done-dismissed",
+            "old-failed",
+            "recent-done",
+            "exact-boundary-done",
+            "recent-failed",
+            "old-queued",
+            "old-running",
+        ] {
+            s.create_meeting(&Meeting {
+                id: id.into(),
+                title: id.into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: id.into(),
+            })
+            .unwrap();
+            s.create_job(id, &["asr", "reduce"], "{}", 1).unwrap();
+        }
+
+        // Finished 8 days ago -> should be purged.
+        s.set_stage_status(
+            "old-done",
+            "asr",
+            StageStatus::Done,
+            None,
+            now_ms - 8 * DAY_MS,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "old-done",
+            "reduce",
+            StageStatus::Done,
+            None,
+            now_ms - 8 * DAY_MS,
+        )
+        .unwrap();
+
+        // Dismissed and finished 9 days ago -> should be purged.
+        s.set_stage_status(
+            "old-done-dismissed",
+            "asr",
+            StageStatus::Done,
+            None,
+            now_ms - 9 * DAY_MS,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "old-done-dismissed",
+            "reduce",
+            StageStatus::Done,
+            None,
+            now_ms - 9 * DAY_MS,
+        )
+        .unwrap();
+        s.set_job_dismissed("old-done-dismissed", true).unwrap();
+
+        // Failed 8 days ago -> should be purged.
+        s.set_stage_status(
+            "old-failed",
+            "asr",
+            StageStatus::Failed,
+            Some("err"),
+            now_ms - 8 * DAY_MS,
+        )
+        .unwrap();
+
+        // Finished 6 days ago -> kept.
+        s.set_stage_status(
+            "recent-done",
+            "asr",
+            StageStatus::Done,
+            None,
+            now_ms - 6 * DAY_MS,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "recent-done",
+            "reduce",
+            StageStatus::Done,
+            None,
+            now_ms - 6 * DAY_MS,
+        )
+        .unwrap();
+
+        // Finished at exact 7-day boundary -> kept (only strictly older than 7 days are purged).
+        s.set_stage_status(
+            "exact-boundary-done",
+            "asr",
+            StageStatus::Done,
+            None,
+            cutoff,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "exact-boundary-done",
+            "reduce",
+            StageStatus::Done,
+            None,
+            cutoff,
+        )
+        .unwrap();
+
+        // Failed 3 days ago -> kept.
+        s.set_stage_status(
+            "recent-failed",
+            "asr",
+            StageStatus::Failed,
+            Some("err"),
+            now_ms - 3 * DAY_MS,
+        )
+        .unwrap();
+
+        // Queued (pending) created 10 days ago -> kept.
+        // Running started 10 days ago -> kept.
+        s.set_stage_status(
+            "old-running",
+            "asr",
+            StageStatus::Running,
+            None,
+            now_ms - 10 * DAY_MS,
+        )
+        .unwrap();
+
+        let deleted = s.purge_expired_jobs(cutoff).unwrap();
+        assert_eq!(deleted, 3);
+
+        // Purged jobs are gone, but their meetings remain intact.
+        for id in ["old-done", "old-done-dismissed", "old-failed"] {
+            assert!(
+                s.get_job(id).unwrap().is_none(),
+                "{id} job should be purged"
+            );
+            assert!(
+                s.get_meeting(id).unwrap().is_some(),
+                "{id} meeting must not be deleted"
+            );
+        }
+
+        // Kept jobs are still present.
+        for id in [
+            "recent-done",
+            "exact-boundary-done",
+            "recent-failed",
+            "old-queued",
+            "old-running",
+        ] {
+            assert!(s.get_job(id).unwrap().is_some(), "{id} job should be kept");
+        }
     }
 }
