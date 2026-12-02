@@ -341,6 +341,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     lastSourceKeys: [],
     speakerRecognitionThreshold: 0.75,
   };
+  /** Projects whose hidden memory was reset (the mock holds no memory content). */
+  const memoryForgotten = new Set<string>();
   const projectPrefs = new Map<string, ProjectPrefs>([
     [
       "NOMAD",
@@ -2411,6 +2413,13 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       const result = cycles.saveCycle(cycle);
       if (result.saved) emitCycles();
       return result;
+    },
+    resetProjectMemory: async (cycleId) => {
+      // The mock keeps no memory content: the first reset of a project "had" one.
+      cycles.getCycle(cycleId);
+      const had = !memoryForgotten.has(cycleId);
+      memoryForgotten.add(cycleId);
+      return had;
     },
     deleteProject: async (cycleId, deleteMeetings) => {
       if (

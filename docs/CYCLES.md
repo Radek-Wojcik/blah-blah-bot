@@ -105,6 +105,7 @@ Only `id` and `name` are required. Unknown keys are rejected, so a misspelled ke
 | `report.default_template` | template name | `default` | Template used by `template` mode, as the fallback of `by-type`, and for the layout of the other modes. |
 | `report.instruction` | text | empty | Natural-language instruction given to the extraction, for example "Group tasks by person". |
 | `report.by_type` | map | empty | Meeting type (for example `technical`, `budget`, `casual`) to template name. |
+| `report.detail_level` | `short`, `standard`, `detailed` | `standard` | How much detail the report has: `short` keeps the key decisions, tasks and open questions; `detailed` adds the reasons, numbers, deadlines and people. It changes the length instructions of the extraction, the summary and the sections. At every level the model is told to skip digressions and trivia that do not matter for the project. Left out of the file while `standard`. |
 | `targets.github.path` | relative path | `meetings` | Folder for meeting reports: a meeting is committed to `<path>/<ID>/<date>/`. Relative to the repository, names separated by `/` and made of letters, digits, `.`, `_` and `-`; no `.` or `..` name, no leading `/`, no drive letter or backslash, no `.git`, no name ending in a dot. Meetings already published under another path stay where they are, and both folders are read for the context of the next meeting. |
 | `targets.github.publish` | `auto`, `on-approval`, `off` | global rule | Whether the report, the issues and the topics (and the corrections to a published meeting) are published automatically when the draft is complete, when you press Publish, or not at all. Optional: without the key the project uses the global rule of Settings, Preferences, When to publish (`on-approval` until you change it); the key is an override for this project. Status changes are never written back automatically. A project without `targets.github` still has this target with the default. See [Publishing rules](#publishing-rules). |
 | `targets.github.issues` | `true`, `false` | `true` | Whether task items become GitHub issues and approved status changes are written back to them. With `false` only the report is committed. |
@@ -345,6 +346,12 @@ Items whose section is empty, or names a section that does not exist, go to the 
 
 The mode can be changed after recording while the draft is not published: the report is rendered again from the same extracted items.
 
+## Project memory
+
+Besides `cycle.yaml` the application keeps a private memory of each project: the goal and assumptions, the roles of people, a glossary of terms and abbreviations, the ongoing topics and the key decisions. It starts from the project name and is updated after each meeting you approve (the worker proposes the update in `work/memory.proposed.json`; without a proposal the decisions and open topics of the approved draft are used). It is given to the model as background for the extraction and the report, so that it knows what matters, and the prompts tell the model never to copy it into the output.
+
+The memory is local only: it is stored as `.project-memory/<ID>.json` in the recordings folder, never in the project repository, and it is not published, not shown in any view and not written to logs. Its size is capped (4000 characters in total, the oldest decisions, topics, terms and roles are dropped first). A missing or damaged file simply starts the memory again. The proposal is bound to the draft it was made for (the ids and text hashes of its items): if you edited or removed items, or the draft was replaced, the approved draft's decisions and open topics are used instead. A meeting is learned from once, also after **Reset project memory** (the reset keeps only the markers of the meetings already learned from, so a republish after a correction does not bring the old knowledge back). The memory belongs to the current recordings folder: if you change that folder, the old `.project-memory/` stays behind and the projects start with an empty memory. The only control is **Reset project memory** in the project settings, which deletes the file; deleting the project deletes it too.
+
 ## Meetings: `meetings/<ID>/<folder>/meeting.json`
 
 The structured result of one meeting, described by `schemas/meeting.schema.json`, published as the draft with your decisions. It may contain `status_proposals`: proposed changes of the status of an open issue or topic, each with the model's reason and quote and your decision (`proposed`, `approved` or `rejected`). The extraction context of the next meeting is built from the `meeting.json` files of earlier meetings of the cycle: newest first, at most 80 items, without items that relate to a closed topic or issue and without topics whose text equals a closed topic's. A file that does not validate is skipped with a warning and never stops the briefing. The `corrections*.md` files next to a `meeting.json` (and the local notes of that meeting) are read with it, see [Corrections](#corrections-to-a-published-meeting).
@@ -366,6 +373,7 @@ The structured result of one meeting, described by `schemas/meeting.schema.json`
 |---|---|
 | `cycle.yaml`, `topics.yaml`, templates | Voice profiles and embeddings |
 | Reports, transcripts, `meeting.json`, screenshots, `corrections*.md` (written by the publishers) | Audio, work files (`work/draft.json`, `work/context.json`, `work/corrections.json`, the frozen snapshot in `work/publish/`) |
+| | The hidden project memory (`.project-memory/<ID>.json` in the recordings folder) |
 | | Secrets: Discord webhook URLs, API tokens, keys (only `cred:` references appear) |
 | | The pull state and the issue cache (inside `.git`, never in the working tree) |
 

@@ -1040,6 +1040,19 @@ impl Publishing {
                 "could not update project report style after publishing"
             ),
         }
+        // The hidden project memory learns from the approved meeting; nothing of it is logged.
+        let name = loaded
+            .located
+            .entry
+            .cycle
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .unwrap_or_default();
+        if let Err(e) =
+            crate::cycles::learn_memory_from_meeting(&root, &loaded.dir, name, &loaded.draft)
+        {
+            tracing::warn!(cycle = %loaded.draft.cycle, error = %e, "could not update the project memory");
+        }
     }
 
     // ----- the public repository ----------------------------------------------------------------

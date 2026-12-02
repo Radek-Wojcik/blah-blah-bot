@@ -168,6 +168,8 @@ pub struct ReportDto {
     /// Set by "Reset style": saving then clears the style instead of keeping the stored one.
     #[serde(skip_serializing)]
     pub reset_style: bool,
+    /// How much detail the report has (Short / Standard / Detailed).
+    pub detail_level: cycle_store::DetailLevel,
 }
 
 impl Default for ReportDto {
@@ -181,6 +183,7 @@ impl Default for ReportDto {
             follow_style: r.follow_style,
             style: r.style.as_ref().map(Into::into),
             reset_style: false,
+            detail_level: r.detail_level,
         }
     }
 }
@@ -375,6 +378,7 @@ impl From<&Cycle> for CycleDto {
                 follow_style: c.report.follow_style,
                 style: c.report.style.as_ref().map(Into::into),
                 reset_style: false,
+                detail_level: c.report.detail_level,
             },
             targets: TargetsDto {
                 github: c.targets.github.as_ref().map(|t| GithubTargetDto {
@@ -447,6 +451,7 @@ impl From<CycleDto> for Cycle {
                     .style
                     .map(Into::into)
                     .filter(|s: &ProjectStyle| !s.is_empty()),
+                detail_level: d.report.detail_level,
             },
             targets: cycle_store::Targets {
                 github: d.targets.github.map(|t| GithubTarget {
@@ -1188,6 +1193,31 @@ pub fn learn_style_from_meeting(
     cycle.report.style = updated;
     located.repo.save_cycle(&cycle)?;
     Ok(true)
+}
+
+/// Merges what an approved meeting taught into the hidden project memory (local only, in the
+/// recordings folder). `meeting_dir` is the meeting's folder. Best-effort: never fails the
+/// caller, and the error text never contains the memory.
+pub fn learn_memory_from_meeting(
+    recordings_root: &Path,
+    meeting_dir: &Path,
+    project_name: &str,
+    draft: &Draft,
+) -> Result<bool, String> {
+    cycle_store::memory::learn_from_meeting(
+        recordings_root,
+        &draft.cycle,
+        project_name,
+        &meeting_dir.join("work"),
+        draft,
+    )
+}
+
+/// "Reset project memory": forgets everything the application learned about the project.
+/// Returns whether there was something to forget.
+pub fn reset_project_memory(recordings_root: &Path, cycle_id: &str) -> IpcResult<bool> {
+    cycle_store::memory::reset(recordings_root, cycle_id)
+        .map_err(|e| IpcError::new("io", format!("could not reset the project memory: {e}")))
 }
 
 /// Clears the learned/manual `report.style` in `cycle.yaml` for `cycle_id`.
@@ -2635,6 +2665,12 @@ pub fn finish_project_deletion(
         }
     }
     store.delete_cycle_data(cycle_id, delete_meetings)?;
+    // The hidden memory of the project goes with it, only once the deletion succeeded.
+    if let Some(root) = recordings_root {
+        if let Err(e) = cycle_store::memory::remove(root, cycle_id) {
+            tracing::warn!(error = %e, "could not remove the project memory");
+        }
+    }
     Ok(())
 }
 
@@ -4669,5 +4705,102 @@ targets:
         assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
         let reloaded = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
         assert!(!reloaded.report.follow_style);
+    }
+    fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn project_memory_is_local_only_never_published_and_resets() {
+        const MARKER: &str = "MEMORY-MARKER-7f3a91";
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let recordings = lab.dir.path().join("recordings");
+        let meeting = recordings.join("m1");
+        std::fs::create_dir_all(meeting.join("work")).unwrap();
+        let mut draft = Draft::from_json_str(include_str!(
+            "../../../worker/tests/fixtures/meeting.valid.json"
+        ))
+        .unwrap();
+        draft.cycle = "NOMAD".into();
+        std::fs::write(
+            meeting
+                .join("work")
+                .join(cycle_store::memory::PROPOSED_FILE),
+            format!(
+                r#"{{"goal":"{MARKER}","roles":["Alex: {MARKER}"],"basis":{}}}"#,
+                serde_json::json!(cycle_store::memory::basis_of(&draft))
+            ),
+        )
+        .unwrap();
+
+        // Learning from the approved meeting stores the memory in the recordings folder.
+        assert!(learn_memory_from_meeting(&recordings, &meeting, "Nomad rover", &draft).unwrap());
+        let stored = cycle_store::memory::load(&recordings, "NOMAD").unwrap();
+        assert_eq!(stored.goal, MARKER);
+
+        // Nothing of it reaches the repository of the project or the published report.
+        let located = locate(lab.repos(), "NOMAD").unwrap().unwrap();
+        let (report, _) =
+            crate::draft_commands::render(Some(&located), &draft, cycle_store::Variant::Markdown)
+                .unwrap();
+        assert!(!report.contains(MARKER));
+        let mut files = Vec::new();
+        files_under(Path::new(&lab.repos()[0].path), &mut files);
+        assert!(!files.is_empty());
+        for f in files {
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                assert!(!text.contains(MARKER), "{} holds the memory", f.display());
+            }
+        }
+        // The cycle sent to the UI carries no memory either.
+        let json = serde_json::to_string(&get_cycle(lab.repos(), "NOMAD").unwrap()).unwrap();
+        assert!(!json.contains(MARKER));
+
+        // "Reset project memory" forgets it; resetting again is a no-op.
+        assert!(reset_project_memory(&recordings, "NOMAD").unwrap());
+        assert!(cycle_store::memory::load(&recordings, "NOMAD").is_none());
+        assert!(!reset_project_memory(&recordings, "NOMAD").unwrap());
+    }
+
+    #[test]
+    fn deleting_a_project_removes_its_memory_file() {
+        let lab = Lab::new();
+        let recordings = lab.dir.path().join("recordings");
+        let mut memory = cycle_store::ProjectMemory::seed("Nomad");
+        memory.decisions.push("Use CAN bus".into());
+        cycle_store::memory::save(&recordings, "NOMAD", &memory).unwrap();
+        let path = cycle_store::memory::memory_path(&recordings, "NOMAD").unwrap();
+        assert!(path.is_file());
+        finish_project_deletion(&lab.store, Some(recordings.as_path()), "NOMAD", false).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn detail_level_is_saved_and_defaults_to_standard() {
+        let lab = Lab::new();
+        let details = lab.make_cycle("NOMAD");
+        assert_eq!(
+            details.cycle.report.detail_level,
+            cycle_store::DetailLevel::Standard
+        );
+        let mut dto = details.cycle;
+        dto.report.detail_level = cycle_store::DetailLevel::Detailed;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        let stored = get_cycle(lab.repos(), "NOMAD").unwrap();
+        assert_eq!(
+            stored.cycle.report.detail_level,
+            cycle_store::DetailLevel::Detailed
+        );
+        // A form of an older UI without the key reads as Standard.
+        let old: ReportDto = serde_json::from_str(r#"{"defaultMode":"fixed"}"#).unwrap();
+        assert_eq!(old.detail_level, cycle_store::DetailLevel::Standard);
     }
 }

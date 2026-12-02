@@ -243,6 +243,11 @@ export interface Backend {
   createCycle(id: string, name: string, repoId?: string): Promise<CycleDetails>;
   /** An invalid cycle is not written: `saved` is false and `issues` says why. */
   saveCycle(cycle: CycleDto): Promise<SaveCycleResult>;
+  /**
+   * "Reset project memory": forgets what the app learned about the project. The memory itself is
+   * never sent to the UI. Resolves to whether there was anything to forget.
+   */
+  resetProjectMemory(cycleId: string): Promise<boolean>;
   /** Deletes a project from the database and settings, optionally deleting meetings or recycling the folder. */
   deleteProject(cycleId: string, deleteMeetings: boolean, deleteFolder: boolean): Promise<void>;
   listTemplates(cycleId: string): Promise<TemplateSummary[]>;

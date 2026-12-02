@@ -234,7 +234,7 @@ def extract_window(
     """Run the model on one window. An answer that hit the token limit is not asked for
     again: the window is halved (at most MAX_SPLIT_DEPTH times) and the halves are merged
     into one record. A window that stays invalid is recorded as skipped."""
-    system = prompts.extract_system(language)
+    system = prompts.extract_system(language, prompts.detail_of(context))
     user = prompts.extract_user(
         context, windows.render_window(window), windows.roster(window.lines)
     )

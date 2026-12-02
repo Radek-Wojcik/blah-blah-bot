@@ -21,6 +21,7 @@ pub mod error;
 mod fsutil;
 mod git;
 pub mod issues;
+pub mod memory;
 pub mod publish;
 pub mod render;
 pub mod repo;
@@ -39,10 +40,10 @@ pub use corrections::{Correction, CorrectionMarker, CorrectionsFile};
 pub use cycle::normalize_notion_id;
 pub use cycle::repo_path_problem;
 pub use cycle::{
-    Cycle, DiscordBot, DiscordMode, DiscordRef, DiscordTarget, GithubTarget, GlossaryEntry,
-    Languages, NotionProperties, NotionTarget, Participant, PublishMode, Report, Targets,
-    DEFAULT_DISCORD_PUBLISH, DEFAULT_GITHUB_PUBLISH, DEFAULT_MEETINGS_PATH, DEFAULT_NOTION_KEY,
-    DEFAULT_NOTION_PUBLISH, DEFAULT_NOTION_TITLE, DEFAULT_TEMPLATE_NAME,
+    Cycle, DetailLevel, DiscordBot, DiscordMode, DiscordRef, DiscordTarget, GithubTarget,
+    GlossaryEntry, Languages, NotionProperties, NotionTarget, Participant, PublishMode, Report,
+    Targets, DEFAULT_DISCORD_PUBLISH, DEFAULT_GITHUB_PUBLISH, DEFAULT_MEETINGS_PATH,
+    DEFAULT_NOTION_KEY, DEFAULT_NOTION_PUBLISH, DEFAULT_NOTION_TITLE, DEFAULT_TEMPLATE_NAME,
 };
 pub use draft::{
     Certainty, CertaintyLevel, Decision, Draft, Item, ItemType, Language, LanguageSetting,
@@ -54,6 +55,7 @@ pub use issues::{
     apply_fetch, fetch_open_issues, parse_issue_record, IssueCache, IssueLink, IssueList,
     IssueRecord, ItemMarker, OpenIssue, StatusMarker,
 };
+pub use memory::ProjectMemory;
 pub use publish::{
     add_file, preview_topics, publish_meeting, AddFileRequest, FileAdded, LocalSync, PublishError,
     PublishErrorKind, PublishFile, PublishRequest, Published, TopicsPreview,

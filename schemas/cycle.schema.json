@@ -90,6 +90,10 @@
           "type": "boolean",
           "description": "Whether Auto report mode applies the learned project style. Default true."
         },
+        "detail_level": {
+          "enum": ["short", "standard", "detailed"],
+          "description": "How much detail the report has. Default standard."
+        },
         "style": {
           "type": ["object", "null"],
           "description": "Learned report structure for this project (section order, names, manual sections and item style).",

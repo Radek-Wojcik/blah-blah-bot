@@ -1286,6 +1286,98 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(findButton("Reset style").disabled).toBe(true);
   });
 
+  it("resets the project memory only after a confirmation and never shows its content", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const reset = vi.spyOn(backend, "resetProjectMemory");
+    await openReportSettings(backend);
+
+    const box = host.querySelector('[aria-label="Project memory"]')!;
+    expect(box).not.toBeNull();
+    // No content, no preview: only the button.
+    expect(box.querySelector("textarea, input, ul, ol, pre")).toBeNull();
+
+    await act(async () => {
+      findButton("Reset project memory").click();
+    });
+    await flush();
+    // Asked first; nothing is reset yet.
+    expect(reset).not.toHaveBeenCalled();
+    expect(host.querySelector('[aria-label="Confirm project memory reset"]')).not.toBeNull();
+
+    await act(async () => {
+      findButton("Cancel", box).click();
+    });
+    await flush();
+    expect(reset).not.toHaveBeenCalled();
+
+    await act(async () => {
+      findButton("Reset project memory").click();
+    });
+    await flush();
+    await act(async () => {
+      findButton("Confirm reset").click();
+    });
+    await flush();
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(reset).toHaveBeenCalledWith("NOMAD");
+    expect(box.textContent).toContain("Project memory was reset.");
+  });
+
+  it("shows the error and stays open when the project memory reset fails", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    vi.spyOn(backend, "resetProjectMemory").mockRejectedValue(new Error("disk is full"));
+    await openReportSettings(backend);
+
+    await act(async () => {
+      findButton("Reset project memory").click();
+    });
+    await flush();
+    await act(async () => {
+      findButton("Confirm reset").click();
+    });
+    await flush();
+    const box = host.querySelector('[aria-label="Project memory"]')!;
+    expect(box.textContent).toContain("disk is full");
+    expect(box.textContent).not.toContain("Project memory was reset.");
+    // Still asking, so the user can try again or cancel.
+    expect(host.querySelector('[aria-label="Confirm project memory reset"]')).not.toBeNull();
+  });
+
+  it("explains where the project memory is stored and when it leaves the computer", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    await openReportSettings(backend);
+    const help = host.querySelector('[aria-label="Project memory"] button')!;
+    await act(async () => {
+      (help as HTMLButtonElement).click();
+    });
+    await flush();
+    const text = document.querySelector(".help-popover-card")?.textContent ?? "";
+    expect(text).toContain("stored only on this computer");
+    expect(text).toContain("cloud backend");
+  });
+
+  it("saves the report detail level and shows Standard for a project from an older file", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    const details = await backend.getCycle("NOMAD");
+    const seeded = structuredClone(details.cycle!);
+    delete seeded.report.detailLevel;
+    await backend.saveCycle(seeded);
+
+    await openReportSettings(backend);
+    const select = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="Report detail level"]',
+    )!;
+    expect(select.value).toBe("standard");
+
+    await setSelectValue(select, "detailed");
+    await act(async () => {
+      findButton("Save project settings").click();
+    });
+    await flush();
+    const after = await backend.getCycle("NOMAD");
+    expect(after.cycle?.report.detailLevel).toBe("detailed");
+  });
+
   it("marks sections that are shown when empty and tolerates a style without sections", async () => {
     const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
     const details = await backend.getCycle("NOMAD");

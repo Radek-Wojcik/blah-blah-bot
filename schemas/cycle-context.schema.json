@@ -109,6 +109,22 @@
         }
       }
     },
+    "detail_level": {
+      "enum": ["short", "standard", "detailed"],
+      "description": "How much detail the report has (project setting). Optional: absent means standard."
+    },
+    "project_memory": {
+      "type": "object",
+      "description": "Hidden local memory of the project: background for the model only, never copied into published output. Optional: absent when empty.",
+      "additionalProperties": false,
+      "properties": {
+        "goal": { "type": "string" },
+        "roles": { "type": "array", "items": { "type": "string" } },
+        "glossary": { "type": "array", "items": { "type": "string" } },
+        "topics": { "type": "array", "items": { "type": "string" } },
+        "decisions": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "project_style": {
       "type": "object",
       "description": "Learned report structure of the project, passed in Auto mode when follow_style is enabled. Optional: absent when unused or empty.",
