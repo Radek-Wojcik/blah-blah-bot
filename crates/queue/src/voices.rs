@@ -1716,6 +1716,7 @@ mod tests {
             cycle_participant_id: None,
             projects: Vec::new(),
             sample_clip_file: None,
+            is_owner: false,
         }];
         let sp = |id: &str, label: &str| Speaker {
             id: id.into(),

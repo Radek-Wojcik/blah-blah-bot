@@ -20,6 +20,8 @@ pub struct Participant {
     pub cycle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_clip_file: Option<String>,
+    #[serde(default)]
+    pub is_owner: bool,
 }
 
 /// A participant with the size of the voice profile.
@@ -36,6 +38,8 @@ pub struct ParticipantInfo {
     pub projects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_clip_file: Option<String>,
+    #[serde(default)]
+    pub is_owner: bool,
 }
 
 /// Separates the cycle id from the participant id in the key of a cycle participant.
@@ -195,7 +199,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, created_unix_ms, cycle_id, sample_clip_file
+                "SELECT id, name, created_unix_ms, cycle_id, sample_clip_file, is_owner
                  FROM participants WHERE id = ?1",
                 params![id],
                 |r| {
@@ -205,10 +209,72 @@ impl Store {
                         created_unix_ms: r.get(2)?,
                         cycle_id: r.get(3)?,
                         sample_clip_file: r.get(4)?,
+                        is_owner: r.get::<_, i64>(5)? != 0,
                     })
                 },
             )
             .optional()?)
+    }
+
+    /// Return the participant currently marked as "This is me / owner", if any. A unique
+    /// index allows at most one; several marked rows are reported, not hidden.
+    pub fn owner_participant(&self) -> Result<Option<Participant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_unix_ms, cycle_id, sample_clip_file, is_owner
+             FROM participants WHERE is_owner != 0
+             ORDER BY created_unix_ms, id",
+        )?;
+        let mut owners = stmt
+            .query_map([], |r| {
+                Ok(Participant {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_unix_ms: r.get(2)?,
+                    cycle_id: r.get(3)?,
+                    sample_clip_file: r.get(4)?,
+                    is_owner: r.get::<_, i64>(5)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if owners.len() > 1 {
+            return Err(StoreError::Invalid(
+                "more than one participant is marked as owner".into(),
+            ));
+        }
+        Ok(owners.pop())
+    }
+
+    /// Mark at most one participant as "This is me / owner", or clear the mark with `None`.
+    /// Returns `Ok(false)` when `Some(id)` does not exist in `participants`.
+    pub fn set_owner_participant(&self, participant_id: Option<&str>) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(pid) = participant_id {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM participants WHERE id = ?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE participants SET is_owner = 0 WHERE is_owner != 0",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE participants SET is_owner = 1 WHERE id = ?1",
+                params![pid],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE participants SET is_owner = 0 WHERE is_owner != 0",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Find a participant of the legacy local list by name.
@@ -227,7 +293,7 @@ impl Store {
             Some(cid) => self
                 .conn
                 .query_row(
-                    "SELECT p.id, p.name, p.created_unix_ms, p.cycle_id, p.sample_clip_file
+                    "SELECT p.id, p.name, p.created_unix_ms, p.cycle_id, p.sample_clip_file, p.is_owner
                      FROM participants p
                      JOIN project_people pp ON pp.participant_id = p.id
                      WHERE pp.cycle_id = ?1 AND p.name = ?2 COLLATE NOCASE
@@ -241,6 +307,7 @@ impl Store {
                             created_unix_ms: r.get(2)?,
                             cycle_id: r.get(3)?,
                             sample_clip_file: r.get(4)?,
+                            is_owner: r.get::<_, i64>(5)? != 0,
                         })
                     },
                 )
@@ -248,7 +315,7 @@ impl Store {
             None => self
                 .conn
                 .query_row(
-                    "SELECT p.id, p.name, p.created_unix_ms, p.cycle_id, p.sample_clip_file
+                    "SELECT p.id, p.name, p.created_unix_ms, p.cycle_id, p.sample_clip_file, p.is_owner
                      FROM participants p
                      WHERE p.cycle_id IS NULL
                        AND NOT EXISTS (
@@ -265,6 +332,7 @@ impl Store {
                             created_unix_ms: r.get(2)?,
                             cycle_id: r.get(3)?,
                             sample_clip_file: r.get(4)?,
+                            is_owner: r.get::<_, i64>(5)? != 0,
                         })
                     },
                 )
@@ -349,7 +417,7 @@ impl Store {
         let (sql, cycle_param): (String, Option<&str>) = match scope {
             Some(Some(cid)) => (
                 "SELECT p.id, p.name, COUNT(s.source_key), COALESCE(SUM(s.speech_ms), 0),
-                        pp.cycle_id, pp.cycle_participant_id, p.sample_clip_file
+                        pp.cycle_id, pp.cycle_participant_id, p.sample_clip_file, p.is_owner
                  FROM participants p
                  JOIN project_people pp ON pp.participant_id = p.id
                  LEFT JOIN voice_samples s ON s.participant_id = p.id
@@ -361,7 +429,7 @@ impl Store {
             ),
             Some(None) => (
                 "SELECT p.id, p.name, COUNT(s.source_key), COALESCE(SUM(s.speech_ms), 0),
-                        NULL, NULL, p.sample_clip_file
+                        NULL, NULL, p.sample_clip_file, p.is_owner
                  FROM participants p
                  LEFT JOIN voice_samples s ON s.participant_id = p.id
                  WHERE p.cycle_id IS NULL
@@ -375,7 +443,7 @@ impl Store {
             ),
             None => (
                 "SELECT p.id, p.name, COUNT(s.source_key), COALESCE(SUM(s.speech_ms), 0),
-                        p.cycle_id, NULL, p.sample_clip_file
+                        p.cycle_id, NULL, p.sample_clip_file, p.is_owner
                  FROM participants p
                  LEFT JOIN voice_samples s ON s.participant_id = p.id
                  GROUP BY p.id
@@ -420,6 +488,7 @@ impl Store {
                 cycle_participant_id,
                 projects,
                 sample_clip_file: r.get(6)?,
+                is_owner: r.get::<_, i64>(7)? != 0,
             })
         };
         let out = if let Some(cid) = cycle_param {
@@ -592,6 +661,25 @@ impl Store {
                     params![keep_id, clip],
                 )?;
             }
+        }
+        let drop_is_owner: i64 = tx
+            .query_row(
+                "SELECT is_owner FROM participants WHERE id = ?1",
+                params![drop_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if drop_is_owner != 0 {
+            // The single-owner index forbids two marked rows, so clear the dropped one first.
+            tx.execute(
+                "UPDATE participants SET is_owner = 0 WHERE id = ?1",
+                params![drop_id],
+            )?;
+            tx.execute(
+                "UPDATE participants SET is_owner = 1 WHERE id = ?1",
+                params![keep_id],
+            )?;
         }
         tx.execute("DELETE FROM participants WHERE id = ?1", params![drop_id])?;
         tx.commit()?;
@@ -1479,5 +1567,38 @@ mod tests {
             }],
             0.75
         ));
+    }
+
+    #[test]
+    fn owner_participant_is_unique_switchable_clearable_and_survives_merge() {
+        let s = Store::open_in_memory().unwrap();
+        s.create_participant("p1", "Radek", 1).unwrap();
+        s.create_participant("p2", "Patryk", 2).unwrap();
+
+        assert!(s.owner_participant().unwrap().is_none());
+        assert!(!s.set_owner_participant(Some("missing")).unwrap());
+
+        assert!(s.set_owner_participant(Some("p1")).unwrap());
+        let owner = s.owner_participant().unwrap().unwrap();
+        assert_eq!(owner.id, "p1");
+        assert!(owner.is_owner);
+        assert!(s.get_participant("p1").unwrap().unwrap().is_owner);
+        assert!(!s.get_participant("p2").unwrap().unwrap().is_owner);
+
+        // Switching owner clears the previous one so at most one is marked.
+        assert!(s.set_owner_participant(Some("p2")).unwrap());
+        assert_eq!(s.owner_participant().unwrap().unwrap().id, "p2");
+        assert!(!s.get_participant("p1").unwrap().unwrap().is_owner);
+        assert!(s.get_participant("p2").unwrap().unwrap().is_owner);
+
+        // Merging the owner into another participant transfers ownership.
+        s.merge_participants("p1", "p2").unwrap();
+        assert_eq!(s.owner_participant().unwrap().unwrap().id, "p1");
+        assert!(s.get_participant("p1").unwrap().unwrap().is_owner);
+
+        // Clearing removes the owner flag.
+        assert!(s.set_owner_participant(None).unwrap());
+        assert!(s.owner_participant().unwrap().is_none());
+        assert!(!s.get_participant("p1").unwrap().unwrap().is_owner);
     }
 }

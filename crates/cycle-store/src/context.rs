@@ -53,6 +53,8 @@ pub struct ContextRequest<'a> {
     pub previous_dirs: &'a [PathBuf],
     /// A meeting never to include (the one being processed).
     pub exclude_meeting_id: Option<&'a str>,
+    /// Participant id in `cycle.participants` marked as "This is me / owner", when present.
+    pub owner_participant_id: Option<&'a str>,
     pub max_previous_items: usize,
     pub max_corrections: usize,
 }
@@ -73,6 +75,7 @@ impl<'a> ContextRequest<'a> {
             output_language: None,
             previous_dirs: &[],
             exclude_meeting_id: None,
+            owner_participant_id: None,
             max_previous_items: DEFAULT_MAX_PREVIOUS_ITEMS,
             max_corrections: DEFAULT_MAX_CORRECTIONS,
         }
@@ -162,6 +165,13 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
     if !corrections.is_empty() {
         value["corrections"] = Value::Array(corrections);
     }
+    if let Some(owner_id) = req
+        .owner_participant_id
+        .filter(|id| cycle.participants.iter().any(|p| p.id == *id))
+    {
+        value["owner_participant_id"] = json!(owner_id);
+    }
+
     // Only in Auto mode when follow_style is on and the project has a learned/manual style.
     if mode == ReportMode::Auto && cycle.report.follow_style {
         if let Some(style) = cycle.report.style.as_ref().filter(|s| !s.is_empty()) {
@@ -1102,6 +1112,20 @@ mod tests {
         let notes = ctx.value["corrections"].as_array().unwrap();
         assert_eq!(notes.len(), 3);
         assert_eq!(notes[0]["text"], "note 5");
+    }
+
+    #[test]
+    fn owner_participant_id_is_emitted_only_when_in_cycle_and_validates_schema() {
+        let c = cycle();
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.owner_participant_id = Some("alex");
+        let ctx = build_context(&req).unwrap();
+        assert_eq!(ctx.value["owner_participant_id"], "alex");
+
+        // Unknown id not in cycle.participants is omitted.
+        req.owner_participant_id = Some("outsider");
+        let ctx_other = build_context(&req).unwrap();
+        assert!(ctx_other.value.get("owner_participant_id").is_none());
     }
 
     #[test]

@@ -218,6 +218,8 @@ pub fn prepare_context_with(
     req.output_language = output_language;
     req.previous_dirs = &previous_dirs;
     req.exclude_meeting_id = Some(meeting_id);
+    let owner_cycle_id = resolve_owner_cycle_participant_id(store, cycle_id, &data.cycle)?;
+    req.owner_participant_id = owner_cycle_id.as_deref();
     let context = build_context(&req).map_err(|e| RunError::new(format!("context: {e}")))?;
 
     write_atomic(
@@ -235,6 +237,73 @@ pub fn prepare_context_with(
 fn parse<T: serde::de::DeserializeOwned>(value: &str, what: &str) -> Result<T, RunError> {
     serde_json::from_value(serde_json::Value::String(value.to_string()))
         .map_err(|_| RunError::new(format!("unknown {what} {value:?}")))
+}
+
+fn resolve_owner_cycle_participant_id(
+    store: &Store,
+    cycle_id: &str,
+    cycle: &Cycle,
+) -> Result<Option<String>, RunError> {
+    let Some(owner) = store.owner_participant().map_err(err)? else {
+        return Ok(None);
+    };
+    let in_cycle = store.participants_for_cycle(cycle_id).map_err(err)?;
+    let membership = in_cycle.iter().find(|p| p.id == owner.id);
+    Ok(owner_slug_in_cycle(
+        &owner.id,
+        &owner.name,
+        membership.map(|m| m.cycle_participant_id.as_deref()),
+        &cycle.participants,
+    ))
+}
+
+/// Lower-cases and strips Polish diacritics so "Łukasz" and "lukasz" compare equal.
+fn fold_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'ą' => 'a',
+            'ć' => 'c',
+            'ę' => 'e',
+            'ł' => 'l',
+            'ń' => 'n',
+            'ó' => 'o',
+            'ś' => 's',
+            'ź' | 'ż' => 'z',
+            other => other,
+        })
+        .collect()
+}
+
+/// The id of the cycle participant that is the app owner. `membership` is `None` when the
+/// owner is not a member of the project at all (then nobody is returned); otherwise it holds
+/// the cycle participant id the owner is linked to, if any. Without a usable link the owner is
+/// matched by id or by the diacritic-folded name, and only when exactly one cycle participant
+/// matches: an ambiguous name yields no owner rather than a guess.
+fn owner_slug_in_cycle(
+    owner_id: &str,
+    owner_name: &str,
+    membership: Option<Option<&str>>,
+    participants: &[cycle_store::Participant],
+) -> Option<String> {
+    let linked = membership?;
+    if let Some(slug) = linked {
+        if participants.iter().any(|p| p.id == slug) {
+            return Some(slug.to_string());
+        }
+    }
+    let wanted = fold_name(owner_name);
+    let mut found = participants
+        .iter()
+        .filter(|p| p.id == owner_id || (!wanted.is_empty() && fold_name(&p.name) == wanted));
+    let first = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some(first.id.clone())
 }
 
 /// Copies the finished drafts of the cycle's other meetings from this application's
@@ -797,5 +866,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn cp(id: &str, name: &str) -> CycleParticipant {
+        CycleParticipant {
+            id: id.into(),
+            name: name.into(),
+            github: None,
+            discord: None,
+        }
+    }
+
+    #[test]
+    fn fold_name_strips_polish_diacritics_and_case() {
+        assert_eq!(fold_name("  Łukasz   ŻÓŁĆ "), "lukasz zolc");
+        assert_eq!(fold_name("Zażółć gęślą jaźń"), "zazolc gesla jazn");
+    }
+
+    #[test]
+    fn owner_slug_matches_name_without_diacritics() {
+        let people = [cp("lukasz", "Łukasz Nowak"), cp("jan", "Jan Kowalski")];
+        let slug = owner_slug_in_cycle("p1", "lukasz nowak", Some(None), &people);
+        assert_eq!(slug.as_deref(), Some("lukasz"));
+    }
+
+    #[test]
+    fn owner_slug_prefers_a_valid_link() {
+        let people = [cp("a", "Jan Kowalski"), cp("b", "Piotr Nowak")];
+        let slug = owner_slug_in_cycle("p1", "Jan Kowalski", Some(Some("b")), &people);
+        assert_eq!(slug.as_deref(), Some("b"));
+        // A link to an id that is not in the cycle falls back to the name.
+        let slug = owner_slug_in_cycle("p1", "Jan Kowalski", Some(Some("gone")), &people);
+        assert_eq!(slug.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn owner_slug_requires_membership() {
+        let people = [cp("a", "Jan Kowalski")];
+        assert_eq!(
+            owner_slug_in_cycle("p1", "Jan Kowalski", None, &people),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_slug_is_not_guessed_when_the_name_is_ambiguous() {
+        let people = [cp("a", "Jan Kowalski"), cp("b", "JAN KOWALSKI")];
+        assert_eq!(
+            owner_slug_in_cycle("p1", "jan kowalski", Some(None), &people),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_slug_does_not_match_a_different_person() {
+        let people = [cp("a", "Karolina Nowak")];
+        assert_eq!(
+            owner_slug_in_cycle("p1", "Karol Nowak", Some(None), &people),
+            None
+        );
     }
 }

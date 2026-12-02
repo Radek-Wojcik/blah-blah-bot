@@ -471,6 +471,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     [keyOf("NOMAD", "kasia"), { sampleCount: 3, speechMs: 11 * MIN + 5_000 }],
   ]);
   const extraProjects = new Map<string, Set<string>>();
+  let ownerProfileId: string | null = null;
   const removedProjects = new Map<string, Set<string>>();
   /** The participants of a cycle as the voice screens see them. */
   const cycleViews = (cycleId: string): ParticipantView[] =>
@@ -1408,6 +1409,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     },
     deleteParticipant: async (participantId) => {
       const inCycle = splitKey(participantId);
+      if (ownerProfileId === participantId || (inCycle && ownerProfileId === `p-${inCycle.id}`))
+        ownerProfileId = null;
       if (inCycle) {
         cycles.removeParticipant(inCycle.cycleId, inCycle.id);
         stats.delete(participantId);
@@ -2142,6 +2145,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
             sampleCount,
             updatedUnixMs: DEMO_NOW - 3600_000,
             hasSampleClip: sampleCount > 0,
+            isOwner: ownerProfileId === fullId,
           });
         }
       }
@@ -2160,10 +2164,23 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
             sampleCount: p.sampleCount,
             updatedUnixMs: DEMO_NOW - 7200_000,
             hasSampleClip: p.sampleCount > 0,
+            isOwner: ownerProfileId === p.id,
           });
         }
       }
       return out.sort((a, b) => a.name.localeCompare(b.name));
+    },
+    setOwnerVoiceProfile: async (participantId: string | null): Promise<void> => {
+      if (participantId === null) {
+        ownerProfileId = null;
+        return;
+      }
+      const inCycle = splitKey(participantId);
+      const exists = inCycle
+        ? cycles.participants(inCycle.cycleId).some((p) => p.id === inCycle.id)
+        : participants.some((p) => p.id === participantId);
+      if (!exists) fail("not_found", "voice profile not found");
+      ownerProfileId = participantId;
     },
     voiceProfileSampleClip: async (participantId: string): Promise<number[]> => {
       const inCycle = splitKey(participantId);
@@ -2211,6 +2228,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           sampleCount,
           updatedUnixMs: DEMO_NOW,
           hasSampleClip: true,
+          isOwner: ownerProfileId === fullId,
         };
       }
       let p = participants.find((x) => sameName(x.name, n));
@@ -2229,6 +2247,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         sampleCount: p.sampleCount,
         updatedUnixMs: DEMO_NOW,
         hasSampleClip: true,
+        isOwner: ownerProfileId === p.id,
       };
     },
     addProfileToProject: async (participantId, cycleId) => {
@@ -2262,6 +2281,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         sampleCount,
         updatedUnixMs: DEMO_NOW,
         hasSampleClip: sampleCount > 0,
+        isOwner: ownerProfileId === participantId,
       };
     },
     removeProfileFromProject: async (participantId, cycleId) => {
@@ -2289,6 +2309,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         sampleCount,
         updatedUnixMs: DEMO_NOW,
         hasSampleClip: sampleCount > 0,
+        isOwner: ownerProfileId === participantId,
       };
     },
     undoVoiceDecision: async (id, voiceId, unlinkCycleId = null) => {

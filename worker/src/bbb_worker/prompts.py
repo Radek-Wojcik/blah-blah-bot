@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Any
 
-from . import windows
+from . import assignment, windows
 from .lang import NAMES
 
 CALENDAR_DAYS = 28
@@ -136,8 +136,12 @@ TRANSCRIPT_END = "<<<TRANSCRIPT END>>>"
 
 
 def extract_system(language: str) -> str:
-    return EXTRACT_SYSTEM.format(
-        language=language_name(language), begin=TRANSCRIPT_BEGIN, end=TRANSCRIPT_END
+    return (
+        EXTRACT_SYSTEM.format(
+            language=language_name(language), begin=TRANSCRIPT_BEGIN, end=TRANSCRIPT_END
+        )
+        + assignment.EXTRACT_ASSIGNMENT_PROMPT_RULES
+        + "\n"
     )
 
 
@@ -273,6 +277,11 @@ def extract_user(
                 "say; they are not something said in this window):",
                 _corrections(context["corrections"]),
             )
+        )
+    owner_id = context.get("owner_participant_id")
+    if owner_id:
+        parts.append(
+            f"App owner (used only for first-person tasks when speaker is unnamed): {owner_id}"
         )
     parts.append(_block("Allowed sections (ids for section):", sections, "none: use null"))
     # Only when the window has speech, so a prompt without speakers stays what it was.

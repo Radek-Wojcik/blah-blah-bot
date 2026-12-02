@@ -125,3 +125,107 @@ describe("VoiceProfiles sample clip playback", () => {
     );
   });
 });
+
+describe("VoiceProfiles owner marking", () => {
+  const OWNER_BOXES = 'input[type="checkbox"][aria-label^="This is me (owner): "]';
+  const boxes = () => Array.from(host.querySelectorAll<HTMLInputElement>(OWNER_BOXES));
+
+  async function mount(backend: ReturnType<typeof createMockBackend>) {
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <VoiceProfiles />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+  }
+
+  it("toggles 'This is me (owner)' on at most one voice profile", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const spy = vi.spyOn(backend, "setOwnerVoiceProfile");
+    await mount(backend);
+
+    expect(boxes().length).toBeGreaterThanOrEqual(2);
+    expect(boxes().every((b) => !b.checked)).toBe(true);
+    expect(host.textContent).not.toContain("Owner");
+
+    await act(async () => {
+      boxes()[0].click();
+    });
+    await flush();
+    expect(spy).toHaveBeenCalledTimes(1);
+    const firstId = spy.mock.calls[0][0];
+    expect(typeof firstId).toBe("string");
+    expect(boxes()[0].checked).toBe(true);
+    expect(
+      boxes()
+        .slice(1)
+        .every((b) => !b.checked),
+    ).toBe(true);
+    expect(host.querySelectorAll(".badge-ok").length).toBeGreaterThanOrEqual(1);
+    expect(host.textContent).toContain("Owner");
+
+    await act(async () => {
+      boxes()[1].click();
+    });
+    await flush();
+    expect(boxes()[0].checked).toBe(false);
+    expect(boxes()[1].checked).toBe(true);
+
+    await act(async () => {
+      boxes()[1].click();
+    });
+    await flush();
+    expect(spy).toHaveBeenLastCalledWith(null);
+    expect(boxes().every((b) => !b.checked)).toBe(true);
+  });
+
+  it("blocks the checkboxes while a change is in flight", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    let finish: () => void = () => {};
+    vi.spyOn(backend, "setOwnerVoiceProfile").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await mount(backend);
+
+    await act(async () => {
+      boxes()[0].click();
+    });
+    expect(boxes().every((b) => b.disabled)).toBe(true);
+
+    await act(async () => {
+      finish();
+    });
+    await flush();
+    expect(boxes().every((b) => !b.disabled)).toBe(true);
+  });
+
+  it("shows the backend error and keeps the previous owner when marking fails", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    vi.spyOn(backend, "setOwnerVoiceProfile").mockRejectedValue(new Error("boom"));
+    await mount(backend);
+
+    await act(async () => {
+      boxes()[0].click();
+    });
+    await flush();
+    expect(boxes().every((b) => !b.checked)).toBe(true);
+    expect(host.textContent).toContain("boom");
+    expect(boxes().every((b) => !b.disabled)).toBe(true);
+  });
+
+  it("clears the owner in the mock when the owner profile is deleted", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const before = await backend.listAllVoiceProfiles();
+    const target = before[0];
+    await backend.setOwnerVoiceProfile(target.id);
+    expect((await backend.listAllVoiceProfiles()).some((p) => p.isOwner)).toBe(true);
+
+    await backend.deleteParticipant(target.id);
+    expect((await backend.listAllVoiceProfiles()).some((p) => p.isOwner)).toBe(false);
+  });
+});

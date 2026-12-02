@@ -18,7 +18,7 @@ from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
-from .. import lang, llm_client, prompts, protocol, quotes, schema, windows
+from .. import assignment, lang, llm_client, prompts, protocol, quotes, schema, windows
 from ..manifest import Manifest
 from . import read_json, write_json
 
@@ -61,6 +61,7 @@ def build_items(
     are checked against what people said; screenshot descriptions are model text and do not
     count as a source."""
     corpus = quotes.Corpus.from_lines(window.speech)
+    speaker_info = {ln.speaker: (ln.label, ln.speaker_kind) for ln in window.speech}
     sections = allowed_sections(context)
     items: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -70,29 +71,43 @@ def build_items(
         assignee_name = raw_name.strip() if isinstance(raw_name, str) else None
         if not assignee_name:
             assignee_name = None
-        items.append(
-            {
-                "type": raw["type"],
-                "text": raw["text"].strip(),
-                "assignee": raw["assignee"],
-                "assignee_name": assignee_name,
-                "due": raw["due"],
-                "certainty": dict(raw["certainty"]),
-                "section": raw["section"] if raw["section"] in sections else None,
-                "relates_to": raw["relates_to"],
-                "source": {
-                    "track": found.track,
-                    "speaker": found.speaker,
-                    "t_start_ms": found.t_start_ms,
-                    "t_end_ms": found.t_end_ms,
-                    "quote": raw["quote"],
-                    "verified": found.verified,
-                    "match": found.match,
-                },
-                "window": window.index,
-                "part": window.part,
-            }
+        raw_assignees = raw.get("assignees")
+        assignees = (
+            [a.strip() for a in raw_assignees if isinstance(a, str) and a.strip()]
+            if isinstance(raw_assignees, list)
+            else []
         )
+        assign_everyone = bool(raw.get("assign_everyone", False))
+        item: dict[str, Any] = {
+            "type": raw["type"],
+            "text": raw["text"].strip(),
+            "assignee": raw["assignee"],
+            "assignees": assignees,
+            "assign_everyone": assign_everyone,
+            "assignee_name": assignee_name,
+            "due": raw["due"],
+            "certainty": dict(raw["certainty"]),
+            "section": raw["section"] if raw["section"] in sections else None,
+            "relates_to": raw["relates_to"],
+            "source": {
+                "track": found.track,
+                "speaker": found.speaker,
+                "t_start_ms": found.t_start_ms,
+                "t_end_ms": found.t_end_ms,
+                "quote": raw["quote"],
+                "verified": found.verified,
+                "match": found.match,
+            },
+            "window": window.index,
+            "part": window.part,
+        }
+        sp_label, sp_kind = speaker_info.get(found.speaker, (found.speaker, ""))
+        warnings.extend(
+            assignment.resolve_item_assignment(
+                item, context, speaker_label=sp_label, speaker_kind=sp_kind
+            )
+        )
+        items.append(item)
         if not found.verified:
             warnings.append(
                 {

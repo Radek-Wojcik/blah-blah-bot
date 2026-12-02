@@ -344,6 +344,30 @@ fn ensure_ux_schema(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !has_column(conn, "participants", "is_owner")? {
+        conn.execute(
+            "ALTER TABLE participants ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // At most one owner. Rows that already violate it (any non-zero value beyond the oldest
+    // marked participant) are cleared first so the index can always be created.
+    conn.execute(
+        "UPDATE participants SET is_owner = 0
+         WHERE is_owner != 0
+           AND id != (SELECT id FROM participants WHERE is_owner != 0
+                      ORDER BY created_unix_ms, id LIMIT 1)",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE participants SET is_owner = 1 WHERE is_owner != 0",
+        [],
+    )?;
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_participants_single_owner
+         ON participants(is_owner) WHERE is_owner != 0",
+        [],
+    )?;
     if !has_column(conn, "meetings", "title_edited")? {
         conn.execute(
             "ALTER TABLE meetings ADD COLUMN title_edited INTEGER NOT NULL DEFAULT 0",
@@ -762,6 +786,27 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].task_key, "2026-11-10/t1");
         assert_eq!(list[0].closed_by_meeting.as_deref(), Some("2026-11-12"));
+    }
+
+    #[test]
+    fn ensure_ux_schema_enforces_a_single_owner_and_repairs_existing_duplicates() {
+        let s = Store::open_in_memory().unwrap();
+        s.conn
+            .execute_batch(
+                "DROP INDEX idx_participants_single_owner;
+                 INSERT INTO participants (id, name, created_unix_ms, is_owner)
+                   VALUES ('p1', 'Ola', 1, 1), ('p2', 'Ala', 2, 1), ('p3', 'Ela', 3, 2);",
+            )
+            .unwrap();
+        ensure_ux_schema(&s.conn).unwrap();
+        // The oldest marked participant stays; the others are cleared.
+        assert_eq!(s.owner_participant().unwrap().unwrap().id, "p1");
+        // The index now refuses a second owner and ensure_ux_schema stays idempotent.
+        let second = s
+            .conn
+            .execute("UPDATE participants SET is_owner = 1 WHERE id = 'p2'", []);
+        assert!(second.is_err());
+        ensure_ux_schema(&s.conn).unwrap();
     }
 
     #[test]

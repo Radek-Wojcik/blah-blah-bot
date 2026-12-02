@@ -197,6 +197,7 @@ export function createTauriBackend(): Backend {
       ),
     autoDetectModels: () => invoke("auto_detect_models"),
     listAllVoiceProfiles: () => invoke("list_all_voice_profiles"),
+    setOwnerVoiceProfile: (participantId) => invoke("set_owner_voice_profile", { participantId }),
     voiceProfileSampleClip: (participantId) =>
       invoke("voice_profile_sample_clip", { participantId }),
     enrollVoiceProfile: (name, cycleId, audioPath) =>

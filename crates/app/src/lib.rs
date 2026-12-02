@@ -295,6 +295,7 @@ pub fn run() {
             speaker_commands::delete_participant,
             speaker_commands::delete_voice_data,
             speaker_commands::list_all_voice_profiles,
+            speaker_commands::set_owner_voice_profile,
             speaker_commands::voice_profile_sample_clip,
             speaker_commands::enroll_voice_profile,
             speaker_commands::add_profile_to_project,
