@@ -221,21 +221,20 @@ test.describe("recorder panel report selection on the mock backend", () => {
 
   test("a project that needs fixing cannot be chosen", async ({ page }) => {
     await page.goto(WIDGET);
-    await expect(page.getByRole("option", { name: /OLDPROJ.*needs fixing/ })).toBeDisabled();
+    await expect(page.getByRole("option", { name: /Old project.*needs fixing/ })).toBeDisabled();
     await page.getByLabel("Project", { exact: true }).selectOption("SANDBOX");
     await expect(page.getByLabel("Report mode", { exact: true })).toHaveValue("fixed");
     await expect(page.getByRole("button", { name: "Record" })).toBeEnabled();
   });
 
-  test("a new project can be created from the recorder panel", async ({ page }) => {
+  test("recorder panel hides New project link and shows project names without IDs", async ({
+    page,
+  }) => {
     await page.goto(WIDGET);
-    await page.getByRole("button", { name: "New project…" }).click();
-    await page.getByLabel("Project ID").fill("BRAND-NEW");
-    await page.getByLabel("Name", { exact: true }).fill("Brand new");
-    await page.getByRole("button", { name: "Create project" }).click();
-    await expect(page.getByLabel("Project", { exact: true })).toHaveValue("BRAND-NEW");
-    await page.getByRole("button", { name: "Record" }).click();
-    await expect(page.getByText("Recording", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /New project/ })).toHaveCount(0);
+    await expect(page.getByRole("option", { name: "Nomad rover" })).toHaveCount(1);
+    await expect(page.getByRole("option", { name: /NOMAD/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open briefing" })).toBeVisible();
   });
 });
 
@@ -852,7 +851,8 @@ test.describe("language model settings on the mock backend", () => {
 test.describe("speakers of a project on the mock backend", () => {
   test("the header names the project and the participants are the project's", async ({ page }) => {
     await page.goto(`${MAIN}&page=speakers&meeting=m5`);
-    await expect(page.getByText("Project: Nomad rover (NOMAD)")).toBeVisible();
+    await expect(page.getByText("Project: Nomad rover", { exact: false })).toBeVisible();
+    await expect(page.getByText("(NOMAD)")).toHaveCount(0);
     const card = page.getByRole("article", { name: "SPEAKER_03" });
     await card.getByRole("button", { name: "Name for SPEAKER_03" }).click();
     const piotr = page.getByRole("option", { name: /^Piotr Demo\b/ });

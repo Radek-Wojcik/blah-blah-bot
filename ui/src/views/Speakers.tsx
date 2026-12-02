@@ -90,6 +90,7 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
   const backend = useBackend();
   const [data, setData] = useState<VoicesData | null>(null);
   const [allProfiles, setAllProfiles] = useState<GlobalVoiceProfile[]>([]);
+  const [projectNames, setProjectNames] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [meetingMeta, setMeetingMeta] = useState<{
     forMeeting: string;
     title: string;
@@ -156,6 +157,12 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
         if (!cancelled) setAllProfiles(profiles);
       })
       .catch(() => undefined);
+    backend
+      .listCycles()
+      .then((list) => {
+        if (!cancelled) setProjectNames(new Map(list.map((c) => [c.id, c.name])));
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -167,16 +174,18 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
     activeData?.participants.find((p) => p.cycleId)?.cycleId ??
     meetingCycleId ??
     null;
-  const cycleName = cycleId && cycleLabel?.forCycle === cycleId ? cycleLabel.text : null;
+  const cycleName =
+    cycleId && cycleLabel?.forCycle === cycleId
+      ? cycleLabel.text
+      : cycleId
+        ? (projectNames.get(cycleId) ?? null)
+        : null;
   useEffect(() => {
     if (!cycleId) return;
     let cancelled = false;
     backend
       .getCycle(cycleId)
-      .then(
-        (d) =>
-          !cancelled && setCycleLabel({ forCycle: cycleId, text: `${d.cycle.name} (${cycleId})` }),
-      )
+      .then((d) => !cancelled && setCycleLabel({ forCycle: cycleId, text: d.cycle.name }))
       .catch(() => undefined);
     return () => {
       cancelled = true;
@@ -296,6 +305,8 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
                 <VoiceCard
                   group={g}
                   currentProjectId={cycleId}
+                  currentProjectName={cycleName}
+                  projectNames={projectNames}
                   participants={activeData.participants}
                   speakerOptions={speakerOptions}
                   candidates={groups.map((x) => x.voice).filter((v) => v !== g.voice)}
@@ -370,6 +381,8 @@ export function SpeakersView(props: { meetingId: string; onOpenTranscript: () =>
 function VoiceCard(props: {
   group: VoiceGroup;
   currentProjectId: string | null;
+  currentProjectName: string | null;
+  projectNames: ReadonlyMap<string, string>;
   participants: ParticipantView[];
   speakerOptions: readonly SpeakerOption[];
   /** The other top-level voices this one can be declared the same person as. */
@@ -389,6 +402,8 @@ function VoiceCard(props: {
   const {
     group,
     currentProjectId,
+    currentProjectName,
+    projectNames,
     participants,
     speakerOptions,
     candidates,
@@ -499,6 +514,8 @@ function VoiceCard(props: {
           <SpeakerPicker
             voiceLabel={voice.label}
             currentProjectId={currentProjectId}
+            currentProjectName={currentProjectName}
+            projectNames={projectNames}
             options={speakerOptions}
             selectedId={voice.assignedParticipantId ?? null}
             selectedLabel={named}

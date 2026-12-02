@@ -87,7 +87,7 @@ describe("ProjectsView and ProjectWizard", () => {
     await flush();
 
     expect(host.textContent).toContain("Nomad rover");
-    expect(host.textContent).toContain("NOMAD");
+    expect(host.textContent).not.toContain("NOMAD");
     expect(host.textContent).toContain("4 participants");
     expect(host.textContent).toContain("7 open tasks, 2 overdue");
     expect(host.textContent).toContain("Updated 2026-11-12");
@@ -448,15 +448,20 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
 
     expect(host.querySelector(".project-top-grid")).not.toBeNull();
     expect(host.textContent).toContain("What to discuss next");
-    expect(host.textContent).toContain("Action items & Tasks");
+    expect(host.textContent).toContain("Tasks");
+    expect(host.textContent).not.toContain("Action items");
+    expect(host.textContent).not.toContain("NOMAD");
     expect(host.textContent).toContain("Agree on the date of the first field test");
 
-    // 7 open tasks in NOMAD mock: top 5 shown directly, remaining 2 inside <details>.
-    const topTaskRows = host.querySelectorAll('ul[aria-label="Top action items"] > li');
+    // Only 2 top panels (no duplicate right-hand Tasks panel).
+    expect(host.querySelectorAll(".project-top-grid > section")).toHaveLength(2);
+
+    // 7 open tasks in NOMAD mock: top 5 shown directly (numbered 1..5), remaining 2 inside <details>.
+    const topTaskRows = host.querySelectorAll('ol[aria-label="Open tasks"] > li');
     expect(topTaskRows.length).toBe(5);
-    const overflowDetails = host.querySelector(
-      'section[aria-label="Action items and tasks"] details',
-    );
+    expect(topTaskRows[0].textContent).toContain("1.");
+    expect(topTaskRows[0].textContent).toContain("Open");
+    const overflowDetails = host.querySelector('section[aria-label="Tasks"] details');
     expect(overflowDetails).not.toBeNull();
     expect(overflowDetails?.textContent).toContain("Show 2 more tasks");
 
@@ -708,7 +713,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
       findButton("All tasks").click();
     });
     await flush();
-    expect(host.querySelector('ul[aria-label="Open GitHub issues"]')).not.toBeNull();
+    expect(host.querySelector('ol[aria-label="Open GitHub issues"]')).not.toBeNull();
     expect(host.textContent).toContain("demo-org/nomad-cycles");
 
     await act(async () => {
@@ -957,7 +962,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const openList = host.querySelector('ul[aria-label="Top action items"]')!;
+    const openList = host.querySelector('ol[aria-label="Open tasks"]')!;
     const firstCheckbox = openList.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     expect(firstCheckbox.checked).toBe(false);
 
@@ -967,7 +972,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     expect(setDoneSpy).toHaveBeenCalledTimes(1);
-    const doneList = host.querySelector('ul[aria-label="Done tasks"]')!;
+    const doneList = host.querySelector('ol[aria-label="Done tasks"]')!;
     expect(doneList.querySelectorAll("li").length).toBeGreaterThan(0);
   });
 
@@ -991,7 +996,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const openList = host.querySelector('ul[aria-label="Top action items"]')!;
+    const openList = host.querySelector('ol[aria-label="Open tasks"]')!;
     const firstCheckbox = openList.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     await act(async () => {
       firstCheckbox.click();
@@ -999,7 +1004,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     expect(host.textContent).toContain("could not update GitHub");
-    const doneList = host.querySelector('ul[aria-label="Done tasks"]')!;
+    const doneList = host.querySelector('ol[aria-label="Done tasks"]')!;
     expect(doneList.querySelectorAll("li").length).toBeGreaterThan(0);
   });
 
@@ -1043,10 +1048,13 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
     expect(listSpy).toHaveBeenCalled();
 
+    // Newest meeting first (startedUnixMs: 2000 before 1000).
     const rows = Array.from(host.querySelectorAll('ul[aria-label="Meetings list"] > li'));
     expect(rows).toHaveLength(2);
-    const unlockedBtn = findButton("Reprocess", rows[0]);
-    const publishedBtn = findButton("Reprocess", rows[1]);
+    expect(rows[0].textContent).toContain("Published done");
+    expect(rows[1].textContent).toContain("Unpublished done");
+    const publishedBtn = findButton("Reprocess", rows[0]);
+    const unlockedBtn = findButton("Reprocess", rows[1]);
     expect(unlockedBtn.disabled).toBe(false);
     expect(publishedBtn.disabled).toBe(true);
 
@@ -1064,6 +1072,61 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
     expect(processSpy).toHaveBeenCalledWith("m-done-unlocked");
+  });
+
+  it("removes tasks from the list, paginates meetings at 10 newest-first, and uses single-column meetings list", async () => {
+    window.localStorage.clear();
+    const base = createMockBackend({ clockRate: 0 });
+    const manyMeetings = Array.from({ length: 12 }, (_, i) => ({
+      id: `m-${i + 1}`,
+      title: `Meeting #${i + 1}`,
+      startedUnixMs: 1_700_000_000_000 + i * 60_000,
+      durationMs: 60_000,
+      state: "stopped" as const,
+      trackCount: 1,
+      screenshotCount: 0,
+      cycleId: "NOMAD",
+    }));
+    const backend: Backend = {
+      ...base,
+      listMeetings: async () => manyMeetings,
+    };
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    // Remove the first task from the list and verify it disappears.
+    const removeBtn = host.querySelector<HTMLButtonElement>(
+      'ol[aria-label="Open tasks"] button.task-remove-btn',
+    )!;
+    expect(removeBtn).not.toBeNull();
+    await act(async () => {
+      removeBtn.click();
+    });
+    await flush();
+    expect(host.textContent).toContain("1 task hidden from list.");
+    expect(host.textContent).not.toContain("Order the battery pack");
+
+    // Meetings list has no cycle-rows-wide class, shows 10 newest first, and reveals 2 more on Show more.
+    const meetingsUl = host.querySelector('ul[aria-label="Meetings list"]')!;
+    expect(meetingsUl.classList.contains("cycle-rows-wide")).toBe(false);
+    const initialRows = meetingsUl.querySelectorAll("li");
+    expect(initialRows).toHaveLength(10);
+    expect(initialRows[0].textContent).toContain("Meeting #12");
+    expect(initialRows[9].textContent).toContain("Meeting #3");
+
+    await act(async () => {
+      findButton("Show more (2 remaining)").click();
+    });
+    await flush();
+    expect(meetingsUl.querySelectorAll("li")).toHaveLength(12);
+    window.localStorage.clear();
   });
 
   it("hides report mode, template and meeting types under collapsed Advanced with HelpPopovers", async () => {
@@ -1097,6 +1160,39 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
     expect(adv.open).toBe(true);
     expect(adv.querySelectorAll("button.help-popover-btn").length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("copies the project ID from the collapsed Advanced section", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      findButton("People & Glossary", document.body).click();
+    });
+    await flush();
+    const advanced = Array.from(document.querySelectorAll<HTMLDetailsElement>("details")).find(
+      (d) => d.querySelector("summary")?.textContent === "Advanced",
+    )!;
+    expect(advanced.open).toBe(false);
+    await act(async () => {
+      findButton("Copy", advanced).click();
+    });
+    await flush();
+    expect(writeText).toHaveBeenCalledWith("NOMAD");
+    expect(findButton("Copied", advanced)).not.toBeUndefined();
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
   });
 });
 

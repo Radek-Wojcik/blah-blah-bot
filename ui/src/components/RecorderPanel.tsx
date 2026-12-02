@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useId, useState } from "react";
 import { useBackend } from "../backend-context";
-import { newCycleError } from "../cycles";
 import { formatDuration } from "../format";
 import { errorMessage, useRecordingLevels, useRecordingState, useSources } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
@@ -63,9 +62,6 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const [cycles, setCycles] = useState<CycleListItem[] | null>(null);
   const [form, setForm] = useState<GateForm>(EMPTY_FORM);
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
-  const [creatingCycle, setCreatingCycle] = useState(false);
-  const [newId, setNewId] = useState("");
-  const [newName, setNewName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [switchingSystem, setSwitchingSystem] = useState(false);
   const cycleSelectId = useId();
@@ -90,6 +86,12 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       })
       .catch((e) => setError(errorMessage(e)));
   }, [backend, controlledCycleId]);
+
+  useEffect(() => {
+    if (controlledCycleId === undefined) {
+      onCycleChange?.(form.cycleId);
+    }
+  }, [controlledCycleId, form.cycleId, onCycleChange]);
 
   useEffect(() => {
     loadCyclesAndSettings();
@@ -149,22 +151,6 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
     void backend.saveLastSources(stableKeys).catch(() => {});
   };
 
-  const handleCreateCycle = () => {
-    setError(null);
-    backend
-      .createCycle(newId.trim(), newName.trim())
-      .then(async (details) => {
-        const list = await backend.listCycles();
-        setCycles(list);
-        setCreatingCycle(false);
-        setNewId("");
-        setNewName("");
-        setForm({ ...EMPTY_FORM, cycleId: details.cycle.id });
-        onCycleChange?.(details.cycle.id);
-      })
-      .catch((e) => setError(errorMessage(e)));
-  };
-
   const handleStartRecording = () => {
     setError(null);
     const problem = validateGate(effectiveForm, defaults);
@@ -188,6 +174,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const addable = sources.filter((s) => !live.some((l) => l.id === s.id));
   const doubled = doubleRecording(sources, recording ? live.map((l) => l.id) : picked);
   const noCycles = cycles !== null && cycles.length === 0;
+  const activeCycle = cycles?.find((c) => c.id === activeCycleId) ?? null;
   const selectedDefaults = defaults?.cycleId === activeCycleId ? defaults : null;
   const gateProblem = validateGate(effectiveForm, defaults);
 
@@ -228,8 +215,8 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
             <div className="recorder-config-grid">
               {noCycles ? (
                 <p className="modal-text">
-                  No project exists yet. Create a project below to configure participants and report
-                  templates.
+                  No project exists yet. Create a project in the Projects tab to configure
+                  participants and report templates.
                 </p>
               ) : (
                 <div className="inline-field">
@@ -255,7 +242,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
                     <option value="">Choose a project…</option>
                     {(cycles ?? []).map((c) => (
                       <option key={c.id} value={c.id} disabled={!c.valid}>
-                        {c.id} · {c.name}
+                        {c.name}
                         {c.valid ? "" : " (needs fixing)"}
                       </option>
                     ))}
@@ -367,68 +354,21 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
               )}
             </div>
 
-            {!creatingCycle && !noCycles && (
-              <div className="actions" style={{ marginTop: 8, justifyContent: "space-between" }}>
-                <button className="link-btn" type="button" onClick={() => setCreatingCycle(true)}>
-                  New project…
+            {!noCycles && activeCycleId !== "" && (
+              <div className="actions" style={{ marginTop: 10 }}>
+                <button
+                  className="btn btn-small"
+                  type="button"
+                  title={
+                    activeCycle ? `Open briefing of ${activeCycle.name}` : "Open project briefing"
+                  }
+                  onClick={() =>
+                    backend.openBriefing(activeCycleId).catch((e) => setError(errorMessage(e)))
+                  }
+                >
+                  Open briefing
                 </button>
-                {activeCycleId !== "" && (
-                  <button
-                    className="link-btn"
-                    type="button"
-                    title={`Open briefing of ${activeCycleId}`}
-                    onClick={() =>
-                      backend.openBriefing(activeCycleId).catch((e) => setError(errorMessage(e)))
-                    }
-                  >
-                    Open briefing
-                  </button>
-                )}
               </div>
-            )}
-
-            {(creatingCycle || noCycles) && (
-              <fieldset className="gate-new" style={{ marginTop: 8 }}>
-                <legend>New project</legend>
-                <label>
-                  Project ID
-                  <input
-                    value={newId}
-                    placeholder="NOMAD"
-                    onChange={(e) => setNewId(e.target.value)}
-                  />
-                </label>
-                <label>
-                  Name
-                  <input
-                    value={newName}
-                    placeholder="Nomad rover"
-                    onChange={(e) => setNewName(e.target.value)}
-                  />
-                </label>
-                {newId !== "" && newCycleError(newId, newName) && (
-                  <small>{newCycleError(newId, newName)}</small>
-                )}
-                <div className="actions">
-                  {!noCycles && (
-                    <button
-                      className="btn btn-small btn-ghost"
-                      type="button"
-                      onClick={() => setCreatingCycle(false)}
-                    >
-                      Cancel
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-small"
-                    type="button"
-                    disabled={newCycleError(newId, newName) !== null}
-                    onClick={handleCreateCycle}
-                  >
-                    Create project
-                  </button>
-                </div>
-              </fieldset>
             )}
           </div>
         </div>

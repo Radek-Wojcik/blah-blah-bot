@@ -250,6 +250,9 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
     };
   }, [backend, load]);
 
+  const projectNameOf = (cycleId: string): string =>
+    cycles?.find((c) => c.id === cycleId)?.name ?? "this project";
+
   const cycleForHost = (api: string): CycleListItem | undefined => {
     const validCycles = (cycles ?? []).filter((c) => c.valid);
     for (const c of validCycles) {
@@ -661,10 +664,10 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                       key={t.reference}
                       label={`Bot token for ${t.reference}`}
                       storedText={t.masked ? `Bot token stored: ${t.masked}` : "Bot token stored"}
-                      emptyText={`No bot token stored (used by project ${t.cycleId})`}
+                      emptyText={`No bot token stored (used by project ${projectNameOf(t.cycleId)})`}
                       isSet={t.set}
                       placeholder="MTIzNDU2Nzg5MDEyMzQ1Njc4…"
-                      help={`Used by project ${t.cycleId}. Checked before it is stored; the token itself is never shown again.`}
+                      help={`Used by project ${projectNameOf(t.cycleId)}. Checked before it is stored; the token itself is never shown again.`}
                       validate={botTokenProblem}
                       onDraft={onDraft}
                       onStore={(value) => backend.setTargetSecret(t.reference, value).then(load)}
@@ -740,10 +743,10 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                       key={t.reference}
                       label={`Notion token for ${t.reference}`}
                       storedText={t.masked ? `Token stored: ${t.masked}` : "Token stored"}
-                      emptyText={`No Notion token stored (used by project ${t.cycleId})`}
+                      emptyText={`No Notion token stored (used by project ${projectNameOf(t.cycleId)})`}
                       isSet={t.set}
                       placeholder="ntn_…"
-                      help={`Used by project ${t.cycleId}. Share the Notion database with this integration (... > Connections).`}
+                      help={`Used by project ${projectNameOf(t.cycleId)}. Share the Notion database with this integration (... > Connections).`}
                       validate={notionTokenProblem}
                       onDraft={onDraft}
                       onStore={(value) => backend.setTargetSecret(t.reference, value).then(load)}

@@ -3329,6 +3329,48 @@ textarea {
 .brief-done-text {
   text-decoration: line-through;
 }
+.brief-done-scroll {
+  max-height: 22rem;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.task-index {
+  flex: 0 0 auto;
+  min-width: 1.75em;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  text-align: right;
+  margin-right: 4px;
+}
+.task-check {
+  margin-right: 6px;
+}
+.task-issue-num {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--cyan);
+  text-decoration: none;
+}
+a.task-issue-num:hover {
+  text-decoration: underline;
+}
+.task-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.task-remove-btn {
+  opacity: 0.72;
+}
+.task-remove-btn:hover,
+.task-remove-btn:focus-visible {
+  opacity: 1;
+}
+.record-briefing-panel {
+  margin-top: var(--gap);
+}
 
 /* ---------- UX Overhaul: Fullscreen Responsive Grids & Shared Components ---------- */
 
@@ -3868,27 +3910,12 @@ textarea {
 
 /* ---------- Wide windows (1500px and up) ---------- */
 
-/* Meeting rows flow into several columns instead of one very long line. */
+/* Meeting rows flow into several columns where wide layout is explicitly enabled. */
 .cycle-rows-wide {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 640px), 1fr));
   gap: 6px var(--gap);
   align-items: start;
-}
-
-/* The Tasks panel sits under the two top panels on a medium window. */
-.project-top-grid > :nth-child(3) {
-  grid-column: 1 / -1;
-}
-
-@media (min-width: 1900px) {
-  /* Three panels side by side; the Tasks panel joins the row. */
-  .project-top-grid {
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
-  }
-  .project-top-grid > :nth-child(3) {
-    grid-column: auto;
-  }
 }
 
 .prefs-col-stack {
