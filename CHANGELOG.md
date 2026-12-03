@@ -57,6 +57,7 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 
 ### Fixed
 
+- Meeting detection: answering "Not now" now applies only to the current call and resets after a short microphone-inactive debounce (5 s) or when the process ID changes, so disconnecting and starting a new call shortly after prompts again while still avoiding duplicate prompts and audio flaps within the same call.
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
 - Guarded local note export against path traversal, fixed voice clip cleanup, `cycleId` handling, and vision settings persistence.
 - Fixed the NSIS installer desktop shortcut hook to target the installed executable and use an ASCII publisher name.

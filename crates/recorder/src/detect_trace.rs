@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::detect::{
-    AppSession, DetectConfig, Detector, Event, Flow, Level, Sensitivity, SessionState,
+    Answer, AppSession, DetectConfig, Detector, Event, Flow, Level, Sensitivity, SessionState,
 };
 
 /// Version of the trace format.
@@ -113,6 +113,13 @@ pub struct MeetMessage {
     pub state: MeetState,
 }
 
+/// A user answer to a prompt during a trace replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerMessage {
+    pub key: String,
+    pub answer: Answer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceEvent {
     pub t_ms: u64,
@@ -122,6 +129,8 @@ pub struct TraceEvent {
     pub recording: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meet: Vec<MeetMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<AnswerMessage>,
 }
 
 /// What a label says about a stretch of the trace.
@@ -224,6 +233,7 @@ impl TraceBuilder {
             sessions: Some(list),
             recording: None,
             meet: Vec::new(),
+            answers: Vec::new(),
         });
     }
 
@@ -332,8 +342,9 @@ pub struct ReplayPrompt {
 }
 
 /// Replay a trace through the detector with `cfg`, polling at the interval of the
-/// configured sensitivity. Prompts are never answered, so a call is prompted once and
-/// ends when its signal has been gone for the end-of-call time.
+/// configured sensitivity. A prompt is answered only when the trace carries an answer for it
+/// (`TraceEvent.answers`); otherwise the call stays prompted once and ends when its signal
+/// has been gone for the end-of-call time.
 pub fn replay(trace: &Trace, cfg: &DetectConfig) -> Vec<ReplayPrompt> {
     let mut cfg = cfg.clone();
     for b in trace.browsers() {
@@ -357,6 +368,9 @@ pub fn replay(trace: &Trace, cfg: &DetectConfig) -> Vec<ReplayPrompt> {
             }
             for m in &e.meet {
                 detector.meet(e.t_ms, m.tab, m.state == MeetState::Joined);
+            }
+            for a in &e.answers {
+                detector.answer(&a.key, a.answer);
             }
             next_event += 1;
         }
@@ -645,6 +659,7 @@ mod tests {
                         tab: 4,
                         state: MeetState::Joined,
                     }],
+                    answers: Vec::new(),
                 },
                 TraceEvent {
                     t_ms: 100_000,
@@ -654,6 +669,7 @@ mod tests {
                         tab: 4,
                         state: MeetState::Left,
                     }],
+                    answers: Vec::new(),
                 },
             ],
             ..call_trace()
