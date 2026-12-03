@@ -15,12 +15,14 @@
 //! Where the tasks come from is the concern of the caller (see `BriefingSource` in the
 //! application): this module only needs [`TaskItem`]s.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use crate::cycle::Participant;
-use crate::draft::{Draft, ItemType};
+use crate::draft::{Decision, Draft, ItemType, ProposedStatus};
 use crate::error::ValidationIssue;
 use crate::issues::OpenIssue;
 use crate::time::is_iso_date;
@@ -31,6 +33,8 @@ use crate::topics::{Topic, TopicStatus};
 pub enum TaskOrigin {
     /// An issue labelled with the cycle.
     Issue,
+    /// A task item of a meeting that is not in the repository yet: the local `work/draft.json`.
+    Draft,
     /// A task item of a `meeting.json`.
     Meeting,
 }
@@ -38,8 +42,12 @@ pub enum TaskOrigin {
 /// A task as a source reports it, before grouping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskItem {
-    /// `#12` for an issue, `<meeting folder>/<item id>` for a meeting item.
+    /// `#12` for an issue, `<meeting folder>/<item id>` for a meeting item,
+    /// `draft:<meeting id>/<item id>` for an item of an unpublished draft.
     pub id: String,
+    /// Other keys the same task is known by (the draft key of a meeting item, the keys of a
+    /// meeting item an issue absorbed), so that a tick made under one of them is not lost.
+    pub aliases: Vec<String>,
     pub text: String,
     pub origin: TaskOrigin,
     /// GitHub login of the assignee of an issue.
@@ -63,6 +71,7 @@ impl TaskItem {
     pub fn from_issue(issue: &OpenIssue) -> Self {
         Self {
             id: issue.id(),
+            aliases: Vec::new(),
             text: issue.title.clone(),
             origin: TaskOrigin::Issue,
             github: issue.assignee.clone(),
@@ -84,6 +93,11 @@ pub fn issue_number(reference: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// The key of a task item of an unpublished draft in the local ticks.
+pub fn draft_key(meeting_id: &str, item_id: &str) -> String {
+    format!("draft:{meeting_id}/{item_id}")
 }
 
 fn normalize_text(s: &str) -> String {
@@ -142,6 +156,7 @@ pub fn meeting_tasks(dir: &Path) -> (Vec<TaskItem>, Vec<String>) {
         for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
             tasks.push(TaskItem {
                 id: format!("{folder}/{}", item.id),
+                aliases: vec![draft_key(&draft.meeting_id, &item.id)],
                 text: item.text.clone(),
                 origin: TaskOrigin::Meeting,
                 github: None,
@@ -156,6 +171,155 @@ pub fn meeting_tasks(dir: &Path) -> (Vec<TaskItem>, Vec<String>) {
         }
     }
     (tasks, warnings)
+}
+
+/// What makes two task items the same task: the normalised text and the owner.
+pub fn same_task_key(task: &TaskItem) -> (String, String) {
+    let owner = task
+        .participant
+        .clone()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            task.assignee_name
+                .as_deref()
+                .map(normalize_text)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_default();
+    (normalize_text(&task.text), owner)
+}
+
+/// The meeting id read from a `meeting.json`, by file, kept until the file changes (its
+/// modification time and size), so a screen with hundreds of meetings does not parse them all
+/// on every refresh.
+type IdCache = HashMap<PathBuf, (SystemTime, u64, Option<String>)>;
+
+fn id_cache() -> &'static Mutex<IdCache> {
+    static CACHE: OnceLock<Mutex<IdCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn meeting_id_of(file: &Path) -> Option<String> {
+    let meta = fs::metadata(file).ok()?;
+    let stamp = (meta.modified().ok(), meta.len());
+    if let (Some(modified), Ok(cache)) = (stamp.0, id_cache().lock()) {
+        if let Some((at, len, id)) = cache.get(file) {
+            if *at == modified && *len == stamp.1 {
+                return id.clone();
+            }
+        }
+    }
+    let id = fs::read_to_string(file)
+        .ok()
+        .and_then(|text| Draft::from_json_str(&text).ok())
+        .map(|d| d.meeting_id);
+    if let (Some(modified), Ok(mut cache)) = (stamp.0, id_cache().lock()) {
+        cache.insert(file.to_path_buf(), (modified, stamp.1, id.clone()));
+    }
+    id
+}
+
+/// The meeting ids of every `<folder>/meeting.json` under `dir` that reads and validates.
+pub fn meeting_ids_in(dir: &Path) -> HashSet<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| meeting_id_of(&e.path().join("meeting.json")))
+        .collect()
+}
+
+/// The drafts whose meeting is not in the repository, one per meeting id, newest first.
+fn unpublished<'a>(local: &'a [Draft], repo_ids: &HashSet<String>) -> Vec<&'a Draft> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut drafts: Vec<&Draft> = local
+        .iter()
+        .filter(|d| !repo_ids.contains(&d.meeting_id) && seen.insert(d.meeting_id.as_str()))
+        .collect();
+    drafts.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| b.meeting_id.cmp(&a.meeting_id))
+    });
+    drafts
+}
+
+/// The task items of local drafts whose meeting is not in the repository (`repo_ids`), newest
+/// meeting first. The id is `draft:<meeting id>/<item id>`; the repository always wins, so a
+/// meeting that was published is read from its `meeting.json` and no longer from here.
+pub fn draft_tasks(local: &[Draft], repo_ids: &HashSet<String>) -> Vec<TaskItem> {
+    let mut tasks = Vec::new();
+    for draft in unpublished(local, repo_ids) {
+        for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
+            tasks.push(TaskItem {
+                id: draft_key(&draft.meeting_id, &item.id),
+                aliases: Vec::new(),
+                text: item.text.clone(),
+                origin: TaskOrigin::Draft,
+                github: None,
+                participant: item.assignee.clone(),
+                assignee_name: item.assignee_name.clone(),
+                due: item.due.clone().filter(|d| is_iso_date(d)),
+                issue: item.relates_to.as_deref().and_then(issue_number),
+                relates_to: item.relates_to.clone(),
+                url: None,
+                meeting: Some(draft.date.clone()),
+            });
+        }
+    }
+    tasks
+}
+
+/// The topics that local drafts add and `topics.yaml` does not have yet (open and closed:
+/// an approved proposal closes one). A topic item without `relates_to` whose text is not in
+/// `repo_topics` becomes `<meeting id>-<item id>`, the id publishing gives it, so nothing shows
+/// twice after the meeting is published. Drafts of `repo_ids` are left out.
+pub fn draft_topics(
+    local: &[Draft],
+    repo_ids: &HashSet<String>,
+    repo_topics: &[Topic],
+) -> Vec<Topic> {
+    let mut known: HashSet<String> = repo_topics
+        .iter()
+        .map(|t| normalize_text(&t.text))
+        .collect();
+    let drafts = unpublished(local, repo_ids);
+    let mut topics: Vec<Topic> = Vec::new();
+    for draft in &drafts {
+        for item in draft
+            .items
+            .iter()
+            .filter(|i| i.item_type == ItemType::Topic && i.relates_to.is_none())
+        {
+            if !known.insert(normalize_text(&item.text)) {
+                continue;
+            }
+            topics.push(Topic {
+                id: format!("{}-{}", draft.meeting_id, item.id),
+                text: item.text.clone(),
+                status: TopicStatus::Open,
+                opened_in: draft.date.clone(),
+                closed_in: None,
+            });
+        }
+    }
+    for draft in &drafts {
+        for p in draft
+            .status_proposals
+            .iter()
+            .filter(|p| p.decision == Decision::Approved && p.status == ProposedStatus::Done)
+        {
+            if let Some(t) = topics
+                .iter_mut()
+                .find(|t| t.id == p.target && t.status == TopicStatus::Open)
+            {
+                t.status = TopicStatus::Closed;
+                t.closed_in = Some(draft.date.clone());
+            }
+        }
+    }
+    topics
 }
 
 /// The open and the done tasks after [`merge_tasks`].
@@ -196,19 +360,7 @@ pub fn merge_tasks(
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut done = Vec::new();
     for task in meeting {
-        let owner = task
-            .participant
-            .clone()
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                task.assignee_name
-                    .as_deref()
-                    .map(normalize_text)
-                    .filter(|n| !n.is_empty())
-            })
-            .unwrap_or_default();
-        let key = (normalize_text(&task.text), owner);
-        if !seen.insert(key) {
+        if !seen.insert(same_task_key(&task)) {
             continue;
         }
         if task
@@ -223,6 +375,8 @@ pub fn merge_tasks(
             Some(n) => match by_number.get(&n) {
                 Some(&at) => {
                     let issue = &mut open[at];
+                    issue.aliases.push(task.id.clone());
+                    issue.aliases.extend(task.aliases.iter().cloned());
                     if issue.due.is_none() {
                         issue.due = task.due;
                     }
@@ -261,6 +415,8 @@ pub enum GroupKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskEntry {
     pub id: String,
+    /// The other keys of the task (see [`TaskItem::aliases`]).
+    pub aliases: Vec<String>,
     pub text: String,
     pub due: Option<String>,
     /// The due date is before the day the briefing was made for.
@@ -348,6 +504,7 @@ pub fn group_tasks(tasks: &[TaskItem], people: &[Participant], today: &str) -> V
         let due = t.due.clone().filter(|d| is_iso_date(d));
         TaskEntry {
             id: t.id.clone(),
+            aliases: t.aliases.clone(),
             text: t.text.clone(),
             overdue: today_ok && due.as_deref().is_some_and(|d| d < today),
             due,
@@ -448,6 +605,7 @@ mod tests {
     fn task(id: &str, text: &str, who: Option<&str>, due: Option<&str>) -> TaskItem {
         TaskItem {
             id: id.into(),
+            aliases: Vec::new(),
             text: text.into(),
             origin: TaskOrigin::Meeting,
             github: None,
@@ -800,5 +958,115 @@ mod tests {
         // A folder that does not exist is no tasks and no warning.
         let (none, w) = meeting_tasks(&root.join("absent"));
         assert!(none.is_empty() && w.is_empty());
+    }
+
+    fn local_draft(meeting_id: &str, date: &str, items: Vec<Item>) -> Draft {
+        let mut d = draft(items);
+        d.meeting_id = meeting_id.into();
+        d.date = date.into();
+        d
+    }
+
+    #[test]
+    fn draft_tasks_have_draft_ids_skip_the_repository_and_drop_bad_due_dates() {
+        let mut a = item("i1", ItemType::Task, "Design the mount");
+        a.assignee = Some("alex".into());
+        a.due = Some("2026-11-20".into());
+        let mut b = item("i2", ItemType::Task, "Order the battery");
+        b.due = Some("soon".into());
+        let note = item("i3", ItemType::Note, "Wheels are 20 cm");
+        let published = item("i1", ItemType::Task, "Already published");
+        let local = vec![
+            local_draft("m-old", "2026-11-06", vec![b]),
+            local_draft("m-new", "2026-11-13", vec![a, note]),
+            local_draft("m-pub", "2026-11-14", vec![published]),
+        ];
+        let repo_ids = HashSet::from(["m-pub".to_string()]);
+        let tasks = draft_tasks(&local, &repo_ids);
+        let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["draft:m-new/i1", "draft:m-old/i2"]);
+        assert!(tasks.iter().all(|t| t.origin == TaskOrigin::Draft));
+        assert_eq!(tasks[0].meeting.as_deref(), Some("2026-11-13"));
+        assert_eq!(tasks[0].due.as_deref(), Some("2026-11-20"));
+        assert_eq!(tasks[1].due, None);
+    }
+
+    #[test]
+    fn draft_topics_use_the_publisher_id_dedupe_by_text_and_close_on_approval() {
+        let mut closing = local_draft(
+            "m-2",
+            "2026-11-13",
+            vec![item("i1", ItemType::Topic, "Battery supplier")],
+        );
+        let mut p = crate::draft::fixtures::proposal("s1", "m-1-i2", ProposedStatus::Done);
+        p.decision = Decision::Approved;
+        let mut unapproved = crate::draft::fixtures::proposal("s2", "m-1-i3", ProposedStatus::Done);
+        unapproved.decision = Decision::Proposed;
+        closing.status_proposals = vec![p, unapproved];
+        let mut related = item("i4", ItemType::Topic, "Relates to something");
+        related.relates_to = Some("t-1".into());
+        let first = local_draft(
+            "m-1",
+            "2026-11-06",
+            vec![
+                item("i1", ItemType::Topic, "Wheel size"),
+                item("i2", ItemType::Topic, "Antenna"),
+                item("i3", ItemType::Topic, "Gearbox"),
+                related,
+            ],
+        );
+        let published = local_draft(
+            "m-pub",
+            "2026-11-14",
+            vec![item("i1", ItemType::Topic, "Published topic")],
+        );
+        let repo_topics = [topic("t-9", "  wheel   SIZE ", TopicStatus::Closed)];
+        let repo_ids = HashSet::from(["m-pub".to_string()]);
+        let topics = draft_topics(&[first, closing, published], &repo_ids, &repo_topics);
+        let got: Vec<(&str, TopicStatus)> =
+            topics.iter().map(|t| (t.id.as_str(), t.status)).collect();
+        assert_eq!(
+            got,
+            [
+                ("m-2-i1", TopicStatus::Open),
+                ("m-1-i2", TopicStatus::Closed),
+                ("m-1-i3", TopicStatus::Open),
+            ]
+        );
+        assert_eq!(topics[1].closed_in.as_deref(), Some("2026-11-13"));
+        assert_eq!(topics[0].opened_in, "2026-11-13");
+    }
+
+    #[test]
+    fn an_issue_takes_the_keys_of_the_meeting_task_it_absorbs() {
+        let mut t = pointing("2026-11-06/i1", "Order the battery", 12, None);
+        t.aliases = vec!["draft:m-1/i1".into()];
+        let merged = merge_tasks(&[issue(12, "Order the battery", None)], true, vec![t], &[]);
+        assert_eq!(merged.open.len(), 1);
+        assert_eq!(merged.open[0].id, "#12");
+        assert_eq!(
+            merged.open[0].aliases,
+            ["2026-11-06/i1".to_string(), "draft:m-1/i1".to_string()]
+        );
+    }
+
+    #[test]
+    fn meeting_tasks_carry_their_draft_key_and_meeting_ids_are_listed() {
+        let dir = test_tmp::TestDir::new("briefing-ids");
+        let root = dir.path();
+        write_meeting(
+            root,
+            "2026-11-06",
+            "m-a",
+            "2026-11-06",
+            vec![item("i1", ItemType::Task, "Design the mount")],
+        );
+        fs::create_dir_all(root.join("broken")).unwrap();
+        fs::write(root.join("broken").join("meeting.json"), "{ nope").unwrap();
+        let (tasks, _) = meeting_tasks(root);
+        assert_eq!(tasks[0].aliases, ["draft:m-a/i1".to_string()]);
+        let ids = meeting_ids_in(root);
+        assert_eq!(ids, HashSet::from(["m-a".to_string()]));
+        assert!(meeting_ids_in(&root.join("absent")).is_empty());
     }
 }

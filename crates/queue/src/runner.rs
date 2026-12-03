@@ -264,6 +264,14 @@ impl PipelineRunner {
                     )?;
                 }
                 if stage == Stage::Reduce {
+                    // A draft that `reduce` wrote anew (no `draft.new.json` beside the edited
+                    // one) numbers its items from `i1` again: the local ticks of the old items
+                    // would land on different tasks.
+                    forget_draft_ticks(
+                        &self.store,
+                        self.cycles.as_deref(),
+                        &settings.meeting_root.join(&details.meeting.dir),
+                    );
                     let snapshot = match self.store.lock() {
                         Ok(store) => match voices::collect_speaker_sync_snapshot(
                             &store,
@@ -374,6 +382,60 @@ impl PipelineRunner {
                 }
             }
         }
+    }
+}
+
+/// Deletes the local ticks (`draft:<meeting id>/...`) of the draft of `meeting_dir` when
+/// `reduce` replaced it and the meeting is not yet published in the project repository.
+/// Nothing happens when the run left `draft.new.json` instead (the edited draft stays until the
+/// user accepts the new one), or when the meeting already has a `meeting.json` in the repository
+/// (its pre-publish ticks live only under `draft:<meeting id>/...` and are read as aliases).
+/// A failure is logged, never an error.
+fn forget_draft_ticks(
+    store: &std::sync::Mutex<Store>,
+    cycles: Option<&dyn CycleSource>,
+    meeting_dir: &std::path::Path,
+) {
+    let files = crate::draft::DraftFiles::new(meeting_dir);
+    if files.has_new_draft() {
+        return;
+    }
+    let Ok(draft) = files.load() else {
+        return;
+    };
+    if let Some(source) = cycles {
+        match source.load(&draft.cycle) {
+            Ok(Some(data)) => {
+                if data
+                    .previous_dirs
+                    .iter()
+                    .any(|dir| cycle_store::meeting_ids_in(dir).contains(&draft.meeting_id))
+                {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    cycle = %draft.cycle,
+                    meeting = %draft.meeting_id,
+                    error = %e,
+                    "could not check whether the meeting is published; keeping draft ticks"
+                );
+                return;
+            }
+        }
+    }
+    match store.lock() {
+        Ok(store) => {
+            if let Err(e) = store.delete_task_completions_with_prefix(
+                &draft.cycle,
+                &format!("draft:{}/", draft.meeting_id),
+            ) {
+                tracing::warn!(error = %e, "could not forget the ticks of the replaced draft");
+            }
+        }
+        Err(_) => tracing::warn!("store lock poisoned while forgetting the ticks of a draft"),
     }
 }
 
@@ -490,4 +552,122 @@ pub fn enroll_participant_voice(
         .set_participant_sample_clip(participant_id, Some(&rel_clip))
         .map_err(|e| RunError::new(e.to_string()))?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const DRAFT: &str = r#"{"version":1,"meeting_id":"m1","cycle":"NOMAD","date":"2026-11-06",
+        "language":"en","mode":"fixed","template":null,"meeting_type":null,"sections":[],
+        "summary":"","items":[],"warnings":[]}"#;
+
+    #[test]
+    fn a_replaced_draft_loses_its_local_ticks_and_a_kept_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("draft.json"), DRAFT).unwrap();
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let seed = || {
+            let s = store.lock().unwrap();
+            for (cycle, key, done) in [
+                ("NOMAD", "draft:m1/i1", true),
+                ("NOMAD", "draft:m1/i2", false),
+                ("NOMAD", "draft:m2/i1", true),
+                ("NOMAD", "2026-11-06/i1", true),
+                ("OTHER", "draft:m1/i1", true),
+            ] {
+                s.set_task_done(cycle, key, done, None, 5).unwrap();
+            }
+        };
+        let keys = |cycle: &str| -> Vec<String> {
+            let mut keys: Vec<String> = store
+                .lock()
+                .unwrap()
+                .list_task_completion_rows(cycle)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.task_key)
+                .collect();
+            keys.sort();
+            keys
+        };
+
+        // `reduce` left a newer draft next to the edited one: the old items stay, and so do
+        // the ticks.
+        seed();
+        fs::write(work.join("draft.new.json"), DRAFT).unwrap();
+        forget_draft_ticks(&store, None, dir.path());
+        assert_eq!(keys("NOMAD").len(), 4);
+
+        // `reduce` wrote the draft anew: the ticks of this meeting are gone, nothing else.
+        fs::remove_file(work.join("draft.new.json")).unwrap();
+        forget_draft_ticks(&store, None, dir.path());
+        assert_eq!(keys("NOMAD"), ["2026-11-06/i1", "draft:m2/i1"]);
+        assert_eq!(keys("OTHER"), ["draft:m1/i1"]);
+    }
+
+    #[test]
+    fn forget_draft_ticks_keeps_ticks_when_meeting_is_already_in_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("draft.json"), DRAFT).unwrap();
+        let repo_meetings = dir.path().join("repo-meetings");
+        fs::create_dir_all(&repo_meetings).unwrap();
+
+        let source = {
+            let meetings_dir = repo_meetings.clone();
+            move |cycle_id: &str| -> Result<Option<context::CycleData>, RunError> {
+                if cycle_id != "NOMAD" {
+                    return Ok(None);
+                }
+                Ok(Some(context::CycleData {
+                    cycle: cycle_store::Cycle::new("NOMAD", "Nomad"),
+                    templates: Vec::new(),
+                    topics: Vec::new(),
+                    issues: Vec::new(),
+                    closed_issue_ids: Vec::new(),
+                    issue_links: Vec::new(),
+                    previous_dirs: vec![meetings_dir.clone()],
+                }))
+            }
+        };
+
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let seed = || {
+            let s = store.lock().unwrap();
+            s.set_task_done("NOMAD", "draft:m1/i1", true, None, 5)
+                .unwrap();
+            s.set_task_done("NOMAD", "draft:m2/i1", true, None, 5)
+                .unwrap();
+        };
+        let keys = || -> Vec<String> {
+            let mut k: Vec<String> = store
+                .lock()
+                .unwrap()
+                .list_task_completion_rows("NOMAD")
+                .unwrap()
+                .into_iter()
+                .map(|c| c.task_key)
+                .collect();
+            k.sort();
+            k
+        };
+
+        // Not published yet: draft ticks for m1 are deleted.
+        seed();
+        forget_draft_ticks(&store, Some(&source), dir.path());
+        assert_eq!(keys(), ["draft:m2/i1"]);
+
+        // Published in the repo (meeting.json present): draft ticks for m1 are kept.
+        let published = repo_meetings.join("2026-11-06");
+        fs::create_dir_all(&published).unwrap();
+        fs::write(published.join("meeting.json"), DRAFT).unwrap();
+        seed();
+        forget_draft_ticks(&store, Some(&source), dir.path());
+        assert_eq!(keys(), ["draft:m1/i1", "draft:m2/i1"]);
+    }
 }

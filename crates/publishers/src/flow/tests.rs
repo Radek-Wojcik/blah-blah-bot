@@ -60,6 +60,7 @@ fn plan_for(visibility: RepoVisibility, confirmed: bool, snapshot: &str) -> plan
         trigger: Trigger::Explicit,
         targets: &[PublishTarget::Github],
         speakers_confirmed: true,
+        locally_done: &[],
     })
 }
 
@@ -460,4 +461,51 @@ mod topics_plan {
         assert!(plan.summary.topics.is_none());
         assert!(plan.notes.is_empty());
     }
+}
+
+#[test]
+fn only_the_ticks_of_this_meeting_reach_the_plan() {
+    let s = store();
+    for (key, done) in [
+        (format!("draft:{MEETING}/i1"), true),
+        (format!("draft:{MEETING}/i2"), false),
+        ("draft:other-meeting/i3".to_string(), true),
+        ("2026-11-13/i4".to_string(), true),
+        ("#12".to_string(), true),
+    ] {
+        s.set_task_done("NOMAD", &key, done, None, 5).unwrap();
+    }
+    s.set_task_done("OTHER", &format!("draft:{MEETING}/i9"), true, None, 5)
+        .unwrap();
+    assert_eq!(locally_done_items(&s, "NOMAD", MEETING).unwrap(), ["i1"]);
+    assert!(locally_done_items(&s, "NONE", MEETING).unwrap().is_empty());
+}
+
+#[test]
+fn a_queued_issue_of_a_task_ticked_in_the_app_is_cancelled() {
+    let s = store();
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    let state_of = |key: &str| {
+        s.list_ops(Some(MEETING))
+            .unwrap()
+            .into_iter()
+            .find(|o| o.op_key == key)
+            .map(|o| o.state)
+    };
+    assert_eq!(state_of("issue:i1"), Some(store::OpState::Queued));
+
+    // Another task is ticked: nothing changes.
+    assert_eq!(
+        cancel_issue_ops_of_done_tasks(&s, MEETING, &["i2".into()], 20).unwrap(),
+        0
+    );
+    assert_eq!(state_of("issue:i1"), Some(store::OpState::Queued));
+
+    assert_eq!(
+        cancel_issue_ops_of_done_tasks(&s, MEETING, &["i1".into()], 21).unwrap(),
+        1
+    );
+    assert_eq!(state_of("issue:i1"), Some(store::OpState::Cancelled));
+    assert_eq!(state_of("commit"), Some(store::OpState::Queued));
 }

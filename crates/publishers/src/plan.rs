@@ -240,6 +240,9 @@ pub struct PlanInput<'a> {
     pub targets: &'a [PublishTarget],
     /// Whether all speakers of the meeting are confirmed (manually or at >= threshold).
     pub speakers_confirmed: bool,
+    /// Ids of the task items of this meeting that the user already ticked as done in the
+    /// application before publishing: no GitHub issue is created for them.
+    pub locally_done: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -652,7 +655,21 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                     .into(),
             );
         } else {
+            let skipped = draft
+                .items
+                .iter()
+                .filter(|i| i.item_type == ItemType::Task && input.locally_done.contains(&i.id))
+                .count();
+            if skipped > 0 {
+                plan.notes.push(format!(
+                    "{skipped} done {} will not get a GitHub issue (marked done in the app before publishing)",
+                    if skipped == 1 { "task" } else { "tasks" }
+                ));
+            }
             for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
+                if input.locally_done.contains(&item.id) {
+                    continue;
+                }
                 let github_logins: Vec<String> = if item.assign_everyone {
                     let mut logins = Vec::new();
                     for p in &input.cycle.participants {

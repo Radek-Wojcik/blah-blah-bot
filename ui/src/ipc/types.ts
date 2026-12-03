@@ -1125,7 +1125,10 @@ export type RenderVariant = "markdown" | "chat";
 
 // ---------- Stage 6: the briefing ----------
 
-/** A task of the briefing. `source` tells whether it is an issue or a task of a meeting report. */
+/**
+ * A task of the briefing. `source` tells whether it is an issue, a task of a published meeting
+ * report or a task of a draft that is not published yet (id `draft:<meeting id>/<item id>`).
+ */
 export interface BriefingTask {
   id: string;
   text: string;
@@ -1133,7 +1136,7 @@ export interface BriefingTask {
   due: string | null;
   /** The due date is before `today` of the briefing. */
   overdue: boolean;
-  source: "issue" | "meeting";
+  source: "issue" | "meeting" | "draft";
   /** The issue number, of an issue or of the one a meeting task points to. */
   issue: number | null;
   url: string | null;
@@ -1141,6 +1144,8 @@ export interface BriefingTask {
   meeting: string | null;
   /** Date (`YYYY-MM-DD`) of the meeting whose approved status proposal closed this task. */
   closedByMeeting?: string | null;
+  /** Other keys a local tick of this task may be stored under; absent when there are none. */
+  keys?: string[];
 }
 
 export type BriefingGroupKind = "participant" | "other" | "unassigned";

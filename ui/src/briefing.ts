@@ -24,9 +24,13 @@ export function dueLabel(task: Pick<BriefingTask, "due" | "overdue">, today: str
   return task.due === today ? "Due today" : `Due ${task.due}`;
 }
 
-/** Where a task comes from: `Issue #12`, `Meeting 2026-11-06`, `Meeting 2026-11-06 · issue #12`. */
+/**
+ * Where a task comes from: `Issue #12`, `Meeting 2026-11-06`, `Meeting 2026-11-06 · issue #12`,
+ * `Not published yet` (a task of a local draft).
+ */
 export function sourceLabel(task: Pick<BriefingTask, "source" | "issue" | "meeting">): string {
   if (task.source === "issue") return task.issue === null ? "Issue" : `Issue #${task.issue}`;
+  if (task.source === "draft") return "Not published yet";
   const meeting = task.meeting === null ? "Meeting" : `Meeting ${task.meeting}`;
   return task.issue === null ? meeting : `${meeting} · issue #${task.issue}`;
 }

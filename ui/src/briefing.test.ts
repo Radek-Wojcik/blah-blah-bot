@@ -35,6 +35,9 @@ describe("wording", () => {
     expect(sourceLabel({ source: "meeting", issue: null, meeting: "2026-11-06" })).toBe(
       "Meeting 2026-11-06",
     );
+    expect(sourceLabel({ source: "draft", issue: null, meeting: "2026-11-06" })).toBe(
+      "Not published yet",
+    );
     expect(sourceLabel({ source: "meeting", issue: 12, meeting: "2026-11-06" })).toBe(
       "Meeting 2026-11-06 · issue #12",
     );

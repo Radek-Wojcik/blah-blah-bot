@@ -321,6 +321,7 @@ pub fn repo_facts(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_input<'a>(
     p: &'a Prepared<'a>,
     facts: &'a RepoFacts,
@@ -329,6 +330,7 @@ fn plan_input<'a>(
     existing_refs: &'a [ExternalRef],
     topics: &'a [cycle_store::Topic],
     speakers_confirmed: bool,
+    locally_done: &'a [String],
 ) -> PlanInput<'a> {
     let discord_mode = p.ctx.cycle.targets.discord.as_ref().and_then(|d| d.mode());
     let webhook =
@@ -361,7 +363,48 @@ fn plan_input<'a>(
         trigger: p.trigger,
         targets: p.targets,
         speakers_confirmed,
+        locally_done,
     }
+}
+
+/// The task items of `meeting_id` that were ticked as done in the application while the
+/// meeting was still a local draft (key `draft:<meeting id>/<item id>`).
+pub fn locally_done_items(
+    store: &Store,
+    cycle_id: &str,
+    meeting_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let prefix = format!("draft:{meeting_id}/");
+    Ok(store
+        .list_task_completions(cycle_id)?
+        .iter()
+        .filter(|c| c.done)
+        .filter_map(|c| c.task_key.strip_prefix(&prefix).map(str::to_string))
+        .collect())
+}
+
+/// Cancels the issue operations of `meeting_id` that are still waiting in the outbox (queued or
+/// failed) for the task items in `locally_done`: a task the user ticked as done in the
+/// application gets no GitHub issue, also when its operation was queued by an earlier
+/// publication that has not been carried out yet. Returns how many were cancelled.
+pub fn cancel_issue_ops_of_done_tasks(
+    store: &Store,
+    meeting_id: &str,
+    locally_done: &[String],
+    now_ms: i64,
+) -> Result<usize, StoreError> {
+    if locally_done.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<String> = locally_done.iter().map(|id| plan::issue_key(id)).collect();
+    let mut cancelled = 0;
+    for op in store.list_ops(Some(meeting_id))? {
+        if matches!(op.state, OpState::Queued | OpState::Failed) && keys.contains(&op.op_key) {
+            store.cancel_op_releasing_dependents(op.id, now_ms)?;
+            cancelled += 1;
+        }
+    }
+    Ok(cancelled)
 }
 
 /// Adds to the plan what the commit does to `topics.yaml`, topic by topic, from the clone and
@@ -404,6 +447,7 @@ pub fn preview(store: &Store, p: &Prepared<'_>) -> Result<PublishPlan, StoreErro
     let speakers_confirmed =
         store::voices_confirmed_at_threshold(&voices, p.env.speaker_recognition_threshold());
     let snapshot = SnapshotRef::default();
+    let locally_done = locally_done_items(store, &p.ctx.cycle.id, p.meeting_id)?;
     let mut plan = plan::build(&plan_input(
         p,
         &facts,
@@ -412,6 +456,7 @@ pub fn preview(store: &Store, p: &Prepared<'_>) -> Result<PublishPlan, StoreErro
         &existing_refs,
         &topics,
         speakers_confirmed,
+        &locally_done,
     ));
     attach_topics(p, &topics, &mut plan);
     Ok(plan)
@@ -483,6 +528,7 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
     let voices = store.list_meeting_voices(p.meeting_id)?;
     let speakers_confirmed =
         store::voices_confirmed_at_threshold(&voices, p.env.speaker_recognition_threshold());
+    let locally_done = locally_done_items(store, &p.ctx.cycle.id, p.meeting_id)?;
     let build = |snapshot: &SnapshotRef| {
         plan::build(&plan_input(
             p,
@@ -492,6 +538,7 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
             &existing_refs,
             &topics,
             speakers_confirmed,
+            &locally_done,
         ))
     };
     let mut plan = build(&snapshot);
@@ -520,11 +567,16 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
         p.env.now_ms(),
     );
     match started {
-        Ok(ops) => Ok(Outcome {
-            plan,
-            ops,
-            snapshot_dir: snapshot.dir,
-        }),
+        Ok(ops) => {
+            // The plan has no issue for a task ticked in the app, but one queued earlier is
+            // still in the outbox.
+            cancel_issue_ops_of_done_tasks(store, p.meeting_id, &locally_done, p.env.now_ms())?;
+            Ok(Outcome {
+                plan,
+                ops,
+                snapshot_dir: snapshot.dir,
+            })
+        }
         Err(e) => {
             if let Some(dir) = fresh {
                 let _ = fs::remove_dir_all(dir);
@@ -589,6 +641,7 @@ pub fn reexport_notion(store: &Store, p: &Prepared<'_>) -> Result<Outcome, Start
         &existing_refs,
         &topics,
         true,
+        &[],
     );
     input.trigger = Trigger::Explicit;
     input.targets = &[PublishTarget::Notion];

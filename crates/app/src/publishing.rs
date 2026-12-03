@@ -1148,6 +1148,11 @@ impl Publishing {
     /// (when `done == false`) the GitHub issue backing `task_key`, when the project is linked
     /// to GitHub with issue sync enabled. Returns `true` if an operation was queued.
     pub fn sync_task_done(&self, cycle_id: &str, task_key: &str, done: bool) -> IpcResult<bool> {
+        // A task of an unpublished draft has no issue, and its key holds a colon, which no
+        // path built below may contain.
+        if task_key.starts_with("draft:") {
+            return Ok(false);
+        }
         let Some(located) = cycles::locate(&self.env.repos(), cycle_id)? else {
             return Ok(false);
         };
