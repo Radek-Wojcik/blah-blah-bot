@@ -57,6 +57,8 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 
 ### Fixed
 
+- Continue recording speakers: appended recording parts now match their diarized speakers against the speaker centroids from earlier parts of the same meeting (persisted in `work/diarize/speaker_centroids.json`), reusing existing speaker IDs, `"Speaker N"` labels, voice profile matches, and manual assignments across both the transcript and the Speakers tab; only unmatched voices create new speaker entries.
+- Continue recording speakers, review fixes: a corrupt or unknown `speaker_centroids.json` no longer aborts speaker identification, aliases are read only from that file, manual naming and merges survive re-processing and are never overridden by an automatic alias onto a different person, ambiguous matches (less than 0.10 ahead of the runner-up) stay separate, and a stale centroid file is replaced on every run.
 - Meeting detection: answering "Not now" now applies only to the current call and resets after a short microphone-inactive debounce (5 s) or when the process ID changes, so disconnecting and starting a new call shortly after prompts again while still avoiding duplicate prompts and audio flaps within the same call.
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
 - Guarded local note export against path traversal, fixed voice clip cleanup, `cycleId` handling, and vision settings persistence.
