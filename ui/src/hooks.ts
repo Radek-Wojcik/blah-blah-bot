@@ -244,11 +244,18 @@ export function useCycles(): {
   const [cycles, setCycles] = useState<CycleListItem[] | null>(null);
   const [repos, setRepos] = useState<CycleRepoView[]>([]);
   const [reposLoaded, setReposLoaded] = useState(false);
+  const latestRef = useRef(0);
   const reload = useCallback(() => {
-    void backend.listCycles().then(setCycles);
+    // Latest wins: a slow, older answer must not overwrite a newer one.
+    const seq = ++latestRef.current;
+    void backend.listCycles().then((list) => {
+      if (seq === latestRef.current) setCycles(list);
+    });
     void backend
       .listCycleRepos()
-      .then(setRepos)
+      .then((list) => {
+        if (seq === latestRef.current) setRepos(list);
+      })
       .catch(() => undefined)
       // A failed load is final for now: the switches must not stay disabled forever.
       .finally(() => setReposLoaded(true));
