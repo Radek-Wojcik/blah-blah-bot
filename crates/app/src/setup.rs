@@ -139,6 +139,11 @@ fn is_network_or_device(path: &Path) -> bool {
     })
 }
 
+/// True when `path` is an existing absolute folder on a local drive (never a UNC share or device).
+pub fn is_local_dir(path: &Path) -> bool {
+    path.is_absolute() && !is_network_or_device(path) && path.is_dir()
+}
+
 /// Checks that `raw` names a folder on a local drive: an absolute path that is not a network
 /// (a UNC share) or device path. Touching such a path sends the user's Windows credentials
 /// to another machine, and a repository there is controlled by whoever runs that machine.
@@ -429,6 +434,10 @@ pub struct DetectEnv {
     pub user_profile: Option<PathBuf>,
     /// `BBB_LLAMA_SERVER`.
     pub llama_override: Option<OsString>,
+    /// `HF_HOME`.
+    pub hf_home: Option<PathBuf>,
+    /// `HF_HUB_CACHE` or `HUGGINGFACE_HUB_CACHE`.
+    pub hf_hub_cache: Option<PathBuf>,
 }
 
 impl DetectEnv {
@@ -438,6 +447,10 @@ impl DetectEnv {
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             user_profile: std::env::var_os("USERPROFILE").map(PathBuf::from),
             llama_override: std::env::var_os("BBB_LLAMA_SERVER"),
+            hf_home: std::env::var_os("HF_HOME").map(PathBuf::from),
+            hf_hub_cache: std::env::var_os("HF_HUB_CACHE")
+                .or_else(|| std::env::var_os("HUGGINGFACE_HUB_CACHE"))
+                .map(PathBuf::from),
         }
     }
 }
@@ -660,15 +673,37 @@ pub struct GgufFile {
 const GGUF_MAX_DEPTH: usize = 5;
 const GGUF_MAX_VISITED: usize = 5000;
 const GGUF_MAX_RESULTS: usize = 200;
+const GGUF_MAX_DURATION: Duration = Duration::from_secs(3);
+const HF_MAX_REPOS: usize = 200;
+
+fn should_skip_scan_dir(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "blobs"
+            | "refs"
+            | ".locks"
+            | ".no_exist"
+            | ".git"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+    )
+}
 
 fn scan_one(
     dir: &Path,
     depth: usize,
     visited: &mut usize,
     max_visited: usize,
+    deadline: Option<Instant>,
     out: &mut Vec<GgufFile>,
 ) {
-    if depth > GGUF_MAX_DEPTH || *visited >= max_visited {
+    if depth > GGUF_MAX_DEPTH
+        || *visited >= max_visited
+        || out.len() >= GGUF_MAX_RESULTS
+        || deadline.is_some_and(|d| Instant::now() >= d)
+    {
         return;
     }
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -678,7 +713,10 @@ fn scan_one(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         *visited += 1;
-        if *visited >= max_visited || out.len() >= GGUF_MAX_RESULTS {
+        if *visited >= max_visited
+            || out.len() >= GGUF_MAX_RESULTS
+            || deadline.is_some_and(|d| Instant::now() >= d)
+        {
             return;
         }
         let path = entry.path();
@@ -687,10 +725,10 @@ fn scan_one(
         };
         if ft.is_dir() {
             let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if dir_name == "blobs" || dir_name == "refs" {
+            if should_skip_scan_dir(&dir_name) {
                 continue;
             }
-            scan_one(&path, depth + 1, visited, max_visited, out);
+            scan_one(&path, depth + 1, visited, max_visited, deadline, out);
         } else if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
@@ -717,11 +755,30 @@ fn scan_one(
     }
 }
 
-fn find_gguf_with_limit(dirs: &[PathBuf], max_visited: usize) -> Vec<GgufFile> {
+fn find_gguf_with_limits(
+    priority_dirs: &[PathBuf],
+    dirs: &[PathBuf],
+    max_visited: usize,
+    max_duration: Option<Duration>,
+) -> Vec<GgufFile> {
     let mut out = Vec::new();
-    for dir in dirs {
+    for dir in priority_dirs {
+        if !is_local_dir(dir) {
+            continue;
+        }
         let mut visited = 0;
-        scan_one(dir, 0, &mut visited, max_visited, &mut out);
+        scan_one(dir, 0, &mut visited, max_visited, None, &mut out);
+    }
+    let deadline = max_duration.map(|d| Instant::now() + d);
+    for dir in dirs {
+        if deadline.is_some_and(|d| Instant::now() >= d) || out.len() >= GGUF_MAX_RESULTS {
+            break;
+        }
+        if !is_local_dir(dir) {
+            continue;
+        }
+        let mut visited = 0;
+        scan_one(dir, 0, &mut visited, max_visited, deadline, &mut out);
     }
     let mut seen = HashSet::new();
     out.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
@@ -729,30 +786,107 @@ fn find_gguf_with_limit(dirs: &[PathBuf], max_visited: usize) -> Vec<GgufFile> {
     out
 }
 
-/// The GGUF files below `dirs` (a few levels deep, directory links are not followed),
-/// language models first. A file that does not start with the GGUF marker is left out.
+#[cfg(test)]
+fn find_gguf_with_limit(dirs: &[PathBuf], max_visited: usize) -> Vec<GgufFile> {
+    find_gguf_with_limits(&[], dirs, max_visited, None)
+}
+
+/// The GGUF files below `dirs` (depth-limited, time-bounded, no network drives, directory links
+/// are not followed), language models first. A file that does not start with the GGUF marker is
+/// left out.
 pub fn find_gguf(dirs: &[PathBuf]) -> Vec<GgufFile> {
-    find_gguf_with_limit(dirs, GGUF_MAX_VISITED)
+    find_gguf_with_limits(&[], dirs, GGUF_MAX_VISITED, Some(GGUF_MAX_DURATION))
+}
+
+/// Like [`find_gguf`], but scans `priority_dirs` (such as the app's own downloads and models
+/// folders) first without the global time cap so previously downloaded app models are always
+/// found before broad user folders are scanned.
+pub fn find_gguf_prioritized(priority_dirs: &[PathBuf], dirs: &[PathBuf]) -> Vec<GgufFile> {
+    find_gguf_with_limits(
+        priority_dirs,
+        dirs,
+        GGUF_MAX_VISITED,
+        Some(GGUF_MAX_DURATION),
+    )
+}
+
+fn push_local_unique(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<String>, candidate: PathBuf) {
+    if !is_local_dir(&candidate) {
+        return;
+    }
+    let key = if cfg!(windows) {
+        candidate.to_string_lossy().to_ascii_lowercase()
+    } else {
+        candidate.to_string_lossy().into_owned()
+    };
+    if seen.insert(key) {
+        dirs.push(candidate);
+    }
+}
+
+/// Expands `<hub>/models--*/snapshots/*` directories inside a local Hugging Face cache.
+fn hf_snapshot_dirs(hub: &Path) -> Vec<PathBuf> {
+    if !is_local_dir(hub) {
+        return Vec::new();
+    }
+    let mut snapshots = Vec::new();
+    for model_dir in dirs_starting_with(hub, "models--")
+        .into_iter()
+        .take(HF_MAX_REPOS)
+    {
+        let snaps_root = model_dir.join("snapshots");
+        let Ok(read) = std::fs::read_dir(&snaps_root) else {
+            continue;
+        };
+        let mut rev_dirs: Vec<PathBuf> = read
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        rev_dirs.sort();
+        snapshots.extend(rev_dirs);
+    }
+    snapshots
 }
 
 /// The folders where language models usually are: the models folder of the settings, the
-/// LM Studio, llama.cpp and Hugging Face caches, `models` and `Downloads` of the user.
+/// LM Studio, llama.cpp and Hugging Face caches (`hub/models--*/snapshots/*`), and the user's
+/// `Models`, `Downloads` and `Documents` folders. Network and device paths are skipped.
 pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
     if !models_dir.trim().is_empty() {
-        dirs.push(PathBuf::from(models_dir.trim()));
+        push_local_unique(&mut dirs, &mut seen, PathBuf::from(models_dir.trim()));
     }
     if let Some(home) = &env.user_profile {
-        dirs.push(home.join(".lmstudio/models"));
-        dirs.push(home.join(".cache/lm-studio/models"));
-        dirs.push(home.join(".cache/huggingface/hub"));
-        dirs.push(home.join("models"));
-        dirs.push(home.join("Downloads"));
+        push_local_unique(&mut dirs, &mut seen, home.join(".lmstudio/models"));
+        push_local_unique(&mut dirs, &mut seen, home.join(".cache/lm-studio/models"));
+    }
+    let mut hf_hubs = Vec::new();
+    if let Some(hub) = &env.hf_hub_cache {
+        hf_hubs.push(hub.clone());
+    }
+    if let Some(hf_home) = &env.hf_home {
+        hf_hubs.push(hf_home.join("hub"));
+    }
+    if let Some(home) = &env.user_profile {
+        hf_hubs.push(home.join(".cache/huggingface/hub"));
+    }
+    for hub in hf_hubs {
+        for snap in hf_snapshot_dirs(&hub) {
+            push_local_unique(&mut dirs, &mut seen, snap);
+        }
+        push_local_unique(&mut dirs, &mut seen, hub);
+    }
+    if let Some(home) = &env.user_profile {
+        push_local_unique(&mut dirs, &mut seen, home.join("Models"));
+        push_local_unique(&mut dirs, &mut seen, home.join("models"));
+        push_local_unique(&mut dirs, &mut seen, home.join("Downloads"));
+        push_local_unique(&mut dirs, &mut seen, home.join("Documents"));
     }
     if let Some(local) = &env.local_app_data {
-        dirs.push(local.join("llama.cpp"));
+        push_local_unique(&mut dirs, &mut seen, local.join("llama.cpp"));
     }
-    dirs.retain(|d| d.is_dir());
     dirs
 }
 
@@ -2005,6 +2139,116 @@ mod tests {
             common_model_dirs(&own.to_string_lossy(), &env)[0],
             own,
             "the models folder of the settings comes first"
+        );
+    }
+
+    #[test]
+    fn common_model_dirs_scans_hf_snapshots_documents_models_and_rejects_network_paths() {
+        let d = test_tmp::TestDir::new("setup-b2-common");
+        let home = d.path().join("home");
+        let hf_gemma_snap = home
+            .join(".cache/huggingface/hub/models--bartowski--gemma-4-12B-it-GGUF/snapshots/rev1");
+        let hf_qwen_snap =
+            home.join(".cache/huggingface/hub/models--Qwen--Qwen3-VL-8B-GGUF/snapshots/rev2");
+        let user_models = home.join("Models");
+        let user_downloads = home.join("Downloads");
+        let user_documents = home.join("Documents");
+
+        fake_gguf(&hf_gemma_snap, "gemma-4-12B-it-Q4_K_M.gguf");
+        fake_gguf(&hf_qwen_snap, "Qwen3-VL-8B-Q4_K_M.gguf");
+        fake_gguf(&user_models, "local-llm.gguf");
+        fake_gguf(&user_downloads, "downloaded-llm.gguf");
+        fake_gguf(&user_documents, "doc-llm.gguf");
+
+        let env = DetectEnv {
+            user_profile: Some(home.clone()),
+            ..DetectEnv::default()
+        };
+        let dirs = common_model_dirs(r"\\server\share\models", &env);
+        assert!(
+            dirs.iter().all(|p| !is_network_or_device(p)),
+            "network paths must never be scanned: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&hf_gemma_snap),
+            "HF snapshot dir must be scanned: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&user_documents),
+            "Documents folder must be scanned: {dirs:?}"
+        );
+
+        let found = find_gguf(&dirs);
+        let names: Vec<String> = found
+            .iter()
+            .map(|f| {
+                Path::new(&f.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        for expected in [
+            "gemma-4-12B-it-Q4_K_M.gguf",
+            "Qwen3-VL-8B-Q4_K_M.gguf",
+            "local-llm.gguf",
+            "downloaded-llm.gguf",
+            "doc-llm.gguf",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "expected {expected} in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_gguf_enforces_depth_time_and_always_finds_priority_app_models() {
+        let d = test_tmp::TestDir::new("setup-b2-bounds");
+        let app_downloads = d.path().join("app-downloads");
+        let user_docs = d.path().join("Documents");
+
+        fake_gguf(&app_downloads, "gemma-4-12B-it-Q4_K_M.gguf");
+        // Depth > GGUF_MAX_DEPTH (5) must not be returned.
+        let too_deep = user_docs.join("a/b/c/d/e/f/g");
+        fake_gguf(&too_deep, "too-deep.gguf");
+        // Ignored heavy dirs must be skipped.
+        fake_gguf(&user_docs.join("node_modules/pkg"), "ignored.gguf");
+        fake_gguf(&user_docs, "shallow-doc.gguf");
+
+        // Even with a zero time budget for broad user folders, previously downloaded app models
+        // in priority_dirs must still be found.
+        let found_zero_budget = find_gguf_with_limits(
+            std::slice::from_ref(&app_downloads),
+            std::slice::from_ref(&user_docs),
+            GGUF_MAX_VISITED,
+            Some(Duration::ZERO),
+        );
+        assert_eq!(found_zero_budget.len(), 1);
+        assert!(found_zero_budget[0]
+            .path
+            .ends_with("gemma-4-12B-it-Q4_K_M.gguf"));
+
+        // With normal budget, shallow-doc.gguf is found, but too-deep and node_modules are skipped.
+        let found_normal = find_gguf_prioritized(&[app_downloads], &[user_docs]);
+        let mut names: Vec<String> = found_normal
+            .iter()
+            .map(|f| {
+                Path::new(&f.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "gemma-4-12B-it-Q4_K_M.gguf".to_string(),
+                "shallow-doc.gguf".to_string()
+            ]
         );
     }
 

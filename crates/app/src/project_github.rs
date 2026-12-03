@@ -157,7 +157,7 @@ pub fn attempt_create(
     let Some(token) = secrets.get(&entry) else {
         return fallback(
             GithubFallbackReason::NoToken,
-            "No GitHub token is saved, so only a local project folder was created. Save a token in Settings > Connectors to create the repository next time.",
+            "GitHub is not connected: the repository was not created, only a local project folder. Connect GitHub in Settings > Connectors, then add it in Project settings.",
         );
     };
     let failed = |why: String| {
