@@ -194,28 +194,35 @@ pub async fn detect_llama_server(state: State<'_, AppState>) -> IpcResult<Vec<St
     )
 }
 
-fn default_model_dirs(
+fn push_local_dir(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if setup::is_local_dir(&candidate) && !dirs.contains(&candidate) {
+        dirs.push(candidate);
+    }
+}
+
+fn default_model_dir_groups(
     downloads: PathBuf,
+    app_models: PathBuf,
     env_dir: Option<std::ffi::OsString>,
     models_dir: &str,
     env: &DetectEnv,
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if downloads.is_dir() {
-        dirs.push(downloads);
-    }
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut priority = Vec::new();
+    push_local_dir(&mut priority, downloads);
+    push_local_dir(&mut priority, app_models);
     if let Some(env_dir) = env_dir {
-        let p = PathBuf::from(env_dir);
-        if p.is_dir() && !dirs.contains(&p) {
-            dirs.push(p);
-        }
+        push_local_dir(&mut priority, PathBuf::from(env_dir));
     }
+    if !models_dir.trim().is_empty() {
+        push_local_dir(&mut priority, PathBuf::from(models_dir.trim()));
+    }
+    let mut common = Vec::new();
     for d in setup::common_model_dirs(models_dir, env) {
-        if !dirs.contains(&d) {
-            dirs.push(d);
+        if !priority.contains(&d) && !common.contains(&d) {
+            common.push(d);
         }
     }
-    dirs
+    (priority, common)
 }
 
 /// GGUF files below `dir`, or, without a folder, in the usual model folders. Language models
@@ -225,7 +232,7 @@ pub async fn find_gguf_models(
     state: State<'_, AppState>,
     dir: Option<String>,
 ) -> IpcResult<Vec<GgufFile>> {
-    let dirs: Vec<PathBuf> = match dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+    match dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         Some(d) => {
             let path = setup::validate_path(PathKind::ModelsDir, d)
                 .map_err(|p| IpcError::new(p.code, p.message))?;
@@ -235,19 +242,28 @@ pub async fn find_gguf_models(
                     format!("models folder: nothing exists at {d}"),
                 ));
             }
-            vec![path]
+            tauri::async_runtime::spawn_blocking(move || setup::find_gguf(&[path]))
+                .await
+                .map_err(|e| {
+                    IpcError::new("scan_failed", format!("models folder scan failed: {e}"))
+                })
         }
         None => {
             let models_dir = state.processing().settings_snapshot().models_dir;
-            default_model_dirs(
+            let (priority, common) = default_model_dir_groups(
                 state.processing().downloads_dir(),
+                state.processing().local_data_dir().join("models"),
                 std::env::var_os("BBB_MODELS_DIR"),
                 &models_dir,
                 &DetectEnv::from_process(),
-            )
+            );
+            tauri::async_runtime::spawn_blocking(move || {
+                setup::find_gguf_prioritized(&priority, &common)
+            })
+            .await
+            .map_err(|e| IpcError::new("scan_failed", format!("models folder scan failed: {e}")))
         }
-    };
-    Ok(setup::find_gguf(&dirs))
+    }
 }
 
 /// Checks a path the user typed or chose before it is saved. Reads only.
@@ -748,17 +764,23 @@ mod tests {
     }
 
     #[test]
-    fn default_model_dirs_prioritizes_downloads_then_env_then_common_and_deduplicates() {
-        let base = tempfile::Builder::new()
-            .prefix("bbb-setup-commands-model-dirs-")
-            .tempdir()
-            .unwrap();
+    fn default_model_dirs_prioritizes_app_folders_then_env_then_common_and_deduplicates() {
+        let base = test_tmp::TestDir::new("setup-commands-model-dirs");
         let downloads = base.path().join("downloads");
+        let app_models = base.path().join("models");
         let env_models = base.path().join("env-models");
         let settings_models = base.path().join("settings-models");
         let home = base.path().join("home");
-        let user_models = home.join("models");
-        for dir in [&downloads, &env_models, &settings_models, &user_models] {
+        let user_models = home.join("Models");
+        let user_docs = home.join("Documents");
+        for dir in [
+            &downloads,
+            &app_models,
+            &env_models,
+            &settings_models,
+            &user_models,
+            &user_docs,
+        ] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let env = DetectEnv {
@@ -766,29 +788,33 @@ mod tests {
             ..DetectEnv::default()
         };
 
-        let dirs = default_model_dirs(
+        let (priority, common) = default_model_dir_groups(
             downloads.clone(),
+            app_models.clone(),
             Some(env_models.as_os_str().to_os_string()),
             &settings_models.to_string_lossy(),
             &env,
         );
         assert_eq!(
-            dirs,
+            priority,
             vec![
                 downloads.clone(),
+                app_models.clone(),
                 env_models,
                 settings_models,
-                user_models.clone()
             ]
         );
+        assert_eq!(common, vec![user_models.clone(), user_docs.clone()]);
 
-        // Duplicate BBB_MODELS_DIR equal to downloads is not added twice.
-        let deduped = default_model_dirs(
+        // Duplicate BBB_MODELS_DIR equal to downloads is not added twice, and UNC paths are ignored.
+        let (dedup_priority, dedup_common) = default_model_dir_groups(
             downloads.clone(),
+            base.path().join("missing-models"),
             Some(downloads.as_os_str().to_os_string()),
-            "",
+            r"\\server\share\models",
             &env,
         );
-        assert_eq!(deduped, vec![downloads, user_models]);
+        assert_eq!(dedup_priority, vec![downloads]);
+        assert_eq!(dedup_common, vec![user_models, user_docs]);
     }
 }

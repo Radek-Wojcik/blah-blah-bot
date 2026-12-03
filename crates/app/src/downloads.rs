@@ -41,8 +41,10 @@ pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
 ];
 
 /// Domain suffixes (label-boundary match, including the leading dot) whose subdomains are
-/// allowed: the Hugging Face Xet storage hosts.
-pub const ALLOWED_DOWNLOAD_HOST_SUFFIXES: &[&str] = &[".xethub.hf.co"];
+/// allowed: the Hugging Face Xet storage and CDN hosts (for example `cas-bridge.xethub.hf.co`,
+/// `us.aws.cdn.hf.co`).
+pub const ALLOWED_DOWNLOAD_HOST_SUFFIXES: &[&str] =
+    &[".xethub.hf.co", ".cdn.hf.co", ".cdn.huggingface.co"];
 
 /// Domains whose single-label `cdn-lfs*` subdomains (for example `cdn-lfs-eu-1.hf.co`) are
 /// allowed: the Hugging Face LFS CDN hosts.
@@ -190,11 +192,14 @@ fn is_allowlisted_host(host: &str) -> bool {
     })
 }
 
-/// True when `value` is one or more dot-separated non-empty labels of `[a-z0-9-]`.
+/// True when `value` is one or more dot-separated non-empty DNS labels of `[a-z0-9-]`,
+/// without leading or trailing hyphens.
 fn is_dns_label_sequence(value: &str) -> bool {
     !value.is_empty()
         && value.split('.').all(|label| {
             !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -232,6 +237,23 @@ fn validate_url_host(url: &str, policy: DownloadPolicy) -> Result<(String, bool)
     }
     let host_lower = host.to_ascii_lowercase();
     let loopback = is_loopback_host(&host_lower);
+
+    if !loopback {
+        let port = if authority.starts_with('[') {
+            authority
+                .split_once(']')
+                .and_then(|(_, r)| r.strip_prefix(':'))
+        } else {
+            authority.split_once(':').map(|(_, p)| p)
+        };
+        if let Some(p) = port {
+            if p != "443" {
+                return Err(DownloadError::Failed(format!(
+                    "download host {host_lower} must use the default HTTPS port"
+                )));
+            }
+        }
+    }
 
     if policy.allow_loopback_http {
         if loopback {
@@ -1621,6 +1643,91 @@ mod tests {
         assert!(validate_redirect_hop(from, true, "https://evil.example/x", policy).is_err());
         assert!(
             validate_redirect_hop(from, true, "https://cdn-lfs.hf.co@evil.example/x", policy)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_non_443_port_is_rejected_for_allowlisted_hosts() {
+        let policy = DownloadPolicy::PRODUCTION;
+        assert!(validate_url_host("https://us.aws.cdn.hf.co:8443/x", policy).is_err());
+        assert!(validate_url_host("https://huggingface.co:80/x", policy).is_err());
+        let (host, https) = validate_url_host("https://us.aws.cdn.hf.co:443/x", policy)
+            .expect("explicit :443 must be allowed");
+        assert_eq!(host, "us.aws.cdn.hf.co");
+        assert!(https);
+    }
+
+    #[test]
+    fn hf_cdn_allowlist_accepts_current_cdn_hosts_and_rejects_spoofed_or_unsafe_urls() {
+        for host in [
+            "us.aws.cdn.hf.co",
+            "eu.aws.cdn.hf.co",
+            "US.AWS.CDN.HF.CO",
+            "us-east-1.cdn.hf.co",
+            "region.cdn.huggingface.co",
+        ] {
+            assert!(is_allowlisted_host(host), "{host} must be allowed");
+        }
+
+        for host in [
+            "evilcdn.hf.co",
+            "cdn.hf.co",
+            ".cdn.hf.co",
+            "a..cdn.hf.co",
+            "-bad.cdn.hf.co",
+            "bad-.cdn.hf.co",
+            "cdn.hf.co.evil.com",
+            "us.aws.cdn.hf.co.evil.com",
+            "us.aws.cdn.hf.co.",
+            "evilcdn.huggingface.co",
+            "cdn.huggingface.co",
+            "127.0.0.1",
+            "10.0.0.1",
+            "::1",
+        ] {
+            assert!(!is_allowlisted_host(host), "{host} must be rejected");
+        }
+
+        let policy = DownloadPolicy::PRODUCTION;
+        let (host, is_https) =
+            validate_url_host("https://us.aws.cdn.hf.co/models/gemma.gguf", policy)
+                .expect("us.aws.cdn.hf.co over https must be allowed");
+        assert_eq!(host, "us.aws.cdn.hf.co");
+        assert!(is_https);
+
+        for bad_url in [
+            "http://us.aws.cdn.hf.co/models/gemma.gguf",
+            "https://evilcdn.hf.co/models/gemma.gguf",
+            "https://cdn.hf.co.evil.com/models/gemma.gguf",
+            "https://us.aws.cdn.hf.co@evil.example/models/gemma.gguf",
+            "https://user:pass@us.aws.cdn.hf.co/models/gemma.gguf",
+            "https://127.0.0.1/models/gemma.gguf",
+            "https://10.0.0.1/models/gemma.gguf",
+            "https://[::1]/models/gemma.gguf",
+        ] {
+            assert!(
+                validate_url_host(bad_url, policy).is_err(),
+                "{bad_url} must be rejected"
+            );
+        }
+
+        // Per-hop redirect validation: valid first hop to HF CDN, then reject bad second hop.
+        let (hop1_url, hop1_host, hop1_https) = validate_redirect_hop(
+            "https://huggingface.co/bartowski/gemma-4-12B-it-GGUF/resolve/main/model.gguf",
+            true,
+            "https://us.aws.cdn.hf.co/blobs/abc123",
+            policy,
+        )
+        .expect("redirect to us.aws.cdn.hf.co must be allowed");
+        assert_eq!(hop1_host, "us.aws.cdn.hf.co");
+        assert!(hop1_https);
+        assert!(
+            validate_redirect_hop(&hop1_url, hop1_https, "https://evilcdn.hf.co/x", policy)
+                .is_err()
+        );
+        assert!(
+            validate_redirect_hop(&hop1_url, hop1_https, "http://us.aws.cdn.hf.co/x", policy)
                 .is_err()
         );
     }
