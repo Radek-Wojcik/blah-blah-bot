@@ -33,6 +33,7 @@ import type {
   GithubDeviceStart,
   GlobalVoiceProfile,
   ImportMeetingInput,
+  ImportProgress,
   JobView,
   MeetingDetail,
   MeetingDetails,
@@ -489,6 +490,8 @@ export interface Backend {
   ): Promise<WizardCreateResult>;
   /** Import an external audio or video recording into a project and enqueue processing. */
   importMeeting(req: ImportMeetingInput): Promise<MeetingDetail>;
+  /** Cancel an in-progress media import, if one is running. */
+  cancelImportMeeting(): Promise<boolean>;
   /** Export a standalone Markdown report note to disk and return the written path. */
   exportMeetingMarkdown(meetingId: string, destPath?: string | null): Promise<string>;
   /** Write the note of a meeting to a `.md` file chosen in the Save as dialog; returns the path. */
@@ -535,6 +538,7 @@ export interface Backend {
   onAutoProcessFailed(cb: (event: AutoProcessFailedEvent) => void): Promise<Unsubscribe>;
   onModelsProgress(cb: (progress: ModelsProgress) => void): Promise<Unsubscribe>;
   onSetupProgress(cb: (progress: SetupProgress) => void): Promise<Unsubscribe>;
+  onImportProgress(cb: (progress: ImportProgress) => void): Promise<Unsubscribe>;
   onModelsChanged(cb: () => void): Promise<Unsubscribe>;
   /** Payload: the id of the meeting whose draft changed. */
   onDraftChanged(cb: (meetingId: string) => void): Promise<Unsubscribe>;

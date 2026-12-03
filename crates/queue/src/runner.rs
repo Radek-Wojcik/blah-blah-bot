@@ -254,7 +254,8 @@ impl PipelineRunner {
                     },
                 )?;
                 if !completed {
-                    return Ok(());
+                    // Stopped through the cancel flag: the stage did not finish.
+                    return Err(RunError::cancelled());
                 }
                 tracing::info!(stage = stage.as_str(), step, "the worker finished");
                 if stage == Stage::Extract {
@@ -404,6 +405,23 @@ fn ensure_something_was_extracted(meeting_dir: &std::path::Path) -> Result<(), R
         )));
     }
     Ok(())
+}
+
+/// Run the worker's `"ingest"` command without holding a store lock, supporting cooperative
+/// cancellation via `cancel`. Returns `Ok(Some(response))` on completion and `Ok(None)` when
+/// cancelled. Callers should persist the returned [`IngestResponse`] with
+/// [`worker::record_ingest`].
+pub fn run_ingest_cancellable(
+    cfg: &WorkerConfig,
+    launcher: Option<&Launcher>,
+    req: &IngestRequest,
+    cancel: &AtomicBool,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<Option<IngestResponse>, RunError> {
+    if launcher.is_none() && !worker::ensure_environment_cancellable(cfg, cancel)? {
+        return Ok(None);
+    }
+    worker::run_ingest_cancellable(launcher, cfg, req, Some(cancel), on_event)
 }
 
 /// Run the worker's `"ingest"` command for an imported media file and persist the resulting

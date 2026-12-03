@@ -4,9 +4,18 @@ import { BrowseButton } from "../components/BrowseButton";
 import { HelpPopover } from "../components/HelpPopover";
 import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
 import { errorMessage } from "../hooks";
-import type { LanguageSetting, MeetingDetails, ReportDefaults, ReportMode } from "../ipc/types";
+import { isIpcError } from "../ipc/tauri";
+import type {
+  ImportProgress,
+  LanguageSetting,
+  MeetingDetails,
+  ReportDefaults,
+  ReportMode,
+} from "../ipc/types";
+import { percent } from "../processing";
 import { MODE_NAMES, REPORT_MODES } from "../report-gate";
 import { Modal } from "./Modal";
+import { formatEta } from "./Queue";
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|webm|mov|avi)$/i;
 
@@ -32,7 +41,28 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
   const [processNow, setProcessNow] = useState(true);
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!submitting) return;
+    let off: (() => void) | undefined;
+    let disposed = false;
+    void backend
+      .onImportProgress((ev) => {
+        if (!disposed) setProgress(ev);
+      })
+      .then((u) => {
+        if (disposed) u();
+        else off = u;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      off?.();
+    };
+  }, [backend, submitting]);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,6 +82,23 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
 
   const isVideo = isVideoFilePath(filePath);
 
+  const handleCancel = () => {
+    if (submitting) {
+      if (cancelling) return;
+      setCancelling(true);
+      // `false` means there is no import to stop (it just ended, or never started): do not
+      // stay in the "Cancelling" state for good.
+      void backend
+        .cancelImportMeeting()
+        .then((stopped) => {
+          if (!stopped) setCancelling(false);
+        })
+        .catch(() => setCancelling(false));
+      return;
+    }
+    onClose();
+  };
+
   const submit = async () => {
     const trimmed = filePath.trim();
     if (trimmed === "") {
@@ -59,6 +106,8 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
       return;
     }
     setError(null);
+    setCancelling(false);
+    setProgress({ fraction: 0, message: "Preparing import…", etaSeconds: null });
     setSubmitting(true);
     try {
       const details = await backend.importMeeting({
@@ -72,14 +121,24 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
       });
       onImported(details);
     } catch (e) {
-      setError(errorMessage(e));
+      if (isIpcError(e) && e.code === "cancelled") {
+        setError("Import cancelled.");
+      } else {
+        setError(errorMessage(e));
+      }
     } finally {
       setSubmitting(false);
+      setCancelling(false);
+      setProgress(null);
     }
   };
 
+  const pct = percent(progress?.fraction ?? 0);
+  const eta = formatEta(progress?.etaSeconds);
+  const milestone = Math.floor(pct / 25) * 25;
+
   return (
-    <Modal title="Add Meeting from Recording" onClose={onClose} wide>
+    <Modal title="Add Meeting from Recording" onClose={handleCancel} wide>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -231,9 +290,45 @@ export function ImportMeetingModal({ cycleId, onClose, onImported }: ImportMeeti
           Process immediately
         </label>
 
+        {submitting && (
+          <div className="field-group">
+            <div className="progress-row">
+              <div
+                className="progress"
+                role="progressbar"
+                aria-label="Import progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={pct}
+              >
+                <span className="progress-fill" style={{ width: `${pct}%` }} />
+              </div>
+              <span className="progress-pct">{pct}%</span>
+              {eta && (
+                <span className="person-meta" style={{ whiteSpace: "nowrap" }}>
+                  {eta}
+                </span>
+              )}
+            </div>
+            <p className="person-meta">
+              {cancelling ? "Cancelling import…" : progress?.message || "Importing…"}
+            </p>
+            {/* The only live region: it changes at milestones (every 25%) and on cancel, so a
+                screen reader is not flooded by the constant progress updates above. */}
+            <p className="visually-hidden" role="status" aria-live="polite">
+              {cancelling ? "Cancelling import" : `Importing, ${milestone} percent`}
+            </p>
+          </div>
+        )}
+
         <div className="actions">
-          <button className="btn btn-ghost" type="button" disabled={submitting} onClick={onClose}>
-            Cancel
+          <button
+            className="btn btn-ghost"
+            type="button"
+            disabled={cancelling}
+            onClick={handleCancel}
+          >
+            {cancelling ? "Cancelling…" : "Cancel"}
           </button>
           <button
             className="btn btn-record"
