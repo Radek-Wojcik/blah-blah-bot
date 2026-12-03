@@ -9,7 +9,7 @@
  * would, make the repository private.
  */
 import type { Backend, Unsubscribe } from "./backend";
-import { MOCK_TODAY, type CycleStore } from "./mock-cycles";
+import { MOCK_TODAY, githubIdentity, type CycleStore } from "./mock-cycles";
 import type { MockDrafts } from "./mock-drafts";
 import {
   createMockIntegrations,
@@ -57,6 +57,8 @@ import type {
   PlanSummary,
   PlannedTopicView,
   PublicRepoConfirmation,
+  GithubFallbackReason,
+  GithubRepoOutcome,
   PublishPlan,
   PublishResult,
   PublishedCorrections,
@@ -81,6 +83,8 @@ type PublishMethods = Pick<
   | "githubDeviceCancel"
   | "testGithubAccess"
   | "setGithubRepo"
+  | "createProjectGithubRepo"
+  | "previewGithubRepoChange"
   | "setTargetSecret"
   | "clearTargetSecret"
   | "testDiscordWebhook"
@@ -168,8 +172,20 @@ export interface MockPublishing {
   refreshIssues(repoId: string): void;
 }
 
+/** What a change of a project's GitHub repository needs to know about the rest of the app. */
+export interface RepoChangeGuard {
+  /** Throws `busy` while something works on a project of the repository. */
+  assertIdle(repoId: string): void;
+  /** Local ticks of GitHub issues of the repository's projects. */
+  tickCount(repoId: string): number;
+  /** Forgets them and returns how many went. */
+  forgetTicks(repoId: string): number;
+}
+
 export interface PublishDeps {
   cycles: CycleStore;
+  /** Without it nothing is ever busy and no ticks exist. */
+  repoGuard?: RepoChangeGuard;
   drafts: MockDrafts;
   /** Milliseconds one operation takes (two ticks). */
   stepMs: number;
@@ -295,6 +311,13 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
   world.remoteTopics = demoRemoteTopics(cycles.topics("NOMAD"));
   /** Only whether a token is stored, never the token. */
   const tokens = new Set<string>([apiHost(DEFAULT_API)!]);
+  /** The old repository's issue cache and the ticks of its issues go when a project moves. */
+  const forgetRepoState = (repoId: string) => {
+    caches.delete(repoId);
+    deps.repoGuard?.forgetTicks(repoId);
+  };
+  /** Repositories the fake GitHub created for existing projects (names are unique). */
+  const projectRepos = new Set<string>();
   /** The fake GitHub device flow: configured or not, the polls left and whether one is running. */
   const deviceFlow = {
     configured: true,
@@ -1692,8 +1715,92 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         message: "Connected to " + info.github + " as demo-bot",
       };
     },
-    setGithubRepo: async (repoId, githubRepo, githubApi) =>
-      cycles.setGithubRepo(repoId, githubRepo, githubApi),
+    setGithubRepo: async (repoId, githubRepo, githubApi) => {
+      const before = cycles.listRepos().find((r) => r.id === repoId);
+      const name = (githubRepo ?? "").trim();
+      const api = (githubApi ?? "").trim().replace(/\/+$/, "");
+      const old = before ? githubIdentity(before) : null;
+      const next = before
+        ? githubIdentity({ ...before, githubRepo: name || null, githubApi: api || null })
+        : null;
+      const wellFormed = name === "" || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name);
+      // Any change of the effective repository (also A to nothing) forgets the old issue state.
+      const switching = wellFormed && old !== null && next !== old;
+      if (switching) deps.repoGuard?.assertIdle(repoId);
+      const saved = cycles.setGithubRepo(repoId, githubRepo, githubApi);
+      if (switching) forgetRepoState(repoId);
+      return saved;
+    },
+    previewGithubRepoChange: async (repoId, githubRepo, githubApi, creating) => {
+      const before = cycles.listRepos().find((r) => r.id === repoId);
+      if (!before) return fail("not_found", "this project repository is not registered");
+      const name = (githubRepo ?? "").trim();
+      const api = (githubApi ?? "").trim().replace(/\/+$/, "");
+      const old = githubIdentity(before);
+      const next = githubIdentity({ ...before, githubRepo: name || null, githubApi: api || null });
+      const clears = old !== null && (creating === true || next !== old);
+      return { clears, forgottenTicks: clears ? (deps.repoGuard?.tickCount(repoId) ?? 0) : 0 };
+    },
+    createProjectGithubRepo: async (cycleId, github) => {
+      const repo = cycles.repoOf(cycleId);
+      if (repo.kind === "clone")
+        fail(
+          "invalid",
+          "a new GitHub repository can only be created for projects created in the app",
+        );
+      // Refused before anything is sent, like the backend.
+      deps.repoGuard?.assertIdle(repo.id);
+      const name = github.name.trim();
+      const owner = (github.owner ?? "").trim();
+      const nothing = (reason: GithubFallbackReason, message: string): GithubRepoOutcome => ({
+        status: "local_only",
+        reason,
+        message,
+        repo: null,
+        url: null,
+        linked: false,
+      });
+      const badPart = (p: string) => !/^[A-Za-z0-9_.-]+$/.test(p) || /^\.+$/.test(p);
+      if (badPart(name) || name.endsWith(".git") || (owner !== "" && badPart(owner)))
+        return nothing(
+          "invalid_name",
+          "The GitHub repository name may contain only letters, digits, - _ and ., so nothing was created.",
+        );
+      if (!github.confirmed)
+        return nothing(
+          "not_confirmed",
+          "The GitHub repository was not confirmed, so nothing was created.",
+        );
+      const host = apiHost(DEFAULT_API);
+      if (!host || !tokens.has(host))
+        return nothing(
+          "no_token",
+          "GitHub is not connected, so no repository was created. Connect GitHub in Settings > Connectors and try again.",
+        );
+      const full = `${owner || "demo-user"}/${name}`;
+      if (world.offline)
+        return nothing(
+          "failed",
+          "GitHub could not be reached (cannot reach api.github.com). The project was not changed.",
+        );
+      if (projectRepos.has(full.toLowerCase()))
+        return nothing(
+          "failed",
+          `${owner ? `the organization ${owner}` : "your GitHub account"} already has a repository named ${name}, or GitHub does not accept that name. The project was not changed.`,
+        );
+      projectRepos.add(full.toLowerCase());
+      const replaced = githubIdentity(repo) !== null;
+      cycles.setGithubRepo(repo.id, full, "");
+      if (replaced) forgetRepoState(repo.id);
+      return {
+        status: "created",
+        reason: null,
+        message: `Created the private GitHub repository ${full} and linked it to the project.`,
+        repo: full,
+        url: `https://github.com/${full}`,
+        linked: true,
+      };
+    },
     setTargetSecret: async (reference, value) => {
       const ref = reference.trim();
       if (!CREDENTIAL_REFERENCE.test(ref))

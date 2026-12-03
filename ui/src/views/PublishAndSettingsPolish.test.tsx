@@ -85,7 +85,10 @@ describe("P8 publishing and settings polish", () => {
     await flush();
 
     const targets = [
-      { label: "GitHub details", disabledPattern: /disabled/i },
+      {
+        label: "GitHub details",
+        disabledPattern: /GitHub repository of team-cycles[\s\S]*Save link/,
+      },
       { label: "Discord details", disabledPattern: /disabled/i },
       { label: "Notion details", disabledPattern: /disabled/i },
     ];

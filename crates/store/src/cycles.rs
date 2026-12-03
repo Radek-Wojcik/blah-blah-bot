@@ -648,6 +648,29 @@ impl Store {
         )?)
     }
 
+    /// Removes the local completions of GitHub issues (keys `#<number>`) of one project and
+    /// returns how many rows went. Other keys (`<folder>/<item>`, `draft:...`) stay. Used when
+    /// the project is moved to another repository, where `#12` would be a different issue.
+    pub fn delete_issue_task_completions(&self, cycle_id: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, 1) = '#'",
+            params![cycle_id],
+        )?)
+    }
+
+    /// How many completions of GitHub issues (keys `#<number>`) of one project there are: what
+    /// [`Store::delete_issue_task_completions`] would remove.
+    pub fn count_issue_task_completions(&self, cycle_id: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, 1) = '#'",
+            params![cycle_id],
+            |row| row.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
     /// Returns every task marked done in `cycle_id`.
     pub fn list_task_completions(&self, cycle_id: &str) -> Result<Vec<TaskCompletion>> {
         Ok(self
@@ -1419,6 +1442,32 @@ mod tests {
         assert_eq!(nomad, ["draft:m1/u0010"]);
         assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
         assert!(s.delete_task_completion("NOMAD", "").is_err());
+    }
+
+    #[test]
+    fn delete_issue_task_completions_removes_only_issue_keys_of_one_project() {
+        let s = store();
+        for (cycle, key) in [
+            ("NOMAD", "#12"),
+            ("NOMAD", "#7"),
+            ("NOMAD", "2026-11-10/t1"),
+            ("NOMAD", "draft:m1/i1"),
+            ("OTHER", "#12"),
+        ] {
+            s.set_task_done(cycle, key, true, None, 1).unwrap();
+        }
+        assert_eq!(s.count_issue_task_completions("NOMAD").unwrap(), 2);
+        assert_eq!(s.delete_issue_task_completions("NOMAD").unwrap(), 2);
+        let mut left: Vec<String> = s
+            .list_task_completions("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["2026-11-10/t1", "draft:m1/i1"]);
+        assert_eq!(s.list_task_completions("OTHER").unwrap().len(), 1);
+        assert_eq!(s.delete_issue_task_completions("NOMAD").unwrap(), 0);
     }
 
     #[test]

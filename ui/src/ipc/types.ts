@@ -723,6 +723,8 @@ export interface CycleRepoView extends CycleRepoSetting {
   /** The last attempt to update the clone failed, so what is shown may be stale. */
   offline: boolean;
   lastError: string | null;
+  /** A side effect of the last change that did not work out (the change itself is saved). */
+  warning?: string | null;
 }
 
 export type PullOutcome = "updated" | "upToDate" | "noRemote" | "failed";
@@ -1658,6 +1660,16 @@ export interface GithubRepoOutcome {
   /** `owner/name` when created. */
   repo: string | null;
   url: string | null;
+  /** False when the repository exists but could not be linked to the project (absent: linked). */
+  linked?: boolean;
+}
+
+/** What changing a project's repository would throw away, for the confirm step. */
+export interface GithubRepoChangePreview {
+  /** The change replaces or removes a linked repository, so the issue state is cleared. */
+  clears: boolean;
+  /** Local ticks of GitHub issues (`#N`) that will be forgotten. */
+  forgottenTicks: number;
 }
 
 export interface WizardCreateResult {

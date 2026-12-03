@@ -450,6 +450,30 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     now: () => DEMO_NOW + (Date.now() - startedAt),
     screenshotCount: (id) => meetings.find((m) => m.id === id)?.screenshotCount ?? 0,
     onCyclesChanged: emitCycles,
+    repoGuard: {
+      assertIdle: (repoId) => {
+        const ids = cycles
+          .listCycles()
+          .filter((c) => c.repoId === repoId)
+          .map((c) => c.id);
+        if (
+          state.status === "recording" &&
+          state.meetingId !== null &&
+          ids.includes(cycleOf(state.meetingId) ?? "")
+        )
+          fail("busy", "Stop the recording first");
+      },
+      tickCount: (repoId) =>
+        cycles
+          .listCycles()
+          .filter((c) => c.repoId === repoId)
+          .reduce((n, c) => n + briefing.issueTicks.count(c.id), 0),
+      forgetTicks: (repoId) =>
+        cycles
+          .listCycles()
+          .filter((c) => c.repoId === repoId)
+          .reduce((n, c) => n + briefing.issueTicks.forget(c.id), 0),
+    },
   });
   lock.is = publishing.isLocked;
   if (opts.offline) publishing.hooks.setOffline(true);
