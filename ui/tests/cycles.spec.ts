@@ -61,9 +61,9 @@ test.describe("projects and project settings on the mock backend", () => {
     const wizard = page.getByRole("dialog", { name: "Create New Project" });
     await wizard.getByLabel("Project name").fill("Rover two");
     await wizard.getByLabel("Project ID").fill("ROVER2");
+    // A GitHub repository is selected by default when a token is saved; this test only needs a local project.
+    await wizard.getByRole("radio", { name: /Only on this computer/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
-    // A GitHub repository is created by default; this test only needs a local project.
-    await wizard.getByLabel("Create a private GitHub repository").uncheck();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
     await expect(page.getByRole("heading", { name: "Rover two", level: 2 })).toBeVisible();

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use speakers::{
     assign_unique, centroid, select_clips_with, AddOutcome, Candidate, ClipParams, ClipSpan,
-    Decision, ProfileRef, Sample, SampleSet, Thresholds, Turn, MAX_SAMPLES,
+    Decision, ProfileRef, Sample, SampleSet, Thresholds, Turn, DEFAULT_MAX_SAMPLES,
 };
 use store::{ClipRow, ParticipantInfo, SampleRow, Store, VoiceDecision, VoiceRow};
 
@@ -815,11 +815,28 @@ pub fn remove_clip_files(
     Ok(remove_files(meeting_root, &files))
 }
 
+/// A path that stays inside the folder it is joined to: relative, with plain components only
+/// (no root, drive prefix, `.` or `..`).
+fn is_safe_relative(file: &str) -> bool {
+    use std::path::Component;
+    let path = Path::new(file);
+    !file.is_empty()
+        && !path.is_absolute()
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
+        && !file.starts_with('/')
+        && !file.starts_with(std::path::MAIN_SEPARATOR)
+}
+
 /// Delete files given relative to the recordings root, and the emptied `clips` folders.
+/// Absolute paths and paths with `..` are logged and skipped.
 pub fn remove_files(meeting_root: &Path, files: &[String]) -> usize {
     let mut removed = 0;
     let mut folders = HashSet::new();
     for f in files {
+        if !is_safe_relative(f) {
+            tracing::warn!(file = %f, "skipping a clip file outside the recordings folder");
+            continue;
+        }
         let path = meeting_root.join(f);
         if fs::remove_file(&path).is_ok() {
             removed += 1;
@@ -927,60 +944,204 @@ fn source_key(meeting_id: &str, voice_id: &str) -> String {
     format!("{meeting_id}/{voice_id}")
 }
 
-/// Teach the profile of `participant_id` the voice from this meeting.
-fn learn(
+/// Teach the profile of `participant_id` the voice from this meeting under `max_samples`.
+///
+/// The limit only prevents growth: a profile that already holds more samples than the limit
+/// is never shrunk by learning (see [`SampleSet::add_protected`]). A new sample may replace the
+/// weakest automatic sample of another meeting one-for-one; the other voices of the current
+/// meeting and manual samples are never replaced. The database changes (drop the replaced
+/// sample, its clip rows, store the new sample) happen in one transaction; clip files are
+/// deleted only after it committed, and only when `recordings_root` is known (otherwise the
+/// clip rows are kept so no row ends up without its file being handled).
+fn learn_with_limit(
     store: &Store,
     participant_id: &str,
     meeting_id: &str,
     voice: &VoiceRow,
     now_ms: i64,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
 ) -> Result<AddOutcome, store::StoreError> {
     let mut set = SampleSet::new(
         store
             .samples_of(participant_id)?
             .into_iter()
-            .map(to_sample)
+            .map(|r| Sample {
+                key: r.source_key,
+                embedding: r.embedding,
+                speech_ms: r.speech_ms,
+            })
             .collect(),
     );
-    let before: HashSet<String> = set.samples().iter().map(|s| s.key.clone()).collect();
-    let outcome = set.add(Sample {
-        key: source_key(meeting_id, &voice.voice_id),
-        embedding: voice.embedding.clone(),
-        speech_ms: voice.speech_ms,
-    });
-    if matches!(outcome, AddOutcome::Added | AddOutcome::Replaced) {
-        let after: HashSet<String> = set.samples().iter().map(|s| s.key.clone()).collect();
-        for gone in before.difference(&after) {
-            store.remove_sample(participant_id, gone)?;
-        }
-        if let Some(s) = set
-            .samples()
-            .iter()
-            .find(|s| s.key == source_key(meeting_id, &voice.voice_id))
-        {
-            store.put_sample(
-                participant_id,
-                &SampleRow {
-                    source_key: s.key.clone(),
-                    embedding: s.embedding.clone(),
-                    speech_ms: s.speech_ms,
-                },
-                now_ms,
-            )?;
-        }
+    let before: Vec<String> = set.samples().iter().map(|s| s.key.clone()).collect();
+    let new_key = source_key(meeting_id, &voice.voice_id);
+    let current_meeting_prefix = format!("{meeting_id}/");
+    let outcome = set.add_protected(
+        Sample {
+            key: new_key.clone(),
+            embedding: voice.embedding.clone(),
+            speech_ms: voice.speech_ms,
+        },
+        max_samples,
+        |key| key.starts_with(&current_meeting_prefix),
+    );
+    if !matches!(outcome, AddOutcome::Added | AddOutcome::Replaced) {
+        return Ok(outcome);
     }
-    debug_assert!(set.len() <= MAX_SAMPLES);
+    let kept: HashSet<&str> = set.samples().iter().map(|s| s.key.as_str()).collect();
+    let evicted: Vec<String> = before
+        .iter()
+        .filter(|key| !kept.contains(key.as_str()))
+        .cloned()
+        .collect();
+    let new_row = set
+        .samples()
+        .iter()
+        .find(|s| s.key == new_key)
+        .map(|s| SampleRow {
+            source_key: s.key.clone(),
+            embedding: s.embedding.clone(),
+            speech_ms: s.speech_ms,
+        });
+    let files = store.replace_samples_atomic(
+        participant_id,
+        &evicted,
+        new_row.as_ref(),
+        now_ms,
+        recordings_root.is_some(),
+    )?;
+    // Files go only after the transaction committed.
+    if let Some(root) = recordings_root {
+        remove_files(root, &files);
+    }
     Ok(outcome)
 }
 
-/// Re-learn the voices of one meeting: every voice that is named (directly or through a
-/// merge) and confirmed teaches its participant's profile; any earlier sample from the same
-/// source under another name is removed first, so a correction replaces a wrong label.
+/// One person affected by an explicit "Trim now".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimPerson {
+    pub participant_id: String,
+    pub name: String,
+    /// Automatic samples that are (or were) removed.
+    pub samples: usize,
+    /// Clip rows of the voices those samples came from.
+    pub clips: usize,
+}
+
+/// What an explicit "Trim now" affects (preview) or affected (after the run).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrimReport {
+    pub people: Vec<TrimPerson>,
+    pub samples: usize,
+    pub clips: usize,
+}
+
+/// The automatic samples an explicit trim would remove per person: only for people who hold
+/// more than `max_samples` samples, the weakest automatic ones, never manual enrollments.
+fn plan_trim(
+    store: &Store,
+    max_samples: usize,
+) -> Result<Vec<(String, Vec<String>)>, store::StoreError> {
+    let mut plan = Vec::new();
+    for (participant_id, rows) in store.all_profiles()? {
+        if rows.len() <= max_samples {
+            continue;
+        }
+        let mut set = SampleSet::new(
+            rows.into_iter()
+                .map(|r| Sample {
+                    key: r.source_key,
+                    embedding: r.embedding,
+                    speech_ms: r.speech_ms,
+                })
+                .collect(),
+        );
+        let removed = set.trim_to_limit(max_samples);
+        if !removed.is_empty() {
+            plan.push((participant_id, removed));
+        }
+    }
+    Ok(plan)
+}
+
+/// Dry run of [`trim_profiles`]: counts the samples and clips that would be removed and
+/// names the people affected. Changes nothing.
+pub fn preview_trim(store: &Store, max_samples: usize) -> Result<TrimReport, store::StoreError> {
+    let mut report = TrimReport::default();
+    for (participant_id, keys) in plan_trim(store, max_samples)? {
+        let mut clips = 0;
+        for key in &keys {
+            if let Some((meeting, voice)) = key.split_once('/') {
+                clips += store.count_voice_clips(meeting, voice)?;
+            }
+        }
+        let name = store
+            .get_participant(&participant_id)?
+            .map_or_else(|| participant_id.clone(), |p| p.name);
+        report.samples += keys.len();
+        report.clips += clips;
+        report.people.push(TrimPerson {
+            participant_id,
+            name,
+            samples: keys.len(),
+            clips,
+        });
+    }
+    Ok(report)
+}
+
+/// Explicit "Trim now": bring every profile that holds more than `max_samples` samples down
+/// to the limit by removing its weakest automatic samples and their clips. Manual enrollments
+/// are never removed, so a profile with many manual samples may stay above the limit. Each
+/// person is handled in one transaction; clip files are deleted only after it committed.
+/// This is the only code that shrinks a profile on purpose.
+pub fn trim_profiles(
+    store: &Store,
+    max_samples: usize,
+    recordings_root: &Path,
+) -> Result<TrimReport, store::StoreError> {
+    let preview = preview_trim(store, max_samples)?;
+    for (participant_id, keys) in plan_trim(store, max_samples)? {
+        let files = store.replace_samples_atomic(
+            &participant_id,
+            &keys,
+            None,
+            crate::supervisor::now_ms(),
+            true,
+        )?;
+        remove_files(recordings_root, &files);
+    }
+    Ok(preview)
+}
+
+/// Re-learn the voices of one meeting using the default per-person sample cap.
 pub fn refresh_learning(
     store: &Store,
     meeting_id: &str,
     now_ms: i64,
     speaker_threshold: f32,
+) -> Result<(), store::StoreError> {
+    refresh_learning_with_limit(
+        store,
+        meeting_id,
+        now_ms,
+        speaker_threshold,
+        DEFAULT_MAX_SAMPLES,
+        None,
+    )
+}
+
+/// Re-learn the voices of one meeting: every voice that is named (directly or through a
+/// merge) and confirmed teaches its participant's profile under `max_samples`; any earlier
+/// sample from the same source under another name is removed first, so a correction replaces
+/// a wrong label.
+pub fn refresh_learning_with_limit(
+    store: &Store,
+    meeting_id: &str,
+    now_ms: i64,
+    speaker_threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
 ) -> Result<(), store::StoreError> {
     let voices = store.list_meeting_voices(meeting_id)?;
     for v in &voices {
@@ -991,7 +1152,15 @@ pub fn refresh_learning(
             continue;
         }
         if let Some(p) = effective_participant(&voices, &v.voice_id) {
-            learn(store, &p, meeting_id, v, now_ms)?;
+            learn_with_limit(
+                store,
+                &p,
+                meeting_id,
+                v,
+                now_ms,
+                max_samples,
+                recordings_root,
+            )?;
         }
     }
     Ok(())
@@ -1075,10 +1244,42 @@ pub fn assign_voice_at(
     now_ms: i64,
     speaker_threshold: f32,
 ) -> Result<bool, store::StoreError> {
+    assign_voice_with_limit(
+        store,
+        meeting_id,
+        voice_id,
+        participant_id,
+        now_ms,
+        speaker_threshold,
+        DEFAULT_MAX_SAMPLES,
+        None,
+    )
+}
+
+/// Name a voice and update learned profiles under `max_samples`, cleaning clip files of any
+/// dropped automatic samples under `recordings_root`.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_voice_with_limit(
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    participant_id: Option<&str>,
+    now_ms: i64,
+    speaker_threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
+) -> Result<bool, store::StoreError> {
     if !store.set_voice_assignment(meeting_id, voice_id, participant_id)? {
         return Ok(false);
     }
-    refresh_learning(store, meeting_id, now_ms, speaker_threshold)?;
+    refresh_learning_with_limit(
+        store,
+        meeting_id,
+        now_ms,
+        speaker_threshold,
+        max_samples,
+        recordings_root,
+    )?;
     Ok(true)
 }
 
@@ -1111,6 +1312,30 @@ pub fn undo_voice_decision_at(
     now_ms: i64,
     speaker_threshold: f32,
 ) -> Result<bool, store::StoreError> {
+    undo_voice_decision_with_limit(
+        store,
+        meeting_id,
+        voice_id,
+        unlink_cycle_id,
+        now_ms,
+        speaker_threshold,
+        DEFAULT_MAX_SAMPLES,
+        None,
+    )
+}
+
+/// Undo a naming decision on a voice, refreshing learned samples under `max_samples`.
+#[allow(clippy::too_many_arguments)]
+pub fn undo_voice_decision_with_limit(
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    unlink_cycle_id: Option<&str>,
+    now_ms: i64,
+    speaker_threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
+) -> Result<bool, store::StoreError> {
     let voices = store.list_meeting_voices(meeting_id)?;
     let Some(voice) = voices.iter().find(|v| v.voice_id == voice_id) else {
         return Ok(false);
@@ -1119,7 +1344,14 @@ pub fn undo_voice_decision_at(
     if !store.clear_voice_assignment(meeting_id, voice_id)? {
         return Ok(false);
     }
-    refresh_learning(store, meeting_id, now_ms, speaker_threshold)?;
+    refresh_learning_with_limit(
+        store,
+        meeting_id,
+        now_ms,
+        speaker_threshold,
+        max_samples,
+        recordings_root,
+    )?;
     if let (Some(cid), Some(pid)) = (unlink_cycle_id, prev_participant.as_deref()) {
         store.remove_participant_from_project(pid, cid)?;
     }
@@ -1155,6 +1387,31 @@ pub fn merge_voice_at(
     now_ms: i64,
     speaker_threshold: f32,
 ) -> Result<bool, store::StoreError> {
+    merge_voice_with_limit(
+        store,
+        meeting_id,
+        voice_id,
+        into,
+        now_ms,
+        speaker_threshold,
+        DEFAULT_MAX_SAMPLES,
+        None,
+    )
+}
+
+/// Merge a voice into another one of the same meeting, refreshing learned samples under
+/// `max_samples`.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_voice_with_limit(
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    into: Option<&str>,
+    now_ms: i64,
+    speaker_threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
+) -> Result<bool, store::StoreError> {
     if let Some(target) = into {
         let voices = store.list_meeting_voices(meeting_id)?;
         if target == voice_id || !voices.iter().any(|v| v.voice_id == target) {
@@ -1179,7 +1436,14 @@ pub fn merge_voice_at(
     if !store.set_voice_merge(meeting_id, voice_id, into)? {
         return Ok(false);
     }
-    refresh_learning(store, meeting_id, now_ms, speaker_threshold)?;
+    refresh_learning_with_limit(
+        store,
+        meeting_id,
+        now_ms,
+        speaker_threshold,
+        max_samples,
+        recordings_root,
+    )?;
     Ok(true)
 }
 
@@ -1204,6 +1468,26 @@ pub fn confirm_automatic_at(
     now_ms: i64,
     threshold: f32,
 ) -> Result<usize, store::StoreError> {
+    confirm_automatic_with_limit(
+        store,
+        meeting_id,
+        now_ms,
+        threshold,
+        DEFAULT_MAX_SAMPLES,
+        None,
+    )
+}
+
+/// Accept every automatic match of a meeting that is not yet confirmed at `threshold`, updating
+/// learned samples under `max_samples`.
+pub fn confirm_automatic_with_limit(
+    store: &Store,
+    meeting_id: &str,
+    now_ms: i64,
+    threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
+) -> Result<usize, store::StoreError> {
     let mut n = 0;
     for v in store.list_meeting_voices(meeting_id)? {
         if v.decision == VoiceDecision::Auto && !store::voice_confirmed_at_threshold(&v, threshold)
@@ -1214,7 +1498,14 @@ pub fn confirm_automatic_at(
             }
         }
     }
-    refresh_learning(store, meeting_id, now_ms, threshold)?;
+    refresh_learning_with_limit(
+        store,
+        meeting_id,
+        now_ms,
+        threshold,
+        max_samples,
+        recordings_root,
+    )?;
     Ok(n)
 }
 
@@ -3063,5 +3354,442 @@ mod tests {
             Some("jan")
         );
         assert!(!by_id.contains_key("pid-10-2:SPEAKER_01"));
+    }
+
+    #[test]
+    fn sample_cap_drops_lowest_quality_auto_and_clip_file_and_recomputes_centroid() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sample-cap-trim");
+        s.create_participant("p1", "Alice", 1).unwrap();
+
+        // 1 manual enrollment (shorter than auto samples, must never be deleted).
+        s.put_sample(
+            "p1",
+            &SampleRow {
+                source_key: "manual_enroll".into(),
+                embedding: vec![1.0, 0.0],
+                speech_ms: 6_000,
+            },
+            1,
+        )
+        .unwrap();
+
+        // Create 3 meetings with clips on disk for automatic samples.
+        let meetings = [
+            ("m1", 8_000u64, vec![0.0f32, 1.0]), // lowest-quality auto -> should be dropped
+            ("m2", 15_000u64, vec![1.0f32, 0.0]), // kept
+            ("m3", 20_000u64, vec![1.0f32, 0.0]), // triggers cap of 3
+        ];
+        for (idx, (mid, speech_ms, emb)) in meetings.iter().enumerate() {
+            s.create_meeting(&Meeting {
+                id: (*mid).into(),
+                title: (*mid).into(),
+                started_unix_ms: (idx as i64 + 1) * 1000,
+                duration_ms: Some(30_000),
+                state: MeetingState::Stopped,
+                dir: (*mid).into(),
+            })
+            .unwrap();
+            s.put_meeting_voices(
+                mid,
+                &[VoiceRow {
+                    voice_id: "sys:SPEAKER_00".into(),
+                    track: "sys".into(),
+                    label: "SPEAKER_00".into(),
+                    embedding: emb.clone(),
+                    speech_ms: *speech_ms,
+                    decision: VoiceDecision::Unknown,
+                    score: None,
+                    matched_participant: None,
+                    assigned_participant: None,
+                    confirmed: false,
+                    auto_confirmed: false,
+                    merged_into: None,
+                }],
+            )
+            .unwrap();
+            let clip_rel = format!("{mid}/clips/sys_SPEAKER_00-0.wav");
+            let clip_abs = root.join(&clip_rel);
+            fs::create_dir_all(clip_abs.parent().unwrap()).unwrap();
+            fs::write(&clip_abs, b"RIFFdemo").unwrap();
+            s.replace_clips(
+                mid,
+                "sys:SPEAKER_00",
+                &[ClipRow {
+                    voice_id: "sys:SPEAKER_00".into(),
+                    idx: 0,
+                    file: clip_rel,
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    text: "hello".into(),
+                }],
+                (idx as i64 + 1) * 1000,
+            )
+            .unwrap();
+        }
+
+        // Assign m1 and m2 with limit = 3 -> fills all 3 slots (manual + m1 + m2).
+        assign_voice_with_limit(
+            &s,
+            "m1",
+            "sys:SPEAKER_00",
+            Some("p1"),
+            10,
+            0.75,
+            3,
+            Some(&root),
+        )
+        .unwrap();
+        assign_voice_with_limit(
+            &s,
+            "m2",
+            "sys:SPEAKER_00",
+            Some("p1"),
+            20,
+            0.75,
+            3,
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(s.samples_of("p1").unwrap().len(), 3);
+        let centroid_before = load_profiles(&s).unwrap()[0].centroid.clone();
+        assert!(
+            centroid_before[1] > 0.1,
+            "m1 [0,1] should pull centroid before trim"
+        );
+
+        // Assign m3 with limit = 3 -> drops m1 (lowest speech_ms auto), deletes m1's clip file
+        // and clip row, keeps manual_enroll and m2, and recomputes centroid cleanly.
+        assign_voice_with_limit(
+            &s,
+            "m3",
+            "sys:SPEAKER_00",
+            Some("p1"),
+            30,
+            0.75,
+            3,
+            Some(&root),
+        )
+        .unwrap();
+
+        let keys: Vec<String> = s
+            .samples_of("p1")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.source_key)
+            .collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains(&"manual_enroll".to_string()));
+        assert!(keys.contains(&"m2/sys:SPEAKER_00".to_string()));
+        assert!(keys.contains(&"m3/sys:SPEAKER_00".to_string()));
+        assert!(!keys.contains(&"m1/sys:SPEAKER_00".to_string()));
+
+        // m1 clip row and file are deleted; m2 and m3 clips remain intact.
+        assert!(s.list_clips("m1").unwrap().is_empty());
+        assert!(!root.join("m1/clips/sys_SPEAKER_00-0.wav").exists());
+        assert!(root.join("m2/clips/sys_SPEAKER_00-0.wav").exists());
+        assert!(root.join("m3/clips/sys_SPEAKER_00-0.wav").exists());
+
+        // Recomputed centroid reflects only [1, 0] samples (manual + m2 + m3).
+        let centroid_after = load_profiles(&s).unwrap()[0].centroid.clone();
+        assert!((centroid_after[0] - 1.0).abs() < 1e-5);
+        assert!(centroid_after[1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn sample_cap_all_manual_never_deletes_manual_or_adds_auto() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sample-cap-manual-only");
+        s.create_participant("p1", "Bob", 1).unwrap();
+        for key in ["manual_enroll", "manual_enroll:2", "manual_enroll:3"] {
+            s.put_sample(
+                "p1",
+                &SampleRow {
+                    source_key: key.into(),
+                    embedding: vec![1.0, 0.0],
+                    speech_ms: 10_000,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "m1".into(),
+            started_unix_ms: 1000,
+            duration_ms: Some(60_000),
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        s.put_meeting_voices(
+            "m1",
+            &[VoiceRow {
+                voice_id: "sys:SPEAKER_00".into(),
+                track: "sys".into(),
+                label: "SPEAKER_00".into(),
+                embedding: vec![0.0, 1.0],
+                speech_ms: 60_000,
+                decision: VoiceDecision::Unknown,
+                score: None,
+                matched_participant: None,
+                assigned_participant: None,
+                confirmed: false,
+                auto_confirmed: false,
+                merged_into: None,
+            }],
+        )
+        .unwrap();
+
+        assign_voice_with_limit(
+            &s,
+            "m1",
+            "sys:SPEAKER_00",
+            Some("p1"),
+            10,
+            0.75,
+            3,
+            Some(&root),
+        )
+        .unwrap();
+
+        let keys: Vec<String> = s
+            .samples_of("p1")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.source_key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["manual_enroll", "manual_enroll:2", "manual_enroll:3"]
+        );
+    }
+
+    /// A stopped meeting with one more voice (assigned to nobody) and a clip file on disk.
+    fn seed_voice(s: &Store, root: &Path, mid: &str, voice_id: &str, ms: u64, emb: &[f32]) {
+        if s.get_meeting(mid).unwrap().is_none() {
+            s.create_meeting(&Meeting {
+                id: mid.into(),
+                title: mid.into(),
+                started_unix_ms: 1000,
+                duration_ms: Some(30_000),
+                state: MeetingState::Stopped,
+                dir: mid.into(),
+            })
+            .unwrap();
+        }
+        let mut rows = s.list_meeting_voices(mid).unwrap();
+        rows.push(voice(voice_id, emb.to_vec(), ms));
+        s.put_meeting_voices(mid, &rows).unwrap();
+        let rel = format!("{mid}/clips/{}-0.wav", voice_id.replace(':', "_"));
+        let abs = root.join(&rel);
+        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        fs::write(&abs, b"RIFFdemo").unwrap();
+        s.replace_clips(
+            mid,
+            voice_id,
+            &[ClipRow {
+                voice_id: voice_id.into(),
+                idx: 0,
+                file: rel,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: String::new(),
+            }],
+            1,
+        )
+        .unwrap();
+    }
+
+    fn put_auto_sample(s: &Store, pid: &str, mid: &str, voice_id: &str, ms: u64, at: i64) {
+        s.put_sample(
+            pid,
+            &SampleRow {
+                source_key: format!("{mid}/{voice_id}"),
+                embedding: vec![1.0, 0.0],
+                speech_ms: ms,
+            },
+            at,
+        )
+        .unwrap();
+    }
+
+    fn sample_keys(s: &Store, pid: &str) -> Vec<String> {
+        let mut keys: Vec<String> = s
+            .samples_of(pid)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.source_key)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn legacy_profile_over_the_limit_is_not_trimmed_by_learning() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("legacy-no-trim");
+        s.create_participant("p1", "Carol", 1).unwrap();
+        for i in 0..12u64 {
+            let mid = format!("old{i}");
+            seed_voice(&s, &root, &mid, "sys:S0", 6_000 + i * 100, &[1.0, 0.0]);
+            put_auto_sample(&s, "p1", &mid, "sys:S0", 6_000 + i * 100, i as i64 + 1);
+        }
+        // A shorter newcomer is not added; a longer one swaps one-for-one. Never fewer than 12.
+        seed_voice(&s, &root, "new1", "sys:S0", 5_100, &[1.0, 0.0]);
+        assign_voice_with_limit(&s, "new1", "sys:S0", Some("p1"), 50, 0.75, 5, Some(&root))
+            .unwrap();
+        assert_eq!(s.samples_of("p1").unwrap().len(), 12);
+        seed_voice(&s, &root, "new2", "sys:S0", 90_000, &[1.0, 0.0]);
+        assign_voice_with_limit(&s, "new2", "sys:S0", Some("p1"), 60, 0.75, 5, Some(&root))
+            .unwrap();
+        let keys = sample_keys(&s, "p1");
+        assert_eq!(keys.len(), 12);
+        assert!(keys.contains(&"new2/sys:S0".to_string()));
+        assert!(!keys.contains(&"old0/sys:S0".to_string()));
+        // Only the replaced sample lost its clip.
+        assert!(!root.join("old0/clips/sys_S0-0.wav").exists());
+        assert!(root.join("old1/clips/sys_S0-0.wav").exists());
+    }
+
+    #[test]
+    fn two_voices_of_one_person_in_one_meeting_do_not_evict_each_other() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("two-voices");
+        s.create_participant("p1", "Dana", 1).unwrap();
+        seed_voice(&s, &root, "old1", "sys:S0", 6_000, &[1.0, 0.0]);
+        seed_voice(&s, &root, "old2", "sys:S0", 7_000, &[1.0, 0.0]);
+        put_auto_sample(&s, "p1", "old1", "sys:S0", 6_000, 1);
+        put_auto_sample(&s, "p1", "old2", "sys:S0", 7_000, 2);
+        seed_voice(&s, &root, "cur", "sys:S0", 50_000, &[1.0, 0.0]);
+        seed_voice(&s, &root, "cur", "mic:S1", 60_000, &[1.0, 0.0]);
+
+        assign_voice_with_limit(&s, "cur", "sys:S0", Some("p1"), 10, 0.75, 2, Some(&root)).unwrap();
+        assign_voice_with_limit(&s, "cur", "mic:S1", Some("p1"), 20, 0.75, 2, Some(&root)).unwrap();
+
+        assert_eq!(
+            sample_keys(&s, "p1"),
+            vec!["cur/mic:S1".to_string(), "cur/sys:S0".to_string()]
+        );
+        // The clips of the current meeting are untouched; the replaced old ones are gone.
+        assert!(root.join("cur/clips/sys_S0-0.wav").exists());
+        assert!(root.join("cur/clips/mic_S1-0.wav").exists());
+        assert_eq!(s.list_clips("cur").unwrap().len(), 2);
+        assert!(!root.join("old1/clips/sys_S0-0.wav").exists());
+        assert!(!root.join("old2/clips/sys_S0-0.wav").exists());
+    }
+
+    #[test]
+    fn without_a_recordings_root_clip_rows_are_kept() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("no-root");
+        s.create_participant("p1", "Eve", 1).unwrap();
+        seed_voice(&s, &root, "old1", "sys:S0", 6_000, &[1.0, 0.0]);
+        put_auto_sample(&s, "p1", "old1", "sys:S0", 6_000, 1);
+        seed_voice(&s, &root, "new", "sys:S0", 50_000, &[1.0, 0.0]);
+        assign_voice_with_limit(&s, "new", "sys:S0", Some("p1"), 10, 0.75, 1, None).unwrap();
+        assert_eq!(sample_keys(&s, "p1"), vec!["new/sys:S0".to_string()]);
+        assert_eq!(s.list_clips("old1").unwrap().len(), 1);
+        assert!(root.join("old1/clips/sys_S0-0.wav").exists());
+    }
+
+    #[test]
+    fn remove_files_rejects_absolute_and_parent_paths() {
+        let root = tempdir("remove-files-paths");
+        let outside = tempdir("remove-files-outside");
+        let victim = outside.join("victim.wav");
+        fs::write(&victim, b"keep").unwrap();
+        fs::create_dir_all(root.join("m/clips")).unwrap();
+        fs::write(root.join("m/clips/ok.wav"), b"x").unwrap();
+        let escaping =
+            "../".to_string() + outside.file_name().unwrap().to_str().unwrap() + "/victim.wav";
+        let removed = remove_files(
+            &root,
+            &[
+                victim.to_string_lossy().into_owned(),
+                escaping,
+                "m/../../escape.wav".into(),
+                String::new(),
+                "m/clips/ok.wav".into(),
+            ],
+        );
+        assert_eq!(removed, 1);
+        assert!(victim.exists(), "files outside the root must survive");
+        assert!(!root.join("m/clips/ok.wav").exists());
+    }
+
+    #[test]
+    fn trim_now_removes_only_weakest_auto_samples_and_their_clips() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("trim-now");
+        s.create_participant("p1", "Frank", 1).unwrap();
+        s.create_participant("p2", "Gina", 2).unwrap();
+        s.put_sample(
+            "p1",
+            &SampleRow {
+                source_key: "manual_enroll".into(),
+                embedding: vec![1.0, 0.0],
+                speech_ms: 5_000,
+            },
+            1,
+        )
+        .unwrap();
+        for i in 0..7u64 {
+            let mid = format!("a{i}");
+            seed_voice(&s, &root, &mid, "sys:S0", 6_000 + i * 1_000, &[1.0, 0.0]);
+            put_auto_sample(&s, "p1", &mid, "sys:S0", 6_000 + i * 1_000, i as i64 + 2);
+        }
+        for i in 0..3u64 {
+            let mid = format!("b{i}");
+            seed_voice(&s, &root, &mid, "sys:S0", 9_000, &[1.0, 0.0]);
+            put_auto_sample(&s, "p2", &mid, "sys:S0", 9_000, i as i64 + 1);
+        }
+
+        let preview = preview_trim(&s, 5).unwrap();
+        assert_eq!(preview.samples, 3);
+        assert_eq!(preview.clips, 3);
+        assert_eq!(preview.people.len(), 1);
+        assert_eq!(preview.people[0].name, "Frank");
+        // The preview changes nothing.
+        assert_eq!(s.samples_of("p1").unwrap().len(), 8);
+
+        let done = trim_profiles(&s, 5, &root).unwrap();
+        assert_eq!(done, preview);
+        let keys = sample_keys(&s, "p1");
+        assert_eq!(keys.len(), 5);
+        assert!(keys.contains(&"manual_enroll".to_string()));
+        for gone in ["a0", "a1", "a2"] {
+            assert!(!keys.contains(&format!("{gone}/sys:S0")));
+            assert!(!root.join(format!("{gone}/clips/sys_S0-0.wav")).exists());
+        }
+        assert!(root.join("a3/clips/sys_S0-0.wav").exists());
+        // The person under the limit is untouched.
+        assert_eq!(s.samples_of("p2").unwrap().len(), 3);
+        assert!(root.join("b0/clips/sys_S0-0.wav").exists());
+        // A second run has nothing left to do.
+        assert!(preview_trim(&s, 5).unwrap().people.is_empty());
+    }
+
+    #[test]
+    fn trim_now_never_removes_manual_samples() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("trim-now-manual");
+        s.create_participant("p1", "Hank", 1).unwrap();
+        for key in ["manual_enroll", "manual_enroll:2", "manual_enroll:3"] {
+            s.put_sample(
+                "p1",
+                &SampleRow {
+                    source_key: key.into(),
+                    embedding: vec![1.0, 0.0],
+                    speech_ms: 9_000,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        assert!(preview_trim(&s, 1).unwrap().people.is_empty());
+        let done = trim_profiles(&s, 1, &root).unwrap();
+        assert_eq!(done.samples, 0);
+        assert_eq!(s.samples_of("p1").unwrap().len(), 3);
     }
 }

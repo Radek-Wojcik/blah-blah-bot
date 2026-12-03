@@ -13,11 +13,11 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     const wizard = page.getByRole("dialog", { name: "Create New Project" });
     await wizard.getByLabel("Project name").fill("Orbit Launch");
     await expect(wizard.getByLabel("Project ID")).toHaveValue("ORBIT-LAUNCH");
+    // A GitHub repository is selected by default when a token is saved; this flow only needs a local project.
+    await wizard.getByRole("radio", { name: /Only on this computer/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
 
     await wizard.getByLabel("Report language").selectOption("en");
-    // A GitHub repository is created by default; this flow only needs a local project.
-    await wizard.getByLabel("Create a private GitHub repository").uncheck();
     await wizard
       .getByLabel("Automatically save a Markdown (.md) note to a local folder after processing")
       .check();
@@ -76,9 +76,12 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     await page.goto(`${MAIN}&rate=200`);
     await page.getByRole("button", { name: "Record", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Record", level: 2 })).toBeVisible();
+    await expect(page.getByLabel("Recording shortcuts")).toContainText("Ctrl+Alt+Shift+F9");
+    await page.getByRole("button", { name: "Recording tips" }).click();
     await expect(page.getByRole("complementary", { name: "Recording tips" })).toContainText(
       "Ctrl+Alt+Shift+F9",
     );
+    await page.getByRole("button", { name: "Close recording tips" }).click();
 
     const eq = page.getByRole("img", { name: /Audio waveform/ });
     await expect(eq).toHaveAttribute("data-active", "false");
@@ -241,6 +244,8 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
 
     // Record tab reflects the updated hotkey and allows direct capture.
     await page.getByRole("button", { name: "Record", exact: true }).click();
+    await expect(page.getByLabel("Recording shortcuts")).toContainText("Ctrl+F9");
+    await page.getByRole("button", { name: "Recording tips" }).click();
     await expect(page.locator("#record-view-record-hotkey")).toHaveText("Ctrl+F9");
 
     // Mouse side buttons navigate Back (button 3) and Forward (button 4).

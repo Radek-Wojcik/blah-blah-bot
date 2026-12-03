@@ -48,6 +48,14 @@ function findButton(text: string): HTMLButtonElement {
   return btn;
 }
 
+function findRadio(text: string): HTMLButtonElement {
+  const radio = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((b) =>
+    b.textContent?.includes(text),
+  );
+  if (!radio) throw new Error(`Radio not found: ${text}`);
+  return radio;
+}
+
 async function click(el: HTMLElement) {
   await act(async () => {
     el.click();
@@ -66,8 +74,8 @@ interface Opened {
   onCreated: ReturnType<typeof vi.fn>;
 }
 
-/** Opens the wizard on step 2 of a new project "Lunar Scout", with the GitHub box ticked (its default). */
-async function openOnStepTwo(opts: MockOptions, tick = true): Promise<Opened> {
+/** Opens the wizard on step 1 with "Lunar Scout" filled in. */
+async function openWizard(opts: MockOptions = {}): Promise<Opened> {
   const backend = createMockBackend({ clockRate: 0, ...opts });
   const onCreated = vi.fn();
   await act(async () => {
@@ -79,19 +87,45 @@ async function openOnStepTwo(opts: MockOptions, tick = true): Promise<Opened> {
   });
   await flush();
   await setInputValue(input("Project name"), "Lunar Scout");
-  await click(findButton("Next"));
-  if (!tick) await click(input("Create a private GitHub repository"));
   return { backend, onCreated };
 }
 
-describe("project wizard: private GitHub repository", () => {
+describe("project wizard: 3-card setup and private GitHub repository", () => {
+  it("shows 3 setup cards and selects GitHub by default when a token is saved, otherwise local", async () => {
+    await openWizard({});
+    const radios = host.querySelectorAll('[role="radio"]');
+    expect(radios.length).toBe(3);
+    expect(findRadio("New private GitHub repository").getAttribute("aria-checked")).toBe("true");
+    expect(findRadio("Only on this computer (no GitHub)").getAttribute("aria-checked")).toBe(
+      "false",
+    );
+    expect(findRadio("Connect existing repository").getAttribute("aria-checked")).toBe("false");
+
+    // Re-render without a saved GitHub token: default card becomes "Only on this computer".
+    act(() => root.unmount());
+    root = createRoot(host);
+    await openWizard({ noGithubToken: true });
+    expect(findRadio("New private GitHub repository").getAttribute("aria-checked")).toBe("false");
+    expect(findRadio("Only on this computer (no GitHub)").getAttribute("aria-checked")).toBe(
+      "true",
+    );
+  });
+
   it("with a saved token: explains, asks to confirm, and only then creates the repository", async () => {
-    const { backend, onCreated } = await openOnStepTwo({});
+    const { backend, onCreated } = await openWizard({});
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     const plain = vi.spyOn(backend, "wizardCreateProject");
 
     expect(host.textContent).toContain("A saved GitHub token was found");
     expect(host.textContent).toContain("Will create: lunar-scout (in your account), private.");
+
+    await click(findButton("Next"));
+    // Step 2 has no GitHub checkbox and no Discord webhook reference field.
+    expect(host.querySelector('input[aria-label="Create a private GitHub repository"]')).toBeNull();
+    expect(host.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
+    expect(host.textContent).toContain(
+      "Discord and Notion are connected later in Project settings > Integrations",
+    );
 
     await click(findButton("Create project"));
     // The confirm step explains what will be created and nothing has been sent yet.
@@ -107,7 +141,12 @@ describe("project wizard: private GitHub repository", () => {
     await click(findButton("Create repository & project"));
     expect(withGithub).toHaveBeenCalledTimes(1);
     expect(withGithub).toHaveBeenCalledWith(
-      expect.objectContaining({ mode: "auto", id: "LUNAR-SCOUT", name: "Lunar Scout" }),
+      expect.objectContaining({
+        mode: "auto",
+        id: "LUNAR-SCOUT",
+        name: "Lunar Scout",
+        discordWebhookRef: null,
+      }),
       { name: "lunar-scout", owner: null, confirmed: true },
     );
     const done = host.querySelector('section[aria-label="Project created"]');
@@ -122,11 +161,12 @@ describe("project wizard: private GitHub repository", () => {
     expect(repos.some((r) => r.githubRepo === "demo-user/lunar-scout")).toBe(true);
   });
 
-  it("uses the owner/name field as an organization repository and shows it in the confirm step", async () => {
-    const { backend } = await openOnStepTwo({});
+  it("uses the owner/name field on card 1 as an organization repository and shows it in the confirm step", async () => {
+    const { backend } = await openWizard({});
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     await setInputValue(input("GitHub repository"), "demo-org/lunar-notes");
-    await click(input("Create a private GitHub repository"));
+    expect(host.textContent).toContain("Will create: demo-org/lunar-notes, private.");
+    await click(findButton("Next"));
     await click(findButton("Create project"));
     expect(host.textContent).toContain("demo-org/lunar-notes");
     expect(host.textContent).toContain("demo-org (an organization");
@@ -141,33 +181,86 @@ describe("project wizard: private GitHub repository", () => {
     );
   });
 
-  it("refuses a malformed owner/name before the confirm step", async () => {
-    const { backend } = await openOnStepTwo({});
+  it("refuses a malformed owner/name on card 1 before advancing or confirming", async () => {
+    const { backend } = await openWizard({});
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     await setInputValue(input("GitHub repository"), "not a repo");
-    await click(input("Create a private GitHub repository"));
     expect(host.textContent).toContain("Write the GitHub repository as owner/name");
-    await click(findButton("Create project"));
-    expect(
-      host.querySelector('section[aria-label="Confirm the new GitHub repository"]'),
-    ).toBeNull();
+    expect(findButton("Next").disabled).toBe(true);
     expect(withGithub).not.toHaveBeenCalled();
   });
 
   it("can fall back to a local-only project from the confirm step without any GitHub call", async () => {
-    const { backend, onCreated } = await openOnStepTwo({});
+    const { backend, onCreated } = await openWizard({});
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
+    const plain = vi.spyOn(backend, "wizardCreateProject");
+    await setInputValue(input("GitHub repository"), "demo-org/lunar-notes");
+    await click(findButton("Next"));
     await click(findButton("Create project"));
     await click(findButton("Create local project only"));
     expect(withGithub).not.toHaveBeenCalled();
+    expect(plain).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "auto", githubRepo: null, discordWebhookRef: null }),
+    );
     expect(onCreated).toHaveBeenCalledWith("LUNAR-SCOUT");
   });
 
-  it("without a saved token: says so, sends nothing and creates a local-only project with a message", async () => {
-    const { backend, onCreated } = await openOnStepTwo({ noGithubToken: true });
+  it("card 2 (local only) calls wizardCreateProject with no GitHub and no confirm step", async () => {
+    const { backend, onCreated } = await openWizard({});
+    const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
+    const plain = vi.spyOn(backend, "wizardCreateProject");
+
+    await click(findRadio("Only on this computer (no GitHub)"));
+    expect(host.textContent).toContain("Everything stays in a local folder");
+    await click(findButton("Next"));
+    await click(findButton("Create project"));
+
+    expect(withGithub).not.toHaveBeenCalled();
+    expect(plain).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "auto",
+        id: "LUNAR-SCOUT",
+        name: "Lunar Scout",
+        githubRepo: null,
+        discordWebhookRef: null,
+      }),
+    );
+    expect(onCreated).toHaveBeenCalledWith("LUNAR-SCOUT");
+  });
+
+  it("card 3 (connect existing repository) passes remoteUrl and optional githubRepo to wizardCreateProject", async () => {
+    const { backend, onCreated } = await openWizard({});
+    const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
+    const plain = vi.spyOn(backend, "wizardCreateProject");
+
+    await click(findRadio("Connect existing repository"));
+    await setInputValue(
+      input("Remote repository URL"),
+      "https://github.com/demo-org/lunar-scout.git",
+    );
+    await setInputValue(input("GitHub repository"), "demo-org/lunar-scout");
+    await click(findButton("Next"));
+    await click(findButton("Create project"));
+
+    expect(withGithub).not.toHaveBeenCalled();
+    expect(plain).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "existing",
+        remoteUrl: "https://github.com/demo-org/lunar-scout.git",
+        githubRepo: "demo-org/lunar-scout",
+        discordWebhookRef: null,
+      }),
+    );
+    expect(onCreated).toHaveBeenCalledWith("LUNAR-SCOUT");
+  });
+
+  it("without a saved token: selecting card 1 says so, sends nothing and creates a local-only project with a message", async () => {
+    const { backend, onCreated } = await openWizard({ noGithubToken: true });
     expect((await backend.githubRepoStatus()).tokenSet).toBe(false);
+    await click(findRadio("New private GitHub repository"));
     expect(host.textContent).toContain("GitHub is not connected");
 
+    await click(findButton("Next"));
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     await click(findButton("Create project"));
     // No token: there is nothing to confirm, so no confirm step.
@@ -193,8 +286,9 @@ describe("project wizard: private GitHub repository", () => {
     ["name-taken" as const, "already has a repository named lunar-scout"],
     ["offline" as const, "GitHub could not be reached"],
   ])("when GitHub fails (%s): falls back to a local project and shows why", async (fault, text) => {
-    const { backend, onCreated } = await openOnStepTwo({ githubCreateFault: fault });
+    const { backend, onCreated } = await openWizard({ githubCreateFault: fault });
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
+    await click(findButton("Next"));
     await click(findButton("Create project"));
     await click(findButton("Create repository & project"));
     expect(withGithub).toHaveBeenCalledTimes(1);
@@ -208,49 +302,6 @@ describe("project wizard: private GitHub repository", () => {
     expect(
       (await backend.listCycleRepos()).some((r) => (r.githubRepo ?? "").includes("lunar-scout")),
     ).toBe(false);
-  });
-
-  it("creates the repository by default in auto mode, never without the confirm step", async () => {
-    const { backend } = await openOnStepTwo({});
-    const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
-    const plain = vi.spyOn(backend, "wizardCreateProject");
-    expect(input("Create a private GitHub repository").checked).toBe(true);
-    await click(findButton("Create project"));
-    expect(
-      host.querySelector('section[aria-label="Confirm the new GitHub repository"]'),
-    ).not.toBeNull();
-    expect(withGithub).not.toHaveBeenCalled();
-    expect(plain).not.toHaveBeenCalled();
-    await click(findButton("Create repository & project"));
-    expect(withGithub).toHaveBeenCalledTimes(1);
-  });
-
-  it("an owner/name typed only to link an existing repository is linked, not created", async () => {
-    const { backend, onCreated } = await openOnStepTwo({});
-    const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
-    const plain = vi.spyOn(backend, "wizardCreateProject");
-    await setInputValue(input("GitHub repository"), "demo-org/lunar-scout");
-    expect(input("Create a private GitHub repository").checked).toBe(false);
-    await click(findButton("Create project"));
-    expect(withGithub).not.toHaveBeenCalled();
-    expect(plain).toHaveBeenCalledWith(
-      expect.objectContaining({ githubRepo: "demo-org/lunar-scout" }),
-    );
-    expect(onCreated).toHaveBeenCalledWith("LUNAR-SCOUT");
-  });
-
-  it("keeps the plain flow when the box is not ticked and Discord stays a manual field", async () => {
-    const { backend, onCreated } = await openOnStepTwo({}, false);
-    const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
-    const plain = vi.spyOn(backend, "wizardCreateProject");
-    expect(host.textContent).toContain("Discord is never set up automatically");
-    await setInputValue(input("Discord webhook reference"), "cred:discord/lunar");
-    await click(findButton("Create project"));
-    expect(withGithub).not.toHaveBeenCalled();
-    expect(plain).toHaveBeenCalledWith(
-      expect.objectContaining({ discordWebhookRef: "cred:discord/lunar", githubRepo: null }),
-    );
-    expect(onCreated).toHaveBeenCalledWith("LUNAR-SCOUT");
   });
 });
 

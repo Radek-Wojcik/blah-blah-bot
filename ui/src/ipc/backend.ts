@@ -32,6 +32,7 @@ import type {
   GithubDevicePoll,
   GithubDeviceStart,
   GlobalVoiceProfile,
+  VoiceTrimReport,
   ImportMeetingInput,
   ImportProgress,
   JobView,
@@ -194,6 +195,15 @@ export interface Backend {
   deleteParticipant(participantId: string): Promise<void>;
   /** Delete every profile, stored voice embedding and sample clip. */
   deleteVoiceData(): Promise<void>;
+  /**
+   * Change only the "voice samples per person" limit (3 to 5). The general settings form never
+   * changes it, so a stale form cannot overwrite it.
+   */
+  setVoiceSamplesPerPerson(value: number): Promise<void>;
+  /** What "Trim now" would remove for this limit: nothing is changed. */
+  previewVoiceTrim(maxSamples: number): Promise<VoiceTrimReport>;
+  /** Explicit "Trim now": remove the weakest automatic samples above the limit and their clips. */
+  trimVoiceSamples(maxSamples: number): Promise<VoiceTrimReport>;
 
   getProcessingSettings(): Promise<ProcessingSettings>;
   saveProcessingSettings(settings: ProcessingSettings): Promise<void>;

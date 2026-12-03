@@ -10,6 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, Store, StoreError};
 
+/// Most automatic voice samples kept when two profiles are merged.
+pub const MERGE_MAX_AUTO_SAMPLES: usize = 20;
+/// Sanity cap for manually enrolled samples kept when two profiles are merged. Manual samples
+/// are never dropped by the automatic cap; this bound only stops unbounded growth.
+pub const MERGE_MAX_MANUAL_SAMPLES: usize = 20;
+
+fn is_manual_key(key: &str) -> bool {
+    key == "manual_enroll" || key.starts_with("manual_enroll:")
+}
+
 /// A person who can be named as a speaker. `cycle_id` is the cycle the participant belongs
 /// to; `None` is the legacy local list of participants made before cycles existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,7 +560,10 @@ impl Store {
 
     /// Merge `drop_id` into `keep_id` transactionally:
     /// - Rejects self-merge or merging two participants who share any project in `project_people`.
-    /// - Consolidates `voice_samples` keeping up to 20 longest samples (deduped by `source_key`).
+    /// - Consolidates `voice_samples`: automatic samples (deduped by `source_key`) are capped at
+    ///   [`MERGE_MAX_AUTO_SAMPLES`] longest; manually enrolled samples are never dropped (up to
+    ///   [`MERGE_MAX_MANUAL_SAMPLES`], a sanity cap) and both participants' manual enrollments
+    ///   are kept: a colliding key of the dropped participant is renamed.
     /// - Repoints `meeting_voices` (`matched_participant`, `assigned_participant`).
     /// - Moves `project_people` memberships from `drop_id` to `keep_id`.
     /// - Transfers `sample_clip_file` if `keep_id` has none.
@@ -561,7 +574,6 @@ impl Store {
                 "cannot merge a participant with itself".into(),
             ));
         }
-        const MAX_SAMPLES: usize = 20;
         let tx = self.conn.unchecked_transaction()?;
         let keep_clip: Option<String> = tx
             .query_row(
@@ -596,24 +608,44 @@ impl Store {
             )));
         }
 
-        // Consolidate voice_samples with MAX_SAMPLES = 20 cap.
+        // Consolidate voice_samples; manual enrollments are kept apart from the automatic cap.
         let mut by_key: HashMap<String, (Vec<u8>, i64, i64)> = HashMap::new();
+        let mut manual: Vec<(String, Vec<u8>, i64, i64)> = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT source_key, embedding, speech_ms, created_unix_ms
+                "SELECT participant_id, source_key, embedding, speech_ms, created_unix_ms
                  FROM voice_samples
-                 WHERE participant_id IN (?1, ?2)",
+                 WHERE participant_id IN (?1, ?2)
+                 ORDER BY (participant_id = ?1) DESC, source_key",
             )?;
             let rows = stmt.query_map(params![keep_id, drop_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?;
+            let mut taken_manual: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for row in rows {
-                let (key, emb, speech_ms, created) = row?;
+                let (owner, key, emb, speech_ms, created) = row?;
+                if is_manual_key(&key) {
+                    // Keep every manual enrollment; rename a colliding key of the dropped one.
+                    let mut final_key = key.clone();
+                    if taken_manual.contains(&final_key) {
+                        final_key = format!("manual_enroll:merged-{owner}");
+                        let mut n = 2;
+                        while taken_manual.contains(&final_key) {
+                            final_key = format!("manual_enroll:merged-{owner}-{n}");
+                            n += 1;
+                        }
+                    }
+                    taken_manual.insert(final_key.clone());
+                    manual.push((final_key, emb, speech_ms, created));
+                    continue;
+                }
                 by_key
                     .entry(key)
                     .and_modify(|cur| {
@@ -624,12 +656,15 @@ impl Store {
                     .or_insert((emb, speech_ms, created));
             }
         }
+        manual.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        manual.truncate(MERGE_MAX_MANUAL_SAMPLES);
         let mut consolidated: Vec<(String, Vec<u8>, i64, i64)> = by_key
             .into_iter()
             .map(|(k, (emb, ms, ts))| (k, emb, ms, ts))
             .collect();
         consolidated.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        consolidated.truncate(MAX_SAMPLES);
+        consolidated.truncate(MERGE_MAX_AUTO_SAMPLES);
+        consolidated.extend(manual);
 
         tx.execute(
             "DELETE FROM voice_samples WHERE participant_id IN (?1, ?2)",
@@ -1099,6 +1134,79 @@ impl Store {
             params![meeting_id],
         )?;
         Ok(files)
+    }
+
+    /// Remove the samples `remove_keys` of one participant, optionally store `put`, and, when
+    /// `clear_clips` is set, drop the clip rows of the voices the removed samples came from
+    /// (source keys are `meeting_id/voice_id`; manual samples have no clips). Everything runs
+    /// in one transaction: if any step fails nothing changes. Returns the relative clip file
+    /// paths to delete; the caller must delete them only after this returns `Ok`.
+    pub fn replace_samples_atomic(
+        &self,
+        participant_id: &str,
+        remove_keys: &[String],
+        put: Option<&SampleRow>,
+        now_ms: i64,
+        clear_clips: bool,
+    ) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut files = Vec::new();
+        for key in remove_keys {
+            tx.execute(
+                "DELETE FROM voice_samples WHERE participant_id = ?1 AND source_key = ?2",
+                params![participant_id, key],
+            )?;
+            if !clear_clips {
+                continue;
+            }
+            let Some((meeting_id, voice_id)) = key.split_once('/') else {
+                continue;
+            };
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT file FROM voice_clips WHERE meeting_id = ?1 AND voice_id = ?2
+                     ORDER BY idx",
+                )?;
+                let rows =
+                    stmt.query_map(params![meeting_id, voice_id], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    files.push(row?);
+                }
+            }
+            tx.execute(
+                "DELETE FROM voice_clips WHERE meeting_id = ?1 AND voice_id = ?2",
+                params![meeting_id, voice_id],
+            )?;
+        }
+        if let Some(s) = put {
+            tx.execute(
+                "INSERT INTO voice_samples
+                   (participant_id, source_key, embedding, speech_ms, created_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(participant_id, source_key) DO UPDATE SET
+                   embedding = excluded.embedding, speech_ms = excluded.speech_ms,
+                   created_unix_ms = excluded.created_unix_ms",
+                params![
+                    participant_id,
+                    s.source_key,
+                    embedding_to_blob(&s.embedding),
+                    s.speech_ms as i64,
+                    now_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(files)
+    }
+
+    /// Number of clip rows of one voice in a meeting.
+    pub fn count_voice_clips(&self, meeting_id: &str, voice_id: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM voice_clips WHERE meeting_id = ?1 AND voice_id = ?2",
+            params![meeting_id, voice_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     /// Meetings that still have clips, with the time the oldest was made.
@@ -1600,5 +1708,123 @@ mod tests {
         assert!(s.set_owner_participant(None).unwrap());
         assert!(s.owner_participant().unwrap().is_none());
         assert!(!s.get_participant("p1").unwrap().unwrap().is_owner);
+    }
+
+    fn sample_row(key: &str, ms: u64) -> SampleRow {
+        SampleRow {
+            source_key: key.into(),
+            embedding: vec![1.0, 0.0],
+            speech_ms: ms,
+        }
+    }
+
+    fn clip_row(voice: &str, file: &str) -> ClipRow {
+        ClipRow {
+            voice_id: voice.into(),
+            idx: 0,
+            file: file.into(),
+            start_ms: 0,
+            end_ms: 1000,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn replace_samples_atomic_removes_sample_and_clips_together() {
+        let s = store();
+        s.create_participant("p1", "Ola", 1).unwrap();
+        s.put_sample("p1", &sample_row("m/v1", 9_000), 1).unwrap();
+        s.replace_clips("m", "v1", &[clip_row("v1", "m/clips/v1-0.wav")], 1)
+            .unwrap();
+        let files = s
+            .replace_samples_atomic(
+                "p1",
+                &["m/v1".to_string()],
+                Some(&sample_row("m/v2", 12_000)),
+                2,
+                true,
+            )
+            .unwrap();
+        assert_eq!(files, vec!["m/clips/v1-0.wav".to_string()]);
+        let keys: Vec<String> = s
+            .samples_of("p1")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.source_key)
+            .collect();
+        assert_eq!(keys, vec!["m/v2".to_string()]);
+        assert_eq!(s.count_voice_clips("m", "v1").unwrap(), 0);
+    }
+
+    #[test]
+    fn replace_samples_atomic_failure_keeps_old_sample_and_clips() {
+        let s = store();
+        s.create_participant("p1", "Ola", 1).unwrap();
+        s.put_sample("p1", &sample_row("m/v1", 9_000), 1).unwrap();
+        s.replace_clips("m", "v1", &[clip_row("v1", "m/clips/v1-0.wav")], 1)
+            .unwrap();
+        // Failure injection: inserting the new sample is rejected.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER inject_put_failure BEFORE INSERT ON voice_samples
+                 WHEN NEW.source_key = 'm/boom'
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        let res = s.replace_samples_atomic(
+            "p1",
+            &["m/v1".to_string()],
+            Some(&sample_row("m/boom", 12_000)),
+            2,
+            true,
+        );
+        assert!(res.is_err());
+        assert_eq!(s.samples_of("p1").unwrap().len(), 1);
+        assert_eq!(s.samples_of("p1").unwrap()[0].source_key, "m/v1");
+        assert_eq!(s.count_voice_clips("m", "v1").unwrap(), 1);
+    }
+
+    #[test]
+    fn replace_samples_atomic_without_clearing_keeps_clips() {
+        let s = store();
+        s.create_participant("p1", "Ola", 1).unwrap();
+        s.put_sample("p1", &sample_row("m/v1", 9_000), 1).unwrap();
+        s.replace_clips("m", "v1", &[clip_row("v1", "m/clips/v1-0.wav")], 1)
+            .unwrap();
+        let files = s
+            .replace_samples_atomic("p1", &["m/v1".to_string()], None, 2, false)
+            .unwrap();
+        assert!(files.is_empty());
+        assert!(s.samples_of("p1").unwrap().is_empty());
+        assert_eq!(s.count_voice_clips("m", "v1").unwrap(), 1);
+    }
+
+    #[test]
+    fn merge_keeps_manual_samples_of_both_participants() {
+        let s = store();
+        s.create_participant("p1", "Ola", 1).unwrap();
+        s.create_participant("p2", "Ola Two", 2).unwrap();
+        s.put_sample("p1", &sample_row("manual_enroll", 5_000), 1)
+            .unwrap();
+        s.put_sample("p2", &sample_row("manual_enroll", 6_000), 2)
+            .unwrap();
+        for i in 0..30u64 {
+            // Longer than any manual sample: automatic ones fill the automatic cap.
+            s.put_sample("p1", &sample_row(&format!("m/a{i}"), 20_000 + i), 3)
+                .unwrap();
+        }
+        s.merge_participants("p1", "p2").unwrap();
+        let keys: Vec<String> = s
+            .samples_of("p1")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.source_key)
+            .collect();
+        let manual = keys
+            .iter()
+            .filter(|k| k.starts_with("manual_enroll"))
+            .count();
+        assert_eq!(manual, 2, "both manual enrollments survive: {keys:?}");
+        assert_eq!(keys.len(), 2 + MERGE_MAX_AUTO_SAMPLES);
     }
 }

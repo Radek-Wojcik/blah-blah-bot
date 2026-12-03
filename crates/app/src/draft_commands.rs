@@ -668,6 +668,7 @@ pub fn change_report_mode(
             template,
             meeting_type,
             output_language: None,
+            detail_level: None,
         },
     )?;
     let mut stored = store

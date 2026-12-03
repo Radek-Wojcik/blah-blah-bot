@@ -48,6 +48,7 @@ describe("formFromDefaults", () => {
       template: "default",
       meetingType: "budget",
       outputLanguage: "",
+      detailLevel: "",
     });
   });
 
@@ -124,6 +125,13 @@ describe("toReportChoice", () => {
       outputLanguage: "pl",
     });
     expect(toReportChoice(form)).not.toHaveProperty("outputLanguage");
+  });
+
+  it("sends the detail level override only when one was chosen", () => {
+    expect(toReportChoice({ ...form, detailLevel: "detailed" })).toMatchObject({
+      detailLevel: "detailed",
+    });
+    expect(toReportChoice(form)).not.toHaveProperty("detailLevel");
   });
 
   it("refuses a form without a mode", () => {

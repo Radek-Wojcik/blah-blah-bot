@@ -21,8 +21,7 @@ async function openWizardOnGithubStep(page: Page, query: string) {
   await page.getByRole("button", { name: "New Project" }).click();
   const wizard = page.getByRole("dialog", { name: "Create New Project" });
   await wizard.getByLabel("Project name").fill("Lunar Scout");
-  await wizard.getByRole("button", { name: "Next" }).click();
-  await wizard.getByLabel("Create a private GitHub repository").check();
+  await wizard.getByRole("radio", { name: /New private GitHub repository/ }).click();
   return wizard;
 }
 
@@ -69,6 +68,7 @@ test.describe("project wizard: private GitHub repository", () => {
   test("a saved token: confirm step first, then the repository is created", async ({ page }) => {
     const wizard = await openWizardOnGithubStep(page, "");
     await expect(wizard.getByText("A saved GitHub token was found")).toBeVisible();
+    await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
     const confirm = wizard.getByRole("region", { name: "Confirm the new GitHub repository" });
@@ -86,6 +86,7 @@ test.describe("project wizard: private GitHub repository", () => {
   test("no saved token: a local-only project is created with a message", async ({ page }) => {
     const wizard = await openWizardOnGithubStep(page, "&ghtoken=none");
     await expect(wizard.getByText("GitHub is not connected")).toBeVisible();
+    await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
     // Nothing to confirm once the token is known to be missing, so there is no confirm step.
@@ -107,6 +108,7 @@ test.describe("project wizard: private GitHub repository", () => {
       page,
     }) => {
       const wizard = await openWizardOnGithubStep(page, `&ghfault=${fault}`);
+      await wizard.getByRole("button", { name: "Next" }).click();
       await wizard.getByRole("button", { name: "Create project" }).click();
       await wizard.getByRole("button", { name: "Create repository & project" }).click();
       const status = wizard.getByRole("status");

@@ -18,6 +18,8 @@ use crate::{Meeting, Result, Store, StoreError};
 const REPORT_MODES: [&str; 4] = ["fixed", "template", "auto", "by-type"];
 /// Output languages, as in `schemas/cycle.schema.json`.
 const OUTPUT_LANGUAGES: [&str; 3] = ["auto", "pl", "en"];
+/// Report detail levels, as in `schemas/cycle.schema.json`.
+const DETAIL_LEVELS: [&str; 3] = ["short", "standard", "detailed"];
 
 /// Where the language model of the extraction stages runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +65,9 @@ pub struct ReportSettings {
     pub meeting_type: Option<String>,
     /// `auto`, `pl` or `en`.
     pub output_language: Option<String>,
+    /// `short`, `standard` or `detailed`.
+    #[serde(default)]
+    pub detail_level: Option<String>,
 }
 
 impl ReportSettings {
@@ -77,6 +82,11 @@ impl ReportSettings {
                 return Err(StoreError::Invalid(format!(
                     "unknown output language {l:?}"
                 )));
+            }
+        }
+        if let Some(d) = &self.detail_level {
+            if !DETAIL_LEVELS.contains(&d.as_str()) {
+                return Err(StoreError::Invalid(format!("unknown detail level {d:?}")));
             }
         }
         Ok(())
@@ -145,7 +155,7 @@ impl Store {
         s.validate()?;
         Ok(self.conn.execute(
             "UPDATE meetings SET cycle_id = ?2, report_mode = ?3, report_template = ?4,
-                    meeting_type = ?5, output_language = ?6
+                    meeting_type = ?5, output_language = ?6, detail_level = ?7
              WHERE id = ?1",
             params![
                 meeting_id,
@@ -153,7 +163,8 @@ impl Store {
                 s.report_mode,
                 s.report_template,
                 s.meeting_type,
-                s.output_language
+                s.output_language,
+                s.detail_level
             ],
         )? > 0)
     }
@@ -164,7 +175,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT cycle_id, report_mode, report_template, meeting_type, output_language
+                "SELECT cycle_id, report_mode, report_template, meeting_type, output_language, detail_level
                  FROM meetings WHERE id = ?1",
                 params![meeting_id],
                 |r| {
@@ -174,6 +185,7 @@ impl Store {
                         report_template: r.get(2)?,
                         meeting_type: r.get(3)?,
                         output_language: r.get(4)?,
+                        detail_level: r.get(5)?,
                     })
                 },
             )
@@ -695,6 +707,7 @@ mod tests {
             report_template: Some("weekly".into()),
             meeting_type: Some("technical".into()),
             output_language: Some("pl".into()),
+            detail_level: Some("detailed".into()),
         }
     }
 
@@ -729,6 +742,12 @@ mod tests {
         ));
         let mut bad = settings("NOMAD");
         bad.output_language = Some("de".into());
+        assert!(matches!(
+            s.set_report_settings("m1", &bad),
+            Err(StoreError::Invalid(_))
+        ));
+        let mut bad = settings("NOMAD");
+        bad.detail_level = Some("verbose".into());
         assert!(matches!(
             s.set_report_settings("m1", &bad),
             Err(StoreError::Invalid(_))

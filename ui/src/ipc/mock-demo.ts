@@ -336,6 +336,7 @@ export function demoVoices(
       speechMs: 14 * MIN + 10_000,
       decision: "auto",
       score: 0.83,
+      matchedParticipantId: personId("alex"),
       suggestedParticipantId: null,
       assignedParticipantId: personId("alex"),
       clips: [
@@ -355,6 +356,7 @@ export function demoVoices(
       speechMs: 9 * MIN + 30_000,
       decision: "suggested",
       score: 0.61,
+      matchedParticipantId: personId("kasia"),
       suggestedParticipantId: personId("kasia"),
       assignedParticipantId: null,
       clips: [

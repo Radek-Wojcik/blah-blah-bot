@@ -50,6 +50,9 @@ pub struct VoiceDto {
     pub speech_ms: u64,
     pub decision: VoiceDecision,
     pub score: Option<f32>,
+    /// The participant the matcher found, whatever the decision and even after the user named
+    /// the voice after somebody else (the score belongs to this person).
+    pub matched_participant_id: Option<String>,
     /// The participant the matcher found, for a suggestion.
     pub suggested_participant_id: Option<String>,
     /// Display name of the suggested participant (even when from another project or global).
@@ -150,6 +153,7 @@ fn to_dto(
         suggested_participant_name: suggested_info.map(|p| p.name.clone()),
         suggested_from_projects,
         suggested_participant_id: suggested_id,
+        matched_participant_id: v.matched_participant.clone(),
         voice_id: v.voice_id,
         track: v.track,
         label: v.label,
@@ -546,6 +550,7 @@ fn new_id() -> String {
 /// Names a voice after the person called `name`. In a meeting of a cycle the person is one
 /// of the cycle's (added to `cycle.yaml` and to the store when new); without a cycle it is
 /// one of the legacy list. Returns `false` when the voice does not exist.
+#[allow(clippy::too_many_arguments)]
 fn name_voice_after_new_at(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -553,6 +558,8 @@ fn name_voice_after_new_at(
     voice_id: &str,
     name: &str,
     threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
 ) -> IpcResult<bool> {
     let name = clean_name(name)?;
     let participant = match meeting_cycle(store, meeting_id)? {
@@ -565,13 +572,15 @@ fn name_voice_after_new_at(
             queue::now_ms(),
         )?,
     };
-    Ok(voices::assign_voice_at(
+    Ok(voices::assign_voice_with_limit(
         store,
         meeting_id,
         voice_id,
         Some(&participant),
         queue::now_ms(),
         threshold,
+        max_samples,
+        recordings_root,
     )?)
 }
 
@@ -590,6 +599,8 @@ fn name_voice_after_new(
         voice_id,
         name,
         crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+        crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize,
+        None,
     )
 }
 
@@ -855,6 +866,7 @@ pub fn get_meeting_voices(state: State<'_, AppState>, id: String) -> IpcResult<V
     voices_data(&state, &id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_voice_in_at(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -862,6 +874,8 @@ fn assign_voice_in_at(
     voice_id: &str,
     participant_id: Option<&str>,
     threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
 ) -> IpcResult<bool> {
     if let Some(pid) = participant_id {
         if let Some(cycle) = meeting_cycle(store, meeting_id)? {
@@ -874,13 +888,15 @@ fn assign_voice_in_at(
             }
         }
     }
-    Ok(voices::assign_voice_at(
+    Ok(voices::assign_voice_with_limit(
         store,
         meeting_id,
         voice_id,
         participant_id,
         queue::now_ms(),
         threshold,
+        max_samples,
+        recordings_root,
     )?)
 }
 
@@ -899,6 +915,8 @@ fn assign_voice_in(
         voice_id,
         participant_id,
         crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+        crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize,
+        None,
     )
 }
 
@@ -911,10 +929,16 @@ pub fn assign_voice(
     participant_id: Option<String>,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let threshold = state
-        .settings()
+    let settings = state.settings().ok();
+    let threshold = settings
+        .as_ref()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let max_samples = settings
+        .as_ref()
+        .map(|s| s.voice_samples_per_person as usize)
+        .unwrap_or(crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize);
+    let root = state.recordings_root().ok();
     let (before, ok) = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
         let ok = assign_voice_in_at(
@@ -924,6 +948,8 @@ pub fn assign_voice(
             &voice_id,
             participant_id.as_deref(),
             threshold,
+            max_samples,
+            root.as_deref(),
         )?;
         Ok((before, ok))
     })?;
@@ -945,13 +971,28 @@ pub fn assign_voice_new(
     name: String,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let threshold = state
-        .settings()
+    let settings = state.settings().ok();
+    let threshold = settings
+        .as_ref()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let max_samples = settings
+        .as_ref()
+        .map(|s| s.voice_samples_per_person as usize)
+        .unwrap_or(crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize);
+    let root = state.recordings_root().ok();
     let (before, ok) = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = name_voice_after_new_at(&repos, s, &id, &voice_id, &name, threshold)?;
+        let ok = name_voice_after_new_at(
+            &repos,
+            s,
+            &id,
+            &voice_id,
+            &name,
+            threshold,
+            max_samples,
+            root.as_deref(),
+        )?;
         Ok((before, ok))
     })?;
     if !ok {
@@ -970,19 +1011,27 @@ pub fn merge_voices(
     voice_id: String,
     into: Option<String>,
 ) -> IpcResult<VoicesData> {
-    let threshold = state
-        .settings()
+    let settings = state.settings().ok();
+    let threshold = settings
+        .as_ref()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let max_samples = settings
+        .as_ref()
+        .map(|s| s.voice_samples_per_person as usize)
+        .unwrap_or(crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize);
+    let root = state.recordings_root().ok();
     let (before, ok) = state.with_store(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = voices::merge_voice_at(
+        let ok = voices::merge_voice_with_limit(
             s,
             &id,
             &voice_id,
             into.as_deref(),
             queue::now_ms(),
             threshold,
+            max_samples,
+            root.as_deref(),
         )?;
         Ok((before, ok))
     })?;
@@ -1011,11 +1060,30 @@ pub fn confirm_matches_in(
     )
 }
 
+#[cfg(test)]
 pub fn confirm_matches_in_at(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_id: &str,
     threshold: f32,
+) -> IpcResult<usize> {
+    confirm_matches_in_at_limit(
+        repos,
+        store,
+        meeting_id,
+        threshold,
+        crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize,
+        None,
+    )
+}
+
+pub fn confirm_matches_in_at_limit(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
 ) -> IpcResult<usize> {
     if let Some(cycle) = meeting_cycle(store, meeting_id)? {
         for v in store.list_meeting_voices(meeting_id)? {
@@ -1034,11 +1102,13 @@ pub fn confirm_matches_in_at(
             }
         }
     }
-    Ok(voices::confirm_automatic_at(
+    Ok(voices::confirm_automatic_with_limit(
         store,
         meeting_id,
         queue::now_ms(),
         threshold,
+        max_samples,
+        recordings_root,
     )?)
 }
 
@@ -1050,13 +1120,19 @@ pub fn confirm_matches(
     id: String,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let threshold = state
-        .settings()
+    let settings = state.settings().ok();
+    let threshold = settings
+        .as_ref()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let max_samples = settings
+        .as_ref()
+        .map(|s| s.voice_samples_per_person as usize)
+        .unwrap_or(crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize);
+    let root = state.recordings_root().ok();
     let before = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        confirm_matches_in_at(&repos, s, &id, threshold)?;
+        confirm_matches_in_at_limit(&repos, s, &id, threshold, max_samples, root.as_deref())?;
         Ok(before)
     })?;
     after_change(&state, &id, &before)?;
@@ -1229,6 +1305,85 @@ pub fn delete_participant(state: State<'_, AppState>, participant_id: String) ->
 pub fn delete_voice_data(state: State<'_, AppState>) -> IpcResult<()> {
     let root = state.recordings_root()?;
     state.with_store_ipc(|s| delete_voice_data_in(s, &root))
+}
+
+/// One person affected by "Trim now".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTrimPersonDto {
+    pub id: String,
+    pub name: String,
+    pub samples: usize,
+    pub clips: usize,
+}
+
+/// What "Trim now" removes (preview) or removed (after the run).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceTrimDto {
+    pub samples: usize,
+    pub clips: usize,
+    pub people: Vec<VoiceTrimPersonDto>,
+}
+
+impl From<voices::TrimReport> for VoiceTrimDto {
+    fn from(r: voices::TrimReport) -> Self {
+        Self {
+            samples: r.samples,
+            clips: r.clips,
+            people: r
+                .people
+                .into_iter()
+                .map(|p| VoiceTrimPersonDto {
+                    id: p.participant_id,
+                    name: p.name,
+                    samples: p.samples,
+                    clips: p.clips,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn check_sample_limit(limit: u32) -> IpcResult<usize> {
+    if !(crate::settings::MIN_VOICE_SAMPLES_PER_PERSON
+        ..=crate::settings::MAX_VOICE_SAMPLES_PER_PERSON)
+        .contains(&limit)
+    {
+        return Err(IpcError::new(
+            "invalid",
+            "Voice samples per person must be between 3 and 5",
+        ));
+    }
+    Ok(limit as usize)
+}
+
+pub fn preview_voice_trim_in(store: &Store, max_samples: u32) -> IpcResult<VoiceTrimDto> {
+    let limit = check_sample_limit(max_samples)?;
+    Ok(voices::preview_trim(store, limit)?.into())
+}
+
+pub fn trim_voice_samples_in(
+    store: &Store,
+    recordings_root: &Path,
+    max_samples: u32,
+) -> IpcResult<VoiceTrimDto> {
+    let limit = check_sample_limit(max_samples)?;
+    Ok(voices::trim_profiles(store, limit, recordings_root)?.into())
+}
+
+/// Dry run of "Trim now": which automatic voice samples and clips would be removed, and whose.
+#[tauri::command]
+pub fn preview_voice_trim(state: State<'_, AppState>, max_samples: u32) -> IpcResult<VoiceTrimDto> {
+    state.with_store_ipc(|s| preview_voice_trim_in(s, max_samples))
+}
+
+/// Explicit "Trim now": remove the weakest automatic voice samples (and their clips) of every
+/// person above `max_samples`. Manually enrolled samples are never removed.
+#[tauri::command]
+pub fn trim_voice_samples(state: State<'_, AppState>, max_samples: u32) -> IpcResult<VoiceTrimDto> {
+    let root = state.recordings_root()?;
+    state.with_store_ipc(|s| trim_voice_samples_in(s, &root, max_samples))
 }
 
 /// Generate a valid 2-second 16 kHz mono WAV sine tone in memory.
@@ -1637,13 +1792,16 @@ pub fn merge_participants_in(
         .ok_or_else(|| IpcError::new("not_found", "participant not found"))
 }
 
-pub fn undo_voice_decision_in_at(
+#[allow(clippy::too_many_arguments)]
+pub fn undo_voice_decision_in_at_limit(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_id: &str,
     voice_id: &str,
     unlink_cycle_id: Option<&str>,
     threshold: f32,
+    max_samples: usize,
+    recordings_root: Option<&Path>,
 ) -> IpcResult<bool> {
     let voices = store.list_meeting_voices(meeting_id)?;
     let Some(voice) = voices.iter().find(|v| v.voice_id == voice_id) else {
@@ -1659,14 +1817,37 @@ pub fn undo_voice_decision_in_at(
             cycles::delete_cycle_participant(repos, store, &in_cycle)?;
         }
     }
-    Ok(voices::undo_voice_decision_at(
+    Ok(voices::undo_voice_decision_with_limit(
         store,
         meeting_id,
         voice_id,
         None,
         queue::now_ms(),
         threshold,
+        max_samples,
+        recordings_root,
     )?)
+}
+
+#[cfg(test)]
+pub fn undo_voice_decision_in_at(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    voice_id: &str,
+    unlink_cycle_id: Option<&str>,
+    threshold: f32,
+) -> IpcResult<bool> {
+    undo_voice_decision_in_at_limit(
+        repos,
+        store,
+        meeting_id,
+        voice_id,
+        unlink_cycle_id,
+        threshold,
+        crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1721,19 +1902,27 @@ pub fn undo_voice_decision(
     unlink_cycle_id: Option<String>,
 ) -> IpcResult<VoicesData> {
     let repos = state.cycle_repos();
-    let threshold = state
-        .settings()
+    let settings = state.settings().ok();
+    let threshold = settings
+        .as_ref()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    let max_samples = settings
+        .as_ref()
+        .map(|s| s.voice_samples_per_person as usize)
+        .unwrap_or(crate::settings::DEFAULT_VOICE_SAMPLES_PER_PERSON as usize);
+    let root = state.recordings_root().ok();
     let (before, ok) = state.with_store_ipc(|s| {
         let before = snapshot_display_names(s, &id);
-        let ok = undo_voice_decision_in_at(
+        let ok = undo_voice_decision_in_at_limit(
             &repos,
             s,
             &id,
             &voice_id,
             unlink_cycle_id.as_deref(),
             threshold,
+            max_samples,
+            root.as_deref(),
         )?;
         Ok((before, ok))
     })?;
@@ -2189,7 +2378,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after_unlink.projects, vec!["NOMAD".to_string()]);
-        assert_eq!(after_unlink.sample_count, 1);
+        // Both manual enrollments survive the merge (they were once collapsed into one).
+        assert_eq!(after_unlink.sample_count, 2);
     }
 
     #[test]
@@ -3063,5 +3253,19 @@ mod tests {
         let unchanged = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
         assert_eq!(unchanged.summary, "Speaker 1 presented the plan.");
         assert_eq!(unchanged.short_title.as_deref(), Some("Speaker 1 plan"));
+    }
+
+    #[test]
+    fn voice_trim_commands_reject_limits_outside_3_to_5() {
+        let store = Store::open_in_memory().unwrap();
+        let root = std::env::temp_dir();
+        for bad in [0u32, 2, 6, 20] {
+            assert!(preview_voice_trim_in(&store, bad).is_err());
+            assert!(trim_voice_samples_in(&store, &root, bad).is_err());
+        }
+        assert_eq!(
+            preview_voice_trim_in(&store, 5).unwrap(),
+            VoiceTrimDto::default()
+        );
     }
 }
