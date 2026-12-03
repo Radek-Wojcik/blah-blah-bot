@@ -63,7 +63,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "bridge",
  "cycle-store",
@@ -376,7 +376,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "bridge"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "getrandom 0.3.4",
  "jsonschema",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "cycle-store"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "jsonschema",
  "serde",
@@ -3329,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "publishers"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "cycle-store",
  "publishers",
@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "queue"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "cycle-store",
  "jsonschema",
@@ -3415,7 +3415,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "recorder"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "png",
  "serde",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "speakers"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
@@ -4134,7 +4134,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "store"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "test-tmp"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "tempfile",
 ]

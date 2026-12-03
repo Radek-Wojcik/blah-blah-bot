@@ -4,23 +4,9 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / 1.0.0 (stabilization)
+## [1.0.0] - 2026-12-02
 
-Draft notes for 1.0.0. Nothing here is released yet.
-
-### Stabilization
-
-Summary of fixes merged on `stage/8-release` toward 1.0.0:
-
-- Notes quality: the extraction and report prompts have an explicit relevance rule (key decisions and reasons, numbers, deadlines, people, open questions; skip digressions and trivia), and a project setting "Report detail level" (Short, Standard, Detailed; default Standard) changes the length and detail of the report. Each project also gets a hidden, local-only memory (goal, roles, terms, ongoing topics, key decisions) that is learned after approved meetings, used only as background for the model, never published or shown, and can be cleared with "Reset project memory" in the project settings. Note: a `cycle.yaml` that sets `report.detail_level` (written only when it is not `standard`) is rejected by older builds, which do not know the key.
-- Publishing: "When to publish" in Preferences is now a global default per target; a project follows it ("Use global setting") and overrides it only with its own rule. Projects with an explicit rule keep it and can return to the global setting with one click.
-- Sample clip playback: allowed `blob:` in `media-src` in the Tauri CSP so voice sample clips play in the UI.
-- Extraction and draft editing for non-participant assignees: added `assignee_name` for task owners outside the project participant list, preserved outside assignees in briefing merges, added "Add to project people" and clear actions in the draft editor, raised inferred certainty for resolved names, and rejected underscore speaker labels.
-- Global voice profiles across projects: added per-project badges, kept `cycle.yaml`, speaker merges, and renames consistent across projects, reset speaker undo state, and hid own-project suggestions.
-- Hotkeys and navigation: added interactive hotkey capture (pausing global hotkeys while capturing, requiring Ctrl/Alt/Super, rolling back on save failure, reporting registration errors), migrated default hotkeys (`Ctrl+Alt+Shift+F9` / `Ctrl+Alt+Shift+F10`), and added mouse side-button navigation and a `BackButton` (including Settings back navigation).
-- Recording levels and processing queue: switched live recording meters to dBFS with peak hold and decay on silence; polled idle GPU countdowns every second while waiting, tidied the queue view, rejected empty queue numeric fields, and kept dialogs keyboard-safe.
-- Optional recorder and worker tuning: added opt-in 100 ms microphone buffer and MMCSS registration (`BBB_MIC_TUNING`), opt-in worker batching and parallel extraction knobs, and indexed diarization turn lookup.
-- Installer hardening (**pending manual verification**): hardened NSIS PE/version metadata, added writable install-directory checks, guarded the uninstall hook in update mode, added an optional signing hook, and switched NSIS compression to `zlib` with `webviewInstallMode: skip`. Clean-machine installation and Windows Defender scanning are still pending manual verification; the installer remains unsigned and triggers SmartScreen/Defender warnings.
+First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, and the fixes and improvements from the last test rounds.
 
 ### Added
 
@@ -43,6 +29,17 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 - Read-only dependency audit script, `deny.toml` and an audit job in CI.
 - `NOTICE` completed with every dependency and downloadable model.
 
+- Learned project report style: the report follows the layout of a project's recent approved meetings, and sections you wrote by hand are kept when the report is regenerated.
+- Task assignment: tasks can be assigned to speakers, to people who are only mentioned in the meeting, and to you (the owner), without guessing when the name is unclear. Assignees outside the project participant list can be added to the project people from the draft editor.
+- Continue recording: a new recording of a project can continue into its newest meeting instead of starting a new one.
+- Hidden project memory and report detail level: each project keeps a local-only memory (goal, roles, terms, ongoing topics, key decisions) that is learned after approved meetings and used only as background for the model, never published or shown. **Reset project memory** in the project settings clears it. A new project setting **Report detail level** (Short, Standard, Detailed) changes the length of the report. A `cycle.yaml` that sets `report.detail_level` is rejected by older versions.
+- Processing queue: **Clear all** for finished entries, finished entries expire after a week, waiting entries are numbered, and a date and time picker sets a scheduled start.
+- **Refresh sources** button on the Record tab, with live polling of audio sources and safer removal of a source.
+- Audio capture of whole application process trees (apps that play sound from child processes) and a system audio fallback when no application session can be captured.
+- Voice profiles: an owner flag marks the profile that is you, a refined layout and a threshold gate for automatic speaker matches.
+- Draft editor: working drag and drop, section limits and an automatic publish view; one tasks panel, a one-per-row meetings list and a recording briefing panel.
+- Notes quality: the extraction and report prompts have an explicit relevance rule (key decisions and reasons, numbers, deadlines, people, open questions; skip digressions and trivia).
+- Optional recorder and worker tuning: opt-in 100 ms microphone buffer and MMCSS registration (`BBB_MIC_TUNING`), opt-in worker batching and parallel extraction settings.
 ### Changed
 
 - Global hotkeys: the defaults are now Ctrl+Alt+Shift+F9 (Record / Stop) and Ctrl+Alt+Shift+F10 (region screenshot); the old Ctrl+Alt+R / Ctrl+Alt+S defaults are migrated once, unless that would give both hotkeys the same shortcut. Both can be recorded by pressing the keys in Settings > Preferences or on the Record tab; the shortcut needs Ctrl, Alt or Super (Shift alone only with F1-F24), global hotkeys are paused while a shortcut is being recorded, and a hotkey that another application has taken is reported on the Record tab.
@@ -55,6 +52,12 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 - Audio after processing: the source audio of a meeting is deleted only once the whole job succeeded and the draft exists (the `audio_cleanup` stage now runs last, after `reduce`), never while a job is unfinished or failed. Transcript, draft, key screenshots and voice sample clips are kept; a media file that an import left in the meeting folder is deleted too. Paths are checked to lie inside the meeting folder, the removed file names are logged, and the cleanup can be repeated safely.
 - Settings: **Keep audio after processing** (off by default, with a help popover) in Settings > Processing replaces the three-way audio retention choice. A value saved by an older version as `keepDays` is read as keep. A project can override the global setting in its project settings (use the global setting, keep, or delete).
 
+- Publishing: "When to publish" in Preferences is a global default per target; a project follows it and overrides it only with its own rule, and can return to the global setting with one click.
+- Voice profiles are global across projects: per-project badges, and renames and merges stay consistent across projects.
+- Recording levels are shown in dBFS with peak hold and decay on silence; idle GPU countdowns update every second, the queue view is tidier and empty queue numeric fields are rejected.
+- Mouse side buttons navigate back, and every sub-page has a back button.
+- Installer hardening: NSIS version metadata, writable install-directory checks, a guarded uninstall step in update mode, an optional signing hook, `zlib` compression and no bundled WebView2 bootstrapper.
+- Automatic processing starts when a recording stops, and failures are reported; a task can have several assignees and the queue runs one job at a time.
 ### Fixed
 
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
@@ -70,6 +73,11 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 - The overlay window is read back after it is placed over the monitors and placed again when the system changed its position or size.
 - The regression report keeps the step summary of partial runs and removes its scratch files.
 
+- Voice sample clips play in the interface (the content security policy allows `blob:` media).
+- Task owners outside the participant list are kept when briefings are merged, resolved names get a higher certainty, and speaker labels with underscores are rejected.
+- Publishing: upstream tracking, pushing to an attached repository, closing issues in sync, topic layout and the Discord report.
+- A project cannot be deleted while a recording of that project is running ("Stop the recording first"); other projects delete normally.
+- Dialogs, popovers, window scaling, the setup wizard and the settings layout were polished; external links open in the default browser.
 ### Security
 
 - Model downloads are pinned to one commit per repository, and the turbo Whisper model uses its new repository owner. Models downloaded by earlier versions are downloaded once more.
@@ -83,7 +91,9 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 
 ### Known limitations
 
-- The installer is unsigned. The clean-machine installation test has not been done, and Windows 11 has not been tested.
+- The installer is unsigned. Windows SmartScreen and Windows Defender may show a warning. The clean-machine installation test has not been done, and Windows 11 has not been tested.
+- Term recall (about 35%) and speaker separation error (about 29%) on synthetic meetings miss their targets; treat speaker labels as suggestions.
+- The microphone track of a USB microphone showed discontinuity flags in a 10 hour test although the audio was continuous.
 - The first setup downloads several GB (a processing environment of about 7.4 GB plus models).
 - Quality was measured on synthetic meetings only. The full list is in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 

@@ -95,7 +95,7 @@ This runs `MpCmdRun.exe -Scan -ScanType 3 -File <installer> -DisableRemediation`
 | Date | Version | Compression / WebView2 | Result | Notes |
 |---|---|---|---|---|
 | 2026-11-25 | 0.7.0 | `lzma` / `downloadBootstrapper` | Flagged (`Trojan:Win32/Bearfoos.A!ml`) | Unsigned local build |
-| — | 0.7.0 | `zlib` / `skip` | Not yet scanned | Scan the next full installer build with `-Scan` and record the result here |
+| — | 1.0.0 | `zlib` / `skip` | Not yet scanned | Scan the next full installer build with `-Scan` and record the result here |
 
 ## Building the installer
 
