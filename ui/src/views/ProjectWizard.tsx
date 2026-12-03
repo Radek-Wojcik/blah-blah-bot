@@ -71,6 +71,7 @@ export function planGithubRepo(githubRepo: string, id: string): GithubRepoPlan {
 }
 
 type Phase = "edit" | "confirm" | "done";
+type SetupChoice = "github" | "local" | "existing";
 
 function describeRepo(plan: { owner: string | null; name: string }): string {
   return plan.owner === null ? `${plan.name} (in your account)` : `${plan.owner}/${plan.name}`;
@@ -82,21 +83,19 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
   const [step, setStep] = useState<1 | 2>(1);
   const [phase, setPhase] = useState<Phase>("edit");
   const [githubStatus, setGithubStatus] = useState<GithubRepoStatus | null>(null);
-  // null = not chosen yet: a repository is created by default, unless an owner/name was typed,
-  // which then only links that existing repository.
-  const [createGithubChoice, setCreateGithubChoice] = useState<boolean | null>(null);
+  // null = not chosen yet: defaults to a new private GitHub repository when a token is saved,
+  // otherwise local-only on this computer.
+  const [setupChoice, setSetupChoice] = useState<SetupChoice | null>(null);
   const [result, setResult] = useState<WizardCreateResult | null>(null);
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [idTouched, setIdTouched] = useState(false);
-  const [mode, setMode] = useState<"auto" | "existing">("auto");
   const [repoPath, setRepoPath] = useState("");
   const [remoteUrl, setRemoteUrl] = useState("");
 
   const [outputLanguage, setOutputLanguage] = useState<LanguageSetting>("auto");
   const [defaultReportMode, setDefaultReportMode] = useState<ReportMode>("auto");
   const [githubRepo, setGithubRepo] = useState("");
-  const [discordWebhookRef, setDiscordWebhookRef] = useState("");
   const [localSaveEnabled, setLocalSaveEnabled] = useState(false);
   const [localSaveDir, setLocalSaveDir] = useState("");
   const [defaultSaveDir, setDefaultSaveDir] = useState("");
@@ -105,7 +104,6 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
   const [error, setError] = useState<string | null>(null);
   const defaultModeId = useId();
   const githubRepoId = useId();
-  const discordRefId = useId();
 
   useEffect(() => {
     let cancelled = false;
@@ -150,12 +148,21 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
     setId(nextId);
   };
 
+  const tokenSet = githubStatus?.tokenSet === true;
+  const selectedChoice: SetupChoice =
+    setupChoice ?? (githubStatus !== null && !tokenSet ? "local" : "github");
+  const mode: "auto" | "existing" = selectedChoice === "existing" ? "existing" : "auto";
+  const wantsGithubRepo = selectedChoice === "github";
+  const githubPlan = planGithubRepo(githubRepo, id);
+  const githubPlanError = wantsGithubRepo && "error" in githubPlan ? githubPlan.error : null;
+
   const idProblem = id.trim() !== "" ? cycleIdError(id) : null;
   const step1Problem =
     newCycleError(id, name) ??
-    (mode === "existing" && repoPath.trim() === "" && remoteUrl.trim() === ""
+    (selectedChoice === "existing" && repoPath.trim() === "" && remoteUrl.trim() === ""
       ? "Enter an existing folder path or a remote repository URL."
-      : null);
+      : null) ??
+    githubPlanError;
 
   const goNext = () => {
     if (step1Problem) {
@@ -166,32 +173,26 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
     setStep(2);
   };
 
-  const buildRequest = (): WizardCreateProjectInput => ({
+  const buildRequest = (localOnly = false): WizardCreateProjectInput => ({
     mode,
     id: id.trim(),
     name: name.trim(),
-    repoPath: repoPath.trim() || null,
-    remoteUrl: mode === "existing" ? remoteUrl.trim() || null : null,
+    repoPath: selectedChoice === "existing" ? repoPath.trim() || null : null,
+    remoteUrl: selectedChoice === "existing" ? remoteUrl.trim() || null : null,
     outputLanguage,
     defaultReportMode,
-    githubRepo: githubRepo.trim() || null,
-    discordWebhookRef: discordWebhookRef.trim() || null,
+    githubRepo: !localOnly && selectedChoice !== "local" ? githubRepo.trim() || null : null,
+    discordWebhookRef: null,
     localSaveEnabled,
     localSaveDir: localSaveEnabled ? localSaveDir.trim() || defaultSaveDir || null : null,
   });
 
-  const createGithub = createGithubChoice ?? githubRepo.trim() === "";
-  const wantsGithubRepo = mode === "auto" && createGithub;
-  const githubPlan = planGithubRepo(githubRepo, id);
-  const githubPlanError = wantsGithubRepo && "error" in githubPlan ? githubPlan.error : null;
-  const tokenSet = githubStatus?.tokenSet === true;
-
-  /** Plain creation: a local folder, with the GitHub field only as a link. */
+  /** Plain creation: a local folder, or an existing repository connection. */
   const createLocal = async () => {
     setError(null);
     setSubmitting(true);
     try {
-      const created = await backend.wizardCreateProject(buildRequest());
+      const created = await backend.wizardCreateProject(buildRequest(selectedChoice === "github"));
       onCreated(created.id);
     } catch (e) {
       setError(errorMessage(e));
@@ -315,11 +316,8 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
 
           <div className="field-group">
             <span className="field-label-row">
-              <span className="field-label">Repository setup</span>
-              <HelpPopover
-                title="Project repository"
-                recommended="Create & auto-setup new repository"
-              >
+              <span className="field-label">Where the project lives</span>
+              <HelpPopover title="Project repository" recommended="New private GitHub repository">
                 <p>
                   Projects store meeting notes, templates, and tasks in a Git folder so nothing is
                   locked inside the app.
@@ -327,34 +325,58 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
               </HelpPopover>
             </span>
 
-            <div className="import-mode-cards" role="radiogroup" aria-label="Repository setup">
+            <div
+              className="import-mode-cards"
+              role="radiogroup"
+              aria-label="Where the project lives"
+            >
               <button
                 type="button"
                 role="radio"
-                aria-checked={mode === "auto"}
+                aria-checked={selectedChoice === "github"}
                 className={
-                  mode === "auto" ? "import-mode-card import-mode-card-active" : "import-mode-card"
+                  selectedChoice === "github"
+                    ? "import-mode-card import-mode-card-active"
+                    : "import-mode-card"
                 }
-                onClick={() => setMode("auto")}
+                onClick={() => setSetupChoice("github")}
               >
-                <strong>Create &amp; auto-setup new repository (Recommended)</strong>
+                <strong>New private GitHub repository (Recommended)</strong>
                 <span className="person-meta">
-                  Automatically sets up a local Git project folder ready for notes right away.
+                  Creates a local Git folder and a new private repository on GitHub.
                 </span>
               </button>
 
               <button
                 type="button"
                 role="radio"
-                aria-checked={mode === "existing"}
+                aria-checked={selectedChoice === "local"}
                 className={
-                  mode === "existing"
+                  selectedChoice === "local"
                     ? "import-mode-card import-mode-card-active"
                     : "import-mode-card"
                 }
-                onClick={() => setMode("existing")}
+                onClick={() => setSetupChoice("local")}
               >
-                <strong>Connect existing repository / URL</strong>
+                <strong>Only on this computer (no GitHub)</strong>
+                <span className="person-meta">
+                  Everything stays in a local folder. Tasks and topics work offline; you can connect
+                  a GitHub repository later in Project settings &gt; Integrations.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedChoice === "existing"}
+                className={
+                  selectedChoice === "existing"
+                    ? "import-mode-card import-mode-card-active"
+                    : "import-mode-card"
+                }
+                onClick={() => setSetupChoice("existing")}
+              >
+                <strong>Connect existing repository</strong>
                 <span className="person-meta">
                   Clone a shared Git repository URL or point to an existing local project folder.
                 </span>
@@ -362,7 +384,48 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
             </div>
           </div>
 
-          {mode === "existing" && (
+          {selectedChoice === "github" && (
+            <div className="field-block">
+              <div className="field-label-row">
+                <label htmlFor={githubRepoId}>Repository on GitHub (optional)</label>
+                <HelpPopover
+                  title="Repository on GitHub"
+                  text="Leave empty to create a repository named after the project ID in your own account, or enter owner/name for an organization."
+                />
+              </div>
+              <input
+                id={githubRepoId}
+                aria-label="GitHub repository"
+                value={githubRepo}
+                placeholder={suggestRepoName(id)}
+                onChange={(e) => setGithubRepo(e.target.value)}
+              />
+              {githubPlanError && (
+                <span className="field-issue" role="alert">
+                  {githubPlanError}
+                </span>
+              )}
+              {!githubPlanError && "name" in githubPlan && (
+                <small>
+                  Will create: <strong>{describeRepo(githubPlan)}</strong>, private.
+                </small>
+              )}
+              {githubStatus !== null &&
+                (tokenSet ? (
+                  <small>
+                    A saved GitHub token was found. You will confirm what is created before anything
+                    is sent to GitHub.
+                  </small>
+                ) : (
+                  <small>
+                    GitHub is not connected: a local project will be created; connect later in
+                    Project settings.
+                  </small>
+                ))}
+            </div>
+          )}
+
+          {selectedChoice === "existing" && (
             <>
               <label>
                 Remote repository URL
@@ -397,6 +460,24 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
                   Folder on this computer (or destination folder if also cloning a remote URL).
                 </small>
               </label>
+
+              <div className="field-block">
+                <div className="field-label-row">
+                  <label htmlFor={githubRepoId}>GitHub repository for issues (optional)</label>
+                  <HelpPopover
+                    title="GitHub repository"
+                    text="Link an owner/name repository to publish reports and track action items as GitHub issues."
+                  />
+                </div>
+                <input
+                  id={githubRepoId}
+                  aria-label="GitHub repository"
+                  value={githubRepo}
+                  placeholder="owner/name"
+                  onChange={(e) => setGithubRepo(e.target.value)}
+                />
+                <small>Optional; read from a github.com remote automatically.</small>
+              </div>
             </>
           )}
 
@@ -453,45 +534,6 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
             <small>{MODE_HELP[defaultReportMode]}</small>
           </div>
 
-          <div className="field-block">
-            <div className="field-label-row">
-              <label htmlFor={githubRepoId}>GitHub repository (optional)</label>
-              <HelpPopover
-                title="GitHub repository"
-                text="Link an owner/name repository to publish reports and track action items as GitHub issues."
-              />
-            </div>
-            <input
-              id={githubRepoId}
-              aria-label="GitHub repository"
-              value={githubRepo}
-              placeholder="owner/name"
-              onChange={(e) => setGithubRepo(e.target.value)}
-            />
-          </div>
-
-          <div className="field-block">
-            <div className="field-label-row">
-              <label htmlFor={discordRefId}>Discord webhook reference (optional)</label>
-              <HelpPopover
-                title="Discord webhook reference"
-                text="Enter a cred: reference name stored in your Windows Credential Manager so the secret URL is never committed to Git."
-                recommended="cred:discord/project"
-              />
-            </div>
-            <input
-              id={discordRefId}
-              aria-label="Discord webhook reference"
-              value={discordWebhookRef}
-              placeholder="cred:discord/project"
-              onChange={(e) => setDiscordWebhookRef(e.target.value)}
-            />
-            <small>
-              Discord is never set up automatically. Create the webhook in Discord yourself and save
-              it in Settings &gt; Connectors; this field only names it.
-            </small>
-          </div>
-
           <fieldset>
             <legend>Local folder auto-save</legend>
             <label className="check">
@@ -530,43 +572,10 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
             )}
           </fieldset>
 
-          {mode === "auto" && (
-            <fieldset aria-label="New private GitHub repository">
-              <legend>New GitHub repository (optional)</legend>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  aria-label="Create a private GitHub repository"
-                  checked={createGithub}
-                  onChange={(e) => setCreateGithubChoice(e.target.checked)}
-                />
-                Create a private GitHub repository for this project
-              </label>
-              {createGithub && githubPlanError && (
-                <span className="field-issue" role="alert">
-                  {githubPlanError}
-                </span>
-              )}
-              {createGithub && !githubPlanError && "name" in githubPlan && (
-                <small>
-                  Will create: <strong>{describeRepo(githubPlan)}</strong>, private.
-                </small>
-              )}
-              {githubStatus !== null &&
-                (tokenSet ? (
-                  <small>
-                    A saved GitHub token was found. You will confirm what is created before anything
-                    is sent to GitHub.
-                  </small>
-                ) : (
-                  <small>
-                    GitHub is not connected: the repository will not be created, only a local Git
-                    folder. Connect GitHub in Settings &gt; Connectors, then add it in Project
-                    settings.
-                  </small>
-                ))}
-            </fieldset>
-          )}
+          <p className="person-meta">
+            Discord and Notion are connected later in Project settings &gt; Integrations (there you
+            paste the webhook URL, stored securely).
+          </p>
 
           <div className="actions">
             <button

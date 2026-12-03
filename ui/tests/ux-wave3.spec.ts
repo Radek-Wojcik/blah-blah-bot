@@ -13,11 +13,11 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     const wizard = page.getByRole("dialog", { name: "Create New Project" });
     await wizard.getByLabel("Project name").fill("Orbit Launch");
     await expect(wizard.getByLabel("Project ID")).toHaveValue("ORBIT-LAUNCH");
+    // A GitHub repository is selected by default when a token is saved; this flow only needs a local project.
+    await wizard.getByRole("radio", { name: /Only on this computer/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
 
     await wizard.getByLabel("Report language").selectOption("en");
-    // A GitHub repository is created by default; this flow only needs a local project.
-    await wizard.getByLabel("Create a private GitHub repository").uncheck();
     await wizard
       .getByLabel("Automatically save a Markdown (.md) note to a local folder after processing")
       .check();
