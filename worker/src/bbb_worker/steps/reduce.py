@@ -238,7 +238,10 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
                 it["certainty"]["assignee"] = "inferred"
         if it["assignee"] is not None:
             # Keep outsider name only when it is a different person than the matched participant.
-            if asked_name is not None and resolve_assignee(asked_name, context["participants"]) is None:
+            if (
+                asked_name is not None
+                and resolve_assignee(asked_name, context["participants"]) is None
+            ):
                 it["assignee_name"] = asked_name
             else:
                 it["assignee_name"] = None

@@ -347,7 +347,6 @@ _NON_NAME_WORDS = frozenset(
         "let",
         "team",
         "sluchaj",
-        "sluchajcie",
         "sluchajmy",
         "slyszysz",
         "wiesz",
@@ -356,17 +355,12 @@ _NON_NAME_WORDS = frozenset(
         "okay",
         "guys",
         "folks",
-        "everyone",
         "sure",
         "listen",
         "look",
         "hi",
         "hello",
         "yes",
-        "no",
-        "nie",
-        "tak",
-        "wszyscy",
         "zespol",
         "ludzie",
     }
@@ -812,10 +806,16 @@ def resolve_item_assignment(
             warnings.append(_outsider_warning(item, unmatched[0]))
             return warnings
         if len(unmatched) >= 2 and all(
-            given_name_identities(n.split()[0]) or fold_polish(n) in fold_polish(
+            given_name_identities(n.split()[0])
+            or fold_polish(n)
+            in fold_polish(
                 " ".join(
                     str(v)
-                    for v in (item.get("assignee"), item.get("assignee_name"), *(item.get("assignees") or []))
+                    for v in (
+                        item.get("assignee"),
+                        item.get("assignee_name"),
+                        *(item.get("assignees") or []),
+                    )
                     if isinstance(v, str)
                 )
             )
@@ -1027,7 +1027,7 @@ EXTRACT_ASSIGNMENT_PROMPT_RULES = (
     '- Task assignment rules: (1) First-person commitments ("I will...", "ja zrobię") '
     "go to the recognized speaker of that line (use the App owner only when the "
     'speaker is unnamed or is the recorder). (2) Joint meetings/syncs ("spotkam się z X", "meet with X") '
-    "and shared tasks for multiple people (\"Aleks i Paulina przygotują...\") must be ONE task "
+    'and shared tasks for multiple people ("Aleks i Paulina przygotują...") must be ONE task '
     "with all people in `assignees` — never emit two duplicate tasks for the same commitment. "
     '(3) Third-person and direct-address commitments ("X zleci / zrobi", "Aleks, you do X") '
     "assign X (match Polish inflections and diminutives to Participants; if not in Participants, "
