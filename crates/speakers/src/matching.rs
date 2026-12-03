@@ -172,6 +172,157 @@ pub fn assign_unique(
     out
 }
 
+/// Default cosine similarity threshold for matching a voice from a continued recording part
+/// against the speaker centroids of earlier parts of the same meeting.
+pub const DEFAULT_CONTINUATION_MATCH_THRESHOLD: f32 = 0.70;
+
+/// Default lead the best candidate must have over the runner-up when matching a continuation
+/// voice; a smaller lead is ambiguous and the voice stays separate. Equals the speaker-id
+/// margin and the worker's `CONTINUATION_MATCH_MARGIN`.
+pub const DEFAULT_CONTINUATION_MATCH_MARGIN: f32 = 0.10;
+
+/// One diarized voice of a single track, used to reconcile speakers across continuation parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackVoice {
+    pub voice_id: String,
+    pub embedding: Vec<f32>,
+    pub speech_ms: u64,
+}
+
+/// Match voices from continuation tracks (`part_index > 0`) against the canonical speaker
+/// centroids of earlier parts (`part_index < current`) of the same meeting.
+///
+/// Each item in `tracks` is `(part_index, voices)` in part order. Matching is 1-to-1 per track
+/// (greedy by descending cosine similarity, >= `threshold`, and at least `margin` ahead of the
+/// second best canonical speaker, otherwise the voice is ambiguous and stays separate), so two speakers detected in the
+/// same track never collapse into the same canonical speaker. Matched voices update the
+/// canonical speaker's speech-weighted centroid for any further continuation parts; unmatched
+/// voices become new canonical speakers for later parts.
+///
+/// Returns a map from raw `voice_id` to its canonical `voice_id` for matched voices only.
+pub fn match_continuation_voices(
+    tracks: &[(usize, Vec<TrackVoice>)],
+    threshold: f32,
+    margin: f32,
+) -> std::collections::HashMap<String, String> {
+    use crate::profile::{centroid, Sample};
+    use std::collections::{HashMap, HashSet};
+
+    struct Canon {
+        voice_id: String,
+        first_part: usize,
+        samples: Vec<Sample>,
+        centroid: Vec<f32>,
+    }
+
+    let mut canonical: Vec<Canon> = Vec::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
+
+    for (part_idx, voices) in tracks {
+        if *part_idx == 0 {
+            for v in voices {
+                if v.embedding.is_empty() || !v.embedding.iter().all(|x| x.is_finite()) {
+                    continue;
+                }
+                let sample = Sample {
+                    key: v.voice_id.clone(),
+                    embedding: v.embedding.clone(),
+                    speech_ms: v.speech_ms.max(1),
+                };
+                let c = normalize(&v.embedding);
+                canonical.push(Canon {
+                    voice_id: v.voice_id.clone(),
+                    first_part: 0,
+                    samples: vec![sample],
+                    centroid: c,
+                });
+            }
+            continue;
+        }
+
+        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+        for (in_idx, v) in voices.iter().enumerate() {
+            if v.embedding.is_empty() || !v.embedding.iter().all(|x| x.is_finite()) {
+                continue;
+            }
+            let mut scored: Vec<(f32, usize)> = canonical
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.first_part < *part_idx)
+                .map(|(c_idx, c)| (cosine(&v.embedding, &c.centroid), c_idx))
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let Some(&(best, c_idx)) = scored.first() else {
+                continue;
+            };
+            if best < threshold {
+                continue;
+            }
+            if scored.get(1).is_some_and(|second| best - second.0 < margin) {
+                continue;
+            }
+            pairs.push((best, in_idx, c_idx));
+        }
+        pairs.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut matched_in: HashSet<usize> = HashSet::new();
+        let mut matched_canon: HashSet<usize> = HashSet::new();
+        let mut updates: Vec<(usize, Sample)> = Vec::new();
+
+        for (_score, in_idx, c_idx) in pairs {
+            if matched_in.contains(&in_idx) || matched_canon.contains(&c_idx) {
+                continue;
+            }
+            matched_in.insert(in_idx);
+            matched_canon.insert(c_idx);
+            let v = &voices[in_idx];
+            aliases.insert(v.voice_id.clone(), canonical[c_idx].voice_id.clone());
+            updates.push((
+                c_idx,
+                Sample {
+                    key: v.voice_id.clone(),
+                    embedding: v.embedding.clone(),
+                    speech_ms: v.speech_ms.max(1),
+                },
+            ));
+        }
+
+        for (c_idx, sample) in updates {
+            canonical[c_idx].samples.push(sample);
+            if let Some(updated) = centroid(&canonical[c_idx].samples) {
+                canonical[c_idx].centroid = updated;
+            }
+        }
+
+        for (in_idx, v) in voices.iter().enumerate() {
+            if matched_in.contains(&in_idx) {
+                continue;
+            }
+            if v.embedding.is_empty() || !v.embedding.iter().all(|x| x.is_finite()) {
+                continue;
+            }
+            let sample = Sample {
+                key: v.voice_id.clone(),
+                embedding: v.embedding.clone(),
+                speech_ms: v.speech_ms.max(1),
+            };
+            let c = normalize(&v.embedding);
+            canonical.push(Canon {
+                voice_id: v.voice_id.clone(),
+                first_part: *part_idx,
+                samples: vec![sample],
+                centroid: c,
+            });
+        }
+    }
+
+    aliases
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +475,183 @@ mod tests {
             margin: 0.1
         }
         .is_valid());
+    }
+
+    fn tv(id: &str, v: &[f32], ms: u64) -> TrackVoice {
+        TrackVoice {
+            voice_id: id.into(),
+            embedding: v.to_vec(),
+            speech_ms: ms,
+        }
+    }
+
+    #[test]
+    fn continuation_matching_reuses_earlier_voices_even_when_swapped() {
+        let tracks = vec![
+            (
+                0,
+                vec![
+                    tv("t1:S0", &[1.0, 0.0, 0.0], 10_000),
+                    tv("t1:S1", &[0.0, 1.0, 0.0], 8_000),
+                ],
+            ),
+            (
+                1,
+                vec![
+                    tv("t2:S0", &[0.05, 0.99, 0.0], 9_000),
+                    tv("t2:S1", &[0.98, 0.05, 0.0], 7_000),
+                    tv("t2:S2", &[0.0, 0.0, 1.0], 6_000),
+                ],
+            ),
+        ];
+        let aliases = match_continuation_voices(
+            &tracks,
+            DEFAULT_CONTINUATION_MATCH_THRESHOLD,
+            DEFAULT_CONTINUATION_MATCH_MARGIN,
+        );
+        assert_eq!(aliases.get("t2:S0").map(String::as_str), Some("t1:S1"));
+        assert_eq!(aliases.get("t2:S1").map(String::as_str), Some("t1:S0"));
+        assert!(!aliases.contains_key("t2:S2"));
+    }
+
+    #[test]
+    fn continuation_matching_is_one_to_one_per_track_and_spans_three_parts() {
+        let tracks = vec![
+            (0, vec![tv("t1:S0", &[1.0, 0.0, 0.0], 10_000)]),
+            (
+                1,
+                vec![
+                    tv("t2:S0", &[0.99, 0.14, 0.0], 5_000),
+                    tv("t2:S1", &[0.80, 0.60, 0.0], 5_000),
+                ],
+            ),
+            (2, vec![tv("t3:S0", &[0.78, 0.62, 0.0], 5_000)]),
+        ];
+        let aliases = match_continuation_voices(
+            &tracks,
+            DEFAULT_CONTINUATION_MATCH_THRESHOLD,
+            DEFAULT_CONTINUATION_MATCH_MARGIN,
+        );
+        assert_eq!(aliases.get("t2:S0").map(String::as_str), Some("t1:S0"));
+        // t2:S1 could not also collapse into t1:S0, so it became a new canonical voice.
+        assert!(!aliases.contains_key("t2:S1"));
+        // In part 3, t3:S0 is closer to t2:S1 (~0.999) than to t1:S0 (~0.80).
+        assert_eq!(aliases.get("t3:S0").map(String::as_str), Some("t2:S1"));
+    }
+
+    #[test]
+    fn similarity_below_threshold_does_not_merge() {
+        // cosine 0.69 against the only earlier voice.
+        let tracks = vec![
+            (0, vec![tv("t1:S0", &[1.0, 0.0], 10_000)]),
+            (1, vec![tv("t2:S0", &[0.69, 0.7238], 5_000)]),
+        ];
+        let aliases = match_continuation_voices(
+            &tracks,
+            DEFAULT_CONTINUATION_MATCH_THRESHOLD,
+            DEFAULT_CONTINUATION_MATCH_MARGIN,
+        );
+        assert!(aliases.is_empty());
+        let tracks = vec![
+            (0, vec![tv("t1:S0", &[1.0, 0.0], 10_000)]),
+            (1, vec![tv("t2:S0", &[0.71, 0.7042], 5_000)]),
+        ];
+        let aliases = match_continuation_voices(
+            &tracks,
+            DEFAULT_CONTINUATION_MATCH_THRESHOLD,
+            DEFAULT_CONTINUATION_MATCH_MARGIN,
+        );
+        assert_eq!(aliases.get("t2:S0").map(String::as_str), Some("t1:S0"));
+    }
+
+    #[test]
+    fn ambiguous_candidates_are_not_merged() {
+        let tracks = vec![
+            (
+                0,
+                vec![
+                    tv("t1:S0", &[1.0, 0.0, 0.0], 10_000),
+                    tv("t1:S1", &[0.0, 1.0, 0.0], 8_000),
+                ],
+            ),
+            (1, vec![tv("t2:S0", &[0.70, 0.70, 0.0], 5_000)]),
+        ];
+        let aliases = match_continuation_voices(
+            &tracks,
+            DEFAULT_CONTINUATION_MATCH_THRESHOLD,
+            DEFAULT_CONTINUATION_MATCH_MARGIN,
+        );
+        assert!(aliases.is_empty());
+    }
+
+    #[test]
+    fn several_tracks_in_one_part_each_match_their_own_voice() {
+        let tracks = vec![
+            (
+                0,
+                vec![
+                    tv("t1:S0", &[1.0, 0.0, 0.0], 10_000),
+                    tv("t1:S1", &[0.0, 1.0, 0.0], 8_000),
+                ],
+            ),
+            (1, vec![tv("t2:S0", &[0.0, 0.99, 0.1], 5_000)]),
+            (1, vec![tv("t3:S0", &[0.99, 0.0, 0.1], 5_000)]),
+        ];
+        let aliases = match_continuation_voices(
+            &tracks,
+            DEFAULT_CONTINUATION_MATCH_THRESHOLD,
+            DEFAULT_CONTINUATION_MATCH_MARGIN,
+        );
+        assert_eq!(aliases.get("t2:S0").map(String::as_str), Some("t1:S1"));
+        assert_eq!(aliases.get("t3:S0").map(String::as_str), Some("t1:S0"));
+    }
+
+    #[test]
+    fn matches_the_shared_parity_fixture_with_the_worker() {
+        use serde::Deserialize;
+        #[derive(Deserialize)]
+        struct Voice {
+            label: String,
+            embedding: Vec<f32>,
+            speech_ms: u64,
+        }
+        #[derive(Deserialize)]
+        struct Track {
+            name: String,
+            part: usize,
+            voices: Vec<Voice>,
+        }
+        #[derive(Deserialize)]
+        struct Fixture {
+            threshold: f32,
+            margin: f32,
+            tracks: Vec<Track>,
+            expected_aliases: std::collections::BTreeMap<String, String>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../tests/fixtures/continuation_parity.json"))
+                .unwrap();
+        let tracks: Vec<(usize, Vec<TrackVoice>)> = fixture
+            .tracks
+            .iter()
+            .map(|t| {
+                (
+                    t.part,
+                    t.voices
+                        .iter()
+                        .map(|v| TrackVoice {
+                            voice_id: format!("{}:{}", t.name, v.label),
+                            embedding: v.embedding.clone(),
+                            speech_ms: v.speech_ms,
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let aliases: std::collections::BTreeMap<String, String> =
+            match_continuation_voices(&tracks, fixture.threshold, fixture.margin)
+                .into_iter()
+                .collect();
+        assert_eq!(aliases, fixture.expected_aliases);
     }
 }

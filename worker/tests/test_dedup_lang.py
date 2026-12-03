@@ -120,6 +120,18 @@ def test_assignee_name_merges_and_conflicts_without_keyerror():
     assert len(dedup.merge_duplicates([c, d])) == 2
 
 
+def test_identical_tasks_from_same_utterance_for_two_people_merge_into_one_multi_assignee_task():
+    a = item("Przygotować prezentację", 0, 1000, assignee="aleks")
+    a["certainty"]["assignee"] = "stated"
+    b = item("Przygotować prezentację", 0, 1000, assignee="paulina")
+    b["certainty"]["assignee"] = "stated"
+    merged = dedup.merge_duplicates([a, b])
+    assert len(merged) == 1
+    assert merged[0]["assignee"] == "aleks"
+    assert merged[0]["assignees"] == ["aleks", "paulina"]
+    assert merged[0]["certainty"]["assignee"] == "stated"
+
+
 # Language ----------------------------------------------------------------------------------
 
 PL = [
@@ -174,3 +186,12 @@ def test_merging_an_equal_name_keeps_the_best_certainty():
     b["certainty"]["assignee"] = "inferred"
     (merged,) = dedup.merge_duplicates([a, b])
     assert merged["certainty"]["assignee"] == "stated"
+
+
+def test_distinct_similar_tasks_in_one_segment_are_not_glued_together():
+    a = item("Aleks wyśle raport do klienta", 0, 5000, assignee="aleks")
+    b = item("Paulina wyśle raport do zarządu", 0, 5000, assignee="paulina")
+    merged = dedup.merge_joint_tasks([a, b])
+    assert len(merged) == 2
+    assert {m["assignee"] for m in merged} == {"aleks", "paulina"}
+    assert all(not m.get("assignees") for m in merged)

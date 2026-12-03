@@ -14,7 +14,7 @@ import numpy as np
 
 from .. import models, protocol
 from ..manifest import SAMPLE_RATE, Manifest, load_track_audio
-from . import write_json
+from . import speaker_match, write_json
 
 STEP_RANGES: dict[str, tuple[float, float]] = {
     "segmentation": (0.05, 0.45),
@@ -168,4 +168,5 @@ def run(manifest: Manifest) -> None:
         )
         done_frac = 0.05 + 0.93 * ((index + 1) / total_tracks)
         protocol.progress("diarize", min(0.98, done_frac), f"track {track.name}")
+    speaker_match.reconcile_and_save(manifest, diarization_regenerated=True)
     protocol.progress("diarize", 1.0, "done")

@@ -1,6 +1,8 @@
 //! Typed mirror of `schemas/meeting.schema.json`: the draft report of one meeting
 //! (`work/draft.json`, later `meeting.json` in the cycle repository).
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -261,6 +263,467 @@ impl Draft {
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).expect("a draft always serializes")
     }
+
+    /// Updates summary, auto-generated short title, non-edited item text, task assignees,
+    /// and resolved `assignee_unknown` warnings after speakers are named, merged, or renamed.
+    ///
+    /// Returns `true` when any field of the draft changed. Hand-edited items (`item.edited`)
+    /// and hand-edited titles (`short_title_edited` or `!ctx.update_short_title`) are never
+    /// overwritten.
+    pub fn refresh_after_speaker_change(&mut self, ctx: &SpeakerRefreshContext<'_>) -> bool {
+        let mut changed = false;
+
+        let new_summary = substitute_labels(&self.summary, ctx.replacements);
+        let summary_changed = new_summary != self.summary;
+        if summary_changed {
+            self.summary = new_summary;
+            changed = true;
+        }
+
+        if ctx.update_short_title && !self.short_title_edited {
+            let title_changed = match self.short_title.as_deref() {
+                Some(st) => {
+                    let updated = substitute_labels(st, ctx.replacements);
+                    if updated != st {
+                        self.short_title = Some(updated);
+                        true
+                    } else if summary_changed {
+                        if let Some(derived) = derive_short_title_from_summary(&self.summary) {
+                            if derived != st {
+                                self.short_title = Some(derived);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    if let Some(derived) = derive_short_title_from_summary(&self.summary) {
+                        self.short_title = Some(derived);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if title_changed {
+                changed = true;
+            }
+        }
+
+        // Track spans that had an `assignee_unknown` warning mentioning an unrecognized speaker.
+        let speaker_warning_spans: HashSet<(u64, u64)> = self
+            .warnings
+            .iter()
+            .filter(|w| {
+                w.code == WarningCode::AssigneeUnknown && is_speaker_unknown_warning(&w.message)
+            })
+            .filter_map(|w| {
+                let s = u64::try_from(w.t_start_ms?).ok()?;
+                let e = u64::try_from(w.t_end_ms?).ok()?;
+                Some((s, e))
+            })
+            .collect();
+
+        for item in &mut self.items {
+            if item.edited {
+                continue;
+            }
+            let new_text = substitute_labels(&item.text, ctx.replacements);
+            if !new_text.trim().is_empty() && new_text != item.text {
+                item.text = new_text;
+                changed = true;
+            }
+
+            if item.item_type != ItemType::Task || item.assign_everyone {
+                continue;
+            }
+
+            // 1. Re-resolve spoken `assignee_name` (including compound "Aleks i Paulina")
+            //    against the current cycle participants.
+            if let Some(raw_name) = item.assignee_name.clone() {
+                let parts = split_person_names(&raw_name);
+                if !parts.is_empty() {
+                    let mut ids: Vec<String> = item
+                        .effective_assignees()
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                    let mut remaining: Vec<String> = Vec::new();
+                    let mut matched_any = false;
+                    for part in parts {
+                        if let Some(pid) = match_participant_name(&part, ctx.participants) {
+                            if !ids.iter().any(|x| x == &pid) {
+                                ids.push(pid);
+                            }
+                            matched_any = true;
+                        } else {
+                            remaining.push(part);
+                        }
+                    }
+                    let new_assignee_name = if remaining.is_empty() {
+                        None
+                    } else {
+                        Some(remaining.join(", "))
+                    };
+                    if matched_any || new_assignee_name.as_deref() != Some(raw_name.as_str()) {
+                        apply_assignee_ids(item, &ids);
+                        item.assignee_name = new_assignee_name;
+                        if matched_any && item.certainty.assignee == CertaintyLevel::Unknown {
+                            item.certainty.assignee = CertaintyLevel::Inferred;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
+            // 2a. Re-point a first-person task that was assigned from its speaker's previous
+            //     name when that voice now belongs to someone else (rename back and forth).
+            if item.assignees.is_empty() && item.assignee_name.is_none() {
+                if let (Some(current), Some(src)) = (item.assignee.clone(), &item.source) {
+                    let prev = ctx.previous_voice_to_participant.get(&src.speaker);
+                    let now = ctx.voice_to_participant.get(&src.speaker);
+                    if let (Some(prev), Some(now)) = (prev, now) {
+                        if *prev == current && now != prev && is_first_person_commitment(&src.quote)
+                        {
+                            item.assignee = Some(now.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // 2. Re-resolve unassigned task whose speaker is now named.
+            if item.assignee.is_none() && item.assignees.is_empty() && item.assignee_name.is_none()
+            {
+                if let Some(src) = &item.source {
+                    if let Some(pid) = ctx.voice_to_participant.get(&src.speaker) {
+                        let first_person = is_first_person_commitment(&src.quote);
+                        let warned_speaker =
+                            speaker_warning_spans.contains(&(src.t_start_ms, src.t_end_ms));
+                        if first_person || warned_speaker {
+                            item.assignee = Some(pid.clone());
+                            item.assignees.clear();
+                            item.certainty.assignee = if first_person {
+                                CertaintyLevel::Stated
+                            } else {
+                                CertaintyLevel::Inferred
+                            };
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Drop stale `assignee_unknown` warnings for tasks that are now resolved.
+        let resolved_spans: HashSet<(u64, u64)> = self
+            .items
+            .iter()
+            .filter(|it| {
+                it.item_type == ItemType::Task
+                    && (it.assign_everyone || it.assignee.is_some() || !it.assignees.is_empty())
+                    && it.assignee_name.is_none()
+            })
+            .filter_map(|it| it.source.as_ref().map(|s| (s.t_start_ms, s.t_end_ms)))
+            .collect();
+        if !resolved_spans.is_empty() {
+            let before = self.warnings.len();
+            self.warnings.retain(|w| {
+                if w.code != WarningCode::AssigneeUnknown {
+                    return true;
+                }
+                let span = w
+                    .t_start_ms
+                    .zip(w.t_end_ms)
+                    .and_then(|(s, e)| Some((u64::try_from(s).ok()?, u64::try_from(e).ok()?)));
+                span.is_none_or(|sp| !resolved_spans.contains(&sp))
+            });
+            if self.warnings.len() != before {
+                changed = true;
+            }
+        }
+
+        changed
+    }
+}
+
+/// Inputs for [`Draft::refresh_after_speaker_change`].
+pub struct SpeakerRefreshContext<'a> {
+    /// Whole-token `(old_label, new_label)` replacements (e.g. `"Speaker 4"` -> `"Aleks"`).
+    pub replacements: &'a [(String, String)],
+    /// Maps transcript `voice_id` (e.g. `"system:SPEAKER_03"`) to cycle participant id.
+    pub voice_to_participant: &'a HashMap<String, String>,
+    /// The same mapping before the change. A first-person task assigned from the speaker's
+    /// previous participant is re-pointed when the voice is renamed to someone else.
+    pub previous_voice_to_participant: &'a HashMap<String, String>,
+    /// Current participants as `(participant_id, display_name)`.
+    pub participants: &'a [(String, String)],
+    /// Whether `short_title` may be updated (false when the meeting title was hand-edited).
+    pub update_short_title: bool,
+}
+
+/// Lowercases, collapses whitespace, and folds Polish diacritics to ASCII.
+pub fn fold_person_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'ą' => 'a',
+            'ć' => 'c',
+            'ę' => 'e',
+            'ł' => 'l',
+            'ń' => 'n',
+            'ó' => 'o',
+            'ś' => 's',
+            'ź' | 'ż' => 'z',
+            other => other,
+        })
+        .collect()
+}
+
+/// Splits compound person names like `"Aleks i Paulina"`, `"Aleks oraz Paulina"`,
+/// `"Aleks and Paulina"`, `"Aleks & Paulina"`, or `"Aleks, Paulina"` into individual names.
+/// Single multi-word names like `"Aleksandra Kowalska"` are returned unchanged.
+pub fn split_person_names(raw: &str) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    for segment in raw.split([',', '&', ';']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let mut current: Vec<&str> = Vec::new();
+        for word in words {
+            let folded = fold_person_name(word);
+            if matches!(folded.as_str(), "i" | "oraz" | "and") {
+                // A conjunction never becomes part of a name ("Aleks and I" -> "Aleks").
+                if !current.is_empty() {
+                    chunks.push(current.join(" "));
+                    current.clear();
+                }
+            } else {
+                current.push(word);
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(current.join(" "));
+        }
+    }
+    let trim_chars: &[char] = &[
+        ' ', '.', ',', ';', ':', '!', '?', '"', '\'', '(', ')', '[', ']',
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for chunk in chunks {
+        let cleaned = chunk.trim_matches(trim_chars).trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = fold_person_name(&cleaned);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+fn apply_assignee_ids(item: &mut Item, ids: &[String]) {
+    match ids.len() {
+        0 => {
+            item.assignee = None;
+            item.assignees.clear();
+        }
+        1 => {
+            item.assignee = Some(ids[0].clone());
+            item.assignees.clear();
+        }
+        _ => {
+            item.assignee = Some(ids[0].clone());
+            item.assignees = ids.to_vec();
+        }
+    }
+}
+
+fn match_participant_name(name: &str, participants: &[(String, String)]) -> Option<String> {
+    let wanted = fold_person_name(name);
+    if wanted.is_empty() {
+        return None;
+    }
+    // 1. Exact id or exact folded full name match.
+    let exact: Vec<&str> = participants
+        .iter()
+        .filter(|(id, display)| {
+            id.eq_ignore_ascii_case(name.trim()) || fold_person_name(display) == wanted
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if exact.len() == 1 {
+        return Some(exact[0].to_string());
+    }
+    if exact.len() > 1 {
+        return None;
+    }
+    // 2. Single-word given name match against first token of participant's display name.
+    if wanted.split_whitespace().count() == 1 {
+        let given: Vec<&str> = participants
+            .iter()
+            .filter(|(_, display)| {
+                fold_person_name(display)
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|first| first == wanted)
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if given.len() == 1 {
+            return Some(given[0].to_string());
+        }
+    }
+    None
+}
+
+fn is_speaker_unknown_warning(message: &str) -> bool {
+    // Only the first-person warning is about the speaker of the source fragment. The
+    // "assignee 'Speaker 2' is not a participant" warning is about the task addressee.
+    message.to_lowercase().contains("unrecognized speaker")
+}
+
+fn is_first_person_commitment(quote: &str) -> bool {
+    let folded = fold_person_name(quote);
+    if folded.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    const PL_FIRST: &[&str] = &[
+        "zrobie",
+        "przygotuje",
+        "wysle",
+        "sprawdze",
+        "zamowie",
+        "napisze",
+        "ogarne",
+        "zadzwonie",
+        "dopisze",
+        "poprawie",
+        "zaktualizuje",
+        "podesle",
+        "przesle",
+        "zalatwie",
+        "zajme",
+        "wezme",
+        "biore",
+        "zlece",
+        "sprawdzam",
+        "robie",
+    ];
+    if words.contains(&"ja")
+        && words
+            .iter()
+            .any(|w| PL_FIRST.contains(w) || *w == "mam" || *w == "to")
+    {
+        return true;
+    }
+    // Unambiguous Polish 1st-person forms without "ja" (excluding forms identical to 3rd person without diacritics).
+    const PL_FIRST_UNAMBIGUOUS: &[&str] = &[
+        "zrobie",
+        "sprawdze",
+        "zamowie",
+        "ogarne",
+        "zadzwonie",
+        "poprawie",
+        "zalatwie",
+        "zajme",
+        "wezme",
+        "biore",
+        "zlece",
+    ];
+    if words.iter().any(|w| PL_FIRST_UNAMBIGUOUS.contains(w)) {
+        return true;
+    }
+    for pair in words.windows(2) {
+        if (pair[0] == "i" && matches!(pair[1], "will" | "can"))
+            || (pair[0] == "i'll")
+            || (pair[0] == "i'm" && pair[1] == "going")
+        {
+            return true;
+        }
+    }
+    words.contains(&"i'll")
+}
+
+fn substitute_labels(text: &str, replacements: &[(String, String)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = replacements
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .filter(|(a, b)| !a.is_empty() && a != b)
+        .collect();
+    if pairs.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    pairs.sort_by_key(|pair| std::cmp::Reverse(pair.0.len()));
+
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let boundary_before = prev_char.is_none_or(|c| !is_word(c));
+        let mut matched: Option<(&str, &str)> = None;
+        if boundary_before {
+            for &(from, to) in &pairs {
+                if let Some(tail) = rest.strip_prefix(from) {
+                    let after = tail.chars().next();
+                    if after.is_none_or(|c| !is_word(c)) {
+                        matched = Some((from, to));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((from, to)) = matched {
+            out.push_str(to);
+            prev_char = from.chars().next_back();
+            pos += from.len();
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            prev_char = Some(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn derive_short_title_from_summary(summary: &str) -> Option<String> {
+    let clean: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let first = clean.split(['.', '!', '?']).next().unwrap_or(&clean).trim();
+    let trim_chars: &[char] = &['.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']'];
+    let mut words: Vec<&str> = first
+        .split_whitespace()
+        .map(|w| w.trim_matches(trim_chars))
+        .filter(|w| !w.is_empty())
+        .take(8)
+        .collect();
+    if words.len() < 3 {
+        return None;
+    }
+    while words.len() > 3 && words.join(" ").chars().count() > 70 {
+        words.pop();
+    }
+    let title = words.join(" ");
+    (title.chars().count() <= 70).then_some(title)
 }
 
 #[cfg(test)]
@@ -483,5 +946,194 @@ mod tests {
         let round_trip = Draft::from_value(&value).unwrap();
         assert_eq!(round_trip.short_title.as_deref(), Some("Sprint Review"));
         assert!(round_trip.short_title_edited);
+    }
+
+    #[test]
+    fn split_person_names_splits_conjunctions_and_keeps_full_names() {
+        assert_eq!(
+            split_person_names("Aleks i Paulina"),
+            vec!["Aleks", "Paulina"]
+        );
+        assert_eq!(
+            split_person_names("Aleks oraz Paulina"),
+            vec!["Aleks", "Paulina"]
+        );
+        assert_eq!(
+            split_person_names("Aleks and Paulina"),
+            vec!["Aleks", "Paulina"]
+        );
+        assert_eq!(
+            split_person_names("Aleks & Paulina"),
+            vec!["Aleks", "Paulina"]
+        );
+        assert_eq!(
+            split_person_names("Aleks, Paulina"),
+            vec!["Aleks", "Paulina"]
+        );
+        assert_eq!(
+            split_person_names("Aleksandra Kowalska"),
+            vec!["Aleksandra Kowalska"]
+        );
+        assert_eq!(split_person_names("Aleks i Aleks"), vec!["Aleks"]);
+        assert_eq!(split_person_names("Aleks and I"), vec!["Aleks"]);
+    }
+
+    #[test]
+    fn refresh_repoints_speaker_task_when_voice_is_renamed_to_someone_else() {
+        let mut task = item("i1", ItemType::Task, "Przygotować prezentację");
+        task.assignee = Some("aleks".into());
+        task.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_03".into(),
+            t_start_ms: 1000,
+            t_end_ms: 4000,
+            quote: "Ja przygotuję prezentację.".into(),
+            verified: true,
+            match_score: 0.98,
+        });
+        let mut d = draft(vec![task]);
+        let previous = HashMap::from([("system:SPEAKER_03".to_string(), "aleks".to_string())]);
+        let current = HashMap::from([("system:SPEAKER_03".to_string(), "paulina".to_string())]);
+        let participants = vec![
+            ("aleks".into(), "Aleks".into()),
+            ("paulina".into(), "Paulina".into()),
+        ];
+        let replacements: Vec<(String, String)> = vec![];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &current,
+            previous_voice_to_participant: &previous,
+            participants: &participants,
+            update_short_title: false,
+        };
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.items[0].assignee.as_deref(), Some("paulina"));
+        // Back again.
+        let ctx_back = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &previous,
+            previous_voice_to_participant: &current,
+            participants: &participants,
+            update_short_title: false,
+        };
+        assert!(d.refresh_after_speaker_change(&ctx_back));
+        assert_eq!(d.items[0].assignee.as_deref(), Some("aleks"));
+    }
+
+    #[test]
+    fn refresh_ignores_addressee_warning_for_speaker_resolution() {
+        let mut task = item("i1", ItemType::Task, "Przygotować prezentację");
+        task.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_03".into(),
+            t_start_ms: 1000,
+            t_end_ms: 4000,
+            quote: "Paulina, przygotuj prezentację.".into(),
+            verified: true,
+            match_score: 0.98,
+        });
+        let mut d = draft(vec![task]);
+        d.warnings.push(Warning {
+            code: WarningCode::AssigneeUnknown,
+            message: "The assignee 'Speaker 2' is not a participant of the cycle: x".into(),
+            t_start_ms: Some(1000),
+            t_end_ms: Some(4000),
+        });
+        let mut voice_map = HashMap::new();
+        voice_map.insert("system:SPEAKER_03".into(), "aleks".into());
+        let participants = vec![("aleks".into(), "Aleks".into())];
+        let replacements: Vec<(String, String)> = vec![];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+        };
+        d.refresh_after_speaker_change(&ctx);
+        assert_eq!(d.items[0].assignee, None);
+    }
+
+    #[test]
+    fn refresh_after_speaker_change_resolves_speaker_tasks_outsider_names_and_title() {
+        let mut task_speaker = item("i1", ItemType::Task, "Przygotować prezentację");
+        task_speaker.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_03".into(),
+            t_start_ms: 1000,
+            t_end_ms: 4000,
+            quote: "Ja przygotuję prezentację na jutro.".into(),
+            verified: true,
+            match_score: 0.98,
+        });
+
+        let mut task_compound = item("i2", ItemType::Task, "Sprawdzić budżet");
+        task_compound.assignee_name = Some("Aleks i Paulina".into());
+        task_compound.certainty.assignee = CertaintyLevel::Stated;
+        task_compound.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_00".into(),
+            t_start_ms: 5000,
+            t_end_ms: 8000,
+            quote: "Aleks i Paulina sprawdzą budżet.".into(),
+            verified: true,
+            match_score: 0.99,
+        });
+
+        let mut edited_task = item("i3", ItemType::Task, "Zadanie od Speaker 4");
+        edited_task.edited = true;
+        edited_task.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_03".into(),
+            t_start_ms: 9000,
+            t_end_ms: 11000,
+            quote: "Zrobię to sam.".into(),
+            verified: true,
+            match_score: 0.95,
+        });
+
+        let mut d = draft(vec![task_speaker, task_compound, edited_task]);
+        d.summary = "Radek i Mówca 4 omówili plan projektu.".into();
+        d.short_title = Some("Radek i Mówca 4 plan".into());
+        d.warnings.push(Warning {
+            code: WarningCode::AssigneeUnknown,
+            message: "First-person task with unrecognized speaker - confirm who owns: Przygotować prezentację".into(),
+            t_start_ms: Some(1000),
+            t_end_ms: Some(4000),
+        });
+
+        let replacements = vec![
+            ("Speaker 4".into(), "Aleks".into()),
+            ("Mówca 4".into(), "Aleks".into()),
+        ];
+        let mut voice_map = HashMap::new();
+        voice_map.insert("system:SPEAKER_03".into(), "aleks".into());
+        let participants = vec![
+            ("radek".into(), "Radek".into()),
+            ("aleks".into(), "Aleks".into()),
+            ("paulina".into(), "Paulina".into()),
+        ];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: true,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.summary, "Radek i Aleks omówili plan projektu.");
+        assert_eq!(d.short_title.as_deref(), Some("Radek i Aleks plan"));
+        // Task 1: resolved from speaker voice_id + first-person quote, warning cleared.
+        assert_eq!(d.items[0].assignee.as_deref(), Some("aleks"));
+        assert_eq!(d.items[0].certainty.assignee, CertaintyLevel::Stated);
+        assert!(d.warnings.is_empty());
+        // Task 2: compound "Aleks i Paulina" split and resolved to both participants.
+        assert_eq!(d.items[1].assignee.as_deref(), Some("aleks"));
+        assert_eq!(d.items[1].assignees, vec!["aleks", "paulina"]);
+        assert_eq!(d.items[1].assignee_name, None);
+        // Task 3: hand-edited item was untouched.
+        assert_eq!(d.items[2].text, "Zadanie od Speaker 4");
+        assert_eq!(d.items[2].assignee, None);
     }
 }

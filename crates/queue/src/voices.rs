@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use speakers::{
-    assign_unique, select_clips_with, AddOutcome, Candidate, ClipParams, ClipSpan, Decision,
-    ProfileRef, Sample, SampleSet, Thresholds, Turn, MAX_SAMPLES,
+    assign_unique, centroid, select_clips_with, AddOutcome, Candidate, ClipParams, ClipSpan,
+    Decision, ProfileRef, Sample, SampleSet, Thresholds, Turn, MAX_SAMPLES,
 };
 use store::{ClipRow, ParticipantInfo, SampleRow, Store, VoiceDecision, VoiceRow};
 
@@ -93,6 +93,108 @@ fn read_diarization(meeting_dir: &Path, track: &str) -> Result<Option<DiarizeDoc
     }
 }
 
+/// `work/diarize/speaker_centroids.json` as written by the worker's continuation reconciliation.
+#[derive(Debug, Deserialize)]
+struct SpeakerCentroidsDoc {
+    #[serde(default)]
+    version: Option<u64>,
+    #[serde(default)]
+    aliases: HashMap<String, String>,
+}
+
+/// The worker's raw-voice to canonical-voice map, or `None` when the file is missing, unreadable
+/// or of an unknown format (logged; the stage then runs without aliases, like the worker does).
+fn read_speaker_aliases(meeting_dir: &Path) -> Option<HashMap<String, String>> {
+    let path = meeting_dir
+        .join("work")
+        .join("diarize")
+        .join("speaker_centroids.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "speaker_centroids.json is unreadable, ignoring it");
+            return None;
+        }
+    };
+    match serde_json::from_str::<SpeakerCentroidsDoc>(&text) {
+        Ok(doc) if doc.version.is_none_or(|v| v == 1) => Some(doc.aliases),
+        Ok(doc) => {
+            tracing::warn!(
+                version = ?doc.version,
+                "speaker_centroids.json has an unknown version, ignoring it"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "speaker_centroids.json is corrupt, ignoring it");
+            None
+        }
+    }
+}
+
+/// A voice the user named by hand (not an automatic match).
+fn is_manual(v: &VoiceRow) -> bool {
+    v.confirmed && !v.auto_confirmed && v.assigned_participant.is_some()
+}
+
+/// Drop aliases that would merge two voices the user named as different people. The user's
+/// decision wins: both voices stay separate rows. Among several raw voices aliased to one
+/// canonical voice, the canonical voice's own decision comes first, then the lexically first.
+fn without_conflicting_aliases(
+    aliases: HashMap<String, String>,
+    earlier: &[VoiceRow],
+) -> HashMap<String, String> {
+    let by_id: HashMap<&str, &VoiceRow> =
+        earlier.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+    let mut person_of: HashMap<&str, &str> = HashMap::new();
+    for canon in aliases.values() {
+        if let Some(v) = by_id.get(canon.as_str()).filter(|v| is_manual(v)) {
+            if let Some(p) = v.assigned_participant.as_deref() {
+                person_of.insert(canon.as_str(), p);
+            }
+        }
+    }
+    let mut raws: Vec<&String> = aliases.keys().collect();
+    raws.sort();
+    let mut keep: HashMap<String, String> = HashMap::new();
+    for raw in raws {
+        let canon = &aliases[raw];
+        if let Some(p) = by_id
+            .get(raw.as_str())
+            .filter(|v| is_manual(v))
+            .and_then(|v| v.assigned_participant.as_deref())
+        {
+            match person_of.get(canon.as_str()) {
+                Some(q) if *q != p => continue,
+                Some(_) => {}
+                None => {
+                    person_of.insert(canon.as_str(), p);
+                }
+            }
+        }
+        keep.insert(raw.clone(), canon.clone());
+    }
+    keep
+}
+
+/// Raw continuation voice ids (`track:SPEAKER_XX`) mapped to their canonical voice ids from
+/// earlier parts of the same meeting, as decided by the worker and stored in
+/// `work/diarize/speaker_centroids.json` next to `transcript.json`. A missing, corrupt or
+/// unknown file means no aliases: a meeting processed before the file existed keeps raw ids in
+/// its transcript, so computing aliases here would make voices disagree with it.
+fn resolve_continuation_aliases(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> Result<HashMap<String, String>, RunError> {
+    let Some(aliases) = read_speaker_aliases(meeting_dir) else {
+        return Ok(HashMap::new());
+    };
+    let earlier = store.list_meeting_voices(meeting_id).map_err(err)?;
+    Ok(without_conflicting_aliases(aliases, &earlier))
+}
+
 /// Id of a detected voice; equals the speaker id in the transcript.
 pub fn voice_id(track: &str, label: &str) -> String {
     format!("{track}:{label}")
@@ -162,10 +264,24 @@ pub fn run_speaker_id(
         .and_then(|s| s.cycle_id);
     let profiles = load_profiles_for(store, cycle_id.as_deref()).map_err(err)?;
 
-    let mut rows: Vec<VoiceRow> = Vec::new();
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut docs: HashMap<String, DiarizeDoc> = HashMap::new();
     for track in details.tracks.iter().filter(|t| t.source != "microphone") {
-        let Some(doc) = read_diarization(meeting_dir, &track.name)? else {
+        if let Some(doc) = read_diarization(meeting_dir, &track.name)? {
+            docs.insert(track.name.clone(), doc);
+        }
+    }
+    let aliases = resolve_continuation_aliases(store, meeting_id, meeting_dir)?;
+
+    struct GroupedVoice {
+        track: String,
+        label: String,
+        speech_ms: u64,
+        samples: Vec<Sample>,
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, GroupedVoice> = HashMap::new();
+    for track in details.tracks.iter().filter(|t| t.source != "microphone") {
+        let Some(doc) = docs.get(&track.name) else {
             continue;
         };
         let mut speech: BTreeMap<&str, u64> = BTreeMap::new();
@@ -177,28 +293,64 @@ pub fn run_speaker_id(
                 continue;
             };
             let embedding = doc.embedding(i).unwrap_or_default();
-            let id = voice_id(&track.name, label);
+            let raw_id = voice_id(&track.name, label);
+            let canon_id = aliases
+                .get(&raw_id)
+                .cloned()
+                .unwrap_or_else(|| raw_id.clone());
+            let entry = grouped.entry(canon_id.clone()).or_insert_with(|| {
+                order.push(canon_id.clone());
+                let (canon_track, canon_label) = canon_id
+                    .split_once(':')
+                    .map(|(t, l)| (t.to_string(), l.to_string()))
+                    .unwrap_or_else(|| (track.name.clone(), label.clone()));
+                GroupedVoice {
+                    track: canon_track,
+                    label: canon_label,
+                    speech_ms: 0,
+                    samples: Vec::new(),
+                }
+            });
+            entry.speech_ms = entry.speech_ms.saturating_add(speech_ms);
             if !embedding.is_empty() {
-                candidates.push(Candidate {
-                    voice_id: id.clone(),
-                    embedding: embedding.clone(),
+                entry.samples.push(Sample {
+                    key: raw_id,
+                    embedding,
+                    speech_ms: speech_ms.max(1),
                 });
             }
-            rows.push(VoiceRow {
-                voice_id: id,
-                track: track.name.clone(),
-                label: label.clone(),
-                embedding,
-                speech_ms,
-                decision: VoiceDecision::Unknown,
-                score: None,
-                matched_participant: None,
-                assigned_participant: None,
-                confirmed: false,
-                auto_confirmed: false,
-                merged_into: None,
+        }
+    }
+
+    let mut rows: Vec<VoiceRow> = Vec::with_capacity(order.len());
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for id in order {
+        let g = grouped.remove(&id).expect("grouped entry exists");
+        let embedding = if g.samples.len() == 1 {
+            g.samples[0].embedding.clone()
+        } else {
+            centroid(&g.samples).unwrap_or_default()
+        };
+        if !embedding.is_empty() {
+            candidates.push(Candidate {
+                voice_id: id.clone(),
+                embedding: embedding.clone(),
             });
         }
+        rows.push(VoiceRow {
+            voice_id: id,
+            track: g.track,
+            label: g.label,
+            embedding,
+            speech_ms: g.speech_ms,
+            decision: VoiceDecision::Unknown,
+            score: None,
+            matched_participant: None,
+            assigned_participant: None,
+            confirmed: false,
+            auto_confirmed: false,
+            merged_into: None,
+        });
     }
 
     let mut decisions: HashMap<String, Decision> =
@@ -270,17 +422,46 @@ pub fn run_speaker_id(
             _ => {}
         }
     }
-    // Keep earlier merges: they are the user's decisions.
-    let earlier: HashMap<String, Option<String>> = store
-        .list_meeting_voices(meeting_id)
-        .map_err(err)?
-        .into_iter()
-        .map(|v| (v.voice_id, v.merged_into))
-        .collect();
+    // The user's earlier decisions survive a re-run. Rows of raw continuation ids that are now
+    // folded into a canonical voice hand their manual naming and merge over to it, and merge
+    // targets follow the aliases so none points at a row that no longer exists.
+    let earlier = store.list_meeting_voices(meeting_id).map_err(err)?;
+    let earlier_by_id: HashMap<&str, &VoiceRow> =
+        earlier.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+    let row_ids: HashSet<String> = rows.iter().map(|r| r.voice_id.clone()).collect();
+    let mut raws: Vec<&String> = aliases.keys().collect();
+    raws.sort();
     for row in &mut rows {
-        row.merged_into = earlier.get(&row.voice_id).cloned().flatten();
+        let own = earlier_by_id.get(row.voice_id.as_str()).copied();
+        let folded: Vec<&VoiceRow> = raws
+            .iter()
+            .filter(|raw| aliases[raw.as_str()] == row.voice_id)
+            .filter_map(|raw| earlier_by_id.get(raw.as_str()).copied())
+            .collect();
+        if !own.is_some_and(is_manual) {
+            if let Some(src) = folded.iter().find(|v| is_manual(v)) {
+                row.assigned_participant = src.assigned_participant.clone();
+                row.confirmed = true;
+                row.auto_confirmed = false;
+            }
+        }
+        let target = own
+            .and_then(|v| v.merged_into.clone())
+            .or_else(|| folded.iter().find_map(|v| v.merged_into.clone()))
+            .map(|t| aliases.get(&t).cloned().unwrap_or(t));
+        row.merged_into = target.filter(|t| *t != row.voice_id && row_ids.contains(t));
     }
     store.put_meeting_voices(meeting_id, &rows).map_err(err)?;
+    // `put_meeting_voices` keeps the stored merge of an existing row; apply remapped targets.
+    for row in &rows {
+        if let Some(prev) = earlier_by_id.get(row.voice_id.as_str()) {
+            if prev.merged_into != row.merged_into {
+                store
+                    .set_voice_merge(meeting_id, &row.voice_id, row.merged_into.as_deref())
+                    .map_err(err)?;
+            }
+        }
+    }
     Ok(rows.len())
 }
 
@@ -547,9 +728,19 @@ pub fn run_clips(
     let raw = TranscriptFiles::new(&meeting_dir).load_raw().ok();
     let _ = remove_clip_files(store, meeting_id, meeting_root);
 
-    let mut total = 0;
+    let mut docs: HashMap<String, DiarizeDoc> = HashMap::new();
     for track in details.tracks.iter().filter(|t| t.source != "microphone") {
-        let Some(doc) = read_diarization(&meeting_dir, &track.name)? else {
+        if let Some(doc) = read_diarization(&meeting_dir, &track.name)? {
+            docs.insert(track.name.clone(), doc);
+        }
+    }
+    let aliases = resolve_continuation_aliases(store, meeting_id, &meeting_dir)?;
+
+    let mut total = 0;
+    let mut by_voice: BTreeMap<String, Vec<ClipRow>> = BTreeMap::new();
+    let dir = clips_dir(&meeting_dir);
+    for track in details.tracks.iter().filter(|t| t.source != "microphone") {
+        let Some(doc) = docs.get(&track.name) else {
             continue;
         };
         let turns: Vec<Turn> = doc
@@ -577,14 +768,16 @@ pub fn run_clips(
                     _ => false,
                 },
             );
-        let mut by_voice: BTreeMap<String, Vec<ClipRow>> = BTreeMap::new();
-        let dir = clips_dir(&meeting_dir);
         for span in spans {
             let Some(pcm) = cache.remove(&(span.start_ms, span.end_ms)) else {
                 continue;
             };
-            let id = voice_id(&track.name, &span.speaker);
+            let raw_id = voice_id(&track.name, &span.speaker);
+            let id = aliases.get(&raw_id).cloned().unwrap_or(raw_id);
             let rows = by_voice.entry(id.clone()).or_default();
+            if rows.len() >= settings.clips.count {
+                continue;
+            }
             let idx = rows.len() as u32;
             let name = format!("{}-{idx}.wav", file_stem(&id));
             fs::create_dir_all(&dir).map_err(err)?;
@@ -601,12 +794,12 @@ pub fn run_clips(
                     .unwrap_or_default(),
             });
         }
-        for (id, rows) in by_voice {
-            total += rows.len();
-            store
-                .replace_clips(meeting_id, &id, &rows, now_ms)
-                .map_err(err)?;
-        }
+    }
+    for (id, rows) in by_voice {
+        total += rows.len();
+        store
+            .replace_clips(meeting_id, &id, &rows, now_ms)
+            .map_err(err)?;
     }
     let _ = preserve_confirmed_clips(store, meeting_id, meeting_root, settings.thresholds.accept);
     Ok(total)
@@ -2499,5 +2692,376 @@ mod tests {
             diff_voice_display_names(&before, &after_rename),
             vec![("Ola".to_string(), "Aleksandra".to_string())]
         );
+    }
+
+    #[test]
+    fn continuation_speaker_id_and_clips_reuse_earlier_voices_without_duplicates() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("cont-speaker-id");
+        let m_dir = root.join("m1");
+        fs::create_dir_all(m_dir.join("work/diarize")).unwrap();
+        fs::create_dir_all(m_dir.join("pid-10")).unwrap();
+        fs::create_dir_all(m_dir.join("pid-10-2")).unwrap();
+
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "Standup".into(),
+            started_unix_ms: 1,
+            duration_ms: Some(25_000),
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        // Part 1 track (offset 0) and Part 2 continuation track (offset 10_000).
+        s.upsert_track(
+            "m1",
+            &Track {
+                name: "pid-10".into(),
+                source: "process-loopback".into(),
+                pid: None,
+                offset_ms: 0.0,
+                end_offset_ms: Some(10_000.0),
+                total_samples: Some(160_000),
+                ended: true,
+            },
+        )
+        .unwrap();
+        s.upsert_track(
+            "m1",
+            &Track {
+                name: "pid-10-2".into(),
+                source: "process-loopback".into(),
+                pid: None,
+                offset_ms: 10_000.0,
+                end_offset_ms: Some(25_000.0),
+                total_samples: Some(240_000),
+                ended: true,
+            },
+        )
+        .unwrap();
+        s.add_continuation("m1", 10_000.0, 2).unwrap();
+
+        // Write audio segments for clips verification.
+        write_wav(&m_dir.join("pid-10/000000.wav"), &tone(160_000, 8_000)).unwrap();
+        write_wav(&m_dir.join("pid-10-2/000000.wav"), &tone(240_000, 8_000)).unwrap();
+        s.add_segment(
+            "m1",
+            &Segment {
+                track: "pid-10".into(),
+                segment: 0,
+                file: "pid-10/000000.wav".into(),
+                samples: 160_000,
+                offset_ms: 0.0,
+            },
+        )
+        .unwrap();
+        s.add_segment(
+            "m1",
+            &Segment {
+                track: "pid-10-2".into(),
+                segment: 0,
+                file: "pid-10-2/000000.wav".into(),
+                samples: 240_000,
+                offset_ms: 10_000.0,
+            },
+        )
+        .unwrap();
+
+        // Enrolled voice profile for Alice.
+        s.create_participant("alice", "Alice", 1).unwrap();
+        s.put_sample(
+            "alice",
+            &SampleRow {
+                source_key: "prev/t:S0".into(),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                speech_ms: 20_000,
+            },
+            1,
+        )
+        .unwrap();
+
+        // Part 1 diarization: SPEAKER_00 = Alice, SPEAKER_01 = unknown Bob.
+        fs::write(
+            m_dir.join("work/diarize/pid-10.json"),
+            serde_json::json!({
+                "track": "pid-10",
+                "speakers": ["SPEAKER_00", "SPEAKER_01"],
+                "turns": [
+                    {"start_ms": 0, "end_ms": 4000, "speaker": "SPEAKER_00"},
+                    {"start_ms": 5000, "end_ms": 9000, "speaker": "SPEAKER_01"}
+                ],
+                "embeddings": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Part 2 diarization: SPEAKER_00 = Bob (swapped!), SPEAKER_01 = Alice, SPEAKER_02 = new Charlie.
+        fs::write(
+            m_dir.join("work/diarize/pid-10-2.json"),
+            serde_json::json!({
+                "track": "pid-10-2",
+                "speakers": ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"],
+                "turns": [
+                    {"start_ms": 10000, "end_ms": 14000, "speaker": "SPEAKER_00"},
+                    {"start_ms": 15000, "end_ms": 19000, "speaker": "SPEAKER_01"},
+                    {"start_ms": 20000, "end_ms": 24000, "speaker": "SPEAKER_02"}
+                ],
+                "embeddings": [
+                    [0.05, 0.99, 0.0, 0.0],
+                    [0.98, 0.05, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0]
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // The worker decides the aliases and writes them next to the transcript.
+        fs::write(
+            m_dir.join("work/diarize/speaker_centroids.json"),
+            serde_json::json!({
+                "version": 1,
+                "threshold": 0.70,
+                "aliases": {
+                    "pid-10-2:SPEAKER_00": "pid-10:SPEAKER_01",
+                    "pid-10-2:SPEAKER_01": "pid-10:SPEAKER_00"
+                },
+                "centroids": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let count = run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        assert_eq!(count, 3, "expected 3 canonical voices, not 5 duplicates");
+
+        let voices = s.list_meeting_voices("m1").unwrap();
+        let by_id: HashMap<&str, &VoiceRow> =
+            voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+        assert_eq!(voices.len(), 3);
+
+        // Alice (pid-10:SPEAKER_00) is auto-matched and combines speech_ms from both parts.
+        let alice = by_id["pid-10:SPEAKER_00"];
+        assert_eq!(alice.decision, VoiceDecision::Auto);
+        assert_eq!(alice.assigned_participant.as_deref(), Some("alice"));
+        assert_eq!(alice.speech_ms, 8_000);
+
+        // Bob (pid-10:SPEAKER_01) stays one unknown voice with combined speech_ms.
+        let bob = by_id["pid-10:SPEAKER_01"];
+        assert_eq!(bob.decision, VoiceDecision::Unknown);
+        assert_eq!(bob.speech_ms, 8_000);
+
+        // Charlie (pid-10-2:SPEAKER_02) is a new voice.
+        let charlie = by_id["pid-10-2:SPEAKER_02"];
+        assert_eq!(charlie.decision, VoiceDecision::Unknown);
+        assert_eq!(charlie.speech_ms, 4_000);
+
+        // Clips are stored only under canonical voice ids and never exceed max_per_speaker.
+        let clips_n = run_clips(&s, "m1", &root, &VoiceSettings::default(), 10).unwrap();
+        assert!(clips_n >= 3);
+        let clips = s.list_clips("m1").unwrap();
+        let clip_voices: HashSet<&str> = clips.iter().map(|c| c.voice_id.as_str()).collect();
+        assert!(clip_voices.contains("pid-10:SPEAKER_00"));
+        assert!(clip_voices.contains("pid-10:SPEAKER_01"));
+        assert!(clip_voices.contains("pid-10-2:SPEAKER_02"));
+        assert!(!clip_voices.contains("pid-10-2:SPEAKER_00"));
+        assert!(!clip_voices.contains("pid-10-2:SPEAKER_01"));
+
+        // Manual decision on part 1 voice (Bob) survives reprocessing after continuation
+        // and when speaker_centroids.json written by the worker is present.
+        s.create_participant("bob", "Bob", 2).unwrap();
+        assign_voice(&s, "m1", "pid-10:SPEAKER_01", Some("bob"), 11).unwrap();
+        fs::write(
+            m_dir.join("work/diarize/speaker_centroids.json"),
+            serde_json::json!({
+                "version": 1,
+                "threshold": 0.70,
+                "aliases": {
+                    "pid-10-2:SPEAKER_00": "pid-10:SPEAKER_01",
+                    "pid-10-2:SPEAKER_01": "pid-10:SPEAKER_00"
+                },
+                "centroids": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let count_after = run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        assert_eq!(count_after, 3);
+        let voices_after = s.list_meeting_voices("m1").unwrap();
+        let bob_after = voices_after
+            .iter()
+            .find(|v| v.voice_id == "pid-10:SPEAKER_01")
+            .unwrap();
+        assert!(bob_after.confirmed);
+        assert_eq!(bob_after.assigned_participant.as_deref(), Some("bob"));
+    }
+
+    /// Two-part meeting `m1` (tracks `pid-10`, `pid-10-2`) with diarization on disk and no
+    /// `speaker_centroids.json`, like a meeting processed before the worker wrote it.
+    fn two_part_meeting(name: &str) -> (Store, crate::test_util::TestDir, PathBuf) {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir(name);
+        let m_dir = root.join("m1");
+        fs::create_dir_all(m_dir.join("work/diarize")).unwrap();
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "Standup".into(),
+            started_unix_ms: 1,
+            duration_ms: Some(25_000),
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        for (track, offset, end) in [("pid-10", 0.0, 10_000.0), ("pid-10-2", 10_000.0, 25_000.0)] {
+            s.upsert_track(
+                "m1",
+                &Track {
+                    name: track.into(),
+                    source: "process-loopback".into(),
+                    pid: None,
+                    offset_ms: offset,
+                    end_offset_ms: Some(end),
+                    total_samples: Some(160_000),
+                    ended: true,
+                },
+            )
+            .unwrap();
+        }
+        s.add_continuation("m1", 10_000.0, 2).unwrap();
+        s.create_participant("ola", "Ola", 1).unwrap();
+        s.create_participant("jan", "Jan", 1).unwrap();
+        fs::write(
+            m_dir.join("work/diarize/pid-10.json"),
+            serde_json::json!({
+                "speakers": ["SPEAKER_00", "SPEAKER_01"],
+                "turns": [
+                    {"start_ms": 0, "end_ms": 4000, "speaker": "SPEAKER_00"},
+                    {"start_ms": 5000, "end_ms": 9000, "speaker": "SPEAKER_01"}
+                ],
+                "embeddings": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            m_dir.join("work/diarize/pid-10-2.json"),
+            serde_json::json!({
+                "speakers": ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"],
+                "turns": [
+                    {"start_ms": 10000, "end_ms": 14000, "speaker": "SPEAKER_00"},
+                    {"start_ms": 15000, "end_ms": 19000, "speaker": "SPEAKER_01"},
+                    {"start_ms": 20000, "end_ms": 24000, "speaker": "SPEAKER_02"}
+                ],
+                "embeddings": [[0.05, 0.99, 0.0], [0.98, 0.05, 0.0], [0.0, 0.0, 1.0]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (s, root, m_dir)
+    }
+
+    fn write_aliases(m_dir: &Path) {
+        fs::write(
+            m_dir.join("work/diarize/speaker_centroids.json"),
+            serde_json::json!({
+                "version": 1,
+                "aliases": {
+                    "pid-10-2:SPEAKER_00": "pid-10:SPEAKER_01",
+                    "pid-10-2:SPEAKER_01": "pid-10:SPEAKER_00"
+                },
+                "centroids": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn corrupt_or_unknown_centroids_file_is_ignored_not_fatal() {
+        let (s, _root, m_dir) = two_part_meeting("cont-corrupt");
+        let path = m_dir.join("work/diarize/speaker_centroids.json");
+        for text in [
+            "{ not json",
+            r#"{"version": 99, "aliases": {"pid-10-2:SPEAKER_00": "pid-10:SPEAKER_01"}}"#,
+            r#"{"aliases": ["wrong", "shape"]}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            let count = run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+            assert_eq!(count, 5, "no aliases: every raw voice stays its own row");
+        }
+    }
+
+    #[test]
+    fn missing_centroids_file_means_no_aliases_even_with_matching_embeddings() {
+        // The transcript of such a meeting still has raw ids, so the voices must too.
+        let (s, _root, m_dir) = two_part_meeting("cont-nofile");
+        let count = run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        assert_eq!(count, 5);
+        let ids: HashSet<String> = s
+            .list_meeting_voices("m1")
+            .unwrap()
+            .into_iter()
+            .map(|v| v.voice_id)
+            .collect();
+        assert!(ids.contains("pid-10-2:SPEAKER_00"));
+        assert!(ids.contains("pid-10-2:SPEAKER_01"));
+    }
+
+    #[test]
+    fn reprocessing_carries_manual_naming_and_merges_from_raw_rows_to_canonical_rows() {
+        let (s, _root, m_dir) = two_part_meeting("cont-carry");
+        run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        // The user named raw part-2 voice 00 (Bob-like voice, alias of pid-10:SPEAKER_01) and
+        // merged the new voice 02 into raw part-2 voice 01 (alias of pid-10:SPEAKER_00).
+        assign_voice(&s, "m1", "pid-10-2:SPEAKER_00", Some("jan"), 5).unwrap();
+        assert!(merge_voice(
+            &s,
+            "m1",
+            "pid-10-2:SPEAKER_02",
+            Some("pid-10-2:SPEAKER_01"),
+            6
+        )
+        .unwrap());
+
+        write_aliases(&m_dir);
+        let count = run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        assert_eq!(count, 3);
+        let voices = s.list_meeting_voices("m1").unwrap();
+        let by_id: HashMap<&str, &VoiceRow> =
+            voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+        assert!(!by_id.contains_key("pid-10-2:SPEAKER_00"));
+        let jan = by_id["pid-10:SPEAKER_01"];
+        assert!(jan.confirmed && !jan.auto_confirmed);
+        assert_eq!(jan.assigned_participant.as_deref(), Some("jan"));
+        assert_eq!(
+            by_id["pid-10-2:SPEAKER_02"].merged_into.as_deref(),
+            Some("pid-10:SPEAKER_00"),
+            "merge target follows the alias"
+        );
+    }
+
+    #[test]
+    fn an_alias_never_overrides_a_manual_decision_on_a_different_person() {
+        let (s, _root, m_dir) = two_part_meeting("cont-conflict");
+        run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        assign_voice(&s, "m1", "pid-10:SPEAKER_01", Some("ola"), 5).unwrap();
+        assign_voice(&s, "m1", "pid-10-2:SPEAKER_00", Some("jan"), 6).unwrap();
+
+        write_aliases(&m_dir);
+        let count = run_speaker_id(&s, "m1", &m_dir, &VoiceSettings::default()).unwrap();
+        // The conflicting pair stays separate; the other alias still folds.
+        assert_eq!(count, 4);
+        let voices = s.list_meeting_voices("m1").unwrap();
+        let by_id: HashMap<&str, &VoiceRow> =
+            voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+        assert_eq!(
+            by_id["pid-10:SPEAKER_01"].assigned_participant.as_deref(),
+            Some("ola")
+        );
+        assert_eq!(
+            by_id["pid-10-2:SPEAKER_00"].assigned_participant.as_deref(),
+            Some("jan")
+        );
+        assert!(!by_id.contains_key("pid-10-2:SPEAKER_01"));
     }
 }
