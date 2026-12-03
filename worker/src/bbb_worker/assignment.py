@@ -60,6 +60,8 @@ _DIMINUTIVE_GROUPS: tuple[tuple[str, ...], ...] = (
     ("mateusz", "mati"),
     ("aleksandra", "ola", "olka"),
     ("aleksander", "olek", "alek"),
+    # "Aleks" is gender-neutral: it only matches the full names (see _given_match).
+    ("aleks",),
     ("magdalena", "magda"),
     ("malgorzata", "gosia", "goska"),
     ("barbara", "basia"),
@@ -189,6 +191,27 @@ _THIRD_PERSON_EN_RE = re.compile(
     rf"\b(?P<target>{_FULL_NAME})\s+"
     r"(?:will|is\s+going\s+to|has\s+to|needs\s+to)\s+"
     r"(?:do|prepare|check|order|send|write|handle|assign|fix|update|review|call|book|create)\b",
+)
+
+# Pattern D2: Direct address / vocative assignment ("Aleks, you do X", "Aleks, zrób X",
+# "Aleks i Paulina, przygotujcie X")
+_DIRECT_ADDRESS_PL_RE = re.compile(
+    rf"\b(?P<targets>{_FULL_NAME}(?:\s+(?:i|oraz)\s+{_FULL_NAME})*),\s+"
+    r"(?:(?:proszę|prosze)\s+)?"
+    r"(?:(?:ty|wy)\s+(?:to\s+)?(?:zrobisz|zrobicie|przygotujesz|przygotujecie|sprawdzisz|"
+    r"sprawdzicie|wyślesz|wyslesz|wyślecie|wyslecie|zamówisz|zamowisz|napiszesz|ogarniesz|"
+    r"ogarniecie|zajmiesz|zajmiecie|załatwisz|zalatwisz|weźmiesz|wezmiesz|masz|macie)|"
+    r"(?:zrób|zrob|zróbcie|zrobcie|przygotuj|przygotujcie|sprawdź|sprawdz|sprawdźcie|"
+    r"sprawdzcie|wyślij|wyslij|wyślijcie|wyslijcie|zamów|zamow|napisz|napiszcie|ogarnij|"
+    r"ogarnijcie|zajmij\s+(?:się|sie)|zajmijcie\s+(?:się|sie)|załatw|zalatw|podeślij|"
+    r"podeslij|prześlij|przeslij|zaktualizuj|popraw|dopisuj|dopisz|weź|wez|zadzwoń|zadzwon))\b",
+)
+_DIRECT_ADDRESS_EN_RE = re.compile(
+    rf"\b(?P<targets>{_FULL_NAME}(?:\s+and\s+{_FULL_NAME})*),\s+"
+    r"(?:(?:please\s+)?(?:you(?:'ll|\s+will|\s+can|\s+should)?\s+)?"
+    r"(?:do|prepare|check|order|send|write|handle|take\s+care\s+of|take|fix|update|"
+    r"review|call|book|create|finish|submit)|"
+    r"can\s+you\s+(?:do|prepare|check|order|send|write|handle|take|fix|update|review|call|book|create))\b",
 )
 
 # Pattern E: First-person singular commitment ("ja zrobię", "zrobię to", "I will...")
@@ -323,6 +346,29 @@ _NON_NAME_WORDS = frozenset(
         "please",
         "let",
         "team",
+        "sluchaj",
+        "sluchajcie",
+        "sluchajmy",
+        "slyszysz",
+        "wiesz",
+        "wiecie",
+        "prosze",
+        "okay",
+        "guys",
+        "folks",
+        "everyone",
+        "sure",
+        "listen",
+        "look",
+        "hi",
+        "hello",
+        "yes",
+        "no",
+        "nie",
+        "tak",
+        "wszyscy",
+        "zespol",
+        "ludzie",
     }
 )
 
@@ -376,10 +422,19 @@ def given_name_identities(token: str) -> set[str]:
     return set()
 
 
+_ALEKS_FULL_NAMES = frozenset({"aleksander", "aleksandra"})
+
+
 def _given_match(query: str, candidate: str) -> bool:
     ids_q, ids_c = given_name_identities(query), given_name_identities(candidate)
     if ids_q and ids_c:
-        return bool(ids_q & ids_c)
+        if ids_q & ids_c:
+            return True
+        # "Aleks" matches only the full names, never the diminutives (Ola / Olek).
+        fq, fc = fold_polish(query), fold_polish(candidate)
+        return (fq == "aleks" and fc in _ALEKS_FULL_NAMES) or (
+            fc == "aleks" and fq in _ALEKS_FULL_NAMES
+        )
     if ids_q or ids_c:
         return False
     return bool(name_stems(query) & name_stems(candidate))
@@ -523,13 +578,28 @@ def _clean_target(raw: str) -> str:
 
 
 def _split_target_names(raw_targets: str) -> list[str]:
-    parts = re.split(r"\s+(?:i|oraz|and)\s+|,\s*", raw_targets.strip())
+    parts = re.split(r"\s+(?:i|oraz|and|&)\s+|,\s*|;\s*", raw_targets.strip(), flags=re.IGNORECASE)
     out: list[str] = []
+    seen: set[str] = set()
     for part in parts:
         tok = _clean_target(part.strip(" .,;:!?\"'()[]"))
-        if tok and fold_polish(tok) not in _NON_NAME_WORDS:
+        folded = fold_polish(tok)
+        if (
+            tok
+            and folded not in _NON_NAME_WORDS
+            and folded not in _GENERIC_SPEAKER_LABELS
+            and _GENERIC_SPEAKER_RE.fullmatch(tok) is None
+            and folded not in seen
+        ):
+            seen.add(folded)
             out.append(tok)
     return out
+
+
+def split_compound_names(raw: str) -> list[str]:
+    """Split a compound person string like 'Aleks i Paulina' or 'Aleks, Paulina' into
+    individual cleaned names, dropping generic speaker labels and duplicates."""
+    return _split_target_names(raw)
 
 
 def _hint_warning(item: dict[str, Any], message: str) -> dict[str, Any]:
@@ -721,7 +791,7 @@ def resolve_item_assignment(
             warnings.append(_outsider_warning(item, unmatched[0]))
         return warnings
 
-    # Rule C: Multiple named subjects ("Patryk i Marek przygotują ...")
+    # Rule C: Multiple named subjects ("Patryk i Marek przygotują ...", "Aleks i Paulina ...")
     multi_match = _MULTI_SUBJECT_PL_RE.search(quote) or _MULTI_SUBJECT_EN_RE.search(quote)
     if multi_match:
         target_names = _split_target_names(multi_match.group("targets"))
@@ -733,8 +803,57 @@ def resolve_item_assignment(
         if len(matched_ids) >= 2:
             _set_multiple(item, matched_ids, "inferred" if unmatched else "stated")
             if unmatched:
+                item["assignee_name"] = ", ".join(unmatched)
                 warnings.append(_outsider_warning(item, unmatched[0]))
             return warnings
+        if matched_ids and unmatched:
+            _set_single(item, matched_ids[0], "inferred")
+            item["assignee_name"] = ", ".join(unmatched)
+            warnings.append(_outsider_warning(item, unmatched[0]))
+            return warnings
+        if len(unmatched) >= 2 and all(
+            given_name_identities(n.split()[0]) or fold_polish(n) in fold_polish(
+                " ".join(
+                    str(v)
+                    for v in (item.get("assignee"), item.get("assignee_name"), *(item.get("assignees") or []))
+                    if isinstance(v, str)
+                )
+            )
+            for n in unmatched
+        ):
+            item["assignee"] = None
+            item["assignees"] = []
+            item["assign_everyone"] = False
+            item["assignee_name"] = ", ".join(unmatched)
+            item["certainty"]["assignee"] = "stated"
+            warnings.append(_outsider_warning(item, unmatched[0]))
+            return warnings
+
+    # Rule C2: Direct address / vocative assignment ("Aleks, you do X", "Aleks, zrób X",
+    # "Aleks i Paulina, przygotujcie X")
+    direct_match = _DIRECT_ADDRESS_PL_RE.search(quote) or _DIRECT_ADDRESS_EN_RE.search(quote)
+    if direct_match:
+        target_names = _split_target_names(direct_match.group("targets"))
+        if target_names:
+            matched_ids, unmatched, ambiguous = _resolve_targets(target_names, participants)
+            if ambiguous is not None:
+                _set_unassigned(item)
+                warnings.append(_ambiguous_warning(item, ambiguous))
+                return warnings
+            if matched_ids:
+                _set_multiple(item, matched_ids, "inferred" if unmatched else "stated")
+                if unmatched:
+                    item["assignee_name"] = ", ".join(unmatched)
+                    warnings.append(_outsider_warning(item, unmatched[0]))
+                return warnings
+            if unmatched:
+                item["assignee"] = None
+                item["assignees"] = []
+                item["assign_everyone"] = False
+                item["assignee_name"] = ", ".join(unmatched)
+                item["certainty"]["assignee"] = "stated"
+                warnings.append(_outsider_warning(item, unmatched[0]))
+                return warnings
 
     # Rules D-F decide from three cues that must not contradict each other: a named
     # third-person subject, a first-person commitment, and someone else / nobody in particular.
@@ -805,13 +924,41 @@ def _kept_certainty(item: dict[str, Any]) -> str:
     return cert if cert in ("stated", "inferred") else "inferred"
 
 
+def _collect_raw_names(item: dict[str, Any]) -> tuple[list[str], bool]:
+    """Collect candidate assignee names/ids from `assignee`, `assignees`, and `assignee_name`,
+    splitting compound strings like 'Aleks i Paulina'. Returns (cleaned_names, had_generic_only)."""
+    raw_entries: list[str] = []
+    asked_id = item.get("assignee")
+    if isinstance(asked_id, str) and asked_id.strip():
+        raw_entries.append(asked_id.strip())
+    if isinstance(item.get("assignees"), list):
+        for entry in item["assignees"]:
+            if isinstance(entry, str) and entry.strip():
+                raw_entries.append(entry.strip())
+    asked_name = item.get("assignee_name")
+    if isinstance(asked_name, str) and asked_name.strip():
+        raw_entries.append(asked_name.strip())
+
+    names: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_entries:
+        for part in split_compound_names(entry):
+            key = fold_polish(part)
+            if key not in seen:
+                seen.add(key)
+                names.append(part)
+    had_generic_only = bool(raw_entries) and not names
+    return names, had_generic_only
+
+
 def normalize_item_assignees(
     item: dict[str, Any], participants: Sequence[dict[str, str]]
 ) -> list[dict[str, Any]]:
     """Normalize `assignee`, `assignees`, `assign_everyone`, and `assignee_name` against participants.
 
-    A list of several assignees is validated as a whole: names that match nobody are never
-    passed on; a list that resolves to nobody is cleared and flagged.
+    Compound names like 'Aleks i Paulina' are split into separate people; participant matches
+    go into `assignee`/`assignees` and remaining named outsiders into `assignee_name`
+    (comma-separated). Generic speaker labels ('Speaker 2', 'Mówca 2') are never kept.
     """
     warnings: list[dict[str, Any]] = []
     if item.get("assign_everyone"):
@@ -819,17 +966,16 @@ def normalize_item_assignees(
         _set_everyone(item, cert if cert in ("stated", "inferred") else "stated")
         return warnings
 
-    raw_list: list[str] = []
-    if isinstance(item.get("assignees"), list):
-        for entry in item["assignees"]:
-            if isinstance(entry, str) and entry.strip() and entry.strip() not in raw_list:
-                raw_list.append(entry.strip())
-    asked_id = item.get("assignee")
-    if isinstance(asked_id, str) and asked_id.strip() and asked_id.strip() not in raw_list:
-        raw_list.insert(0, asked_id.strip())
+    names, had_generic_only = _collect_raw_names(item)
+    if had_generic_only:
+        # Leave generic speaker label in `assignee` only if caller (e.g. reduce.validate_items)
+        # handles it; clear `assignees` and `assignee_name`.
+        item["assignees"] = []
+        item["assignee_name"] = None
+        return warnings
 
-    if len(raw_list) > 1:
-        resolved, unmatched, ambiguous = _resolve_targets(raw_list, participants)
+    if len(names) > 1:
+        resolved, unmatched, ambiguous = _resolve_targets(names, participants)
         if ambiguous is not None:
             _set_unassigned(item)
             warnings.append(_ambiguous_warning(item, ambiguous))
@@ -838,12 +984,18 @@ def normalize_item_assignees(
             warnings.append(_outsider_warning(item, unmatched[0]))
         if resolved:
             _set_multiple(item, resolved, "inferred" if unmatched else _kept_certainty(item))
+            item["assignee_name"] = ", ".join(unmatched) if unmatched else None
         else:
-            _set_unassigned(item)
+            item["assignee"] = None
+            item["assignees"] = []
+            item["assign_everyone"] = False
+            item["assignee_name"] = ", ".join(unmatched) if unmatched else None
+            if not unmatched:
+                item["certainty"]["assignee"] = "unknown"
         return warnings
 
     # Single assignee path (inflection/diminutive matching); a one-element list counts.
-    asked = raw_list[0] if raw_list else None
+    asked = names[0] if names else None
     if asked is not None:
         m = match_participant(asked, participants)
         if m.ambiguous:
@@ -853,22 +1005,19 @@ def normalize_item_assignees(
         if m.participant_id is not None:
             _set_single(item, m.participant_id, _kept_certainty(item))
             return warnings
-        if item.get("assignee") is None:
-            # Only the list named someone who is not a participant: keep it out of the ids.
+        # Spoken person name not in participants: preserve as `assignee_name` (and clear
+        # invalid participant id) when it came from `assignee_name` or `assignees`, or when
+        # it is a real spoken name (starts with uppercase or is a known given name).
+        if (
+            item.get("assignee") is None
+            or item.get("assignee_name") is not None
+            or given_name_identities(asked.split()[0])
+            or asked[0].isupper()
+        ):
+            item["assignee"] = None
             item["assignees"] = []
-            item["assignee_name"] = item.get("assignee_name") or asked
-
-    # Check if assignee_name matches a participant (e.g. inflected or diminutive form).
-    asked_name = item.get("assignee_name")
-    if isinstance(asked_name, str) and asked_name.strip():
-        m = match_participant(asked_name, participants)
-        if m.ambiguous:
-            _set_unassigned(item)
-            warnings.append(_ambiguous_warning(item, asked_name))
-            return warnings
-        if m.participant_id is not None:
-            _set_single(item, m.participant_id, _kept_certainty(item))
-            return warnings
+            item["assignee_name"] = asked
+            item["certainty"]["assignee"] = _kept_certainty(item)
 
     return warnings
 
@@ -878,9 +1027,11 @@ EXTRACT_ASSIGNMENT_PROMPT_RULES = (
     '- Task assignment rules: (1) First-person commitments ("I will...", "ja zrobię") '
     "go to the recognized speaker of that line (use the App owner only when the "
     'speaker is unnamed or is the recorder). (2) Joint meetings/syncs ("spotkam się z X", "meet with X") '
-    "assign both the speaker and X in `assignees`. (3) Third-person commitments "
-    '("X zleci / zrobi / przygotuje") assign X (match Polish inflections and diminutives '
-    'to Participants). (4) Multiple people use `assignees`; "everyone" / "wszyscy" sets '
-    "`assign_everyone: true`. (5) Never guess when the owner is unclear — leave unassigned "
-    'with `certainty.assignee = "unknown"`.'
+    "and shared tasks for multiple people (\"Aleks i Paulina przygotują...\") must be ONE task "
+    "with all people in `assignees` — never emit two duplicate tasks for the same commitment. "
+    '(3) Third-person and direct-address commitments ("X zleci / zrobi", "Aleks, you do X") '
+    "assign X (match Polish inflections and diminutives to Participants; if not in Participants, "
+    "put the spoken name in `assignee_name`, or comma-separated names if multiple outsiders). "
+    '(4) "everyone" / "wszyscy" sets `assign_everyone: true`. '
+    '(5) Never guess when the owner is unclear — leave unassigned with `certainty.assignee = "unknown"`.'
 )

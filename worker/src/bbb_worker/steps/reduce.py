@@ -218,7 +218,10 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
         if it.get("type", "task") == "task":
             warnings.extend(hints)
         if it.get("assign_everyone") or len(it.get("assignees") or []) > 1:
-            it["assignee_name"] = None
+            if it.get("assign_everyone"):
+                it["assignee_name"] = None
+            else:
+                it["assignee_name"] = _clean_assignee_name(it.get("assignee_name"))
             if it["due"] is not None and not valid_due(it["due"], context["meeting_date"]):
                 it["due"] = None
             if it["due"] is None:
@@ -234,7 +237,11 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
             if it["assignee"] is not None and it["certainty"]["assignee"] == "unknown":
                 it["certainty"]["assignee"] = "inferred"
         if it["assignee"] is not None:
-            it["assignee_name"] = None
+            # Keep outsider name only when it is a different person than the matched participant.
+            if asked_name is not None and resolve_assignee(asked_name, context["participants"]) is None:
+                it["assignee_name"] = asked_name
+            else:
+                it["assignee_name"] = None
         else:
             it["assignee_name"] = asked_name
             if it["assignee_name"] is not None:
