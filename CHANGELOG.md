@@ -57,6 +57,7 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 
 ### Fixed
 
+- First-run model downloads and scanning: extended the HTTPS download host allowlist to current Hugging Face CDN subdomains (`*.cdn.hf.co`, `*.cdn.huggingface.co`) with strict dot-boundary and per-hop redirect validation, expanded "Find model files" to scan Hugging Face snapshot folders (`hub/models--*/snapshots/*`), the app's own downloads/models folders (prioritized so previously downloaded models are always found), and user `Models`/`Downloads`/`Documents` folders with depth, time, count, and local-drive bounds, and aligned the step 5 language model text and `docs/INSTALL.md` (7 wizard steps) with the actual behaviour.
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
 - Guarded local note export against path traversal, fixed voice clip cleanup, `cycleId` handling, and vision settings persistence.
 - Fixed the NSIS installer desktop shortcut hook to target the installed executable and use an ASCII publisher name.
