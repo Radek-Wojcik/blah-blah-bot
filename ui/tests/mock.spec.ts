@@ -10,19 +10,19 @@ test.describe("recorder widget on the mock backend", () => {
     await page.getByLabel("Discord").check();
     await recordFromGate(page);
     await expect(page.getByText("Recording", { exact: true })).toBeVisible();
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByRole("listitem")).toHaveCount(2);
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(2);
 
-    // Add a source while recording.
-    await page.getByLabel("Add source").selectOption({ label: "Chrome (whole browser)" });
-    await expect(sources.getByRole("listitem")).toHaveCount(3);
+    // Add a source while recording by ticking its checkbox.
+    await page.getByLabel("Chrome (whole browser)").check();
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(3);
 
     // Screenshot counter.
     await page.getByRole("button", { name: /Screenshot/ }).click();
     await expect(page.getByRole("button", { name: /Screenshot/ })).toContainText("1");
 
-    // Remove a source: it stays in the list as ended.
-    await page.getByRole("button", { name: "Remove Discord" }).click();
+    // Remove a source by unticking its checkbox: it stays in the list as ended.
+    await page.getByLabel("Discord").uncheck();
     await expect(sources.getByText("Removed by user")).toBeVisible();
 
     await page.getByRole("button", { name: "Stop" }).click();
@@ -59,8 +59,8 @@ test.describe("source picker on the mock backend", () => {
       "Discord: no audio captured, try System audio",
     );
     await page.getByRole("button", { name: "Switch to System audio" }).click();
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByText("System audio (everything you hear)")).toBeVisible();
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.getByLabel("System audio (everything you hear)")).toBeChecked();
     await expect(page.getByRole("alert")).toHaveCount(0);
   });
 
@@ -97,8 +97,8 @@ test.describe("source picker on the mock backend", () => {
     // The fallback records: choose it together with the microphone.
     await whole.check();
     await recordFromGate(page);
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByText("Chrome (whole browser)")).toBeVisible();
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.getByLabel("Chrome (whole browser)")).toBeChecked();
     // Nothing is said about double recording: no tab is chosen.
     await expect(page.getByRole("status")).toHaveCount(0);
   });
@@ -123,10 +123,10 @@ test.describe("source picker on the mock backend", () => {
 
     await plan.uncheck();
     await recordFromGate(page);
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByRole("listitem")).toHaveCount(3);
-    await expect(sources.getByText("Tab: Thruster plan (docs.example.org)")).toHaveCount(0);
-    await expect(sources.getByText("Tab: Budget sheet (sheets.example.org)")).toBeVisible();
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(3);
+    await expect(sources.getByLabel("Tab: Thruster plan (docs.example.org)")).not.toBeChecked();
+    await expect(sources.getByLabel("Tab: Budget sheet (sheets.example.org)")).toBeChecked();
   });
 
   test("warns when a tab and the whole browser are both chosen", async ({ page }) => {
@@ -155,14 +155,12 @@ test.describe("source picker on the mock backend", () => {
 
   test("adds a captured tab to a recording in progress", async ({ page }) => {
     await page.goto("/?view=widget&backend=mock&tabs=1&state=recording");
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByRole("listitem")).toHaveCount(2);
-    await page
-      .getByLabel("Add source")
-      .selectOption({ label: "Tab: Budget sheet (sheets.example.org)" });
-    await expect(sources.getByRole("listitem")).toHaveCount(3);
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(2);
+    await page.getByLabel("Tab: Budget sheet (sheets.example.org)").check();
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(3);
     // A tab and the whole browser together are called out while recording as well.
-    await page.getByLabel("Add source").selectOption({ label: "Chrome (whole browser)" });
+    await page.getByLabel("Chrome (whole browser)").check();
     await expect(page.getByRole("status")).toContainText("recorded twice");
   });
 });
@@ -551,13 +549,13 @@ test.describe("speakers on the mock backend", () => {
     await expect(page.getByRole("status")).toHaveText("0 of 4 voices named");
 
     const auto = voice(page, "SPEAKER_00");
-    await expect(auto.getByText("Recognized automatically · 83%")).toBeVisible();
+    await expect(auto.getByText("Recognized automatically")).toBeVisible();
     await expect(auto.locator(".voice-name")).toHaveText("Alex Demo");
     const autoClips = auto.getByRole("list", { name: /Sample clips/ });
     await expect(autoClips.getByRole("listitem")).toHaveCount(2);
 
     const suggested = voice(page, "SPEAKER_01");
-    await expect(suggested.getByText("Suggested: Kasia Demo? 61%")).toBeVisible();
+    await expect(suggested.getByText("Suggested: Kasia Demo?")).toBeVisible();
     await expect(suggested.getByRole("button", { name: /^Accept/ })).toBeVisible();
     await expect(suggested.getByRole("button", { name: /^Reject/ })).toBeVisible();
 
@@ -822,10 +820,10 @@ test.describe("meeting detection on the mock backend", () => {
     await prompt.getByRole("button", { name: "Record" }).click();
     await expect(prompt).toHaveCount(0);
     await expect(page.getByText("Recording", { exact: true })).toBeVisible();
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByRole("listitem")).toHaveCount(2);
-    await expect(sources).toContainText("Microphone (USB headset)");
-    await expect(sources).toContainText("Discord");
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(2);
+    await expect(sources.getByLabel("Microphone (USB headset)")).toBeChecked();
+    await expect(sources.getByLabel("Discord")).toBeChecked();
   });
 
   test("Not now closes the prompt and starts nothing", async ({ page }) => {

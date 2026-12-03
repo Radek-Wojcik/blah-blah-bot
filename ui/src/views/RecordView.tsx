@@ -46,6 +46,9 @@ export function RecordView(props: RecordViewProps = {}) {
   const [briefingRefreshing, setBriefingRefreshing] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
   const [dismissedTasks, setDismissedTasks] = useState<Set<string>>(new Set());
+  const [tipsOpen, setTipsOpen] = useState(false);
+  const tipsAnchorRef = useRef<HTMLDivElement | null>(null);
+  const tipsToggleRef = useRef<HTMLButtonElement | null>(null);
 
   const loadHotkeyStatus = useCallback(() => {
     void backend
@@ -173,6 +176,33 @@ export function RecordView(props: RecordViewProps = {}) {
 
   const recordHotkey = settings?.recordHotkey ?? DEFAULT_RECORD_HOTKEY;
   const screenshotHotkey = settings?.screenshotHotkey ?? DEFAULT_SCREENSHOT_HOTKEY;
+  const hasHotkeyIssue = Boolean(
+    hotkeyError || hotkeyStatus?.recordError || hotkeyStatus?.screenshotError,
+  );
+
+  useEffect(() => {
+    if (!tipsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const target = e.target;
+      if (target instanceof HTMLElement && target.closest('[data-hotkey-capturing="true"]')) return;
+      e.preventDefault();
+      setTipsOpen(false);
+      tipsToggleRef.current?.focus();
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && tipsAnchorRef.current && !tipsAnchorRef.current.contains(target)) {
+        setTipsOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [tipsOpen]);
 
   const updateHotkey = async (field: "recordHotkey" | "screenshotHotkey", next: string) => {
     setHotkeyError(null);
@@ -193,196 +223,265 @@ export function RecordView(props: RecordViewProps = {}) {
 
   return (
     <>
-      <div className="page-head">
-        <h2>
-          <span className="glitch" data-text="Record">
-            Record
+      <div className="page-head record-page-head">
+        <div className="record-page-title">
+          <h2>
+            <span className="glitch" data-text="Record">
+              Record
+            </span>
+          </h2>
+          <HelpPopover
+            title="Main window recorder"
+            text="Start and monitor a meeting recording directly from the main window, or use the tray widget anytime."
+            recommended="Select your microphone plus either the call app or specific captured browser tabs."
+          />
+        </div>
+
+        <div className="record-tips-anchor" ref={tipsAnchorRef}>
+          <span className="record-shortcut-hint" aria-label="Recording shortcuts">
+            <span className="record-shortcut-item">
+              <span className="record-shortcut-label">Record / Stop</span>
+              <kbd>{recordHotkey}</kbd>
+            </span>
+            <span className="record-shortcut-item">
+              <span className="record-shortcut-label">Screenshot</span>
+              <kbd>{screenshotHotkey}</kbd>
+            </span>
           </span>
-        </h2>
-        <HelpPopover
-          title="Main window recorder"
-          text="Start and monitor a meeting recording directly from the main window, or use the tray widget anytime."
-          recommended="Select your microphone plus either the call app or specific captured browser tabs."
-        />
+          <button
+            ref={tipsToggleRef}
+            type="button"
+            className="btn btn-small btn-ghost record-tips-toggle"
+            aria-expanded={tipsOpen}
+            aria-controls={tipsOpen ? "record-tips-panel" : undefined}
+            onClick={() => setTipsOpen((open) => !open)}
+          >
+            Recording tips
+            {hasHotkeyIssue && (
+              <span className="record-tips-alert-dot" role="img" aria-label="Hotkey issue" />
+            )}
+          </button>
+
+          {tipsOpen && (
+            <aside
+              id="record-tips-panel"
+              className="panel quiet record-tips-popover"
+              aria-label="Recording tips"
+            >
+              <div className="panel-body">
+                <div className="record-tips-header">
+                  <h3 className="card-title">
+                    Recording tips
+                    <HelpPopover
+                      title="Source selection & hotkeys"
+                      text="Your last picked microphone, apps, and browser tabs are remembered automatically for the next session."
+                      recommended="Avoid picking both individual Chrome tabs and 'Chrome (whole browser)' at the same time to prevent double audio."
+                    />
+                  </h3>
+                  <button
+                    type="button"
+                    className="btn btn-small btn-ghost"
+                    aria-label="Close recording tips"
+                    onClick={() => {
+                      setTipsOpen(false);
+                      tipsToggleRef.current?.focus();
+                    }}
+                  >
+                    Close
+                  </button>
+                </div>
+                <p className="section-hint">
+                  Pick your microphone and the application or browser tab playing the call.
+                  Selections are saved automatically between restarts.
+                </p>
+                <div className="record-hotkeys">
+                  <HotkeyCapture
+                    id="record-view-record-hotkey"
+                    label="Record / Stop"
+                    value={recordHotkey}
+                    otherHotkey={screenshotHotkey}
+                    registrationError={hotkeyStatus?.recordError ?? null}
+                    disabled={savingHotkey}
+                    onChange={(next) => void updateHotkey("recordHotkey", next)}
+                  />
+                  <HotkeyCapture
+                    id="record-view-screenshot-hotkey"
+                    label="Region screenshot"
+                    value={screenshotHotkey}
+                    otherHotkey={recordHotkey}
+                    registrationError={hotkeyStatus?.screenshotError ?? null}
+                    disabled={savingHotkey}
+                    onChange={(next) => void updateHotkey("screenshotHotkey", next)}
+                  />
+                  {hotkeyError && (
+                    <p className="error" role="alert">
+                      {hotkeyError}
+                    </p>
+                  )}
+                </div>
+                <p className="section-hint">
+                  You can add or remove microphones, applications, system audio, and captured
+                  browser tabs while recording is active by ticking or unticking them in Sources.
+                  Sources refresh automatically, or use the refresh button next to Sources.
+                  Uncaptured browser tabs must be started from the browser extension before they can
+                  be added live. You can also capture region screenshots at any time.
+                </p>
+              </div>
+            </aside>
+          )}
+        </div>
       </div>
 
-      <div className="queue-layout-grid">
-        <RecorderPanel
-          compact={false}
-          cycleId={continueTarget ? continueTarget.cycleId : undefined}
-          onCycleChange={setSelectedCycleId}
-          continueTarget={continueTarget}
-          onClearContinue={onClearContinue}
-        />
+      {hasHotkeyIssue && !tipsOpen && (
+        <p className="error record-hotkey-issue" role="alert">
+          Hotkey problem:{" "}
+          {hotkeyError ?? hotkeyStatus?.recordError ?? hotkeyStatus?.screenshotError} Open Recording
+          tips to change the shortcut.
+        </p>
+      )}
 
-        <aside className="panel quiet" aria-label="Recording tips">
-          <div className="panel-body">
-            <h3 className="card-title">
-              Recording tips
-              <HelpPopover
-                title="Source selection & hotkeys"
-                text="Your last picked microphone, apps, and browser tabs are remembered automatically for the next session."
-                recommended="Avoid picking both individual Chrome tabs and 'Chrome (whole browser)' at the same time to prevent double audio."
-              />
-            </h3>
-            <p className="section-hint">
-              Pick your microphone and the application or browser tab playing the call. Selections
-              are saved automatically between restarts.
-            </p>
-            <div className="record-hotkeys">
-              <HotkeyCapture
-                id="record-view-record-hotkey"
-                label="Record / Stop"
-                value={recordHotkey}
-                otherHotkey={screenshotHotkey}
-                registrationError={hotkeyStatus?.recordError ?? null}
-                disabled={savingHotkey}
-                onChange={(next) => void updateHotkey("recordHotkey", next)}
-              />
-              <HotkeyCapture
-                id="record-view-screenshot-hotkey"
-                label="Region screenshot"
-                value={screenshotHotkey}
-                otherHotkey={recordHotkey}
-                registrationError={hotkeyStatus?.screenshotError ?? null}
-                disabled={savingHotkey}
-                onChange={(next) => void updateHotkey("screenshotHotkey", next)}
-              />
-              {hotkeyError && (
-                <p className="error" role="alert">
-                  {hotkeyError}
-                </p>
+      <div className="record-tab-grid">
+        <div className="record-tab-left">
+          <RecorderPanel
+            compact={false}
+            cycleId={continueTarget ? continueTarget.cycleId : undefined}
+            onCycleChange={setSelectedCycleId}
+            continueTarget={continueTarget}
+            onClearContinue={onClearContinue}
+          />
+        </div>
+
+        <div className="record-tab-right">
+          <section className="panel record-briefing-panel" aria-label="Project briefing">
+            <div className="panel-body">
+              <div className="publish-head">
+                <h3 className="sub-head">
+                  {briefing?.cycleName ? `Briefing · ${briefing.cycleName}` : "Project briefing"}
+                </h3>
+                {briefing?.offline && <span className="badge badge-job-failed">Offline</span>}
+                {selectedCycleId !== "" && (
+                  <span className="head-actions">
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      disabled={briefingRefreshing}
+                      onClick={() => loadBriefing(selectedCycleId, true)}
+                    >
+                      {briefingRefreshing ? "Refreshing…" : "Refresh"}
+                    </button>
+                  </span>
+                )}
+              </div>
+
+              {selectedCycleId === "" ? (
+                <p className="empty">Choose a project to view its briefing.</p>
+              ) : (
+                <>
+                  {briefingStatus && (
+                    <p
+                      className={
+                        briefingStatus.tone === "stale"
+                          ? "brief-status brief-stale"
+                          : "brief-status"
+                      }
+                      role="status"
+                    >
+                      {briefingStatus.text}
+                    </p>
+                  )}
+
+                  {briefingError && (
+                    <p className="error" role="alert">
+                      {briefingError}
+                    </p>
+                  )}
+
+                  {!briefing && !briefingError && (
+                    <p className="empty">Loading project briefing…</p>
+                  )}
+
+                  {briefing && (
+                    <div className="record-briefing-sections">
+                      <div>
+                        <h4 className="field-head" style={{ marginTop: 0 }}>
+                          What to discuss next
+                        </h4>
+                        <TopicList topics={briefing.topics} />
+                      </div>
+
+                      <div>
+                        <div className="publish-head">
+                          <h4 className="field-head" style={{ marginTop: 0 }}>
+                            Tasks
+                          </h4>
+                          <span className="chip">
+                            {tasksSummaryLine(sortedTasks.length, overdueTasksCount)}
+                          </span>
+                        </div>
+                        {sortedTasks.length === 0 ? (
+                          <p className="empty">No open tasks for this project.</p>
+                        ) : (
+                          <>
+                            <ol className="cycle-rows" aria-label="Urgent tasks">
+                              {topTasks.map((item, i) => (
+                                <BriefingTaskRow
+                                  key={item.task.id}
+                                  item={item}
+                                  index={i + 1}
+                                  today={briefing.today}
+                                  onToggleDone={toggleTaskDone}
+                                />
+                              ))}
+                            </ol>
+                            {extraTasks.length > 0 && (
+                              <details className="brief-done">
+                                <summary>
+                                  Show {extraTasks.length} more{" "}
+                                  {extraTasks.length === 1 ? "task" : "tasks"}
+                                </summary>
+                                <ol
+                                  className="cycle-rows"
+                                  start={TASKS_INITIAL_LIMIT + 1}
+                                  aria-label="More urgent tasks"
+                                >
+                                  {extraTasks.map((item, i) => (
+                                    <BriefingTaskRow
+                                      key={item.task.id}
+                                      item={item}
+                                      index={TASKS_INITIAL_LIMIT + i + 1}
+                                      today={briefing.today}
+                                      onToggleDone={toggleTaskDone}
+                                    />
+                                  ))}
+                                </ol>
+                              </details>
+                            )}
+                          </>
+                        )}
+                        <CollapsibleDoneList
+                          resetKey={selectedCycleId}
+                          items={doneTasks}
+                          ariaLabel="Done briefing tasks"
+                          renderItem={(t, idx) => (
+                            <BriefingTaskRow
+                              key={t.id}
+                              item={{ task: t, assignee: "Completed" }}
+                              index={idx}
+                              today={briefing.today}
+                              done
+                              onToggleDone={toggleTaskDone}
+                            />
+                          )}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
-            <p className="section-hint">
-              You can add or remove microphones, applications, system audio, and captured browser
-              tabs while recording is active. Sources refresh automatically, or use the refresh
-              button next to Sources. Uncaptured browser tabs must be started from the browser
-              extension before they can be added live. You can also capture region screenshots at
-              any time.
-            </p>
-          </div>
-        </aside>
+          </section>
+        </div>
       </div>
-
-      {selectedCycleId !== "" && (
-        <section className="panel record-briefing-panel" aria-label="Project briefing">
-          <div className="panel-body">
-            <div className="publish-head">
-              <h3 className="sub-head">
-                {briefing?.cycleName ? `Briefing · ${briefing.cycleName}` : "Project briefing"}
-              </h3>
-              {briefing?.offline && <span className="badge badge-job-failed">Offline</span>}
-              <span className="head-actions">
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  disabled={briefingRefreshing}
-                  onClick={() => loadBriefing(selectedCycleId, true)}
-                >
-                  {briefingRefreshing ? "Refreshing…" : "Refresh"}
-                </button>
-              </span>
-            </div>
-
-            {briefingStatus && (
-              <p
-                className={
-                  briefingStatus.tone === "stale" ? "brief-status brief-stale" : "brief-status"
-                }
-                role="status"
-              >
-                {briefingStatus.text}
-              </p>
-            )}
-
-            {briefingError && (
-              <p className="error" role="alert">
-                {briefingError}
-              </p>
-            )}
-
-            {!briefing && !briefingError && <p className="empty">Loading project briefing…</p>}
-
-            {briefing && (
-              <div className="project-top-grid" style={{ marginBottom: 0 }}>
-                <div>
-                  <h4 className="field-head" style={{ marginTop: 0 }}>
-                    What to discuss next
-                  </h4>
-                  <TopicList topics={briefing.topics} />
-                </div>
-
-                <div>
-                  <div className="publish-head">
-                    <h4 className="field-head" style={{ marginTop: 0 }}>
-                      Tasks
-                    </h4>
-                    <span className="chip">
-                      {tasksSummaryLine(sortedTasks.length, overdueTasksCount)}
-                    </span>
-                  </div>
-                  {sortedTasks.length === 0 ? (
-                    <p className="empty">No open tasks for this project.</p>
-                  ) : (
-                    <>
-                      <ol className="cycle-rows" aria-label="Urgent tasks">
-                        {topTasks.map((item, i) => (
-                          <BriefingTaskRow
-                            key={item.task.id}
-                            item={item}
-                            index={i + 1}
-                            today={briefing.today}
-                            onToggleDone={toggleTaskDone}
-                          />
-                        ))}
-                      </ol>
-                      {extraTasks.length > 0 && (
-                        <details className="brief-done">
-                          <summary>
-                            Show {extraTasks.length} more{" "}
-                            {extraTasks.length === 1 ? "task" : "tasks"}
-                          </summary>
-                          <ol
-                            className="cycle-rows"
-                            start={TASKS_INITIAL_LIMIT + 1}
-                            aria-label="More urgent tasks"
-                          >
-                            {extraTasks.map((item, i) => (
-                              <BriefingTaskRow
-                                key={item.task.id}
-                                item={item}
-                                index={TASKS_INITIAL_LIMIT + i + 1}
-                                today={briefing.today}
-                                onToggleDone={toggleTaskDone}
-                              />
-                            ))}
-                          </ol>
-                        </details>
-                      )}
-                    </>
-                  )}
-                  <CollapsibleDoneList
-                    resetKey={selectedCycleId}
-                    items={doneTasks}
-                    ariaLabel="Done briefing tasks"
-                    renderItem={(t, idx) => (
-                      <BriefingTaskRow
-                        key={t.id}
-                        item={{ task: t, assignee: "Completed" }}
-                        index={idx}
-                        today={briefing.today}
-                        done
-                        onToggleDone={toggleTaskDone}
-                      />
-                    )}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-      )}
     </>
   );
 }

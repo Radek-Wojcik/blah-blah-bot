@@ -8,6 +8,25 @@ import {
   SpeakerPicker,
   type SpeakerOption,
 } from "./SpeakerPicker";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
+
+/** The declarations of every plain rule `selector { ... }` in the stylesheet, joined. */
+function cssRule(selector: string, source: string): string {
+  const bodies: string[] = [];
+  let from = 0;
+  for (;;) {
+    const at = source.indexOf(`\n${selector} {`, from);
+    if (at < 0) break;
+    const open = source.indexOf("{", at);
+    const close = source.indexOf("}", open);
+    bodies.push(source.slice(open + 1, close));
+    from = close;
+  }
+  return bodies.join("\n");
+}
 
 function makeOptions(count: number): SpeakerOption[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -450,6 +469,45 @@ describe("SpeakerPicker", () => {
     expect(parentEscape).not.toHaveBeenCalled();
 
     document.removeEventListener("keydown", onParentKeyDown);
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it("renders the search field as a compact single-line search input (B-21)", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    act(() => {
+      root.render(
+        <SpeakerPicker
+          voiceLabel="Speaker 1"
+          currentProjectId="proj-a"
+          options={[{ id: "p1", name: "Alice", projects: ["proj-a"], inCurrentProject: true }]}
+          selectedId={null}
+          selectedLabel={null}
+          skipped={false}
+          onSelect={() => {}}
+          onCreateNew={() => {}}
+          onSkip={() => {}}
+        />,
+      );
+    });
+
+    const trigger = host.querySelector<HTMLButtonElement>(".speaker-picker-trigger")!;
+    act(() => {
+      trigger.click();
+    });
+
+    const search = document.querySelector<HTMLInputElement>(".speaker-picker-search");
+    expect(search).not.toBeNull();
+    expect(search?.tagName).toBe("INPUT");
+    expect(search?.type).toBe("search");
+    // The generic `.voice-input` rule gives fields `flex: 1 1 160px`, which stretches a field
+    // inside the column-flex popover. The picker search must opt out in the stylesheet.
+    const rule = cssRule(".speaker-picker-search", css);
+    expect(rule).toMatch(/flex:\s*0 0 auto/);
+
     act(() => root.unmount());
     host.remove();
   });

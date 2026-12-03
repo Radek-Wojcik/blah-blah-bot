@@ -10,6 +10,8 @@ import {
   hasUnconfirmedAuto,
   namingProgress,
   participantName,
+  recognitionConfidence,
+  showsConfidence,
   voiceState,
 } from "../speakers";
 
@@ -421,6 +423,7 @@ function VoiceCard(props: {
     speakerOptions.find((o) => o.id === voice.assignedParticipantId)?.name ??
     null;
   const skipped = voice.confirmed && !voice.assignedParticipantId;
+  const confidence = showsConfidence(voice, rejected) ? recognitionConfidence(voice.score) : null;
 
   const nameOf = (v: VoiceView) => {
     const n = participantName(participants, v.assignedParticipantId) ?? v.assignedParticipantName;
@@ -434,6 +437,15 @@ function VoiceCard(props: {
           {voice.label}
           {named && <span className="voice-name">{named}</span>}
           <span className={`badge badge-voice-${state.kind}`}>{state.label}</span>
+          {confidence && (
+            <span
+              className={`badge voice-confidence voice-confidence-${confidence.band}`}
+              aria-label={confidence.ariaLabel}
+              title={confidence.ariaLabel}
+            >
+              {confidence.text}
+            </span>
+          )}
         </h3>
         <p className="card-when">Speaking time {formatDuration(voice.speechMs)}</p>
 
