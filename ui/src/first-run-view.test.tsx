@@ -187,6 +187,9 @@ describe("first-run wizard", () => {
   it("scans for model files, chooses one and checks it", async () => {
     const backend = backendFor("fresh");
     await show(backend, { initialStep: "llm" });
+    expect(text()).not.toContain("It is not downloaded for you");
+    expect(text()).toContain("Download the default Gemma 4 12B model");
+    expect(button("Download default model")).toBeDefined();
     expect(text()).toContain("No language model was chosen");
     await click("Find model files");
     const files = host.querySelectorAll("input[name=llm-file]");

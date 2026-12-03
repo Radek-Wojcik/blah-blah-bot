@@ -962,8 +962,8 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
   return (
     <>
       <p>
-        The language model writes the report from the transcript. Choose a model file in the GGUF
-        format on this computer. It is not downloaded for you.
+        The language model writes the report from the transcript. Download the default Gemma 4 12B
+        model below, or choose an existing model file in the GGUF format on this computer.
       </p>
       <ItemNote item={item} />
       {current !== "" && (
