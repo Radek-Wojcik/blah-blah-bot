@@ -163,6 +163,7 @@ export function createTauriBackend(): Backend {
     wizardCreateProjectWithGithub: (req, github) =>
       invoke("wizard_create_project_with_github", { req, github }),
     importMeeting: (req) => invoke("import_meeting", { req }),
+    cancelImportMeeting: () => invoke("cancel_import_meeting"),
     exportMeetingMarkdown: (meetingId, destPath) =>
       invoke("export_meeting_markdown", { meetingId, destPath: destPath ?? null }),
     saveMeetingNoteAs: (meetingId, destPath) =>
@@ -230,6 +231,7 @@ export function createTauriBackend(): Backend {
     onAutoProcessFailed: (cb) => listen("auto-process-failed", (e) => cb(e.payload as never)),
     onModelsProgress: (cb) => listen("models-progress", (e) => cb(e.payload as never)),
     onSetupProgress: (cb) => listen("setup-progress", (e) => cb(e.payload as never)),
+    onImportProgress: (cb) => listen("import-progress", (e) => cb(e.payload as never)),
     onModelsChanged: (cb) => listen("models-changed", () => cb()),
     onDraftChanged: (cb) => listen("draft-changed", (e) => cb(e.payload as string)),
     onCyclesChanged: (cb) => listen("cycles-changed", () => cb()),

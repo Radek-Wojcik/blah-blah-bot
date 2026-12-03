@@ -1268,4 +1268,94 @@ describe("QueueView", () => {
     const status = host.querySelector('[role="status"]');
     expect(status?.textContent).toContain("Application audio captured almost no speech");
   });
+
+  it("shows an accessible processing indicator next to Queue in Main navigation while running", async () => {
+    const queueListeners = new Set<(q: QueueState) => void>();
+    const emitQueue = (q: QueueState) => {
+      for (const cb of queueListeners) cb(q);
+    };
+    const base = createMockBackend({ clockRate: 0 });
+    const idleQueue: QueueState = { jobs: [], gpuOverride: null };
+    const backend = {
+      ...base,
+      queueState: async () => idleQueue,
+      onQueueChanged: async (cb: (q: QueueState) => void) => {
+        queueListeners.add(cb);
+        return () => {
+          queueListeners.delete(cb);
+        };
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <Main />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    const queueBtn = () =>
+      [...host.querySelectorAll("nav button")].find((b) =>
+        b.textContent?.trim().startsWith("Queue"),
+      );
+    expect(queueBtn()).toBeDefined();
+    expect(queueBtn()?.querySelector(".nav-queue-spinner")).toBeNull();
+
+    await act(async () => {
+      emitQueue?.({
+        jobs: [
+          {
+            meetingId: "m1",
+            title: "Sprint sync",
+            state: "running",
+            progress: 0.4,
+            waitingReason: null,
+            scheduledUnixMs: null,
+            etaSeconds: 30,
+            finishedUnixMs: null,
+            stages: [],
+          },
+        ],
+        gpuOverride: null,
+      });
+    });
+    await flush(4);
+
+    const spinner = queueBtn()?.querySelector(".nav-queue-spinner");
+    expect(spinner).not.toBeNull();
+    // Decorative for assistive technology: the label is hidden text, not a live region.
+    expect(spinner?.getAttribute("aria-hidden")).toBe("true");
+    expect(queueBtn()?.querySelector('[role="status"]')).toBeNull();
+    // The button name stays exactly "Queue"; the state is exposed via aria-describedby.
+    expect(queueBtn()?.getAttribute("aria-label")).toBe("Queue");
+    const describedBy = queueBtn()?.getAttribute("aria-describedby");
+    expect(describedBy).toBe("nav-queue-status");
+    expect(document.getElementById(describedBy ?? "")?.textContent).toBe("Queue is processing");
+
+    await act(async () => {
+      emitQueue?.({
+        jobs: [
+          {
+            meetingId: "m1",
+            title: "Sprint sync",
+            state: "done",
+            progress: 1,
+            waitingReason: null,
+            scheduledUnixMs: null,
+            etaSeconds: null,
+            finishedUnixMs: Date.now(),
+            stages: [],
+          },
+        ],
+        gpuOverride: null,
+      });
+    });
+    await flush(4);
+
+    expect(queueBtn()?.querySelector(".nav-queue-spinner")).toBeNull();
+    expect(queueBtn()?.hasAttribute("aria-describedby")).toBe(false);
+    expect(document.getElementById("nav-queue-status")).toBeNull();
+  });
 });

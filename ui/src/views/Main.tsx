@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { type StepId } from "../first-run";
 import { formatDuration } from "../format";
-import { useRecordingState } from "../hooks";
+import { useQueue, useRecordingState } from "../hooks";
 import { onSettingsChanged } from "../hotkeys";
 import type { MouseButtonsMode } from "../ipc/types";
 import {
@@ -213,6 +213,8 @@ export function Main() {
   const setPage = (p: Page) => navigate({ page: p, meetingId: null });
   const inProjects = page === "projects" || page === "project" || page === "meeting";
   const recording = useRecordingState();
+  const queue = useQueue();
+  const queueProcessing = queue?.jobs.some((j) => j.state === "running") ?? false;
 
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -261,9 +263,19 @@ export function Main() {
           <button
             className={page === "queue" ? "nav nav-on" : "nav"}
             onClick={() => setPage("queue")}
+            aria-label="Queue"
+            aria-describedby={queueProcessing ? "nav-queue-status" : undefined}
           >
-            Queue
+            <span className="nav-label">
+              Queue
+              {queueProcessing && <span className="nav-queue-spinner" aria-hidden="true" />}
+            </span>
           </button>
+          {queueProcessing && (
+            <span id="nav-queue-status" className="visually-hidden">
+              Queue is processing
+            </span>
+          )}
           <button
             className={page === "settings" ? "nav nav-on" : "nav"}
             onClick={() => setPage("settings")}

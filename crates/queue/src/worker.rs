@@ -923,6 +923,9 @@ pub struct IngestResponse {
     pub screenshots: Vec<IngestScreenshot>,
 }
 
+/// Longest an ingest run may take before it is stopped (scaled for multi-hour recordings).
+const INGEST_MIN_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
 /// Run the worker's `"ingest"` command for an imported audio or video file.
 pub fn run_ingest(
     cfg: &WorkerConfig,
@@ -939,6 +942,22 @@ pub fn run_ingest_with(
     req: &IngestRequest,
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<IngestResponse, RunError> {
+    run_ingest_cancellable(launcher, cfg, req, None, on_event)?
+        .ok_or_else(|| RunError::new("import cancelled"))
+}
+
+/// Cancellable variant of [`run_ingest_with`]. Returns `Ok(Some(response))` on completion and
+/// `Ok(None)` when stopped via `cancel`.
+pub fn run_ingest_cancellable(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    req: &IngestRequest,
+    cancel: Option<&AtomicBool>,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<Option<IngestResponse>, RunError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
     let work = req.meeting_dir.join("work");
     std::fs::create_dir_all(&work).map_err(|e| RunError::new(e.to_string()))?;
     let manifest_path = work.join("ingest-manifest.json");
@@ -974,7 +993,11 @@ pub fn run_ingest_with(
             .arg("--mode")
             .arg(req.mode.as_str());
     });
-    run_process(cmd, cfg.step_timeout, on_event)?;
+    let timeout = cfg.step_timeout.max(INGEST_MIN_TIMEOUT);
+    let completed = run_process_cancellable(cmd, timeout, cancel, on_event)?;
+    if !completed {
+        return Ok(None);
+    }
 
     let out_path = work.join("ingest.json");
     let bytes = std::fs::read(&out_path)
@@ -989,7 +1012,7 @@ pub fn run_ingest_with(
             seg.segment = idx as u32;
         }
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 /// Record the tracks, segments, screenshots and duration from [`IngestResponse`] in the store.
@@ -1679,5 +1702,106 @@ mod tests {
             parse_model_states(&cached, &states).into_iter().collect();
         assert_eq!(fallback.get("whisper-turbo"), Some(&ModelCacheState::Ready));
         assert_eq!(fallback.get("vision"), Some(&ModelCacheState::Missing));
+    }
+
+    #[test]
+    fn run_ingest_cancellable_stops_worker_promptly_and_handles_corrupt_media_gracefully() {
+        let dir = crate::test_util::TestDir::new("ingest-cancel");
+        let synthetic_media = dir.join("sample.mkv");
+        std::fs::write(&synthetic_media, b"synthetic-mkv-bytes").unwrap();
+        let meeting_dir = dir.join("m-cancel");
+        std::fs::create_dir_all(&meeting_dir).unwrap();
+
+        let Some(python) = ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+
+        // 1) Cancellable slow ingest stops promptly and returns Ok(None).
+        let slow_script = dir.join("slow_ingest.py");
+        std::fs::write(
+            &slow_script,
+            "import json, sys, time\n\
+             print(json.dumps({'event': 'progress', 'step': 'ingest', 'fraction': 0.25, 'message': 'decoding audio'}), flush=True)\n\
+             time.sleep(30)\n",
+        )
+        .unwrap();
+
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: dir.to_path_buf(),
+            env_dir: dir.join("env"),
+            uv_cache_dir: None,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            step_timeout: Duration::from_secs(60),
+            llm_api_key: None,
+        };
+        let req = IngestRequest {
+            meeting_id: "m-cancel".into(),
+            input_path: synthetic_media.clone(),
+            meeting_dir: meeting_dir.clone(),
+            mode: IngestMode::AudioAndSlides,
+        };
+        let launcher = Launcher {
+            program: python.into(),
+            args: vec![slow_script.into()],
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_on_progress = cancel.clone();
+        let started = Instant::now();
+        let mut saw_progress = false;
+        let res = run_ingest_cancellable(Some(&launcher), &cfg, &req, Some(&cancel), |ev| {
+            if matches!(ev, WorkerEvent::Progress { .. }) {
+                saw_progress = true;
+                cancel_on_progress.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        assert!(
+            saw_progress,
+            "expected at least one progress event before cancel"
+        );
+        assert!(res.is_none(), "expected Ok(None) on cancellation");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2) Corrupt media returns a graceful RunError without panicking.
+        let err_script = dir.join("err_ingest.py");
+        std::fs::write(
+            &err_script,
+            "import json, sys\n\
+             print(json.dumps({'event': 'error', 'step': 'ingest', 'message': 'ValueError: corrupt mkv container'}), flush=True)\n\
+             sys.exit(1)\n",
+        )
+        .unwrap();
+        let err_launcher = Launcher {
+            program: python.into(),
+            args: vec![err_script.into()],
+        };
+        let err = run_ingest_cancellable(
+            Some(&err_launcher),
+            &cfg,
+            &req,
+            Some(&AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("corrupt mkv container"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

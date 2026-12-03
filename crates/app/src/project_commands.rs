@@ -1,20 +1,22 @@
 //! IPC commands for project preferences, the guided project wizard, manual audio/video
 //! meeting import, local Markdown export, and automatic local model detection.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cycle_store::schema::is_identifier;
 use cycle_store::{Cycle, DiscordTarget, GithubTarget, LanguageSetting, Repo, ReportMode};
 use queue::worker::{
     IngestMode, IngestRequest, IngestResponse, IngestScreenshot, IngestSegment, IngestTrack,
-    JobOptions,
+    JobOptions, WorkerEvent,
 };
 use serde::{Deserialize, Serialize};
 use store::{Meeting, MeetingState, ProjectPrefs, ReportSettings, Store};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands;
 use crate::cycle_commands::EVENT_CYCLES;
@@ -521,12 +523,11 @@ pub fn write_demo_wav(path: &Path, hz: f64, duration_secs: usize) -> std::io::Re
     fs::write(path, out)
 }
 
-fn synthetic_ingest(
-    store: &Store,
+fn synthetic_ingest_response(
     meeting_id: &str,
     meeting_dir: &Path,
     mode: IngestMode,
-) -> IpcResult<()> {
+) -> IpcResult<IngestResponse> {
     let seg_rel = "imported/seg-00000.wav";
     write_demo_wav(&meeting_dir.join(seg_rel), 440.0, 2)?;
     let mut screenshots = Vec::new();
@@ -543,7 +544,7 @@ fn synthetic_ingest(
             offset_ms: 500.0,
         });
     }
-    let resp = IngestResponse {
+    Ok(IngestResponse {
         meeting_id: meeting_id.to_string(),
         duration_ms: 2_000,
         tracks: vec![IngestTrack {
@@ -561,9 +562,7 @@ fn synthetic_ingest(
             samples: 32_000,
         }],
         screenshots,
-    };
-    queue::worker::record_ingest(store, meeting_id, &resp)?;
-    Ok(())
+    })
 }
 
 fn is_gguf_path(path: &Path) -> bool {
@@ -1022,12 +1021,131 @@ pub fn wizard_create_project(
     Ok(dto)
 }
 
+pub const EVENT_IMPORT_PROGRESS: &str = "import-progress";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgressDto {
+    pub fraction: f64,
+    pub message: String,
+    pub eta_seconds: Option<u64>,
+}
+
+/// Shortest gap between two progress events sent to the UI (the first and the last always go).
+const IMPORT_PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Name of the file that marks the folder of an import that has not finished.
+const IMPORT_MARKER: &str = ".importing";
+
+/// Lets progress events through at most once per interval, so a multi-hour file cannot flood
+/// the UI with tens of thousands of events. The first event and the completed one always pass.
+struct ProgressThrottle {
+    last: Option<Instant>,
+    interval: Duration,
+}
+
+impl ProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            last: None,
+            interval,
+        }
+    }
+
+    fn should_emit(&mut self, now: Instant, fraction: f64) -> bool {
+        let due = match self.last {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.interval,
+        };
+        if due || fraction >= 1.0 {
+            self.last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Remaining seconds, from the time spent and the progress made since the first worker event
+/// (`from_fraction`), so the environment setup before it does not count.
+fn compute_import_eta_seconds(elapsed_secs: f64, fraction: f64, from_fraction: f64) -> Option<u64> {
+    let total = 1.0 - from_fraction;
+    let done = fraction - from_fraction;
+    if !fraction.is_finite()
+        || !from_fraction.is_finite()
+        || total <= 0.0
+        || done / total <= 0.02
+        || fraction >= 1.0
+        || elapsed_secs < 0.25
+    {
+        return None;
+    }
+    let remaining = (elapsed_secs / done) * (1.0 - fraction);
+    if remaining.is_finite() && remaining >= 0.0 {
+        Some(remaining.round() as u64)
+    } else {
+        None
+    }
+}
+
+/// Removes a folder, trying again with a growing pause: on Windows a process that was just
+/// stopped can hold its files for a moment.
+fn remove_dir_with_retry(path: &Path, attempts: u32, base_delay: Duration) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= attempts {
+                    return Err(e);
+                }
+                std::thread::sleep(base_delay * (1 << (attempt - 1).min(5)));
+            }
+        }
+    }
+}
+
+/// At start: removes the folders of imports that a crash or a kill left unfinished (they have
+/// no meeting row; a marker whose meeting exists is just deleted). Returns the folders removed.
+pub fn sweep_abandoned_imports(store: &Store, root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.join(IMPORT_MARKER).is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if store.get_meeting(&name).ok().flatten().is_some() {
+            let _ = fs::remove_file(dir.join(IMPORT_MARKER));
+            continue;
+        }
+        match remove_dir_with_retry(&dir, 3, Duration::from_millis(100)) {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::warn!(error = %e, "could not remove an unfinished import folder"),
+        }
+    }
+    removed
+}
+
 #[tauri::command]
-pub fn import_meeting(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    req: ImportMeetingDto,
-) -> IpcResult<MeetingDetails> {
+pub fn cancel_import_meeting(state: State<'_, AppState>) -> bool {
+    state.processing().cancel_import()
+}
+
+#[tauri::command]
+pub async fn import_meeting(app: AppHandle, req: ImportMeetingDto) -> IpcResult<MeetingDetails> {
+    tauri::async_runtime::spawn_blocking(move || import_meeting_blocking(&app, req))
+        .await
+        .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+fn import_meeting_blocking(app: &AppHandle, req: ImportMeetingDto) -> IpcResult<MeetingDetails> {
+    let state = app.state::<AppState>();
     let cycle_id = req.cycle_id.trim().to_string();
     if cycle_id.is_empty() {
         return Err(IpcError::new("invalid", "project id cannot be empty"));
@@ -1048,15 +1166,47 @@ pub fn import_meeting(
         req.report_mode.trim().to_string()
     };
 
+    // Register the cancel flag first: the readiness check below can take seconds (it may set up
+    // the worker environment), and a Cancel pressed meanwhile must not be lost.
+    let (cancel, _cancel_guard) = state.processing().begin_import();
+    let throttle = RefCell::new(ProgressThrottle::new(IMPORT_PROGRESS_INTERVAL));
+    // ETA is measured from the first worker event: environment setup is not part of it.
+    let eta_origin: RefCell<Option<(Instant, f64)>> = RefCell::new(None);
+    let emit_progress = |fraction: f64, message: &str, force: bool| {
+        let clamped = fraction.clamp(0.0, 1.0);
+        let now = Instant::now();
+        if !force && !throttle.borrow_mut().should_emit(now, clamped) {
+            return;
+        }
+        let eta_seconds = eta_origin.borrow().and_then(|(at, from)| {
+            compute_import_eta_seconds(now.duration_since(at).as_secs_f64(), clamped, from)
+        });
+        let _ = app.emit(
+            EVENT_IMPORT_PROGRESS,
+            ImportProgressDto {
+                fraction: clamped,
+                message: message.to_string(),
+                eta_seconds,
+            },
+        );
+    };
+    emit_progress(0.0, "Preparing import…", true);
+
     let demo = state.is_demo() || std::env::var_os("BBB_DEMO").is_some();
     if !demo {
         crate::setup_commands::ensure_import_ready(state.processing())?;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(IpcError::new("cancelled", "Import cancelled."));
     }
 
     let root = state.recordings_root()?;
     let id = state.with_store(|s| Ok(next_imported_meeting_id(s)))?;
     let meeting_dir_path = root.join(&id);
     fs::create_dir_all(&meeting_dir_path)?;
+    // While the import runs there is no meeting row: the half-built meeting cannot be listed,
+    // processed or deleted. The marker lets the next start remove the folder after a crash.
+    fs::write(meeting_dir_path.join(IMPORT_MARKER), b"")?;
 
     let stem_title = Path::new(&file_path)
         .file_stem()
@@ -1085,7 +1235,64 @@ pub fn import_meeting(
             .map(str::to_string),
     };
 
-    state.with_store(|s| {
+    let cleanup_failed_import = || {
+        let _ = state.with_store(|s| s.delete_meeting(&id));
+        if let Err(e) = remove_dir_with_retry(&meeting_dir_path, 6, Duration::from_millis(100)) {
+            tracing::warn!(error = %e, "could not remove the folder of a cancelled or failed import");
+        }
+    };
+
+    let resp = if demo {
+        emit_progress(0.5, "Importing demo recording…", false);
+        match synthetic_ingest_response(&id, &meeting_dir_path, mode) {
+            Ok(resp) => resp,
+            Err(e) => {
+                cleanup_failed_import();
+                return Err(e);
+            }
+        }
+    } else {
+        let cfg = state.processing().worker_config();
+        let ingest_req = IngestRequest {
+            meeting_id: id.clone(),
+            input_path: PathBuf::from(&file_path),
+            meeting_dir: meeting_dir_path.clone(),
+            mode,
+        };
+        // Heavy media decoding runs completely outside the store lock so the UI and other IPC
+        // commands stay responsive throughout the import.
+        let ingest_res =
+            queue::runner::run_ingest_cancellable(&cfg, None, &ingest_req, &cancel, |ev| {
+                if let WorkerEvent::Progress {
+                    fraction, message, ..
+                } = ev
+                {
+                    if eta_origin.borrow().is_none() {
+                        *eta_origin.borrow_mut() = Some((Instant::now(), *fraction));
+                    }
+                    emit_progress(*fraction, message, false);
+                }
+            });
+        match ingest_res {
+            Ok(Some(resp)) => resp,
+            Ok(None) => {
+                cleanup_failed_import();
+                return Err(IpcError::new("cancelled", "Import cancelled."));
+            }
+            Err(e) => {
+                cleanup_failed_import();
+                return Err(IpcError::new("io", e.to_string()));
+            }
+        }
+    };
+
+    if cancel.load(Ordering::SeqCst) {
+        cleanup_failed_import();
+        return Err(IpcError::new("cancelled", "Import cancelled."));
+    }
+
+    // The meeting becomes visible only now, complete.
+    let recorded = state.with_store_ipc(|s| {
         s.create_meeting(&Meeting {
             id: id.clone(),
             title: stem_title,
@@ -1095,28 +1302,17 @@ pub fn import_meeting(
             dir: id.clone(),
         })?;
         s.set_report_settings(&id, &report_settings)?;
+        queue::worker::record_ingest(s, &id, &resp)
+            .map_err(|err| IpcError::new("io", err.to_string()))?;
         Ok(())
-    })?;
-
-    if demo {
-        state.with_store_ipc(|s| synthetic_ingest(s, &id, &meeting_dir_path, mode))?;
-    } else {
-        let cfg = state.processing().worker_config();
-        let ingest_req = IngestRequest {
-            meeting_id: id.clone(),
-            input_path: PathBuf::from(&file_path),
-            meeting_dir: meeting_dir_path.clone(),
-            mode,
-        };
-        let ingest_res = state.with_store_ipc(|s| {
-            queue::runner::ingest_meeting(s, &cfg, None, &ingest_req, |_| {})
-                .map_err(|e| IpcError::new("io", e.to_string()))
-        });
-        if let Err(e) = ingest_res {
-            let _ = state.with_store(|s| s.delete_meeting(&id));
-            return Err(e);
-        }
+    });
+    if let Err(e) = recorded {
+        cleanup_failed_import();
+        return Err(e);
     }
+    let _ = fs::remove_file(meeting_dir_path.join(IMPORT_MARKER));
+
+    emit_progress(1.0, "Import complete", true);
 
     let mut job_opts = JobOptions::default();
     if let Some(lang) = report_settings.output_language.as_deref() {
@@ -1143,7 +1339,7 @@ pub fn import_meeting(
         state.processing().enqueue_only(&id, job_opts)?;
     }
 
-    commands::emit_meetings_changed(&app);
+    commands::emit_meetings_changed(app);
     let jobs = state.processing().job_states();
     state.with_store_ipc(|s| {
         let details = s
@@ -1641,5 +1837,78 @@ mod tests {
         assert_eq!(llm.len(), 1, "{llm:?}");
         assert_eq!(PathBuf::from(llm.iter().next().unwrap()), good);
         assert!(vision.is_empty());
+    }
+
+    #[test]
+    fn import_eta_computes_remaining_seconds_and_ignores_extremes() {
+        assert_eq!(compute_import_eta_seconds(10.0, 0.0, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(10.0, 0.01, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(0.1, 0.5, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(10.0, 0.5, 0.0), Some(10));
+        assert_eq!(compute_import_eta_seconds(20.0, 0.25, 0.0), Some(60));
+        assert_eq!(compute_import_eta_seconds(10.0, 1.0, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(10.0, f64::NAN, 0.0), None);
+        // Progress counts from the first worker event: 0.05 -> 0.55 in 10 s leaves 9 s.
+        assert_eq!(compute_import_eta_seconds(10.0, 0.55, 0.05), Some(9));
+        assert_eq!(compute_import_eta_seconds(10.0, 0.05, 0.05), None);
+    }
+
+    #[test]
+    fn the_progress_throttle_passes_first_and_last_and_spaces_the_rest() {
+        let t0 = Instant::now();
+        let mut t = ProgressThrottle::new(Duration::from_millis(300));
+        assert!(t.should_emit(t0, 0.0));
+        let mut passed = 0;
+        for i in 1..=1000u64 {
+            // One event every 3 ms for 3 s.
+            if t.should_emit(t0 + Duration::from_millis(i * 3), 0.5) {
+                passed += 1;
+            }
+        }
+        assert!((9..=11).contains(&passed), "unexpected count: {passed}");
+        assert!(t.should_emit(t0 + Duration::from_millis(3001), 1.0));
+    }
+
+    #[test]
+    fn remove_dir_with_retry_removes_a_folder_and_accepts_a_missing_one() {
+        let dir = test_tmp::TestDir::new("import-remove-retry");
+        let victim = dir.path().join("half-built");
+        fs::create_dir_all(victim.join("work")).unwrap();
+        fs::write(victim.join("work").join("a.bin"), b"x").unwrap();
+        remove_dir_with_retry(&victim, 3, Duration::from_millis(1)).unwrap();
+        assert!(!victim.exists());
+        remove_dir_with_retry(&victim, 3, Duration::from_millis(1)).unwrap();
+    }
+
+    #[test]
+    fn startup_sweep_removes_unfinished_imports_and_keeps_everything_else() {
+        let dir = test_tmp::TestDir::new("import-sweep");
+        let store = Store::open_in_memory().unwrap();
+        // A crashed import: marker, no meeting row.
+        let ghost = dir.path().join("ghost");
+        fs::create_dir_all(&ghost).unwrap();
+        fs::write(ghost.join(IMPORT_MARKER), b"").unwrap();
+        // A finished import whose marker was left behind: the folder stays.
+        store
+            .create_meeting(&Meeting {
+                id: "done".into(),
+                title: "t".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: "done".into(),
+            })
+            .unwrap();
+        let done = dir.path().join("done");
+        fs::create_dir_all(&done).unwrap();
+        fs::write(done.join(IMPORT_MARKER), b"").unwrap();
+        // An ordinary folder without a marker.
+        let plain = dir.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+
+        assert_eq!(sweep_abandoned_imports(&store, dir.path()), 1);
+        assert!(!ghost.exists());
+        assert!(done.is_dir() && !done.join(IMPORT_MARKER).exists());
+        assert!(plain.is_dir());
     }
 }
