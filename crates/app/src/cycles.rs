@@ -631,6 +631,10 @@ pub struct RepoDto {
     pub state_as_of: Option<String>,
     pub offline: bool,
     pub last_error: Option<String>,
+    /// A side effect of the last change that did not work out (the old issue state was not
+    /// fully cleared); the change itself is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -707,6 +711,7 @@ pub fn repo_dto(setting: &CycleRepoSetting) -> RepoDto {
         state_as_of,
         offline,
         last_error,
+        warning: None,
     }
 }
 
@@ -1538,6 +1543,8 @@ pub struct ReportChoice {
     pub meeting_type: Option<String>,
     /// `auto`, `pl` or `en`; absent means the cycle's setting.
     pub output_language: Option<String>,
+    /// `short`, `standard` or `detailed`; absent means the cycle's setting.
+    pub detail_level: Option<String>,
 }
 
 fn gate(message: impl Into<String>) -> IpcError {
@@ -1561,6 +1568,7 @@ pub fn resolve_choice(
             template: l.template.clone(),
             meeting_type: l.meeting_type.clone(),
             output_language: None,
+            detail_level: None,
         }),
         _ => Err(gate("choose a project and a report mode before recording")),
     }
@@ -1604,6 +1612,11 @@ pub fn validate_report(
         None => None,
         Some(l @ ("auto" | "pl" | "en")) => Some(l.to_string()),
         Some(other) => return Err(gate(format!("unknown output language {other:?}"))),
+    };
+    let detail_level = match choice.detail_level.as_deref() {
+        None => None,
+        Some(d @ ("short" | "standard" | "detailed")) => Some(d.to_string()),
+        Some(other) => return Err(gate(format!("unknown detail level {other:?}"))),
     };
     let located = locate(repos, &choice.cycle_id)?
         .ok_or_else(|| gate(format!("the project {} does not exist", choice.cycle_id)))?;
@@ -1651,6 +1664,7 @@ pub fn validate_report(
         report_template: template,
         meeting_type,
         output_language: language,
+        detail_level,
     })
 }
 
@@ -1692,6 +1706,7 @@ pub struct ReportDefaults {
     pub default_template: String,
     pub default_meeting_type: Option<String>,
     pub output_language: LanguageSetting,
+    pub detail_level: cycle_store::DetailLevel,
     pub templates: Vec<TemplateSummaryDto>,
     pub meeting_types: Vec<MeetingTypeDto>,
     /// The last choice, when it was made for this cycle.
@@ -1711,6 +1726,7 @@ pub fn report_defaults(
         default_template: cycle.report.default_template.clone(),
         default_meeting_type: cycle.report.by_type.keys().next().cloned(),
         output_language: cycle.languages.output,
+        detail_level: cycle.report.detail_level,
         templates: template_summaries(&located.repo, &cycle.id)?,
         meeting_types: cycle
             .report
@@ -2056,6 +2072,33 @@ pub fn participant_slug(name: &str, taken: &[String]) -> String {
 /// Finds a stored participant by its row id.
 pub fn find_participant(store: &Store, id: &str) -> IpcResult<Option<ParticipantInfo>> {
     Ok(store.list_participants()?.into_iter().find(|p| p.id == id))
+}
+
+/// Splits compound person names like `"Aleks i Paulina"` or `"Aleks, Paulina"` into
+/// separate participant names. Single full names like `"Aleksandra Kowalska"` stay intact.
+pub fn split_participant_names(raw: &str) -> Vec<String> {
+    cycle_store::draft::split_person_names(raw)
+}
+
+/// Adds one or more people (splitting compound names like `"Aleks i Paulina"`) to a cycle
+/// in `cycle.yaml` and in the store. Existing people with the same name are reused.
+pub fn add_cycle_participants(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    cycle_id: &str,
+    raw_name: &str,
+) -> IpcResult<Vec<ParticipantInfo>> {
+    let names = split_participant_names(raw_name);
+    if names.is_empty() {
+        return Ok(vec![add_cycle_participant(
+            repos, store, cycle_id, raw_name,
+        )?]);
+    }
+    let mut added = Vec::with_capacity(names.len());
+    for name in names {
+        added.push(add_cycle_participant(repos, store, cycle_id, &name)?);
+    }
+    Ok(added)
 }
 
 /// Adds a person to a cycle: into `cycle.yaml` (through `cycle-store`, validated) and into
@@ -3343,6 +3386,11 @@ targets:
             output_language: Some("de".into()),
             ..choice("fixed")
         });
+        // An unknown detail level.
+        refused(ReportChoice {
+            detail_level: Some("verbose".into()),
+            ..choice("fixed")
+        });
         // A template that does not exist, in any mode.
         refused(ReportChoice {
             template: Some("ghost".into()),
@@ -4172,6 +4220,7 @@ targets:
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();

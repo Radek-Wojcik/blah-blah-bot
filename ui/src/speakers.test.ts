@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { ParticipantView, VoiceView } from "./ipc/types";
 import {
+  confidenceBand,
   formatScore,
   groupVoices,
   hasUnconfirmedAuto,
   mergeRoot,
   namingProgress,
   participantName,
+  recognitionConfidence,
+  showsConfidence,
   validateVoiceSettings,
   voiceState,
 } from "./speakers";
@@ -87,25 +90,25 @@ describe("participantName", () => {
 });
 
 describe("voiceState", () => {
-  it("never presents an automatic match without its score", () => {
+  it("labels an automatic match without repeating the score (it has its own badge)", () => {
     const s = voiceState(
       voice("0", { decision: "auto", score: 0.83, assignedParticipantId: "p1" }),
       people,
     );
     expect(s).toEqual({
       kind: "auto",
-      label: "Recognized automatically · 83%",
+      label: "Recognized automatically",
       participantId: "p1",
     });
   });
 
-  it("names the person and the score of a suggestion", () => {
+  it("names the person of a suggestion", () => {
     const s = voiceState(
       voice("1", { decision: "suggested", score: 0.61, suggestedParticipantId: "p2" }),
       people,
     );
     expect(s.kind).toBe("suggested");
-    expect(s.label).toBe("Suggested: Kasia Demo? 61%");
+    expect(s.label).toBe("Suggested: Kasia Demo?");
     expect(s.participantId).toBe("p2");
   });
 
@@ -206,7 +209,7 @@ describe("validateVoiceSettings", () => {
     );
     expect(s).toEqual({
       kind: "suggested",
-      label: "Recognised from NOMAD, ATLAS: Ola Cross? 78%",
+      label: "Recognised from NOMAD, ATLAS: Ola Cross?",
       participantId: "NOMAD:ola",
     });
   });
@@ -224,8 +227,103 @@ describe("validateVoiceSettings", () => {
     );
     expect(s).toEqual({
       kind: "suggested",
-      label: "Suggested: Kasia Demo? 65%",
+      label: "Suggested: Kasia Demo?",
       participantId: "p2",
     });
+  });
+});
+
+describe("recognitionConfidence and confidenceBand (B-15)", () => {
+  it("maps exact boundary percentages to green/orange/yellow/red", () => {
+    expect(confidenceBand(100)).toBe("green");
+    expect(confidenceBand(90)).toBe("green");
+    expect(confidenceBand(89.9)).toBe("orange");
+    expect(confidenceBand(75)).toBe("orange");
+    expect(confidenceBand(74.9)).toBe("yellow");
+    expect(confidenceBand(55)).toBe("yellow");
+    expect(confidenceBand(54.9)).toBe("red");
+    expect(confidenceBand(0)).toBe("red");
+  });
+
+  it("formats score with band and accessible label, and omits when no match", () => {
+    expect(recognitionConfidence(null)).toBeNull();
+    expect(recognitionConfidence(undefined)).toBeNull();
+    expect(recognitionConfidence(Number.NaN)).toBeNull();
+
+    expect(recognitionConfidence(0.82)).toEqual({
+      percent: 82,
+      band: "orange",
+      text: "82%",
+      ariaLabel: "Recognition confidence 82 percent",
+    });
+    // The colour follows the rounded value that is shown: 89.6 shows 90% and is green.
+    expect(recognitionConfidence(0.899)).toMatchObject({ text: "90%", band: "green" });
+    expect(recognitionConfidence(0.896)).toMatchObject({ text: "90%", band: "green" });
+    expect(recognitionConfidence(0.894)).toMatchObject({ text: "89%", band: "orange" });
+    expect(recognitionConfidence(0.9)?.band).toBe("green");
+    expect(recognitionConfidence(0.75)?.band).toBe("orange");
+    expect(recognitionConfidence(0.749)).toMatchObject({ text: "75%", band: "orange" });
+    expect(recognitionConfidence(0.744)).toMatchObject({ text: "74%", band: "yellow" });
+    expect(recognitionConfidence(0.55)?.band).toBe("yellow");
+    expect(recognitionConfidence(0.549)).toMatchObject({ text: "55%", band: "yellow" });
+    expect(recognitionConfidence(0.544)).toMatchObject({ text: "54%", band: "red" });
+  });
+});
+
+describe("showsConfidence (B-15)", () => {
+  it("shows the score of an automatic match and of a suggestion", () => {
+    expect(
+      showsConfidence(
+        voice("0", {
+          decision: "auto",
+          score: 0.9,
+          matchedParticipantId: "p1",
+          assignedParticipantId: "p1",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      showsConfidence(
+        voice("1", { decision: "suggested", score: 0.6, suggestedParticipantId: "p2" }),
+      ),
+    ).toBe(true);
+  });
+
+  it("hides it when the user named the voice after somebody else than the match", () => {
+    expect(
+      showsConfidence(
+        voice("0", {
+          decision: "auto",
+          score: 0.95,
+          matchedParticipantId: "p1",
+          assignedParticipantId: "p2",
+          confirmed: true,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps it when the user confirmed the matched person", () => {
+    expect(
+      showsConfidence(
+        voice("0", {
+          decision: "auto",
+          score: 0.95,
+          matchedParticipantId: "p1",
+          assignedParticipantId: "p1",
+          confirmed: true,
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("hides it for skipped voices and rejected suggestions", () => {
+    expect(showsConfidence(voice("0", { score: 0.9, confirmed: true }))).toBe(false);
+    expect(
+      showsConfidence(
+        voice("1", { decision: "suggested", score: 0.6, suggestedParticipantId: "p2" }),
+        true,
+      ),
+    ).toBe(false);
   });
 });

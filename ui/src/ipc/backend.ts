@@ -32,7 +32,9 @@ import type {
   GithubDevicePoll,
   GithubDeviceStart,
   GlobalVoiceProfile,
+  VoiceTrimReport,
   ImportMeetingInput,
+  ImportProgress,
   JobView,
   MeetingDetail,
   MeetingDetails,
@@ -84,6 +86,8 @@ import type {
   ParticipantView,
   VoicesData,
   WebhookCheck,
+  GithubRepoChangePreview,
+  GithubRepoOutcome,
   GithubRepoRequest,
   GithubRepoStatus,
   WizardCreateProjectInput,
@@ -193,6 +197,15 @@ export interface Backend {
   deleteParticipant(participantId: string): Promise<void>;
   /** Delete every profile, stored voice embedding and sample clip. */
   deleteVoiceData(): Promise<void>;
+  /**
+   * Change only the "voice samples per person" limit (3 to 5). The general settings form never
+   * changes it, so a stale form cannot overwrite it.
+   */
+  setVoiceSamplesPerPerson(value: number): Promise<void>;
+  /** What "Trim now" would remove for this limit: nothing is changed. */
+  previewVoiceTrim(maxSamples: number): Promise<VoiceTrimReport>;
+  /** Explicit "Trim now": remove the weakest automatic samples above the limit and their clips. */
+  trimVoiceSamples(maxSamples: number): Promise<VoiceTrimReport>;
 
   getProcessingSettings(): Promise<ProcessingSettings>;
   saveProcessingSettings(settings: ProcessingSettings): Promise<void>;
@@ -335,6 +348,25 @@ export interface Backend {
   testGithubAccess(cycleId: string): Promise<GithubAccess>;
   /** Links a registered repository to a GitHub repository (`owner/name`); empty values clear the link. */
   setGithubRepo(repoId: string, githubRepo?: string, githubApi?: string): Promise<CycleRepoView>;
+  /**
+   * Creates a private GitHub repository for a project made in the app and links it as the
+   * remote. Nothing is sent unless `github.confirmed`. No token, a refusal or a lost connection
+   * is an outcome (`local_only`) and changes nothing. Rejects for a cloned project and while the
+   * project is busy. When the project was linked to another repository, its issue cache and the
+   * local ticks of its issues are cleared.
+   */
+  createProjectGithubRepo(cycleId: string, github: GithubRepoRequest): Promise<GithubRepoOutcome>;
+  /**
+   * What `setGithubRepo` (or, with `creating`, the creation of a new repository) would throw
+   * away: whether the issue state is cleared and how many local ticks are forgotten. Changes
+   * nothing.
+   */
+  previewGithubRepoChange(
+    repoId: string,
+    githubRepo?: string,
+    githubApi?: string,
+    creating?: boolean,
+  ): Promise<GithubRepoChangePreview>;
   /**
    * Write-only value of a `cred:` reference. The value is checked against what the cycles use the
    * reference for and rejects with `invalid_webhook` (a Discord webhook), `invalid_bot_token` (a
@@ -489,6 +521,8 @@ export interface Backend {
   ): Promise<WizardCreateResult>;
   /** Import an external audio or video recording into a project and enqueue processing. */
   importMeeting(req: ImportMeetingInput): Promise<MeetingDetail>;
+  /** Cancel an in-progress media import, if one is running. */
+  cancelImportMeeting(): Promise<boolean>;
   /** Export a standalone Markdown report note to disk and return the written path. */
   exportMeetingMarkdown(meetingId: string, destPath?: string | null): Promise<string>;
   /** Write the note of a meeting to a `.md` file chosen in the Save as dialog; returns the path. */
@@ -535,6 +569,7 @@ export interface Backend {
   onAutoProcessFailed(cb: (event: AutoProcessFailedEvent) => void): Promise<Unsubscribe>;
   onModelsProgress(cb: (progress: ModelsProgress) => void): Promise<Unsubscribe>;
   onSetupProgress(cb: (progress: SetupProgress) => void): Promise<Unsubscribe>;
+  onImportProgress(cb: (progress: ImportProgress) => void): Promise<Unsubscribe>;
   onModelsChanged(cb: () => void): Promise<Unsubscribe>;
   /** Payload: the id of the meeting whose draft changed. */
   onDraftChanged(cb: (meetingId: string) => void): Promise<Unsubscribe>;

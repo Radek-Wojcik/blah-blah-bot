@@ -61,6 +61,8 @@ test.describe("projects and project settings on the mock backend", () => {
     const wizard = page.getByRole("dialog", { name: "Create New Project" });
     await wizard.getByLabel("Project name").fill("Rover two");
     await wizard.getByLabel("Project ID").fill("ROVER2");
+    // A GitHub repository is selected by default when a token is saved; this test only needs a local project.
+    await wizard.getByRole("radio", { name: /Only on this computer/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
@@ -888,7 +890,8 @@ test.describe("project integrations and reprocess UX", () => {
 
     const box = await modal.boundingBox();
     expect(box).not.toBeNull();
-    expect(box!.height).toBeLessThanOrEqual(760);
+    // The repository section made the tab taller than before; it must still fit the window.
+    expect(box!.height).toBeLessThanOrEqual(768);
   });
 
   test("done meeting shows Reprocess with confirmation dialog and disables published ones", async ({

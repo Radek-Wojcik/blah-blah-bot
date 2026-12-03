@@ -22,10 +22,13 @@ pub use publishing_source::PublishingSource;
 use cycle_store::schema::is_identifier;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::{
-    group_tasks, meeting_tasks, merge_tasks, open_topics, GroupKind, IssueCache, PullOutcome,
-    TaskEntry, TaskGroup, TaskItem, TaskOrigin, Topic,
+    draft_tasks, draft_topics, group_tasks, meeting_ids_in, meeting_tasks, merge_tasks,
+    open_topics, same_task_key, Draft, GroupKind, IssueCache, PullOutcome, TaskEntry, TaskGroup,
+    TaskItem, TaskOrigin, Topic,
 };
 use serde::Serialize;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::cycle_commands::EVENT_CYCLES;
@@ -171,7 +174,7 @@ pub struct BriefingTask {
     pub due: Option<String>,
     /// The due date is before `today`.
     pub overdue: bool,
-    /// `issue` or `meeting`.
+    /// `issue`, `meeting` or `draft` (a task of a meeting that is not published yet).
     pub source: &'static str,
     pub issue: Option<u64>,
     pub url: Option<String>,
@@ -179,6 +182,10 @@ pub struct BriefingTask {
     pub meeting: Option<String>,
     /// Date (`YYYY-MM-DD`) of the meeting whose approved status proposal closed this task.
     pub closed_by_meeting: Option<String>,
+    /// Other keys a local tick of this task may be stored under (the draft key of a task that
+    /// was published since); left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
 }
 
 impl From<&TaskEntry> for BriefingTask {
@@ -191,11 +198,13 @@ impl From<&TaskEntry> for BriefingTask {
             source: match t.origin {
                 TaskOrigin::Issue => "issue",
                 TaskOrigin::Meeting => "meeting",
+                TaskOrigin::Draft => "draft",
             },
             issue: t.issue,
             url: t.url.clone(),
             meeting: t.meeting.clone(),
             closed_by_meeting: None,
+            keys: t.aliases.clone(),
         }
     }
 }
@@ -271,15 +280,146 @@ fn pull_name(outcome: &PullOutcome) -> &'static str {
     }
 }
 
-/// Builds the screen of `cycle_id`. With `refresh` a cloned repository is pulled first; a
-/// failure is part of the result, not an error. `now_ms` is the moment of the briefing (its
-/// UTC date is the day overdue is counted against).
+/// The local drafts a briefing may add: already read (`Loaded`), or the files of the meetings
+/// of the project (`Files`), which are read only when the repository does not have the meeting.
+#[derive(Clone, Copy)]
+pub enum LocalDrafts<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Loaded(&'a [Draft]),
+    Files(&'a [LocalDraftFile]),
+}
+
+impl LocalDrafts<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Loaded(d) => d.is_empty(),
+            Self::Files(f) => f.is_empty(),
+        }
+    }
+}
+
+/// Builds the screen of `cycle_id` without local drafts (see [`build_briefing_with`]). With
+/// `refresh` a cloned repository is pulled first; a failure is part of the result, not an
+/// error. `now_ms` is the moment of the briefing (its UTC date is the day overdue is counted
+/// against).
+#[cfg(test)]
 pub fn build_briefing(
     source: &dyn BriefingSource,
     repos: &[CycleRepoSetting],
     cycle_id: &str,
     refresh: bool,
     now_ms: u64,
+) -> IpcResult<Briefing> {
+    build_briefing_with(
+        source,
+        repos,
+        cycle_id,
+        refresh,
+        now_ms,
+        LocalDrafts::Loaded(&[]),
+    )
+}
+
+/// The drafts of `local` that belong to this screen: a meeting the repository already has is
+/// not read at all (its `meeting.json` is the truth), and a draft of another project (the
+/// meeting was moved) or one whose id is not the meeting's is left out.
+fn drafts_to_show(
+    local: LocalDrafts<'_>,
+    cycle_id: &str,
+    repo_ids: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<Draft> {
+    match local {
+        LocalDrafts::Loaded(drafts) => drafts
+            .iter()
+            .filter(|d| d.cycle == cycle_id)
+            .cloned()
+            .collect(),
+        LocalDrafts::Files(files) => {
+            let mut drafts = Vec::new();
+            for f in files {
+                if repo_ids.contains(&f.meeting_id) || !f.file.is_file() {
+                    continue;
+                }
+                let parsed = std::fs::read_to_string(&f.file)
+                    .map_err(|e| format!("cannot read: {e}"))
+                    .and_then(|text| {
+                        Draft::from_json_str(&text).map_err(|issues| {
+                            let first: Vec<String> =
+                                issues.iter().take(3).map(|i| i.to_string()).collect();
+                            format!("invalid: {}", first.join("; "))
+                        })
+                    });
+                match parsed {
+                    Ok(d) if d.meeting_id != f.meeting_id => warnings.push(format!(
+                        "skipped the local draft of {}: it belongs to the meeting {}",
+                        f.dir, d.meeting_id
+                    )),
+                    Ok(d) if d.cycle == cycle_id => drafts.push(d),
+                    Ok(_) => {}
+                    Err(why) => {
+                        warnings.push(format!("skipped the local draft of {}: {why}", f.dir))
+                    }
+                }
+            }
+            drafts
+        }
+    }
+}
+
+/// Adds what the local drafts know to what the source found: the tasks and the topics of the
+/// meetings that are not in the repository yet. The repository wins: a meeting whose
+/// `meeting.json` is there is read from the source only, and a task that the source already
+/// lists (the same issue, or the same text and owner among the open tasks) is not listed
+/// again. A done task of the source hides only its own issue: the same words may be a new task.
+fn add_local(
+    located: &cycles::Located,
+    cycle_id: &str,
+    local: LocalDrafts<'_>,
+    tasks: &mut TaskFeed,
+    topics: &mut TopicFeed,
+    warnings: &mut Vec<String>,
+) {
+    let meetings = match located
+        .entry
+        .cycle
+        .as_ref()
+        .and_then(|c| c.targets.github.as_ref())
+    {
+        Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id),
+        None => located.repo.meetings_dir(cycle_id),
+    };
+    let repo_ids = meetings.map(|d| meeting_ids_in(&d)).unwrap_or_default();
+    let local = drafts_to_show(local, cycle_id, &repo_ids, warnings);
+    let mut all_topics = located.repo.load_topics(cycle_id).unwrap_or_default();
+    let local_topics = draft_topics(&local, &repo_ids, &all_topics);
+    all_topics.extend(local_topics.iter().cloned());
+
+    let merged = merge_tasks(&[], false, draft_tasks(&local, &repo_ids), &all_topics);
+    let listed: HashSet<(String, String)> = tasks.open.iter().map(same_task_key).collect();
+    let issues: HashSet<u64> = tasks
+        .open
+        .iter()
+        .chain(&tasks.done)
+        .filter_map(|t| t.issue)
+        .collect();
+    let fresh = |t: &TaskItem| {
+        !listed.contains(&same_task_key(t)) && !t.issue.is_some_and(|n| issues.contains(&n))
+    };
+    tasks.open.extend(merged.open.into_iter().filter(fresh));
+    tasks.done.extend(merged.done.into_iter().filter(fresh));
+    topics.open.extend(open_topics(&local_topics));
+}
+
+/// [`build_briefing`] with the drafts of the project's meetings that are on this computer
+/// (`local`, see [`local_draft_files`]); they fill in what the repository does not have yet.
+pub fn build_briefing_with(
+    source: &dyn BriefingSource,
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    refresh: bool,
+    now_ms: u64,
+    local: LocalDrafts<'_>,
 ) -> IpcResult<Briefing> {
     let located = cycles::locate(repos, cycle_id)?.ok_or_else(|| {
         IpcError::new(
@@ -328,9 +468,19 @@ pub fn build_briefing(
     };
     let issues_error = refreshed.as_ref().and_then(|r| r.error.clone());
     let issues_fresh = refreshed.as_ref().is_some_and(|r| r.error.is_none());
-    let tasks = source.tasks(cycle_id)?;
-    let topics = source.topics(cycle_id)?;
+    let mut tasks = source.tasks(cycle_id)?;
+    let mut topics = source.topics(cycle_id)?;
     warnings.extend(tasks.warnings.iter().cloned());
+    if !local.is_empty() {
+        add_local(
+            &located,
+            cycle_id,
+            local,
+            &mut tasks,
+            &mut topics,
+            &mut warnings,
+        );
+    }
 
     let today = format_utc_date(now_ms);
     let groups = group_tasks(&tasks.open, &people, &today);
@@ -367,17 +517,26 @@ pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::Tas
     if completions.is_empty() {
         return;
     }
+    // Every row counts, ticked or not: unticking a task under the id it has now must win over
+    // an older tick under another key it is known by (its draft key).
     let by_key: std::collections::HashMap<&str, &store::TaskCompletion> = completions
         .iter()
-        .filter(|c| c.done)
         .map(|c| (c.task_key.as_str(), c))
         .collect();
-    if by_key.is_empty() {
-        return;
-    }
+
+    // A task is ticked under its id or under any other key it is known by; the newest row of
+    // those keys decides (on equal timestamps the task's current id beats an alias), and a row
+    // with `done == false` leaves the task open.
+    let tick = |task: &BriefingTask| {
+        std::iter::once(task.id.as_str())
+            .chain(task.keys.iter().map(String::as_str))
+            .filter_map(|k| by_key.get(k).copied())
+            .max_by_key(|c| (c.updated_unix_ms, c.task_key == task.id))
+            .filter(|c| c.done)
+    };
 
     for task in &mut briefing.done {
-        if let Some(c) = by_key.get(task.id.as_str()) {
+        if let Some(c) = tick(task) {
             if task.closed_by_meeting.is_none() {
                 task.closed_by_meeting = c.closed_by_meeting.clone();
             }
@@ -387,7 +546,7 @@ pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::Tas
     for group in &mut briefing.groups {
         let mut remaining = Vec::with_capacity(group.tasks.len());
         for mut task in std::mem::take(&mut group.tasks) {
-            if let Some(c) = by_key.get(task.id.as_str()) {
+            if let Some(c) = tick(&task) {
                 task.closed_by_meeting = c.closed_by_meeting.clone();
                 briefing.done.push(task);
             } else {
@@ -442,6 +601,40 @@ pub fn set_task_done(
 /// Event for the main window: show the briefing of the cycle in the payload.
 pub const EVENT_OPEN: &str = "open-briefing";
 
+// ----- local drafts ----------------------------------------------------------------------
+
+/// The `work/draft.json` of a meeting of a project, as the store knows the meeting.
+#[derive(Debug, Clone)]
+pub struct LocalDraftFile {
+    /// The meeting id in the store, which the draft carries as `meeting_id`.
+    pub meeting_id: String,
+    /// The meeting folder.
+    pub dir: String,
+    pub file: PathBuf,
+}
+
+/// The draft files of the meetings of a project. A meeting that is still being recorded has no
+/// draft to show and is left out; a meeting that was deleted is not in the store, so its draft
+/// is never listed. Whether the file is there is left to the reader, which runs in the
+/// background (`is_file` is a disk access).
+pub fn local_draft_files(
+    recordings_root: &std::path::Path,
+    meetings: &[store::Meeting],
+) -> Vec<LocalDraftFile> {
+    meetings
+        .iter()
+        .filter(|m| m.state != store::MeetingState::Recording)
+        .map(|m| LocalDraftFile {
+            meeting_id: m.id.clone(),
+            dir: m.dir.clone(),
+            file: recordings_root
+                .join(&m.dir)
+                .join("work")
+                .join(queue::draft::DRAFT_FILE),
+        })
+        .collect()
+}
+
 // ----- the command -----------------------------------------------------------------------
 
 /// The briefing of a cycle. With `refresh` a cloned repository is pulled first, in the
@@ -457,12 +650,30 @@ pub async fn get_briefing(
     let repos = state.cycle_repos();
     let source = state.briefing().clone();
     let id = cycle_id.clone();
+    // The paths are collected under the store lock (one query); the files are read without it.
+    let draft_files = state
+        .recordings_root()
+        .ok()
+        .and_then(|root| {
+            state
+                .with_store(|s| s.list_meetings_by_cycle(&cycle_id))
+                .ok()
+                .map(|meetings| local_draft_files(&root, &meetings))
+        })
+        .unwrap_or_default();
     let mut result = tauri::async_runtime::spawn_blocking(move || {
-        build_briefing(source.as_ref(), &repos, &id, refresh, now_unix_ms())
+        build_briefing_with(
+            source.as_ref(),
+            &repos,
+            &id,
+            refresh,
+            now_unix_ms(),
+            LocalDrafts::Files(&draft_files),
+        )
     })
     .await
     .map_err(|e| crate::ipc::background_task_error(&e))??;
-    if let Ok(completions) = state.with_store(|s| s.list_task_completions(&cycle_id)) {
+    if let Ok(completions) = state.with_store(|s| s.list_task_completion_rows(&cycle_id)) {
         apply_task_completions(&mut result, &completions);
     }
     if result.pull == Some("updated") {
@@ -865,6 +1076,7 @@ mod tests {
             Ok(TaskFeed {
                 open: vec![TaskItem {
                     id: "#1".into(),
+                    aliases: Vec::new(),
                     text: "From another source".into(),
                     origin: TaskOrigin::Issue,
                     github: Some("alex-example".into()),
@@ -955,5 +1167,512 @@ mod tests {
             !b.offline,
             "pull on empty remote should not mark offline: {b:?}"
         );
+    }
+
+    // ----- local drafts -----------------------------------------------------------------------
+
+    use cycle_store::{Decision, ItemType, ProposedStatus};
+    use publishers::testing::fixtures as fx;
+
+    fn local_draft(
+        meeting_id: &str,
+        date: &str,
+        items: Vec<cycle_store::draft::Item>,
+        proposals: Vec<cycle_store::draft::StatusProposal>,
+    ) -> Draft {
+        let mut d = fx::draft(meeting_id, items, proposals);
+        d.date = date.into();
+        d
+    }
+
+    fn with_local(repos: &[CycleRepoSetting], local: &[Draft]) -> Briefing {
+        build_briefing_with(
+            &source_of(repos.to_vec()),
+            repos,
+            "NOMAD",
+            false,
+            NOW_MS,
+            LocalDrafts::Loaded(local),
+        )
+        .unwrap()
+    }
+
+    fn all_tasks(b: &Briefing) -> Vec<&BriefingTask> {
+        b.groups.iter().flat_map(|g| g.tasks.iter()).collect()
+    }
+
+    /// The drafts of two meetings that have not been published: tasks and a topic.
+    fn unpublished_drafts() -> Vec<Draft> {
+        vec![
+            local_draft(
+                "m-2026-11-06",
+                "2026-11-06",
+                vec![
+                    fx::task("i1", "Design the mount", Some("alex"), None),
+                    fx::item("i2", ItemType::Topic, "Battery supplier"),
+                ],
+                vec![],
+            ),
+            local_draft(
+                "m-2026-11-13",
+                "2026-11-13",
+                vec![fx::task("i1", "Order the wheels", Some("sam"), None)],
+                vec![],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_local_project_shows_the_tasks_and_topics_of_unpublished_drafts() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        // Without drafts the briefing is empty, as before.
+        let empty = with_local(lab.repos(), &[]);
+        assert_eq!((empty.open_count, empty.topics.len()), (0, 0));
+
+        let b = with_local(lab.repos(), &unpublished_drafts());
+        assert_eq!(b.open_count, 2, "{:?}", b.groups);
+        let tasks = all_tasks(&b);
+        assert!(tasks.iter().all(|t| t.source == "draft"));
+        let mut ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["draft:m-2026-11-06/i1", "draft:m-2026-11-13/i1"]);
+        assert_eq!(b.topics.len(), 1);
+        assert_eq!(b.topics[0].id, "m-2026-11-06-i2");
+        assert_eq!(b.topics[0].text, "Battery supplier");
+        // `keys` is left out of the JSON while there are none.
+        let value = serde_json::to_value(tasks[0]).unwrap();
+        assert!(value.get("keys").is_none(), "{value}");
+    }
+
+    #[test]
+    fn a_published_meeting_is_read_from_the_repository_and_nothing_shows_twice() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        let drafts = unpublished_drafts();
+
+        // Simulated publishing of the first meeting: its meeting.json and its topic land in the
+        // repository, with the id the publisher gives the topic.
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, None)],
+        );
+        repo.save_topics(
+            "NOMAD",
+            &[Topic {
+                id: "m-2026-11-06-i2".into(),
+                text: "Battery supplier".into(),
+                status: TopicStatus::Open,
+                opened_in: "2026-11-06".into(),
+                closed_in: None,
+            }],
+        )
+        .unwrap();
+
+        let b = with_local(lab.repos(), &drafts);
+        let tasks = all_tasks(&b);
+        let by_source: Vec<(&str, &str)> =
+            tasks.iter().map(|t| (t.source, t.text.as_str())).collect();
+        assert_eq!(b.open_count, 2, "{by_source:?}");
+        assert!(by_source.contains(&("meeting", "Design the mount")));
+        assert!(by_source.contains(&("draft", "Order the wheels")));
+        let published = tasks.iter().find(|t| t.source == "meeting").unwrap();
+        assert_eq!(published.id, "2026-11-06/i1");
+        assert_eq!(published.keys, ["draft:m-2026-11-06/i1"]);
+        assert_eq!(b.topics.len(), 1, "{:?}", b.topics);
+        assert_eq!(b.topics[0].id, "m-2026-11-06-i2");
+    }
+
+    #[test]
+    fn a_tick_made_on_a_draft_survives_publishing_and_the_issue() {
+        let tick = store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: "draft:m-2026-11-06/i1".into(),
+            done: true,
+            closed_by_meeting: None,
+            updated_unix_ms: 1,
+        };
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        let drafts = unpublished_drafts();
+
+        // Before publishing: the task is done under its draft key.
+        let mut before = with_local(lab.repos(), &drafts);
+        apply_task_completions(&mut before, std::slice::from_ref(&tick));
+        assert_eq!(before.open_count, 1);
+        assert_eq!(before.done.len(), 1);
+        assert_eq!(before.done[0].id, "draft:m-2026-11-06/i1");
+
+        // After publishing: the meeting task has another id but still carries the draft key.
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, None)],
+        );
+        let mut published = with_local(lab.repos(), &drafts);
+        apply_task_completions(&mut published, std::slice::from_ref(&tick));
+        assert_eq!(published.open_count, 1);
+        assert_eq!(published.done.len(), 1);
+        assert_eq!(published.done[0].id, "2026-11-06/i1");
+
+        // After the issue exists: the issue takes the keys of the task it absorbed.
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, Some("#12"))],
+        );
+        cycle_store::IssueCache {
+            repo: "owner/rover".into(),
+            label: "cycle:NOMAD".into(),
+            fetched_unix_ms: Some(1_794_000_000_000),
+            closed: Vec::new(),
+            links: Vec::new(),
+            issues: vec![cycle_store::OpenIssue {
+                number: 12,
+                title: "Design the mount".into(),
+                assignee: None,
+                url: None,
+            }],
+        }
+        .save(&repo.issue_cache_path("NOMAD").unwrap())
+        .unwrap();
+        let mut issue = with_local(lab.repos(), &drafts);
+        assert!(all_tasks(&issue).iter().any(|t| t.id == "#12"));
+        apply_task_completions(&mut issue, &[tick]);
+        assert_eq!(issue.open_count, 1);
+        assert_eq!(issue.done.len(), 1);
+        assert_eq!(issue.done[0].id, "#12");
+        assert!(issue.done[0]
+            .keys
+            .contains(&"draft:m-2026-11-06/i1".to_string()));
+    }
+
+    #[test]
+    fn a_draft_task_of_a_closed_local_topic_is_done_and_the_closed_topic_is_not_listed() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let closing = fx::proposal("s1", "m-a-i1", ProposedStatus::Done, Decision::Approved);
+        let mut linked = fx::task("i2", "Contact the supplier", Some("alex"), None);
+        linked.relates_to = Some("m-a-i1".into());
+        let drafts = vec![local_draft(
+            "m-a",
+            "2026-11-06",
+            vec![fx::item("i1", ItemType::Topic, "Battery supplier"), linked],
+            vec![closing],
+        )];
+        let b = with_local(lab.repos(), &drafts);
+        assert!(b.topics.is_empty(), "{:?}", b.topics);
+        assert_eq!(b.open_count, 0);
+        assert_eq!(b.done.len(), 1);
+        assert_eq!(b.done[0].id, "draft:m-a/i2");
+    }
+
+    fn untick(key: &str, at: i64) -> store::TaskCompletion {
+        store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: key.into(),
+            done: false,
+            closed_by_meeting: None,
+            updated_unix_ms: at,
+        }
+    }
+
+    fn tick(key: &str, at: i64) -> store::TaskCompletion {
+        store::TaskCompletion {
+            done: true,
+            ..untick(key, at)
+        }
+    }
+
+    fn save_issue_12(repo: &Repo) {
+        cycle_store::IssueCache {
+            repo: "owner/rover".into(),
+            label: "cycle:NOMAD".into(),
+            fetched_unix_ms: Some(1_794_000_000_000),
+            closed: Vec::new(),
+            links: Vec::new(),
+            issues: vec![cycle_store::OpenIssue {
+                number: 12,
+                title: "Design the mount".into(),
+                assignee: None,
+                url: None,
+            }],
+        }
+        .save(&repo.issue_cache_path("NOMAD").unwrap())
+        .unwrap();
+    }
+
+    #[test]
+    fn unticking_a_published_task_reopens_it_whatever_key_the_old_tick_has() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        let drafts = unpublished_drafts();
+
+        // Published without an issue: ticked as a draft, unticked under the folder id.
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, None)],
+        );
+        let rows = [
+            tick("draft:m-2026-11-06/i1", 10),
+            untick("2026-11-06/i1", 20),
+        ];
+        let mut b = with_local(lab.repos(), &drafts);
+        apply_task_completions(&mut b, &rows);
+        assert_eq!((b.open_count, b.done.len()), (2, 0), "{:?}", b.done);
+
+        // The newest row decides: ticked again later it is done.
+        let rows = [
+            tick("draft:m-2026-11-06/i1", 10),
+            untick("2026-11-06/i1", 20),
+            tick("2026-11-06/i1", 30),
+        ];
+        let mut b = with_local(lab.repos(), &drafts);
+        apply_task_completions(&mut b, &rows);
+        assert_eq!((b.open_count, b.done.len()), (1, 1));
+
+        // Published as issue #12: unticked under `#12`, the issue is open.
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, Some("#12"))],
+        );
+        save_issue_12(&repo);
+        let rows = [tick("draft:m-2026-11-06/i1", 10), untick("#12", 20)];
+        let mut b = with_local(lab.repos(), &drafts);
+        apply_task_completions(&mut b, &rows);
+        assert!(b.done.is_empty(), "{:?}", b.done);
+        assert!(all_tasks(&b).iter().any(|t| t.id == "#12"));
+    }
+
+    #[test]
+    fn the_draft_of_a_meeting_moved_to_another_project_is_not_shown() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let mut moved = local_draft(
+            "m-2026-11-06",
+            "2026-11-06",
+            vec![fx::task("i1", "Design the mount", Some("alex"), None)],
+            vec![],
+        );
+        moved.cycle = "OTHER".into();
+        let b = with_local(lab.repos(), &[moved]);
+        assert_eq!(b.open_count, 0, "{:?}", b.groups);
+    }
+
+    #[test]
+    fn a_new_task_is_not_hidden_by_a_done_task_with_the_same_words() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        // A published meeting has the task, and it is done (its topic was closed).
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, Some("t1"))],
+        );
+        repo.save_topics(
+            "NOMAD",
+            &[Topic {
+                id: "t1".into(),
+                text: "Mount".into(),
+                status: TopicStatus::Closed,
+                opened_in: "2026-11-01".into(),
+                closed_in: Some("2026-11-06".into()),
+            }],
+        )
+        .unwrap();
+        let before = with_local(lab.repos(), &[]);
+        assert_eq!((before.open_count, before.done.len()), (0, 1));
+
+        // A later, unpublished meeting asks for the same again: it is a new task.
+        let later = local_draft(
+            "m-2026-11-20",
+            "2026-11-20",
+            vec![fx::task("i1", "Design the mount", Some("alex"), None)],
+            vec![],
+        );
+        let b = with_local(lab.repos(), &[later]);
+        assert_eq!(b.open_count, 1, "{:?}", b.groups);
+        assert_eq!(all_tasks(&b)[0].id, "draft:m-2026-11-20/i1");
+        assert_eq!(b.done.len(), 1);
+
+        // The same task twice among the open ones is still listed once.
+        let again = local_draft(
+            "m-2026-11-27",
+            "2026-11-27",
+            vec![fx::task("i1", "Design the mount", Some("alex"), None)],
+            vec![],
+        );
+        let b = with_local(
+            lab.repos(),
+            &[
+                local_draft(
+                    "m-2026-11-20",
+                    "2026-11-20",
+                    vec![fx::task("i1", "Design the mount", Some("alex"), None)],
+                    vec![],
+                ),
+                again,
+            ],
+        );
+        assert_eq!(b.open_count, 1, "{:?}", b.groups);
+    }
+
+    #[test]
+    fn draft_files_are_read_only_when_needed_and_a_bad_one_is_a_warning() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        // `published` is in the repository already (folder 2026-11-06, meeting id m-2026-11-06).
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, None)],
+        );
+
+        let dir = test_tmp::TestDir::new("briefing-drafts");
+        let root = dir.path();
+        let write = |meeting: &str, text: &str| {
+            let work = root.join(meeting).join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("draft.json"), text).unwrap();
+        };
+        let json_of = |id: &str, task: &str| {
+            serde_json::to_string(
+                &local_draft(
+                    id,
+                    "2026-11-13",
+                    vec![fx::task("i1", task, None, None)],
+                    vec![],
+                )
+                .to_value(),
+            )
+            .unwrap()
+        };
+        write("good", &json_of("good", "Order the wheels"));
+        write("broken", "{ nope");
+        write("live", &json_of("live", "Never listed"));
+        // The repository has this meeting: the file is not even read, so no warning.
+        write("m-2026-11-06", "{ not read");
+        // The file of another meeting under this folder.
+        write("swapped", &json_of("somebody-else", "Wrong meeting"));
+        std::fs::create_dir_all(root.join("nodraft")).unwrap();
+        let meeting = |id: &str, state: store::MeetingState| store::Meeting {
+            id: id.into(),
+            title: id.into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state,
+            dir: id.into(),
+        };
+        let meetings = [
+            meeting("good", store::MeetingState::Stopped),
+            meeting("broken", store::MeetingState::Stopped),
+            meeting("live", store::MeetingState::Recording),
+            meeting("m-2026-11-06", store::MeetingState::Stopped),
+            meeting("swapped", store::MeetingState::Stopped),
+            meeting("nodraft", store::MeetingState::Stopped),
+        ];
+        let files = local_draft_files(root, &meetings);
+        let dirs: Vec<&str> = files.iter().map(|f| f.dir.as_str()).collect();
+        assert_eq!(
+            dirs,
+            ["good", "broken", "m-2026-11-06", "swapped", "nodraft"],
+            "a meeting in recording is left out; files are not looked for yet"
+        );
+
+        let repos = lab.repos();
+        let b = build_briefing_with(
+            &source_of(repos.to_vec()),
+            repos,
+            "NOMAD",
+            false,
+            NOW_MS,
+            LocalDrafts::Files(&files),
+        )
+        .unwrap();
+        let texts: Vec<&str> = all_tasks(&b).iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(b.open_count, 2, "{texts:?}");
+        assert!(texts.contains(&"Design the mount"));
+        assert!(texts.contains(&"Order the wheels"));
+        let skipped: Vec<&String> = b
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("skipped the local draft"))
+            .collect();
+        assert_eq!(skipped.len(), 2, "{:?}", b.warnings);
+        assert!(skipped.iter().any(|w| w.contains("broken")));
+        assert!(skipped.iter().any(|w| w.contains("swapped")));
+    }
+
+    #[test]
+    fn apply_task_completions_prefers_current_task_id_on_equal_timestamps() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        let published = repo.meetings_dir("NOMAD").unwrap().join("2026-11-06");
+        std::fs::create_dir_all(&published).unwrap();
+        let d = local_draft(
+            "m-2026-11-06",
+            "2026-11-06",
+            vec![fx::task("i1", "Design the mount", Some("alex"), None)],
+            vec![],
+        );
+        std::fs::write(
+            published.join("meeting.json"),
+            serde_json::to_vec(&d.to_value()).unwrap(),
+        )
+        .unwrap();
+
+        let repos = lab.repos();
+        let base =
+            build_briefing(&source_of(repos.to_vec()), repos, "NOMAD", false, NOW_MS).unwrap();
+        let task_id = "2026-11-06/i1";
+        let alias = "draft:m-2026-11-06/i1";
+        let row = |key: &str, done: bool| store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: key.into(),
+            done,
+            closed_by_meeting: None,
+            updated_unix_ms: 500,
+        };
+
+        // Equal timestamps: task.id (open) beats alias (done), regardless of slice order.
+        let mut b1 = base.clone();
+        apply_task_completions(&mut b1, &[row(task_id, false), row(alias, true)]);
+        assert_eq!(b1.open_count, 1);
+        assert!(b1.done.is_empty());
+
+        let mut b2 = base.clone();
+        apply_task_completions(&mut b2, &[row(alias, true), row(task_id, false)]);
+        assert_eq!(b2.open_count, 1);
+        assert!(b2.done.is_empty());
+
+        // Equal timestamps: task.id (done) beats alias (open), regardless of slice order.
+        let mut b3 = base.clone();
+        apply_task_completions(&mut b3, &[row(alias, false), row(task_id, true)]);
+        assert_eq!(b3.open_count, 0);
+        assert_eq!(b3.done.len(), 1);
+        assert_eq!(b3.done[0].id, task_id);
+
+        let mut b4 = base;
+        apply_task_completions(&mut b4, &[row(task_id, true), row(alias, false)]);
+        assert_eq!(b4.open_count, 0);
+        assert_eq!(b4.done.len(), 1);
+        assert_eq!(b4.done[0].id, task_id);
     }
 }

@@ -508,6 +508,26 @@ select {
   background: rgba(0, 240, 255, 0.09);
   text-shadow: 0 0 8px rgba(0, 240, 255, 0.6);
 }
+.nav-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.nav-queue-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid rgba(0, 240, 255, 0.28);
+  border-top-color: var(--cyan);
+  box-shadow: 0 0 8px rgba(0, 240, 255, 0.75);
+  animation: nav-queue-spin 0.9s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes nav-queue-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 .side-live {
   margin: auto 0 0;
   display: flex;
@@ -755,6 +775,11 @@ select {
 @media (prefers-reduced-motion: reduce) {
   .panel::after {
     display: none;
+  }
+  .nav-queue-spinner {
+    animation: none;
+    background: var(--cyan);
+    border-color: var(--cyan);
   }
   *,
   *::before,
@@ -1899,7 +1924,7 @@ body.overlay-body::after {
 }
 .person-actions {
   display: grid;
-  grid-template-columns: 96px 68px minmax(132px, auto);
+  grid-template-columns: minmax(108px, auto) minmax(84px, auto) minmax(148px, auto);
   gap: 6px;
   align-items: center;
 }
@@ -4353,4 +4378,264 @@ a.task-issue-num:hover {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
+}
+
+/* ---------- Speakers confidence, picker search, voice-profile buttons & sample cap (P9) ---------- */
+.voice-confidence {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+.voice-confidence-green {
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.14);
+}
+.voice-confidence-orange {
+  color: #f97316;
+  background: rgba(249, 115, 22, 0.14);
+}
+.voice-confidence-yellow {
+  color: #eab308;
+  background: rgba(234, 179, 8, 0.14);
+}
+.voice-confidence-red {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.speaker-picker-search {
+  flex: 0 0 auto;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 0.4em 0.6em;
+  line-height: 1.4;
+  box-sizing: border-box;
+}
+
+.person-action-btn,
+.person-tag-remove,
+.person-add-project {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.person-action-btn {
+  padding: 0.4em 0.85em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.voice-sample-limit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+}
+.voice-sample-limit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+}
+.voice-sample-limit-row select {
+  width: auto;
+  min-width: 120px;
+  padding: 0.25em 0.6em;
+}
+
+/* ---------- Record tab layout (B-4, B-5) ---------- */
+.record-page-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.record-page-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.record-tips-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.record-shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.record-shortcut-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.record-shortcut-item kbd {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.76rem;
+}
+
+.record-tips-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.record-tips-alert-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--err, #ff5f56);
+  display: inline-block;
+}
+
+.record-tips-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(420px, calc(100vw - 32px));
+  z-index: 40;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  background: var(--bg-elev, var(--panel));
+}
+
+.record-tips-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.record-tips-header .card-title {
+  margin: 0;
+}
+
+.record-tab-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: stretch;
+}
+
+.record-tab-left {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.record-tab-left .recorder-panel-full {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+.record-tab-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.record-tab-right .record-briefing-panel {
+  margin-top: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.record-tab-right .record-briefing-panel > .panel-body {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.record-briefing-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.record-primary-actions {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.btn-record-primary,
+.btn-stop-primary {
+  flex: 1 1 220px;
+  min-height: 48px;
+  padding: 12px 24px;
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.btn-record-primary:not(:disabled) {
+  border-width: 2px;
+  box-shadow: 0 0 18px color-mix(in srgb, var(--cyan) 32%, transparent);
+}
+
+.pick-item-ended .pick-label {
+  opacity: 0.7;
+}
+
+.pick-row .meter {
+  flex: 0 0 64px;
+  margin-left: auto;
+}
+
+@media (max-width: 1100px) {
+  .record-tab-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .record-tips-popover {
+    right: auto;
+    left: 0;
+  }
+}
+
+/* P8 polish: Publishing panel flex sizing (B-23) and section heading baseline alignment (B-16) */
+.target-row .rule-choice .rule-inherit,
+.rule-choice .rule-inherit,
+.rule-choice .target-rule-help,
+.rule-choice .target-rule-warn {
+  flex: 0 0 auto;
+}
+
+.page-head h2 .glitch {
+  overflow: clip;
+  vertical-align: baseline;
+}
+
+.body-field .section-hint {
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 0.85rem;
 }

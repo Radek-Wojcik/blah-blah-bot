@@ -190,8 +190,118 @@ def _groups(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return list(members.values())
 
 
+def _same_utterance(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when two items come from the exact same verified transcript span."""
+    sa, sb = a["source"], b["source"]
+    return sa["t_start_ms"] == sb["t_start_ms"] and sa["t_end_ms"] == sb["t_end_ms"]
+
+
+def _has_distinct_owners(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    oa, ob = _owner_key(a), _owner_key(b)
+    return oa is not None and ob is not None and oa != ob
+
+
+def _compatible_due(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return a["due"] is None or b["due"] is None or a["due"] == b["due"]
+
+
+def _combine_joint_tasks(group: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge duplicate task items from the same utterance with different assignees into ONE task."""
+    ranked = sorted(group, key=_completeness, reverse=True)
+    winner = {
+        **ranked[0],
+        "certainty": dict(ranked[0]["certainty"]),
+        "source": dict(ranked[0]["source"]),
+    }
+    if any(it.get("assign_everyone") for it in ranked):
+        winner["assign_everyone"] = True
+        winner["assignee"] = None
+        winner["assignees"] = []
+        winner["assignee_name"] = None
+        best_cert = "unknown"
+        for it in ranked:
+            best_cert = best_certainty(best_cert, it["certainty"]["assignee"])
+        winner["certainty"]["assignee"] = best_cert
+    else:
+        ids: list[str] = []
+        names: list[str] = []
+        seen_names: set[str] = set()
+        best_cert = winner["certainty"]["assignee"]
+        for it in ranked:
+            best_cert = best_certainty(best_cert, it["certainty"]["assignee"])
+            raw_ids = list(it.get("assignees") or [])
+            if it.get("assignee") and it["assignee"] not in raw_ids:
+                raw_ids.insert(0, it["assignee"])
+            for pid in raw_ids:
+                if isinstance(pid, str) and pid.strip() and pid.strip() not in ids:
+                    ids.append(pid.strip())
+            raw_name = it.get("assignee_name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                for part in raw_name.split(","):
+                    cleaned = part.strip()
+                    if cleaned and cleaned.casefold() not in seen_names:
+                        seen_names.add(cleaned.casefold())
+                        names.append(cleaned)
+        if len(ids) >= 2:
+            winner["assignee"] = ids[0]
+            winner["assignees"] = ids
+        elif len(ids) == 1:
+            winner["assignee"] = ids[0]
+            winner["assignees"] = []
+        else:
+            winner["assignee"] = None
+            winner["assignees"] = []
+        winner["assignee_name"] = ", ".join(names) if names else None
+        winner["certainty"]["assignee"] = best_cert
+    for other in ranked[1:]:
+        _merge_field(winner, other, "due")
+        if winner["relates_to"] is None:
+            winner["relates_to"] = other["relates_to"]
+        if winner["section"] is None:
+            winner["section"] = other["section"]
+    return winner
+
+
+def merge_joint_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse identical tasks from the same utterance with different assignees into one task
+    carrying all assignees."""
+    if len(items) < 2:
+        return items
+    parent = list(range(len(items)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, a in enumerate(items):
+        if a["type"] != "task":
+            continue
+        for j in range(i + 1, len(items)):
+            b = items[j]
+            if b["type"] != "task":
+                continue
+            if (
+                _same_utterance(a, b)
+                and _has_distinct_owners(a, b)
+                and _compatible_due(a, b)
+                and normalize(a["text"]) == normalize(b["text"])
+            ):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for idx, it in enumerate(items):
+        groups.setdefault(find(idx), []).append(it)
+    out = [g[0] if len(g) == 1 else _combine_joint_tasks(g) for g in groups.values()]
+    return sorted(out, key=lambda it: (it["source"]["t_start_ms"], it["source"]["t_end_ms"]))
+
+
 def merge_duplicates(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Items ordered by time with duplicates collapsed."""
     ordered = sorted(items, key=lambda it: (it["source"]["t_start_ms"], it["source"]["t_end_ms"]))
     merged = [merge_group(g) for g in _groups(ordered)]
+    merged = merge_joint_tasks(merged)
     return sorted(merged, key=lambda it: (it["source"]["t_start_ms"], it["source"]["t_end_ms"]))

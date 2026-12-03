@@ -40,6 +40,12 @@ First stable release. It brings the projects workspace, the guided first-run set
 - Draft editor: working drag and drop, section limits and an automatic publish view; one tasks panel, a one-per-row meetings list and a recording briefing panel.
 - Notes quality: the extraction and report prompts have an explicit relevance rule (key decisions and reasons, numbers, deadlines, people, open questions; skip digressions and trivia).
 - Optional recorder and worker tuning: opt-in 100 ms microphone buffer and MMCSS registration (`BBB_MIC_TUNING`), opt-in worker batching and parallel extraction settings.
+- New project wizard with three explicit choices in step 1: a new private GitHub repository, only on this computer, or an existing repository. Step 2 keeps the report language, default report mode and local Markdown auto-save; Discord and Notion are set in Project settings.
+- Project settings > Integrations > GitHub has a **Project repository** section: it shows the local folder and the linked repository (or "Local only"), and offers a new private repository, another existing repository and Disconnect. Moving to another repository asks first, is refused while the project is busy, keeps the old meetings and issues in the old repository, and forgets the local ticks of the old issues.
+- Tasks and "What to discuss next" without a repository: the project page also reads the local drafts of meetings that are not published yet and shows their tasks (marked "Not published yet") and topics. A task ticked before publishing stays done afterwards and gets no GitHub issue.
+- Record tab: the project briefing sits in the right half, the Record button is larger, recording tips are behind a popover, sources can be ticked and unticked live, and a per-meeting **Report detail** setting (Short, Standard, Detailed) overrides the project setting.
+- Voice profiles show a colour-coded recognition confidence percentage, a **Voice samples per person** limit (3, 4 or 5) that only stops profiles from growing, and a **Trim now** button with a confirmation.
+- The queue button shows a small activity indicator while a job is processing.
 ### Changed
 
 - Global hotkeys: the defaults are now Ctrl+Alt+Shift+F9 (Record / Stop) and Ctrl+Alt+Shift+F10 (region screenshot); the old Ctrl+Alt+R / Ctrl+Alt+S defaults are migrated once, unless that would give both hotkeys the same shortcut. Both can be recorded by pressing the keys in Settings > Preferences or on the Record tab; the shortcut needs Ctrl, Alt or Super (Shift alone only with F1-F24), global hotkeys are paused while a shortcut is being recorded, and a hotkey that another application has taken is reported on the Record tab.
@@ -60,6 +66,11 @@ First stable release. It brings the projects workspace, the guided first-run set
 - Automatic processing starts when a recording stops, and failures are reported; a task can have several assignees and the queue runs one job at a time.
 ### Fixed
 
+- Continue recording speakers: appended recording parts now match their diarized speakers against the speaker centroids from earlier parts of the same meeting (persisted in `work/diarize/speaker_centroids.json`), reusing existing speaker IDs, `"Speaker N"` labels, voice profile matches, and manual assignments across both the transcript and the Speakers tab; only unmatched voices create new speaker entries.
+- Continue recording speakers, review fixes: a corrupt or unknown `speaker_centroids.json` no longer aborts speaker identification, aliases are read only from that file, manual naming and merges survive re-processing and are never overridden by an automatic alias onto a different person, ambiguous matches (less than 0.10 ahead of the runner-up) stay separate, and a stale centroid file is replaced on every run.
+- New Project wizard: "Create & auto-setup new repository" now creates the private GitHub repository by default (through the existing confirm step, exactly one creation), and without a saved token the local project is still created with a visible notice that GitHub is not connected and how to add the repository later.
+- First-run model downloads and scanning: extended the HTTPS download host allowlist to current Hugging Face CDN subdomains (`*.cdn.hf.co`, `*.cdn.huggingface.co`) with strict dot-boundary and per-hop redirect validation, expanded "Find model files" to scan Hugging Face snapshot folders (`hub/models--*/snapshots/*`), the app's own downloads/models folders (prioritized so previously downloaded models are always found), and user `Models`/`Downloads`/`Documents` folders with depth, time, count, and local-drive bounds, and aligned the step 5 language model text and `docs/INSTALL.md` (7 wizard steps) with the actual behaviour.
+- Meeting detection: answering "Not now" now applies only to the current call and resets after a short microphone-inactive debounce (5 s) or when the process ID changes, so disconnecting and starting a new call shortly after prompts again while still avoiding duplicate prompts and audio flaps within the same call.
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
 - Guarded local note export against path traversal, fixed voice clip cleanup, `cycleId` handling, and vision settings persistence.
 - Fixed the NSIS installer desktop shortcut hook to target the installed executable and use an ASCII publisher name.
@@ -78,6 +89,12 @@ First stable release. It brings the projects workspace, the guided first-run set
 - Publishing: upstream tracking, pushing to an attached repository, closing issues in sync, topic layout and the Discord report.
 - A project cannot be deleted while a recording of that project is running ("Stop the recording first"); other projects delete normally.
 - Dialogs, popovers, window scaling, the setup wizard and the settings layout were polished; external links open in the default browser.
+- Model downloads from the Hugging Face content delivery hosts work again, and **Find model files** scans the usual model folders.
+- Automatic project setup creates the repository by default (after the confirmation step) and says so when no GitHub account is connected.
+- Declining the recording prompt applies only to the current call; a second call asks again.
+- Tasks with several assignees or an assignee outside the project people are kept and named correctly in drafts, Notion and GitHub issues.
+- The same speakers are recognized after **Continue recording**, and manual speaker decisions are carried over.
+- **Force process** interrupts the running stage and resumes afterwards; media import runs off the interface with percent, time left and cancel, and a half-built import is swept after a crash.
 ### Security
 
 - Model downloads are pinned to one commit per repository, and the turbo Whisper model uses its new repository owner. Models downloaded by earlier versions are downloaded once more.

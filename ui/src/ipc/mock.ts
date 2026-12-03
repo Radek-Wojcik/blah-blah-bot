@@ -37,7 +37,9 @@ import type {
   CycleDto,
   DetectedModels,
   GlobalVoiceProfile,
+  VoiceTrimReport,
   ImportMeetingInput,
+  ImportProgress,
   JobView,
   LanguageSetting,
   LlmKind,
@@ -340,6 +342,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     localSaveDir: "",
     lastSourceKeys: [],
     speakerRecognitionThreshold: 0.75,
+    voiceSamplesPerPerson: 5,
   };
   /** Projects whose hidden memory was reset (the mock holds no memory content). */
   const memoryForgotten = new Set<string>();
@@ -369,11 +372,19 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   const reports = new Map<string, RecordingReport>([
     [
       "m5",
-      { cycleId: "NOMAD", mode: "auto", template: null, meetingType: null, outputLanguage: null },
+      {
+        cycleId: "NOMAD",
+        mode: "auto",
+        template: null,
+        meetingType: null,
+        outputLanguage: null,
+        detailLevel: null,
+      },
     ],
   ]);
   const cycleListeners = new Set<{ cb: () => void }>();
   const emitCycles = () => cycleListeners.forEach((l) => l.cb());
+  const importProgressListeners = new Set<{ cb: (progress: ImportProgress) => void }>();
   const cycleOf = (meetingId: string): string | null => reports.get(meetingId)?.cycleId ?? null;
   let meetings = [...demoMeetings];
   let state: RecordingState = {
@@ -439,6 +450,30 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     now: () => DEMO_NOW + (Date.now() - startedAt),
     screenshotCount: (id) => meetings.find((m) => m.id === id)?.screenshotCount ?? 0,
     onCyclesChanged: emitCycles,
+    repoGuard: {
+      assertIdle: (repoId) => {
+        const ids = cycles
+          .listCycles()
+          .filter((c) => c.repoId === repoId)
+          .map((c) => c.id);
+        if (
+          state.status === "recording" &&
+          state.meetingId !== null &&
+          ids.includes(cycleOf(state.meetingId) ?? "")
+        )
+          fail("busy", "Stop the recording first");
+      },
+      tickCount: (repoId) =>
+        cycles
+          .listCycles()
+          .filter((c) => c.repoId === repoId)
+          .reduce((n, c) => n + briefing.issueTicks.count(c.id), 0),
+      forgetTicks: (repoId) =>
+        cycles
+          .listCycles()
+          .filter((c) => c.repoId === repoId)
+          .reduce((n, c) => n + briefing.issueTicks.forget(c.id), 0),
+    },
   });
   lock.is = publishing.isLocked;
   if (opts.offline) publishing.hooks.setOffline(true);
@@ -472,6 +507,22 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     [keyOf("NOMAD", "jan"), { sampleCount: 2, speechMs: 7 * MIN + 45_000 }],
     [keyOf("NOMAD", "kasia"), { sampleCount: 3, speechMs: 11 * MIN + 5_000 }],
   ]);
+  /** What "Trim now" removes at this limit: the samples above it (the mock has no manual ones). */
+  const trimPlan = (maxSamples: number): VoiceTrimReport => {
+    const people: VoiceTrimReport["people"] = [];
+    for (const c of cycles.listCycles().filter((x) => x.valid)) {
+      for (const p of cycles.participants(c.id)) {
+        const id = keyOf(c.id, p.id);
+        const over = (stats.get(id)?.sampleCount ?? 0) - maxSamples;
+        if (over > 0) people.push({ id, name: p.name, samples: over, clips: over });
+      }
+    }
+    return {
+      samples: people.reduce((n, p) => n + p.samples, 0),
+      clips: people.reduce((n, p) => n + p.clips, 0),
+      people,
+    };
+  };
   const extraProjects = new Map<string, Set<string>>();
   let ownerProfileId: string | null = null;
   const removedProjects = new Map<string, Set<string>>();
@@ -1426,6 +1477,21 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           if (v.suggestedParticipantId === participantId) v.suggestedParticipantId = null;
         }
     },
+    setVoiceSamplesPerPerson: async (value: number) => {
+      if (!Number.isInteger(value) || value < 3 || value > 5) {
+        fail("invalid", "Voice samples per person must be between 3 and 5");
+      }
+      settings.voiceSamplesPerPerson = value;
+    },
+    previewVoiceTrim: async (maxSamples: number): Promise<VoiceTrimReport> => trimPlan(maxSamples),
+    trimVoiceSamples: async (maxSamples: number): Promise<VoiceTrimReport> => {
+      const plan = trimPlan(maxSamples);
+      for (const person of plan.people) {
+        const st = stats.get(person.id);
+        if (st) stats.set(person.id, { ...st, sampleCount: st.sampleCount - person.samples });
+      }
+      return plan;
+    },
     deleteVoiceData: async () => {
       // Participants stay; profiles, detected voices and clips go.
       voices.clear();
@@ -1746,6 +1812,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         ...(s.speakerRecognitionThreshold === undefined
           ? {}
           : { speakerRecognitionThreshold: s.speakerRecognitionThreshold }),
+        // voiceSamplesPerPerson is changed only by setVoiceSamplesPerPerson (as in the app).
       });
     },
     saveLastSources: async (keys: string[]) => {
@@ -1998,7 +2065,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       if (!(await githubStatus()).tokenSet)
         return localOnly(
           "no_token",
-          "No GitHub token is saved, so only a local project folder was created. Save a token in Settings > Connectors to create the repository next time.",
+          "GitHub is not connected: the repository was not created, only a local project folder. Connect GitHub in Settings > Connectors, then add it in Project settings.",
         );
       const full = `${owner || MOCK_GITHUB_LOGIN}/${name}`;
       if (opts.githubCreateFault === "offline")
@@ -2062,6 +2129,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         template: null,
         meetingType: req.meetingType ?? null,
         outputLanguage: req.outputLanguage ?? null,
+        detailLevel: null,
       });
       plans.set(id, planLlm(id, undefined));
       const newJob: JobView = {
@@ -2472,6 +2540,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     },
     reportDefaults: async (cycleId) => cycles.reportDefaults(cycleId),
     openExternalUrl: async () => {},
+    cancelImportMeeting: async () => false,
+    onImportProgress: (cb) => subscribe(importProgressListeners, cb),
     onCyclesChanged: (cb) => subscribe(cycleListeners, cb),
     ...briefing,
 

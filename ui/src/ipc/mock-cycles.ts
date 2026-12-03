@@ -16,6 +16,7 @@ import type {
   CycleParticipant,
   CycleRepoView,
   CycleTargets,
+  DetailLevel,
   EffectivePublishRule,
   GlobalPublishRules,
   LastReport,
@@ -37,6 +38,7 @@ export const MOCK_TODAY = "2026-11-13";
 
 const MODES: ReportMode[] = ["fixed", "template", "auto", "by-type"];
 const LANGS = ["auto", "pl", "en"];
+const DETAIL_LEVELS: DetailLevel[] = ["short", "standard", "detailed"];
 const PUBLISH = ["auto", "on-approval", "off"];
 const GITHUB_LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const SNOWFLAKE = /^[0-9]{1,25}$/;
@@ -305,6 +307,7 @@ export type RecordingReport = {
   template: string | null;
   meetingType: string | null;
   outputLanguage: string | null;
+  detailLevel: DetailLevel | null;
 };
 
 export const DEFAULT_REPO_ID = "local";
@@ -380,6 +383,22 @@ export interface CycleStore {
   effectiveRules(cycleId: string): EffectivePublishRule[];
   /** Links a repository to a GitHub repository (`owner/name`) and API address; empty clears. */
   setGithubRepo(repoId: string, githubRepo?: string, githubApi?: string): CycleRepoView;
+}
+
+/**
+ * The GitHub repository and API a registered repository publishes to (lower case), like the
+ * backend: `githubRepo`, else a github.com remote; null when it is not linked.
+ */
+export function githubIdentity(repo: {
+  githubRepo?: string | null;
+  githubApi?: string | null;
+  remote: string | null;
+}): string | null {
+  const api = repo.githubApi || "https://api.github.com";
+  const named = (repo.githubRepo ?? "").trim();
+  if (named) return `${named.toLowerCase()}@${api}`;
+  const m = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(repo.remote ?? "");
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() + `@${api}` : null;
 }
 
 export function createCycleStore(): CycleStore {
@@ -662,6 +681,7 @@ export function createCycleStore(): CycleStore {
         defaultTemplate: cycle.report.defaultTemplate,
         defaultMeetingType: types[0]?.[0] ?? null,
         outputLanguage: cycle.languages.output,
+        detailLevel: cycle.report.detailLevel ?? "standard",
         templates: summaries(e),
         meetingTypes: types.map(([name, template]) => ({ name, template })),
         last: last && last.cycleId === cycle.id ? { ...last } : null,
@@ -675,6 +695,9 @@ export function createCycleStore(): CycleStore {
       if (!MODES.includes(mode as ReportMode)) gate(`unknown report mode "${mode}"`);
       const lang = choice.outputLanguage ?? null;
       if (lang !== null && !LANGS.includes(lang)) gate(`unknown output language "${lang}"`);
+      const detailLevel = choice.detailLevel ?? null;
+      if (detailLevel !== null && !DETAIL_LEVELS.includes(detailLevel))
+        gate(`unknown detail level "${detailLevel}"`);
       const e = validCycle(cycleId, "report_mode_required");
       const cycle = e.cycle;
       let template = choice.template || null;
@@ -700,6 +723,7 @@ export function createCycleStore(): CycleStore {
         template,
         meetingType,
         outputLanguage: lang,
+        detailLevel,
       };
     },
     resolveChoice: (sent, useLast) => {

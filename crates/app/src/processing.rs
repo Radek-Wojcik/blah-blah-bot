@@ -464,6 +464,21 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Clears the active media import cancellation slot when dropped, even on panic.
+pub(crate) struct ImportCancelGuard {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for ImportCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|f| Arc::ptr_eq(f, &self.flag)) {
+            *guard = None;
+        }
+    }
+}
+
 /// Side-effect hooks invoked by [`Processing`] (UI event emission and post-reduce actions).
 /// Abstracted behind a trait so unit tests can construct [`Processing`] without a Tauri runtime.
 pub trait ProcessingHooks: Send + Sync {
@@ -561,6 +576,8 @@ pub struct Processing {
     /// Keys of the models being downloaded while `models_busy` is set.
     models_active: Arc<Mutex<Vec<String>>>,
     models_cancel: Arc<AtomicBool>,
+    /// Active media import cancellation flag, if an import is running.
+    import_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The processing environment is being created (`prepare_worker_env`).
     env_busy: Arc<AtomicBool>,
     env_cancel: Arc<AtomicBool>,
@@ -716,6 +733,7 @@ impl Processing {
             models_busy: Arc::default(),
             models_active: Arc::default(),
             models_cancel: Arc::default(),
+            import_cancel: Arc::default(),
             env_busy: Arc::default(),
             env_cancel: Arc::default(),
             llama_busy: Arc::default(),
@@ -776,6 +794,7 @@ impl Processing {
             models_busy: Arc::default(),
             models_active: Arc::default(),
             models_cancel: Arc::default(),
+            import_cancel: Arc::default(),
             env_busy: Arc::default(),
             env_cancel: Arc::default(),
             llama_busy: Arc::default(),
@@ -1591,11 +1610,35 @@ impl Processing {
         self.supervisor
             .set_schedule(meeting_id, None)
             .map_err(|e| IpcError::new("internal", e.to_string()))?;
-        self.supervisor.force_job(meeting_id);
+        self.supervisor.force_and_preempt(meeting_id);
         self.had_active_jobs.store(true, Ordering::SeqCst);
         self.emit_queue();
         self.wake_driver();
         self.job_view(meeting_id)
+    }
+
+    /// Register a new active media import and return its cancellation flag and RAII guard.
+    pub(crate) fn begin_import(&self) -> (Arc<AtomicBool>, ImportCancelGuard) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut slot = self.import_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(flag.clone());
+        let guard = ImportCancelGuard {
+            slot: self.import_cancel.clone(),
+            flag: flag.clone(),
+        };
+        (flag, guard)
+    }
+
+    /// Cancel the currently running media import, if any. Returns `true` if an active import was
+    /// signalled.
+    pub fn cancel_import(&self) -> bool {
+        let slot = self.import_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = slot.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn schedule_job(
@@ -1858,9 +1901,9 @@ impl Processing {
     }
 
     /// Shared queue ordering used by both `drive()` and `queue_state()`: forced jobs jump to
-    /// the front while preserving FIFO order within each group.
+    /// the front (most recently forced first) while preserving FIFO order for non-forced jobs.
     fn order_job_ids(&self, mut ids: Vec<String>) -> Vec<String> {
-        ids.sort_by_key(|id| !self.supervisor.is_forced(id));
+        ids.sort_by_key(|id| std::cmp::Reverse(self.supervisor.force_priority(id)));
         ids
     }
 
@@ -1949,6 +1992,12 @@ impl Processing {
                         error_chars = error.chars().count(),
                         "stage failed"
                     );
+                    progressed = true;
+                    break;
+                }
+                Ok(StepOutcome::Preempted { .. }) => {
+                    // Interrupted cleanly by a newly forced job: re-loop at once so the forced
+                    // job starts immediately without waiting for the poll interval.
                     progressed = true;
                     break;
                 }
@@ -2586,8 +2635,20 @@ fn vision_dir_override(path_str: &str) -> Option<PathBuf> {
     }
 }
 
-impl queue::StageRunner for AppStageRunner {
-    fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+impl AppStageRunner {
+    /// Runs the stage; `cancel` is handed to the pipeline runner, so a preempt or an abort
+    /// reaches the worker process.
+    fn run_stage(
+        &self,
+        meeting_id: &str,
+        stage: Stage,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), queue::RunError> {
+        use queue::StageRunner as _;
+        let go = || match cancel {
+            Some(c) => self.inner.run_cancellable(meeting_id, stage, c),
+            None => self.inner.run(meeting_id, stage),
+        };
         if stage == Stage::Vision {
             let (skip, vision_path) = self
                 .settings
@@ -2610,10 +2671,25 @@ impl queue::StageRunner for AppStageRunner {
                 let prev = std::env::var_os("BBB_VISION_DIR");
                 std::env::set_var("BBB_VISION_DIR", &dir);
                 let _guard = EnvGuard(prev);
-                return self.inner.run(meeting_id, stage);
+                return go();
             }
         }
-        self.inner.run(meeting_id, stage)
+        go()
+    }
+}
+
+impl queue::StageRunner for AppStageRunner {
+    fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+        self.run_stage(meeting_id, stage, None)
+    }
+
+    fn run_cancellable(
+        &self,
+        meeting_id: &str,
+        stage: Stage,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), queue::RunError> {
+        self.run_stage(meeting_id, stage, Some(cancel))
     }
 }
 
@@ -2984,6 +3060,242 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("queue driver did not finish forced job in time");
+    }
+
+    #[test]
+    fn force_process_interrupts_running_job_runs_forced_first_and_resumes_interrupted() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        type EventLog = Arc<Mutex<Vec<(String, Stage, &'static str)>>>;
+        struct PreemptableRunner {
+            m1_diarize_started: Arc<AtomicBool>,
+            allow_m1_diarize: Arc<AtomicBool>,
+            events: EventLog,
+        }
+        impl queue::StageRunner for PreemptableRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                meeting_id: &str,
+                stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), queue::RunError> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((meeting_id.to_string(), stage, "start"));
+                if meeting_id == "m1"
+                    && stage == Stage::Diarize
+                    && !self.allow_m1_diarize.load(Ordering::SeqCst)
+                {
+                    self.m1_diarize_started.store(true, Ordering::SeqCst);
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((meeting_id.to_string(), stage, "cancelled"));
+                    return Err(queue::RunError::cancelled());
+                }
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((meeting_id.to_string(), stage, "done"));
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("proc-force-preempt");
+        let store = job_store();
+        store
+            .create_meeting(&store::Meeting {
+                id: "m2".into(),
+                title: "Second".into(),
+                started_unix_ms: 2,
+                duration_ms: Some(60_000),
+                state: store::MeetingState::Stopped,
+                dir: "m2".into(),
+            })
+            .unwrap();
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+        store.create_job("m2", &stage_names, "{}", 2).unwrap();
+        let store = Arc::new(Mutex::new(store));
+
+        let m1_diarize_started = Arc::new(AtomicBool::new(false));
+        let allow_m1_diarize = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(PreemptableRunner {
+            m1_diarize_started: m1_diarize_started.clone(),
+            allow_m1_diarize: allow_m1_diarize.clone(),
+            events: events.clone(),
+        });
+        let proc = Processing::new_for_test(store, dir.path(), runner, Arc::new(AllowGate));
+
+        // Start driving m1 (Asr finishes, Diarize blocks).
+        proc.kick();
+        for _ in 0..200 {
+            if m1_diarize_started.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            m1_diarize_started.load(Ordering::SeqCst),
+            "m1 did not reach Diarize"
+        );
+
+        // Allow m1's resumed Diarize to succeed once m2 finishes, then force-process m2.
+        allow_m1_diarize.store(true, Ordering::SeqCst);
+        proc.force_process("m2").unwrap();
+
+        // Wait until both m2 and m1 reach Done.
+        for _ in 0..300 {
+            let q = proc.queue_state().unwrap();
+            let done_count = q.jobs.iter().filter(|j| j.state == JobState::Done).count();
+            if done_count == 2 {
+                let log = events.lock().unwrap();
+                let cancel_pos = log
+                    .iter()
+                    .position(|e| e.0 == "m1" && e.1 == Stage::Diarize && e.2 == "cancelled")
+                    .expect("m1 Diarize should have been cancelled");
+                let m2_start_pos = log
+                    .iter()
+                    .position(|e| e.0 == "m2" && e.1 == Stage::Asr && e.2 == "start")
+                    .expect("m2 should have started");
+                let m1_resume_pos = log
+                    .iter()
+                    .position(|e| e.0 == "m1" && e.1 == Stage::Diarize && e.2 == "done")
+                    .expect("m1 Diarize should have resumed and completed");
+                assert!(
+                    cancel_pos < m2_start_pos && m2_start_pos < m1_resume_pos,
+                    "expected m1 cancel -> m2 run -> m1 resume, got: {log:?}"
+                );
+                // m1's Asr must have run only once (prior progress preserved).
+                let m1_asr_runs = log
+                    .iter()
+                    .filter(|e| e.0 == "m1" && e.1 == Stage::Asr && e.2 == "done")
+                    .count();
+                assert_eq!(m1_asr_runs, 1);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("queue driver did not finish m2 and resumed m1 in time");
+    }
+
+    #[test]
+    fn a_cancel_pressed_before_the_import_starts_working_reaches_the_import() {
+        let dir = test_tmp::TestDir::new("proc-import-cancel");
+        let proc = Processing::new_for_test(
+            Arc::new(Mutex::new(job_store())),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        // Nothing registered yet: Cancel has nothing to stop.
+        assert!(!proc.cancel_import());
+        // The import registers first and prepares afterwards, so Cancel finds it at once.
+        let (flag, guard) = proc.begin_import();
+        assert!(proc.cancel_import());
+        assert!(flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(!proc.cancel_import());
+    }
+
+    #[test]
+    fn app_stage_runner_hands_the_cancel_flag_to_the_worker_process() {
+        let python = ["python3", "python"].into_iter().find(|p| {
+            std::process::Command::new(p)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        let Some(python) = python else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = test_tmp::TestDir::new("proc-app-runner-cancel");
+        let script = dir.path().join("slow_worker.py");
+        let marker = dir.path().join("m1").join("work").join("started");
+        std::fs::write(
+            &script,
+            "import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text('x'); time.sleep(30)",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("m1").join("work")).unwrap();
+
+        let store = Arc::new(Mutex::new(job_store()));
+        let root = dir.path().to_path_buf();
+        let cfg = WorkerConfig {
+            uv: "uv-is-not-used".into(),
+            worker_dir: "worker".into(),
+            env_dir: "env".into(),
+            uv_cache_dir: None,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            step_timeout: Duration::from_secs(60),
+            llm_api_key: None,
+        };
+        let inner = PipelineRunner::new(
+            store,
+            move || RunnerSettings {
+                worker: cfg.clone(),
+                meeting_root: root.clone(),
+                retention: AudioRetention::Keep,
+                voice: Default::default(),
+            },
+            |_, _, _, _| {},
+        )
+        .with_launcher(queue::worker::Launcher {
+            program: python.into(),
+            args: vec![script.into(), marker.clone().into()],
+        });
+        let runner = Arc::new(AppStageRunner {
+            inner,
+            settings: Arc::new(Mutex::new(ProcessingSettings::default())),
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let runner = runner.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                queue::StageRunner::run_cancellable(&*runner, "m1", Stage::Asr, &cancel)
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            if handle.is_finished() {
+                panic!(
+                    "the runner ended before the worker started: {:?}",
+                    handle.join()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake worker did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cancelled_at = std::time::Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(err.cancelled, "an interrupted stage must report cancelled");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(10),
+            "the worker was not interrupted: {:?}",
+            cancelled_at.elapsed()
+        );
     }
 
     #[test]
@@ -3608,6 +3920,7 @@ mod tests {
             report_template: None,
             meeting_type: None,
             output_language: None,
+            detail_level: None,
         };
         let req = StartRecordingRequest {
             title: Some("Auto test".into()),
@@ -3853,6 +4166,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -3916,6 +4230,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -3981,6 +4296,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -4020,6 +4336,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -4090,6 +4407,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();

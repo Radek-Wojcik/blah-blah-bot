@@ -6,6 +6,7 @@ import { isIpcError } from "../ipc/tauri";
 import type {
   ActiveSource,
   CycleListItem,
+  DetailLevel,
   LanguageSetting,
   ReportDefaults,
   ReportMode,
@@ -19,6 +20,8 @@ import {
   selectionStableKeys,
 } from "../picker";
 import {
+  DETAIL_LEVEL_LABELS,
+  DETAIL_LEVELS,
   EMPTY_FORM,
   type GateForm,
   MODE_HELP,
@@ -77,8 +80,13 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const [error, setError] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [switchingSystem, setSwitchingSystem] = useState(false);
+  const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
+  // Sources this panel just asked the backend to record; shown ticked until each one
+  // reports a status of its own.
+  const [startedIds, setStartedIds] = useState<Set<string>>(new Set());
   const cycleSelectId = useId();
   const modeSelectId = useId();
+  const sourcesLabelId = useId();
 
   const loadCyclesAndSettings = useCallback(() => {
     void Promise.all([backend.listCycles(), backend.getSettings()])
@@ -94,6 +102,8 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
           return {
             ...prev,
             cycleId: targetCycle,
+            // The one-off detail override belongs to one project: never carry it over.
+            detailLevel: targetCycle === prev.cycleId ? prev.detailLevel : "",
           };
         });
       })
@@ -135,7 +145,11 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         setDefaults(d);
         setForm((prev) =>
           (controlledCycleId ?? prev.cycleId) === d.cycleId
-            ? { ...formFromDefaults(d), outputLanguage: prev.outputLanguage }
+            ? {
+                ...formFromDefaults(d),
+                outputLanguage: prev.outputLanguage,
+                detailLevel: prev.detailLevel,
+              }
             : prev,
         );
       })
@@ -147,6 +161,12 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       cancelled = true;
     };
   }, [backend, activeCycleId, controlledCycleId]);
+
+  const [prevRecording, setPrevRecording] = useState(recording);
+  if (prevRecording !== recording) {
+    setPrevRecording(recording);
+    if (!recording) setStartedIds(new Set());
+  }
 
   const picked = choice ?? restorePersistedSelection(sources, lastKeys);
 
@@ -198,10 +218,15 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       return;
     }
     run(
-      backend.startRecording({
-        sourceIds: [...picked],
-        report: toReportChoice(effectiveForm),
-      }),
+      backend
+        .startRecording({
+          sourceIds: [...picked],
+          report: toReportChoice(effectiveForm),
+        })
+        .then(() => {
+          setStartedIds(new Set(picked));
+          setForm((prev) => (prev.detailLevel === "" ? prev : { ...prev, detailLevel: "" }));
+        }),
     );
   };
 
@@ -210,12 +235,110 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   };
 
   const live = state.sources.filter((s) => s.status === "recording" || s.status === "starting");
-  const addable = sources.filter((s) => !live.some((l) => l.id === s.id));
-  const doubled = doubleRecording(sources, recording ? live.map((l) => l.id) : picked);
+  const activeById = new Map<string, ActiveSource>();
+  for (const s of state.sources) {
+    const prev = activeById.get(s.id);
+    const isLive = s.status === "recording" || s.status === "starting";
+    if (!prev || isLive) {
+      activeById.set(s.id, s);
+    }
+  }
+  const availableIds = new Set(sources.map((s) => s.id));
+  const displaySources: SourceInfo[] = recording
+    ? [
+        ...sources,
+        ...Array.from(activeById.values())
+          .filter((s) => !availableIds.has(s.id))
+          .map((s) => ({
+            id: s.id,
+            kind: s.kind,
+            label: s.label,
+            active: s.status === "recording" || s.status === "starting",
+          })),
+      ]
+    : sources;
+  const doubled = doubleRecording(displaySources, recording ? live.map((l) => l.id) : picked);
   const noCycles = cycles !== null && cycles.length === 0;
   const activeCycle = cycles?.find((c) => c.id === activeCycleId) ?? null;
   const selectedDefaults = defaults?.cycleId === activeCycleId ? defaults : null;
   const gateProblem = validateGate(effectiveForm, defaults);
+
+  const toggleRecordingSource = (sourceId: string, currentlyLive: boolean) => {
+    if (pendingIds.has(sourceId)) return;
+    const setPending = (on: boolean) =>
+      setPendingIds((prev) => {
+        const next = new Set(prev);
+        if (on) next.add(sourceId);
+        else next.delete(sourceId);
+        return next;
+      });
+    setPending(true);
+    setError(null);
+    const action = currentlyLive ? backend.removeSource(sourceId) : backend.addSource(sourceId);
+    action
+      .catch((e) => {
+        // Already added (a race with the tray or a double click) is the state we wanted.
+        if (!currentlyLive && isIpcError(e) && e.code === "source_already_added") return;
+        setError(gateMessage(isIpcError(e) ? e.code : undefined, errorMessage(e)));
+      })
+      .finally(() => setPending(false));
+  };
+
+  const actionControls = (
+    <div className={compact ? "actions" : "actions record-primary-actions"}>
+      {recording ? (
+        <>
+          <button
+            type="button"
+            className={compact ? "btn btn-stop" : "btn btn-stop btn-stop-primary"}
+            onClick={handleStopRecording}
+          >
+            Stop
+          </button>
+          <button type="button" className="btn" onClick={() => run(backend.takeScreenshot())}>
+            Screenshot
+            {state.screenshotCount > 0 && <span className="count">{state.screenshotCount}</span>}
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          className={compact ? "btn btn-record" : "btn btn-record btn-record-primary"}
+          disabled={picked.size === 0 || (!continueTarget && gateProblem !== null)}
+          onClick={handleStartRecording}
+        >
+          {continueTarget ? "Continue recording" : "Record"}
+        </button>
+      )}
+    </div>
+  );
+
+  const feedback = (
+    <>
+      {confirmAbort && (
+        <div className="panel quiet" role="alertdialog" aria-label="Stop processing">
+          <div className="panel-body">
+            <p>Stop processing and continue recording?</p>
+            <button type="button" className="btn btn-small" onClick={() => startContinuation(true)}>
+              Stop and continue
+            </button>{" "}
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => setConfirmAbort(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </>
+  );
 
   return (
     <div
@@ -229,7 +352,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       role="region"
       aria-label="Recorder"
     >
-      <div className="panel">
+      <div className="panel record-current-panel">
         <div className="panel-body">
           <span className={recording ? "chip chip-live" : "chip"}>
             <span className={recording ? "dot dot-live" : "dot"} aria-hidden="true" />
@@ -245,6 +368,8 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
             </span>
             <WaveformEq levels={levels} active={recording} />
           </div>
+          {!compact && actionControls}
+          {!compact && feedback}
         </div>
       </div>
 
@@ -413,6 +538,36 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
                       <option value="en">English</option>
                     </select>
                   </label>
+
+                  <label className="inline-field">
+                    Report detail
+                    <select
+                      aria-label="Report detail"
+                      value={form.detailLevel}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          detailLevel: e.target.value as DetailLevel | "",
+                        }))
+                      }
+                    >
+                      <option value="">
+                        Project setting
+                        {selectedDefaults?.detailLevel
+                          ? ` (${DETAIL_LEVEL_LABELS[selectedDefaults.detailLevel]})`
+                          : ""}
+                      </option>
+                      {DETAIL_LEVELS.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {DETAIL_LEVEL_LABELS[lvl]}
+                        </option>
+                      ))}
+                    </select>
+                    <small>
+                      Applies to this meeting only. Recordings started from a hotkey, the tray or
+                      the call prompt use the project setting.
+                    </small>
+                  </label>
                 </>
               )}
             </div>
@@ -439,87 +594,58 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
 
       <div className="panel quiet grow recorder-sources">
         <div className="panel-body recorder-sources-scroll">
-          {recording ? (
-            <>
+          <fieldset className="picker" aria-labelledby={sourcesLabelId}>
+            <legend style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <span id={sourcesLabelId}>Sources</span>
+              <RefreshSourcesButton refreshing={sourcesRefreshing} onRefresh={refreshSources} />
+            </legend>
+            {groupSources(displaySources).map((section) => (
               <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  marginBottom: 6,
-                  color: "var(--muted)",
-                  fontSize: "0.7em",
-                  letterSpacing: "0.25em",
-                  textTransform: "uppercase",
-                }}
+                key={section.id}
+                className="pick-section"
+                role="group"
+                aria-label={section.title}
               >
-                <span>Sources</span>
-                <RefreshSourcesButton refreshing={sourcesRefreshing} onRefresh={refreshSources} />
-              </div>
-              <ul className="source-list" aria-label="Recorded sources">
-                {state.sources.map((s) => (
-                  <ActiveRow
-                    key={s.id}
-                    source={s}
-                    onRemove={() => run(backend.removeSource(s.id))}
-                  />
-                ))}
-              </ul>
-            </>
-          ) : (
-            <fieldset className="picker" aria-labelledby="picker-sources-label">
-              <legend style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <span id="picker-sources-label">Sources</span>
-                <RefreshSourcesButton refreshing={sourcesRefreshing} onRefresh={refreshSources} />
-              </legend>
-              {groupSources(sources).map((section) => (
-                <div
-                  key={section.id}
-                  className="pick-section"
-                  role="group"
-                  aria-label={section.title}
-                >
-                  <p className="pick-heading" aria-hidden="true">
-                    {section.title}
-                  </p>
-                  {section.rows.map((row) =>
-                    row.type === "heading" ? (
+                <p className="pick-heading" aria-hidden="true">
+                  {section.title}
+                </p>
+                {section.rows.map((row) => {
+                  if (row.type === "heading") {
+                    return (
                       <p key={`h-${row.text}`} className="pick-subheading">
                         {row.text}
                       </p>
-                    ) : (
-                      <PickRow
-                        key={row.source.id}
-                        source={row.source}
-                        checked={picked.has(row.source.id)}
-                        onToggle={() => toggleSource(row.source.id)}
-                      />
-                    ),
-                  )}
-                </div>
-              ))}
-            </fieldset>
-          )}
+                    );
+                  }
+                  const active = recording ? activeById.get(row.source.id) : undefined;
+                  const isLive =
+                    active !== undefined &&
+                    (active.status === "recording" || active.status === "starting");
+                  const unavailable = recording && !isLive && !availableIds.has(row.source.id);
+                  // Right after start the backend may not list a picked source yet: keep it
+                  // ticked until it reports a status of its own.
+                  const startingUp =
+                    recording && active === undefined && startedIds.has(row.source.id);
+                  return (
+                    <PickRow
+                      key={row.source.id}
+                      source={row.source}
+                      checked={recording ? isLive || startingUp : picked.has(row.source.id)}
+                      disabled={unavailable || pendingIds.has(row.source.id)}
+                      activeSource={active}
+                      onToggle={() =>
+                        recording
+                          ? toggleRecordingSource(row.source.id, isLive || startingUp)
+                          : toggleSource(row.source.id)
+                      }
+                    />
+                  );
+                })}
+              </div>
+            ))}
+          </fieldset>
         </div>
       </div>
-
-      {recording && addable.length > 0 && (
-        <div className="add-row">
-          <label htmlFor="recorder-add-source">Add source</label>
-          <select
-            id="recorder-add-source"
-            value=""
-            onChange={(e) => e.target.value && run(backend.addSource(e.target.value))}
-          >
-            <option value="">Choose…</option>
-            {addable.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
 
       {recording && (
         <p className="pick-hint">
@@ -563,51 +689,9 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         </p>
       )}
 
-      {confirmAbort && (
-        <div className="panel quiet" role="alertdialog" aria-label="Stop processing">
-          <div className="panel-body">
-            <p>Stop processing and continue recording?</p>
-            <button type="button" className="btn btn-small" onClick={() => startContinuation(true)}>
-              Stop and continue
-            </button>{" "}
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => setConfirmAbort(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
+      {compact && feedback}
 
-      <div className="actions">
-        {recording ? (
-          <>
-            <button type="button" className="btn" onClick={() => run(backend.takeScreenshot())}>
-              Screenshot
-              {state.screenshotCount > 0 && <span className="count">{state.screenshotCount}</span>}
-            </button>
-            <button type="button" className="btn btn-stop" onClick={handleStopRecording}>
-              Stop
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-record"
-            disabled={picked.size === 0 || (!continueTarget && gateProblem !== null)}
-            onClick={handleStartRecording}
-          >
-            {continueTarget ? "Continue recording" : "Record"}
-          </button>
-        )}
-      </div>
+      {compact && actionControls}
     </div>
   );
 }
@@ -659,14 +743,46 @@ function RefreshSourcesButton(props: { refreshing: boolean; onRefresh: () => voi
   );
 }
 
-function PickRow(props: { source: SourceInfo; checked: boolean; onToggle: () => void }) {
-  const { source, checked, onToggle } = props;
+function PickRow(props: {
+  source: SourceInfo;
+  checked: boolean;
+  disabled?: boolean;
+  activeSource?: ActiveSource;
+  onToggle: () => void;
+}) {
+  const { source, checked, disabled = false, activeSource, onToggle } = props;
   const hintId = source.hint ? `hint-${source.id}` : undefined;
+  const isLive =
+    activeSource !== undefined &&
+    (activeSource.status === "recording" || activeSource.status === "starting");
+  const isEnded =
+    activeSource !== undefined &&
+    (activeSource.status === "ended" || activeSource.status === "error");
   return (
-    <div className="pick-item">
+    <div className={isEnded ? "pick-item pick-item-ended" : "pick-item"}>
       <label className="pick-row">
-        <input type="checkbox" checked={checked} onChange={onToggle} aria-describedby={hintId} />
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={onToggle}
+          aria-label={source.label}
+          aria-describedby={hintId}
+        />
         <span className="pick-label">{source.label}</span>
+        {isLive && (
+          <span
+            className="meter"
+            role="img"
+            aria-label={`Level ${Math.round(activeSource.level * 100)} percent`}
+          >
+            <span
+              className="meter-fill"
+              style={{ width: `${Math.round(activeSource.level * 100)}%` }}
+            />
+          </span>
+        )}
+        {isEnded && <span className="source-detail">{activeSource.detail ?? "Ended"}</span>}
         <span className="pick-kind">{kindLabel(source)}</span>
       </label>
       {source.hint && (
@@ -675,36 +791,5 @@ function PickRow(props: { source: SourceInfo; checked: boolean; onToggle: () => 
         </p>
       )}
     </div>
-  );
-}
-
-function ActiveRow(props: { source: ActiveSource; onRemove: () => void }) {
-  const { source, onRemove } = props;
-  const ended = source.status === "ended" || source.status === "error";
-  return (
-    <li className={ended ? "source-row source-ended" : "source-row"}>
-      <span className="source-label">{source.label}</span>
-      {ended ? (
-        <span className="source-detail">{source.detail ?? "Ended"}</span>
-      ) : (
-        <>
-          <span
-            className="meter"
-            role="img"
-            aria-label={`Level ${Math.round(source.level * 100)} percent`}
-          >
-            <span className="meter-fill" style={{ width: `${Math.round(source.level * 100)}%` }} />
-          </span>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={`Remove ${source.label}`}
-            onClick={onRemove}
-          >
-            ×
-          </button>
-        </>
-      )}
-    </li>
   );
 }

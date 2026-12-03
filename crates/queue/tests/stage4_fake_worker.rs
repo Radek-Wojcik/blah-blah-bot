@@ -31,7 +31,7 @@ const API_KEY: &str = "sk-fake-test-key-123";
 /// --meeting-dir D`. It records the call, writes what the real step would write and speaks
 /// the worker's line protocol.
 const FAKE_WORKER: &str = r#"
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, sys, time
 
 fixture, step = sys.argv[1], sys.argv[2]
 args = dict(zip(sys.argv[3::2], sys.argv[4::2]))
@@ -51,6 +51,9 @@ with open(meeting / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(call) + "\n")
 
 print(json.dumps({"event": "progress", "step": step, "fraction": 0.5, "message": "working"}), flush=True)
+if step == "extract" and (meeting / "slow-extract").exists():
+    (work / "extract.started").write_text("started", encoding="utf-8")
+    time.sleep(30)
 if step == "extract":
     (work / "extract").mkdir(parents=True, exist_ok=True)
     windows = []
@@ -320,6 +323,14 @@ fn lab_inner(
     impl StageRunner for Delegate {
         fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), RunError> {
             self.0.run(meeting_id, stage)
+        }
+        fn run_cancellable(
+            &self,
+            meeting_id: &str,
+            stage: Stage,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), RunError> {
+            self.0.run_cancellable(meeting_id, stage, cancel)
         }
     }
     let sup = Supervisor::new(store.clone(), Arc::new(Delegate(runner.clone())), gate, 3);
@@ -689,4 +700,127 @@ fn a_project_override_beats_the_global_setting_in_both_directions() {
     set_project_override(&lab, None);
     assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
     assert!(!files_left(&lab).0);
+}
+
+#[test]
+fn force_process_preempts_running_job_preserves_progress_and_resumes_later() {
+    let lab = lab_with_retention(AudioRetention::Keep);
+    // Add a second meeting m2 in the same lab/store.
+    let m2_dir = lab.root.path().join("m2");
+    fs::create_dir_all(m2_dir.join("work")).unwrap();
+    fs::write(m2_dir.join("work/transcript.json"), TRANSCRIPT).unwrap();
+    {
+        let store = lab.store.lock().unwrap();
+        store
+            .create_meeting(&Meeting {
+                id: "m2".into(),
+                title: "Urgent".into(),
+                started_unix_ms: 1_794_564_060_000,
+                duration_ms: Some(60_000),
+                state: MeetingState::Stopped,
+                dir: "m2".into(),
+            })
+            .unwrap();
+        store
+            .set_report_settings(
+                "m2",
+                &ReportSettings {
+                    cycle_id: Some("TEAM".into()),
+                    ..ReportSettings::default()
+                },
+            )
+            .unwrap();
+    }
+    let opts = serde_json::to_string(&llm(LlmKind::External)).unwrap();
+    lab.sup.enqueue("m2", &opts).unwrap();
+    {
+        let store = lab.store.lock().unwrap();
+        for stage in [
+            Stage::Asr,
+            Stage::Diarize,
+            Stage::Merge,
+            Stage::SpeakerId,
+            Stage::Clips,
+            Stage::Vision,
+        ] {
+            store
+                .set_stage_status("m2", stage.as_str(), StageStatus::Done, None, 1)
+                .unwrap();
+        }
+    }
+
+    // Make m1's extract stage block until preempted.
+    let m1_dir = lab.dir();
+    fs::write(m1_dir.join("slow-extract"), "").unwrap();
+
+    let sup = Arc::new(lab.sup);
+    let sup_worker = sup.clone();
+    let started_marker = m1_dir.join("work/extract.started");
+    let handle = std::thread::spawn(move || sup_worker.step("m1"));
+
+    // Wait until the fake worker is actively inside m1's extract stage.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started_marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake worker did not start m1 extract in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Force-process m2 while m1 is running: must preempt m1 immediately.
+    let preempted_at = std::time::Instant::now();
+    let preempted = sup.force_and_preempt("m2");
+    assert_eq!(preempted.as_deref(), Some("m1"));
+
+    let outcome = handle.join().unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        StepOutcome::Preempted {
+            stage: Stage::Extract
+        }
+    );
+    assert!(
+        preempted_at.elapsed() < Duration::from_secs(10),
+        "preemption took too long: {:?}",
+        preempted_at.elapsed()
+    );
+
+    // Data safety: m1 still exists, prior Done stages are untouched, Extract is Pending, work dir intact.
+    {
+        let store = lab.store.lock().unwrap();
+        let job1 = store.get_job("m1").unwrap().expect("m1 job was lost");
+        for prior in [
+            Stage::Asr,
+            Stage::Diarize,
+            Stage::Merge,
+            Stage::SpeakerId,
+            Stage::Clips,
+            Stage::Vision,
+        ] {
+            let row = job1
+                .stages
+                .iter()
+                .find(|s| s.stage == prior.as_str())
+                .unwrap();
+            assert_eq!(row.status, StageStatus::Done, "prior stage {prior:?} lost");
+        }
+        let extract_row = job1
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Extract.as_str())
+            .unwrap();
+        assert_eq!(extract_row.status, StageStatus::Pending);
+        assert_eq!(extract_row.error, None);
+    }
+    assert!(m1_dir.join("work/transcript.json").is_file());
+
+    // m2 runs immediately to completion.
+    assert_eq!(sup.drive("m2").unwrap(), StepOutcome::Finished);
+    assert!(m2_dir.join("work/draft.json").is_file());
+
+    // Resume m1 later without slow-extract: finishes cleanly with its draft.
+    fs::remove_file(m1_dir.join("slow-extract")).unwrap();
+    assert_eq!(sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert!(m1_dir.join("work/draft.json").is_file());
 }

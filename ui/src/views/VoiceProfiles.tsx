@@ -4,14 +4,24 @@ import { useBackend } from "../backend-context";
 import { BrowseButton } from "../components/BrowseButton";
 import { HelpPopover } from "../components/HelpPopover";
 import { errorMessage } from "../hooks";
+import { notifySettingsChanged } from "../hotkeys";
 import { bytesToBlob } from "../ipc/bytes";
-import type { CycleListItem, GlobalVoiceProfile } from "../ipc/types";
+import type { CycleListItem, GlobalVoiceProfile, VoiceTrimReport } from "../ipc/types";
 import type { EditableTabProps } from "./Settings";
 
-type Confirm = { kind: "delete"; profile: GlobalVoiceProfile } | { kind: "all" };
+type Confirm =
+  | { kind: "delete"; profile: GlobalVoiceProfile }
+  | { kind: "all" }
+  | { kind: "trim"; limit: number; report: VoiceTrimReport };
 type SortMode = "name" | "project";
 
 const MAX_VISIBLE_PROJECT_TAGS = 3;
+const DEFAULT_VOICE_SAMPLES_PER_PERSON = 5;
+const VOICE_SAMPLE_LIMIT_OPTIONS = [3, 4, 5] as const;
+
+function normalizeSampleLimit(value: number | undefined): number {
+  return value === 3 || value === 4 || value === 5 ? value : DEFAULT_VOICE_SAMPLES_PER_PERSON;
+}
 
 function useSampleClipPlayer(onError: (msg: string) => void) {
   const backend = useBackend();
@@ -88,6 +98,9 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
   const [cycles, setCycles] = useState<CycleListItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [ownerBusy, setOwnerBusy] = useState(false);
+  const [sampleLimit, setSampleLimit] = useState<number>(DEFAULT_VOICE_SAMPLES_PER_PERSON);
+  const [sampleLimitBusy, setSampleLimitBusy] = useState(false);
+  const [trimMessage, setTrimMessage] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [sortBy, setSortBy] = useState<SortMode>("name");
@@ -109,13 +122,41 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
   const player = useSampleClipPlayer(setError);
 
   const load = useCallback(() => {
-    void Promise.all([backend.listAllVoiceProfiles(), backend.listCycles()])
-      .then(([allProfiles, allCycles]) => {
+    void Promise.all([
+      backend.listAllVoiceProfiles(),
+      backend.listCycles(),
+      backend.getSettings().catch(() => null),
+    ])
+      .then(([allProfiles, allCycles, settings]) => {
         setProfiles(allProfiles);
         setCycles(allCycles);
+        if (settings) {
+          setSampleLimit(normalizeSampleLimit(settings.voiceSamplesPerPerson));
+        }
       })
       .catch((e) => setError(errorMessage(e)));
   }, [backend]);
+
+  const updateSampleLimit = useCallback(
+    async (next: number) => {
+      const prev = sampleLimit;
+      setSampleLimit(next);
+      setSampleLimitBusy(true);
+      setError(null);
+      try {
+        // Only this one key is written: a full settings save here could overwrite other
+        // changes (and a stale preferences form cannot overwrite this one).
+        await backend.setVoiceSamplesPerPerson(next);
+        notifySettingsChanged();
+      } catch (e) {
+        setSampleLimit(prev);
+        setError(errorMessage(e));
+      } finally {
+        setSampleLimitBusy(false);
+      }
+    },
+    [backend, sampleLimit],
+  );
 
   useEffect(() => {
     load();
@@ -173,13 +214,36 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
     };
   }, [projectMenu]);
 
+  const askTrim = async () => {
+    setError(null);
+    setTrimMessage(null);
+    try {
+      const report = await backend.previewVoiceTrim(sampleLimit);
+      if (report.samples === 0) {
+        setTrimMessage(`Nothing to trim: nobody has more than ${sampleLimit} automatic samples.`);
+        return;
+      }
+      setConfirm({ kind: "trim", limit: sampleLimit, report });
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  };
+
   const runConfirm = () => {
     if (confirm === null) return;
     const c = confirm;
     setConfirm(null);
     player.stop();
     if (c.kind === "delete") void act(backend.deleteParticipant(c.profile.id));
-    else void act(backend.deleteVoiceData());
+    else if (c.kind === "trim") {
+      void act(
+        backend.trimVoiceSamples(c.limit).then((done) => {
+          setTrimMessage(
+            `Removed ${done.samples} voice samples and ${done.clips} clip recordings.`,
+          );
+        }),
+      );
+    } else void act(backend.deleteVoiceData());
   };
 
   const enroll = useCallback(async (): Promise<boolean> => {
@@ -437,6 +501,45 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
             A profile is a numeric fingerprint of a voice, learned from confirmed meeting speakers
             or manual samples. It stays on this computer and recognizes the person across meetings.
           </p>
+          <div className="voice-sample-limit">
+            <label className="voice-sample-limit-row">
+              <span>Voice samples per person</span>
+              <select
+                aria-label="Voice samples per person"
+                value={sampleLimit}
+                disabled={sampleLimitBusy}
+                onChange={(e) => void updateSampleLimit(Number(e.target.value))}
+              >
+                {VOICE_SAMPLE_LIMIT_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt} samples
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="person-meta">
+              At most this many voice samples are kept per person. When a new sample is added to a
+              person who already has this many, it replaces their weakest automatic sample (only if
+              it is stronger); the number of samples never drops by itself. Lowering the limit
+              deletes nothing, and people who already have more samples keep them until you press
+              Trim now. Manually enrolled samples are never removed.
+            </p>
+            <div className="actions">
+              <button
+                type="button"
+                className="btn btn-small btn-ghost"
+                disabled={sampleLimitBusy}
+                onClick={() => void askTrim()}
+              >
+                Trim now
+              </button>
+            </div>
+            {trimMessage && (
+              <p className="person-meta" role="status">
+                {trimMessage}
+              </p>
+            )}
+          </div>
           {error && (
             <p className="error" role="alert">
               {error}
@@ -607,7 +710,11 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                         {p.hasSampleClip ? (
                           <button
                             type="button"
-                            className={isPlaying ? "btn btn-small btn-stop" : "btn btn-small"}
+                            className={
+                              isPlaying
+                                ? "btn btn-small btn-stop person-action-btn"
+                                : "btn btn-small person-action-btn"
+                            }
                             aria-label={
                               isPlaying ? `Stop sample for ${p.name}` : `Play sample for ${p.name}`
                             }
@@ -620,7 +727,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                         )}
                         <button
                           type="button"
-                          className="btn btn-small btn-ghost"
+                          className="btn btn-small btn-ghost person-action-btn"
                           aria-label={`Rename ${p.name}`}
                           onClick={() => setRenaming({ id: p.id, name: p.name })}
                         >
@@ -628,7 +735,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                         </button>
                         <button
                           type="button"
-                          className="btn btn-small btn-record"
+                          className="btn btn-small btn-record person-action-btn"
                           aria-label={`Delete ${p.name}`}
                           onClick={() => setConfirm({ kind: "delete", profile: p })}
                         >
@@ -693,13 +800,25 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
               <h3 id="voice-confirm-title" className="modal-title">
                 {confirm.kind === "delete" && "Delete this participant?"}
                 {confirm.kind === "all" && "Delete all voice data?"}
+                {confirm.kind === "trim" && "Trim voice samples now?"}
               </h3>
               <p className="modal-text">
                 {confirm.kind === "delete" &&
                   `${confirm.profile.name} and their voice profile are deleted. Voices in meetings that were named after them become unnamed. This cannot be undone.`}
                 {confirm.kind === "all" &&
                   "This removes all voice profiles, all stored voice embeddings of your meetings and all sample clips. Participant names are kept, but nobody is recognized automatically until you name voices again. This cannot be undone."}
+                {confirm.kind === "trim" &&
+                  `This permanently removes ${confirm.report.samples} automatic voice samples and ${confirm.report.clips} clip recordings so that nobody keeps more than ${confirm.limit} samples. Manually enrolled samples are never removed. This cannot be undone.`}
               </p>
+              {confirm.kind === "trim" && (
+                <ul className="modal-text" aria-label="People affected">
+                  {confirm.report.people.map((p) => (
+                    <li key={p.id}>
+                      {p.name}: {p.samples} samples, {p.clips} clips
+                    </li>
+                  ))}
+                </ul>
+              )}
               <div className="actions">
                 <button
                   type="button"
@@ -712,6 +831,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
                 <button type="button" className="btn btn-record" onClick={runConfirm}>
                   {confirm.kind === "delete" && "Delete participant"}
                   {confirm.kind === "all" && "Delete all voice data"}
+                  {confirm.kind === "trim" && "Remove samples"}
                 </button>
               </div>
             </div>

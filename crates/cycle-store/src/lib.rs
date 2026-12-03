@@ -32,8 +32,9 @@ pub mod time;
 pub mod topics;
 
 pub use briefing::{
-    group_tasks, issue_number, meeting_tasks, merge_tasks, open_topics, GroupKind, MergedTasks,
-    TaskEntry, TaskGroup, TaskItem, TaskOrigin,
+    draft_key, draft_tasks, draft_topics, group_tasks, issue_number, meeting_ids_in, meeting_tasks,
+    merge_tasks, open_topics, same_task_key, GroupKind, MergedTasks, TaskEntry, TaskGroup,
+    TaskItem, TaskOrigin,
 };
 pub use context::{build_context, Context, ContextRequest, DEFAULT_MAX_PREVIOUS_ITEMS};
 pub use corrections::{Correction, CorrectionMarker, CorrectionsFile};
@@ -46,8 +47,9 @@ pub use cycle::{
     DEFAULT_NOTION_KEY, DEFAULT_NOTION_PUBLISH, DEFAULT_NOTION_TITLE, DEFAULT_TEMPLATE_NAME,
 };
 pub use draft::{
-    Certainty, CertaintyLevel, Decision, Draft, Item, ItemType, Language, LanguageSetting,
-    ProposedStatus, ReportMode, Section, Source, StatusProposal, Warning, WarningCode,
+    fold_person_name, split_person_names, Certainty, CertaintyLevel, Decision, Draft, Item,
+    ItemType, Language, LanguageSetting, ProposedStatus, ReportMode, Section, Source,
+    SpeakerRefreshContext, StatusProposal, Warning, WarningCode,
 };
 pub use error::{CycleError, Result, ValidationIssue};
 pub use git::git_available;

@@ -54,6 +54,9 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
   useEffect(() => {
     if (!cycles || cycles.length === 0) return;
     let cancelled = false;
+    // Initial refreshes started by this run but not finished yet.
+    const initialRefreshed = initialRefreshedRef.current;
+    const pendingInitial: string[] = [];
     const outboxChanged = outboxTick !== prevOutboxTickRef.current;
     void Promise.all(
       cycles.map(async (c): Promise<[string, Briefing] | null> => {
@@ -77,7 +80,10 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
           !initialRefreshedRef.current.has(id) && (b.stateAsOf === null || b.offline);
         const needsOutboxRefresh = outboxChanged && !b.offline;
         if (needsInitial || needsOutboxRefresh) {
-          if (needsInitial) initialRefreshedRef.current.add(id);
+          if (needsInitial) {
+            initialRefreshedRef.current.add(id);
+            pendingInitial.push(id);
+          }
           toRefresh.push(id);
         }
       }
@@ -94,6 +100,7 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
           }),
         ).then((refreshed) => {
           if (cancelled) return;
+          pendingInitial.length = 0;
           prevOutboxTickRef.current = outboxTick;
           setBriefings((prev) => {
             const merged = { ...prev };
@@ -109,6 +116,8 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
     });
     return () => {
       cancelled = true;
+      // A newer run replaces this one: let it redo the refreshes that did not finish.
+      for (const id of pendingInitial) initialRefreshed.delete(id);
     };
   }, [backend, cycles, outboxTick]);
 

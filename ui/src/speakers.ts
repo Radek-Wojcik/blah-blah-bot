@@ -60,6 +60,61 @@ export function formatScore(score: number | null | undefined): string {
   return score === null || score === undefined ? "" : `${percent(score)}%`;
 }
 
+export type ConfidenceBand = "green" | "orange" | "yellow" | "red";
+
+/**
+ * Colour band for a recognition confidence percentage (0..100):
+ * >=90 green, >=75 orange, >=55 yellow, else red.
+ */
+export function confidenceBand(percentValue: number): ConfidenceBand {
+  if (percentValue >= 90) return "green";
+  if (percentValue >= 75) return "orange";
+  if (percentValue >= 55) return "yellow";
+  return "red";
+}
+
+export interface RecognitionConfidence {
+  /** Whole percentage for display (0..100); the colour band is derived from this same value. */
+  percent: number;
+  band: ConfidenceBand;
+  /** Visible percentage string, e.g. "82%". */
+  text: string;
+  /** Accessible label, e.g. "Recognition confidence 82 percent". */
+  ariaLabel: string;
+}
+
+/**
+ * Converts a stored match score (0..1) into display text, colour band, and accessible label.
+ * The band is computed from the rounded value that is shown, so the colour never contradicts
+ * the number (0.899 shows 90% and is green). Returns `null` when there is no match score.
+ */
+export function recognitionConfidence(
+  score: number | null | undefined,
+): RecognitionConfidence | null {
+  if (score === null || score === undefined || !Number.isFinite(score)) {
+    return null;
+  }
+  const rounded = Math.round(Math.min(100, Math.max(0, score * 100)));
+  return {
+    percent: rounded,
+    band: confidenceBand(rounded),
+    text: `${rounded}%`,
+    ariaLabel: `Recognition confidence ${rounded} percent`,
+  };
+}
+
+/**
+ * Whether the recognition confidence of a voice may be shown. The score belongs to the person
+ * the matcher found; once the user named the voice after somebody else it says nothing about
+ * that choice, so it is hidden. Skipped voices and rejected suggestions show none either.
+ */
+export function showsConfidence(voice: VoiceView, rejected = false): boolean {
+  if (voice.confirmed && !voice.assignedParticipantId) return false;
+  if (!voice.assignedParticipantId) return !rejected;
+  const matched = voice.matchedParticipantId ?? voice.suggestedParticipantId ?? null;
+  return matched !== null && matched === voice.assignedParticipantId;
+}
+
 export type VoiceStateKind = "auto" | "suggested" | "unknown" | "named" | "skipped";
 
 export interface VoiceState {
@@ -72,7 +127,7 @@ export interface VoiceState {
 
 /**
  * How a voice is presented. A decision of the user (`confirmed`) wins over what the matcher
- * found. An automatic match is never presented as certain: its label always carries the score.
+ * found. The recognition percentage is shown next to the label as its own badge.
  * `rejected` is a suggestion the user turned down on this screen; the voice counts as unknown.
  */
 export function voiceState(
@@ -85,11 +140,10 @@ export function voiceState(
       ? { kind: "named", label: "Named by you", participantId: voice.assignedParticipantId }
       : { kind: "skipped", label: "Not a person (skipped)", participantId: null };
   }
-  const score = formatScore(voice.score);
   if (voice.decision === "auto" && voice.assignedParticipantId) {
     return {
       kind: "auto",
-      label: score ? `Recognized automatically · ${score}` : "Recognized automatically",
+      label: "Recognized automatically",
       participantId: voice.assignedParticipantId,
     };
   }
@@ -102,8 +156,8 @@ export function voiceState(
     const fromProjects = inCurrentProject ? [] : (voice.suggestedFromProjects ?? []);
     const label =
       fromProjects.length > 0
-        ? `Recognised from ${fromProjects.join(", ")}: ${name}?${score ? ` ${score}` : ""}`
-        : `Suggested: ${name}?${score ? ` ${score}` : ""}`;
+        ? `Recognised from ${fromProjects.join(", ")}: ${name}?`
+        : `Suggested: ${name}?`;
     return {
       kind: "suggested",
       label,

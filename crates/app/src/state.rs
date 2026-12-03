@@ -291,6 +291,8 @@ impl AppState {
             .map_err(|m| IpcError::new("invalid", m))?;
         new.validate_speaker_recognition_threshold()
             .map_err(|m| IpcError::new("invalid", m))?;
+        new.validate_voice_samples_per_person()
+            .map_err(|m| IpcError::new("invalid", m))?;
         let bridge = self.update_settings(|s| {
             new.check_new_locations(s)
                 .map_err(|p| IpcError::new("invalid", p.message))?;
@@ -300,6 +302,15 @@ impl AppState {
         // Outside the settings lock: the bridge may report back into the settings.
         self.browser.apply(&bridge);
         Ok(())
+    }
+
+    /// Change only the per-person voice sample limit, leaving every other setting as it is.
+    pub fn set_voice_samples_per_person(&self, value: u32) -> IpcResult<()> {
+        self.update_settings(|s| {
+            s.voice_samples_per_person = value;
+            s.validate_voice_samples_per_person()
+                .map_err(|m| IpcError::new("invalid", m))
+        })
     }
 
     /// Change the settings under the lock and save them. Nothing is stored when `f` fails.

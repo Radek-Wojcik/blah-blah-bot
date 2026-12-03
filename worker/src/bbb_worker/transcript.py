@@ -214,17 +214,21 @@ def merge(
     asr: dict[str, dict[str, Any]],
     diarization: dict[str, list[Turn]],
     continuations: Sequence[float] | None = None,
+    speaker_aliases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the transcript document.
 
     `tracks` are `{"name", "source"}` in manifest order. `asr[track]` is the ASR result of a
     track and `diarization[track]` its speaker turns (only for diarized tracks). The
     microphone is the user; a track without diarization is one speaker named after its
-    source.
+    source. `speaker_aliases` optionally maps `"{track}:{speaker}"` ids from continuation
+    tracks to canonical speaker ids from earlier parts.
     """
     speakers: dict[str, dict[str, Any]] = {}
     all_segments: list[dict[str, Any]] = []
     languages: dict[str, float] = {}
+    aliases = speaker_aliases or {}
+    voice_order: dict[str, int] = {}
 
     def add_speaker(sid: str, label: str, kind: str, track: str | None = None) -> str:
         entry: dict[str, Any] = {"id": sid, "label": label, "kind": kind}
@@ -248,15 +252,22 @@ def merge(
         elif name in diarization:
             turns = diarization[name]
             turn_index = TurnIndex(turns)
-            order: dict[str, int] = {}
+            # "Speaker N" numbering is shared across tracks only for meetings with continued
+            # recordings; otherwise every track keeps its own numbering from 1.
+            order = voice_order if continuations else {}
             for _s, _e, who in sorted(turns):
-                order.setdefault(who, len(order) + 1)
+                raw_id = f"{name}:{who}"
+                canon_id = aliases.get(raw_id, raw_id)
+                order.setdefault(canon_id, len(order) + 1)
 
-            def speaker_of(w, turn_index=turn_index, order=order, name=name):  # type: ignore[misc]
+            def speaker_of(w, turn_index=turn_index, name=name, order=order):  # type: ignore[misc]
                 who = turn_index.speaker_for_word(w["start_ms"], w["end_ms"])
                 if who is None:
                     return add_speaker(f"{name}:unknown", "Unknown", "unknown", name)
-                return add_speaker(f"{name}:{who}", f"Speaker {order[who]}", "voice", name)
+                raw_id = f"{name}:{who}"
+                canon_id = aliases.get(raw_id, raw_id)
+                canon_track = canon_id.split(":", 1)[0] if ":" in canon_id else name
+                return add_speaker(canon_id, f"Speaker {order[canon_id]}", "voice", canon_track)
 
         else:
             sid = add_speaker(f"source:{name}", pretty_source(source), "source", name)

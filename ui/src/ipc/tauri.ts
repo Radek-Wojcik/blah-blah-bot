@@ -53,6 +53,9 @@ export function createTauriBackend(): Backend {
       invoke("rename_participant", { participantId, name }),
     deleteParticipant: (participantId) => invoke("delete_participant", { participantId }),
     deleteVoiceData: () => invoke("delete_voice_data"),
+    setVoiceSamplesPerPerson: (value) => invoke("set_voice_samples_per_person", { value }),
+    previewVoiceTrim: (maxSamples) => invoke("preview_voice_trim", { maxSamples }),
+    trimVoiceSamples: (maxSamples) => invoke("trim_voice_samples", { maxSamples }),
     getProcessingSettings: () => invoke("get_processing_settings"),
     saveProcessingSettings: (settings) => invoke("save_processing_settings", { settings }),
     setHfToken: (token) => invoke("set_hf_token", { token }),
@@ -123,6 +126,10 @@ export function createTauriBackend(): Backend {
     testGithubAccess: (cycleId) => invoke("test_github_access", { cycleId }),
     setGithubRepo: (repoId, githubRepo, githubApi) =>
       invoke("set_github_repo", { repoId, githubRepo, githubApi }),
+    createProjectGithubRepo: (cycleId, github) =>
+      invoke("create_project_github_repo", { cycleId, github }),
+    previewGithubRepoChange: (repoId, githubRepo, githubApi, creating) =>
+      invoke("preview_github_repo_change", { repoId, githubRepo, githubApi, creating }),
     setTargetSecret: (reference, value) => invoke("set_target_secret", { reference, value }),
     clearTargetSecret: (reference) => invoke("clear_target_secret", { reference }),
     testDiscordWebhook: (reference) => invoke("test_discord_webhook", { reference }),
@@ -163,6 +170,7 @@ export function createTauriBackend(): Backend {
     wizardCreateProjectWithGithub: (req, github) =>
       invoke("wizard_create_project_with_github", { req, github }),
     importMeeting: (req) => invoke("import_meeting", { req }),
+    cancelImportMeeting: () => invoke("cancel_import_meeting"),
     exportMeetingMarkdown: (meetingId, destPath) =>
       invoke("export_meeting_markdown", { meetingId, destPath: destPath ?? null }),
     saveMeetingNoteAs: (meetingId, destPath) =>
@@ -230,6 +238,7 @@ export function createTauriBackend(): Backend {
     onAutoProcessFailed: (cb) => listen("auto-process-failed", (e) => cb(e.payload as never)),
     onModelsProgress: (cb) => listen("models-progress", (e) => cb(e.payload as never)),
     onSetupProgress: (cb) => listen("setup-progress", (e) => cb(e.payload as never)),
+    onImportProgress: (cb) => listen("import-progress", (e) => cb(e.payload as never)),
     onModelsChanged: (cb) => listen("models-changed", () => cb()),
     onDraftChanged: (cb) => listen("draft-changed", (e) => cb(e.payload as string)),
     onCyclesChanged: (cb) => listen("cycles-changed", () => cb()),

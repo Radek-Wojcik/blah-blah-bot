@@ -119,6 +119,7 @@ fn merge(
     for closed in dto.done.iter().filter(|d| !covered.contains(&d.number)) {
         merged.done.push(TaskItem {
             id: format!("#{}", closed.number),
+            aliases: Vec::new(),
             text: closed.title.clone(),
             origin: TaskOrigin::Issue,
             github: closed.assignee.clone(),
@@ -247,6 +248,7 @@ mod tests {
     fn meeting_item(folder: &str, item: &str, text: &str, relates: Option<&str>) -> TaskItem {
         TaskItem {
             id: format!("{folder}/{item}"),
+            aliases: Vec::new(),
             text: text.into(),
             origin: TaskOrigin::Meeting,
             github: None,
@@ -330,6 +332,20 @@ mod tests {
         let done: Vec<_> = m.done.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(done, ["2026-11-06/i3"], "closed #5 is not listed twice");
         assert_eq!(m.done[0].issue, Some(5));
+    }
+
+    #[test]
+    fn an_issue_found_by_its_marker_link_keeps_the_keys_of_its_meeting_task() {
+        let d = dto(vec![task(8, "Check the wiring", None)], Vec::new());
+        let mut item = meeting_item("2026-11-06", "i2", "Check the wiring", None);
+        item.aliases = vec![format!("draft:{MEETING_ID}/i2")];
+        let m = merge(&d, &[link(8, "i2", true)], &folders(), vec![item], &[]);
+        assert_eq!(m.open.len(), 1, "{:?}", m.open);
+        let t = &m.open[0];
+        assert_eq!(t.id, "#8");
+        // A tick made on the draft, or on the folder id, still finds the issue.
+        assert!(t.aliases.contains(&format!("draft:{MEETING_ID}/i2")));
+        assert!(t.aliases.contains(&"2026-11-06/i2".to_string()));
     }
 
     #[test]

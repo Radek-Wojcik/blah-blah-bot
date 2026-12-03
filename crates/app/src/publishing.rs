@@ -1148,6 +1148,11 @@ impl Publishing {
     /// (when `done == false`) the GitHub issue backing `task_key`, when the project is linked
     /// to GitHub with issue sync enabled. Returns `true` if an operation was queued.
     pub fn sync_task_done(&self, cycle_id: &str, task_key: &str, done: bool) -> IpcResult<bool> {
+        // A task of an unpublished draft has no issue, and its key holds a colon, which no
+        // path built below may contain.
+        if task_key.starts_with("draft:") {
+            return Ok(false);
+        }
         let Some(located) = cycles::locate(&self.env.repos(), cycle_id)? else {
             return Ok(false);
         };
@@ -1308,11 +1313,21 @@ fn apply_local_completions(dto: &mut CycleTasksDto, completions: &[store::TaskCo
 
 /// The tasks of a cycle from the issue cache next to its clone.
 pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
-    let cache = located
+    let identity = github_identity(&located.setting).ok();
+    let mut cache = located
         .repo
         .issue_cache_path(cycle_id)
         .map(|p| IssueCache::load(&p))
         .unwrap_or_default();
+    // A cache of another repository (the project was moved and a refresh wrote it back, or the
+    // clearing failed) must not show the old issues. An old file without a repo is kept.
+    let of_this_repo = cache.repo.is_empty()
+        || identity
+            .as_ref()
+            .is_none_or(|(r, _)| r.full_name().eq_ignore_ascii_case(&cache.repo));
+    if !of_this_repo {
+        cache = IssueCache::default();
+    }
     let link_of = |number: u64| cache.links.iter().find(|l| l.number == number);
     // The text of an item that was made an issue, for the done list: the cache only knows
     // the numbers of closed issues.
@@ -1367,9 +1382,7 @@ pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
         .collect();
     Ok(CycleTasksDto {
         cycle_id: cycle_id.to_string(),
-        repo: github_identity(&located.setting)
-            .ok()
-            .map(|(r, _)| r.full_name()),
+        repo: identity.map(|(r, _)| r.full_name()),
         as_of: cache.fetched_unix_ms.map(format_utc_date),
         open,
         done,

@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useBackend } from "../backend-context";
+import { HelpPopover } from "../components/HelpPopover";
 import { IDENTIFIER, emptyTemplate, issueText, templateDirty } from "../cycles";
 import { errorMessage } from "../hooks";
 import type { TemplateCheck, TemplateDto, TemplateSection, TemplateSummary } from "../ipc/types";
@@ -24,6 +25,7 @@ export function TemplateEditor(props: {
   const [newName, setNewName] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const bodyInputId = useId();
 
   const open = (name: string) => {
     setError(null);
@@ -153,11 +155,48 @@ export function TemplateEditor(props: {
 
       {edited && (
         <div className="template-edit" role="group" aria-label={`Template ${edited.name}`}>
-          <h4 className="field-head">
-            {edited.name}
-            {saved === null && <span className="badge badge-job-queued">Not saved yet</span>}
-          </h4>
-          <h5 className="field-head">Sections (front matter)</h5>
+          <div className="field-label-row">
+            <h4 className="field-head">
+              {edited.name}
+              {saved === null && <span className="badge badge-job-queued">Not saved yet</span>}
+            </h4>
+            <HelpPopover
+              title="Template editor"
+              recommended="Add 1–3 custom sections if you want extra headings, then arrange placeholders like {summary_section} and {sections} in the body."
+            >
+              <p>
+                A template controls how meeting reports or Discord summaries are structured in
+                Markdown.
+              </p>
+              <p>
+                Define optional custom <strong>Sections</strong> for the AI to fill, then place
+                their placeholders inside the <strong>Body</strong>.
+              </p>
+            </HelpPopover>
+          </div>
+          <div className="field-label-row">
+            <h5 className="field-head">Sections (front matter)</h5>
+            <HelpPopover
+              title="Template sections"
+              recommended="Leave empty for the default report structure, or add focused sections like blockers or risks."
+            >
+              <p>
+                <strong>Id:</strong> Short key (letters, digits, <code>-</code>, <code>_</code>)
+                used in <code>{"{section:<id>}"}</code>.
+              </p>
+              <p>
+                <strong>Title:</strong> Heading shown in the generated report (e.g. Blockers).
+              </p>
+              <p>
+                <strong>What belongs in it:</strong> Short instruction telling the AI what to
+                extract into this section.
+              </p>
+            </HelpPopover>
+          </div>
+          <p className="section-hint">
+            Optional custom sections extracted from the meeting. Place them in the body with{" "}
+            <code>{"{sections}"}</code> or <code>{"{section:<id>}"}</code>.
+          </p>
           <ul className="rows" aria-label="Template sections">
             {edited.sections.map((s, i) => (
               <li key={i} className="row-grid">
@@ -165,6 +204,7 @@ export function TemplateEditor(props: {
                   Id
                   <input
                     aria-label={`Section ${i + 1} id`}
+                    placeholder="blockers"
                     value={s.id}
                     onChange={(e) => setSection(i, { id: e.target.value })}
                   />
@@ -173,6 +213,7 @@ export function TemplateEditor(props: {
                   Title
                   <input
                     aria-label={`Section ${i + 1} title`}
+                    placeholder="Blockers"
                     value={s.title}
                     onChange={(e) => setSection(i, { title: e.target.value })}
                   />
@@ -181,6 +222,7 @@ export function TemplateEditor(props: {
                   What belongs in it
                   <input
                     aria-label={`Section ${i + 1} description`}
+                    placeholder="Issues slowing down delivery and who can unblock them"
                     value={s.description}
                     onChange={(e) => setSection(i, { description: e.target.value })}
                   />
@@ -210,20 +252,45 @@ export function TemplateEditor(props: {
           >
             Add section
           </button>
-          <label className="body-field">
-            Body
+          <div className="body-field">
+            <div className="field-label-row">
+              <label htmlFor={bodyInputId}>Body</label>
+              <HelpPopover
+                title="Template body"
+                recommended="Keep {title}, {date}, {summary_section}, and {sections} so all generated notes appear."
+              >
+                <p>
+                  Write the Markdown layout of the report or Discord message. Words in braces like{" "}
+                  <code>{"{summary_section}"}</code> or <code>{"{tasks}"}</code> are replaced with
+                  extracted meeting data.
+                </p>
+                <p>
+                  Open <strong>Placeholders</strong> below for the full list. Use{" "}
+                  <code>{"{{"}</code> and <code>{"}}"}</code> for literal braces.
+                </p>
+              </HelpPopover>
+            </div>
+            <p className="section-hint">
+              Markdown layout using placeholders such as <code>{"{title}"}</code>,{" "}
+              <code>{"{summary_section}"}</code>, <code>{"{sections}"}</code>, and{" "}
+              <code>{"{tasks}"}</code>.
+            </p>
             <textarea
+              id={bodyInputId}
               aria-label="Template body"
               className="code"
               rows={12}
               spellCheck={false}
+              placeholder={
+                "# {title}\n\n{date} · {participants}\n\n{summary_section}\n\n{sections}"
+              }
               value={edited.body}
               onChange={(e) => {
                 setMessage(null);
                 setEdited({ ...edited, body: e.target.value });
               }}
             />
-          </label>
+          </div>
           <details className="placeholders">
             <summary>Placeholders</summary>
             <p className="section-hint">
