@@ -1,5 +1,6 @@
 import type {
   CycleListItem,
+  DetailLevel,
   LanguageSetting,
   LastReport,
   ReportChoice,
@@ -8,6 +9,14 @@ import type {
 } from "./ipc/types";
 
 export const REPORT_MODES: ReportMode[] = ["fixed", "template", "auto", "by-type"];
+
+export const DETAIL_LEVELS: DetailLevel[] = ["short", "standard", "detailed"];
+
+export const DETAIL_LEVEL_LABELS: Record<DetailLevel, string> = {
+  short: "Short",
+  standard: "Standard",
+  detailed: "Detailed",
+};
 
 /** One sentence each: what the mode does. Shown in the recorder, draft editor and project settings. */
 export const MODE_HELP: Record<ReportMode, string> = {
@@ -43,6 +52,8 @@ export interface GateForm {
   meetingType: string;
   /** Empty means the cycle's own setting. */
   outputLanguage: LanguageSetting | "";
+  /** Empty means the cycle's own detail level setting. */
+  detailLevel: DetailLevel | "";
 }
 
 export const EMPTY_FORM: GateForm = {
@@ -51,6 +62,7 @@ export const EMPTY_FORM: GateForm = {
   template: "",
   meetingType: "",
   outputLanguage: "",
+  detailLevel: "",
 };
 
 /** The form a cycle's defaults give, with the last choice for this cycle taking precedence. */
@@ -62,6 +74,7 @@ export function formFromDefaults(d: ReportDefaults): GateForm {
     template: last?.template ?? d.defaultTemplate,
     meetingType: last?.meetingType ?? d.defaultMeetingType ?? "",
     outputLanguage: "",
+    detailLevel: "",
   };
 }
 
@@ -94,6 +107,7 @@ export function toReportChoice(form: GateForm): ReportChoice {
     ...(form.mode === "template" ? { template: form.template } : {}),
     ...(form.mode === "by-type" ? { meetingType: form.meetingType } : {}),
     ...(form.outputLanguage === "" ? {} : { outputLanguage: form.outputLanguage }),
+    ...(form.detailLevel === "" ? {} : { detailLevel: form.detailLevel }),
   };
 }
 

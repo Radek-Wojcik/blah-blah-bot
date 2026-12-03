@@ -261,6 +261,7 @@ describe("RecorderPanel source refresh and polling", () => {
 
     expect((await backend.recordingState()).status).toBe("recording");
     expect(host.querySelector("#recorder-add-source")).toBeNull();
+    expect(host.querySelector("fieldset.picker")).not.toBeNull();
     expect(host.textContent).toContain("browser extension");
 
     // Open a new app while recording and advance one poll interval.
@@ -275,9 +276,99 @@ describe("RecorderPanel source refresh and polling", () => {
     await flushMicrotasks();
 
     expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforePoll);
-    const addSelect = host.querySelector<HTMLSelectElement>("#recorder-add-source");
-    expect(addSelect).not.toBeNull();
-    const options = Array.from(addSelect!.options).map((o) => o.textContent);
-    expect(options).toContain("Teams");
+    // Teams appears in the same Sources checkbox list, unchecked and ready to add by ticking.
+    const teamsRow = Array.from(host.querySelectorAll<HTMLLabelElement>("label.pick-row")).find(
+      (l) => l.textContent?.includes("Teams"),
+    );
+    expect(teamsRow).toBeDefined();
+    const teamsBox = teamsRow!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(teamsBox.checked).toBe(false);
+    const addSpy = vi.spyOn(backend, "addSource");
+    await act(async () => {
+      teamsBox.click();
+    });
+    await flushMicrotasks();
+    expect(addSpy).toHaveBeenCalledWith("app:7777");
+  });
+
+  it("keeps picked sources ticked right after start and ignores a double click while adding", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const currentSources: SourceInfo[] = [
+      { id: "mic:default", kind: "microphone", label: "Microphone (USB)", active: true },
+      { id: "app:7777", kind: "application", label: "Teams", active: true, meetingApp: true },
+    ];
+    vi.spyOn(backend, "listSources").mockImplementation(() => Promise.resolve(currentSources));
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecordView />
+        </BackendProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("button.btn-record")!.click();
+    });
+    await flushMicrotasks();
+    expect((await backend.recordingState()).status).toBe("recording");
+    const box = (label: string) =>
+      host.querySelector<HTMLInputElement>(`input[type="checkbox"][aria-label="${label}"]`)!;
+    expect(box("Microphone (USB)").checked).toBe(true);
+    expect(box("Teams").checked).toBe(false);
+
+    // The first add never settles: the checkbox is locked and a second click is ignored.
+    let release: (() => void) | undefined;
+    const addSpy = vi.spyOn(backend, "addSource").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    await act(async () => {
+      box("Teams").click();
+    });
+    expect(box("Teams").disabled).toBe(true);
+    await act(async () => {
+      box("Teams").click();
+    });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      release!();
+    });
+    await flushMicrotasks();
+    expect(box("Teams").disabled).toBe(false);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("treats source_already_added as success", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const currentSources: SourceInfo[] = [
+      { id: "mic:default", kind: "microphone", label: "Microphone (USB)", active: true },
+      { id: "app:7777", kind: "application", label: "Teams", active: true, meetingApp: true },
+    ];
+    vi.spyOn(backend, "listSources").mockImplementation(() => Promise.resolve(currentSources));
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecordView />
+        </BackendProvider>,
+      );
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("button.btn-record")!.click();
+    });
+    await flushMicrotasks();
+    vi.spyOn(backend, "addSource").mockRejectedValue({
+      code: "source_already_added",
+      message: "Source already recorded",
+    });
+    await act(async () => {
+      host.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="Teams"]')!.click();
+    });
+    await flushMicrotasks();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 });

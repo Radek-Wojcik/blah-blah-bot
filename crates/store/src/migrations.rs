@@ -311,7 +311,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     ensure_ux_schema(conn)?;
     ensure_people_schema(conn)?;
     ensure_integrations_schema(conn)?;
-    ensure_continuation_schema(conn)
+    ensure_continuation_schema(conn)?;
+    ensure_detail_level_schema(conn)
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -472,6 +473,19 @@ fn ensure_integrations_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (meeting_id, target, ref_key)
         );",
     )?;
+    Ok(())
+}
+
+/// Idempotently ensures the per-meeting report detail level override column exists (NULL
+/// follows the project's setting). No version bump, like the other `ensure_*` helpers.
+fn ensure_detail_level_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "meetings", "detail_level")? {
+        conn.execute(
+            "ALTER TABLE meetings ADD COLUMN detail_level TEXT
+                CHECK (detail_level IS NULL OR detail_level IN ('short','standard','detailed'))",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -1183,6 +1197,54 @@ mod tests {
             s.get_meeting("m1").unwrap().unwrap().meeting.title,
             "Legacy Weekly"
         );
+    }
+
+    #[test]
+    fn existing_v8_database_without_detail_level_column_gains_it_on_open() {
+        let dir = crate::test_tmp::TestDir::new("store-v8-detail-level");
+        let path = dir.join("legacy-v8.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in MIGRATIONS {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", LATEST).unwrap();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_unix_ms, state, dir)
+                 VALUES ('m1', 'Legacy Weekly', 100, 'stopped', 'm1')",
+                [],
+            )
+            .unwrap();
+            assert!(!has_column(&conn, "meetings", "detail_level").unwrap());
+        }
+
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST);
+        assert_eq!(LATEST, 8);
+        assert!(has_column(&s.conn, "meetings", "detail_level").unwrap());
+        let level: Option<String> = s
+            .conn
+            .query_row(
+                "SELECT detail_level FROM meetings WHERE id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(level, None);
+        drop(s);
+
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.schema_version().unwrap(), LATEST);
+        let level: Option<String> = again
+            .conn
+            .query_row(
+                "SELECT detail_level FROM meetings WHERE id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(level, None);
     }
 
     #[test]

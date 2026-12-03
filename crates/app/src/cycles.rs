@@ -1538,6 +1538,8 @@ pub struct ReportChoice {
     pub meeting_type: Option<String>,
     /// `auto`, `pl` or `en`; absent means the cycle's setting.
     pub output_language: Option<String>,
+    /// `short`, `standard` or `detailed`; absent means the cycle's setting.
+    pub detail_level: Option<String>,
 }
 
 fn gate(message: impl Into<String>) -> IpcError {
@@ -1561,6 +1563,7 @@ pub fn resolve_choice(
             template: l.template.clone(),
             meeting_type: l.meeting_type.clone(),
             output_language: None,
+            detail_level: None,
         }),
         _ => Err(gate("choose a project and a report mode before recording")),
     }
@@ -1604,6 +1607,11 @@ pub fn validate_report(
         None => None,
         Some(l @ ("auto" | "pl" | "en")) => Some(l.to_string()),
         Some(other) => return Err(gate(format!("unknown output language {other:?}"))),
+    };
+    let detail_level = match choice.detail_level.as_deref() {
+        None => None,
+        Some(d @ ("short" | "standard" | "detailed")) => Some(d.to_string()),
+        Some(other) => return Err(gate(format!("unknown detail level {other:?}"))),
     };
     let located = locate(repos, &choice.cycle_id)?
         .ok_or_else(|| gate(format!("the project {} does not exist", choice.cycle_id)))?;
@@ -1651,6 +1659,7 @@ pub fn validate_report(
         report_template: template,
         meeting_type,
         output_language: language,
+        detail_level,
     })
 }
 
@@ -1692,6 +1701,7 @@ pub struct ReportDefaults {
     pub default_template: String,
     pub default_meeting_type: Option<String>,
     pub output_language: LanguageSetting,
+    pub detail_level: cycle_store::DetailLevel,
     pub templates: Vec<TemplateSummaryDto>,
     pub meeting_types: Vec<MeetingTypeDto>,
     /// The last choice, when it was made for this cycle.
@@ -1711,6 +1721,7 @@ pub fn report_defaults(
         default_template: cycle.report.default_template.clone(),
         default_meeting_type: cycle.report.by_type.keys().next().cloned(),
         output_language: cycle.languages.output,
+        detail_level: cycle.report.detail_level,
         templates: template_summaries(&located.repo, &cycle.id)?,
         meeting_types: cycle
             .report
@@ -3343,6 +3354,11 @@ targets:
             output_language: Some("de".into()),
             ..choice("fixed")
         });
+        // An unknown detail level.
+        refused(ReportChoice {
+            detail_level: Some("verbose".into()),
+            ..choice("fixed")
+        });
         // A template that does not exist, in any mode.
         refused(ReportChoice {
             template: Some("ghost".into()),
@@ -4172,6 +4188,7 @@ targets:
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();

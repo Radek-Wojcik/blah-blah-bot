@@ -33,12 +33,10 @@ test.describe("briefing to detected call to recording with a tab to processing",
     await prompt.getByRole("button", { name: "Record" }).click();
     await expect(prompt).toHaveCount(0);
     await expect(page.getByText("Recording", { exact: true })).toBeVisible();
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByRole("listitem")).toHaveCount(2);
-    await page
-      .getByLabel("Add source")
-      .selectOption({ label: "Tab: Budget sheet (sheets.example.org)" });
-    await expect(sources.getByRole("listitem")).toHaveCount(3);
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(2);
+    await page.getByLabel("Tab: Budget sheet (sheets.example.org)").check();
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(3);
     await expect(sources).toContainText("Tab: Budget sheet (sheets.example.org)");
     await expect(prompt).toHaveCount(0);
 

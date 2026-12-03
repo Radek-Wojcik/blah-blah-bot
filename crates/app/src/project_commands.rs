@@ -1083,6 +1083,7 @@ pub fn import_meeting(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        detail_level: None,
     };
 
     state.with_store(|s| {

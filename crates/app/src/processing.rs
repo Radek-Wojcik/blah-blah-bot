@@ -3608,6 +3608,7 @@ mod tests {
             report_template: None,
             meeting_type: None,
             output_language: None,
+            detail_level: None,
         };
         let req = StartRecordingRequest {
             title: Some("Auto test".into()),
@@ -3853,6 +3854,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -3916,6 +3918,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -3981,6 +3984,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -4020,6 +4024,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
@@ -4090,6 +4095,7 @@ mod tests {
                     report_template: None,
                     meeting_type: None,
                     output_language: None,
+                    detail_level: None,
                 },
             )
             .unwrap();
