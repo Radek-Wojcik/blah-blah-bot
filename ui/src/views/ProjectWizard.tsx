@@ -82,7 +82,9 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
   const [step, setStep] = useState<1 | 2>(1);
   const [phase, setPhase] = useState<Phase>("edit");
   const [githubStatus, setGithubStatus] = useState<GithubRepoStatus | null>(null);
-  const [createGithub, setCreateGithub] = useState(false);
+  // null = not chosen yet: a repository is created by default, unless an owner/name was typed,
+  // which then only links that existing repository.
+  const [createGithubChoice, setCreateGithubChoice] = useState<boolean | null>(null);
   const [result, setResult] = useState<WizardCreateResult | null>(null);
   const [name, setName] = useState("");
   const [id, setId] = useState("");
@@ -178,6 +180,7 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
     localSaveDir: localSaveEnabled ? localSaveDir.trim() || defaultSaveDir || null : null,
   });
 
+  const createGithub = createGithubChoice ?? githubRepo.trim() === "";
   const wantsGithubRepo = mode === "auto" && createGithub;
   const githubPlan = planGithubRepo(githubRepo, id);
   const githubPlanError = wantsGithubRepo && "error" in githubPlan ? githubPlan.error : null;
@@ -241,7 +244,9 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
       return;
     }
     setError(null);
-    if (tokenSet) {
+    if (githubStatus === null || tokenSet) {
+      // The token lookup may still be running, so it is treated as saved: the confirm step is
+      // never skipped, and the answer explains a missing token.
       // The person sees exactly what would be created before anything is sent.
       setPhase("confirm");
     } else {
@@ -533,9 +538,9 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
                   type="checkbox"
                   aria-label="Create a private GitHub repository"
                   checked={createGithub}
-                  onChange={(e) => setCreateGithub(e.target.checked)}
+                  onChange={(e) => setCreateGithubChoice(e.target.checked)}
                 />
-                Also create a private GitHub repository for this project
+                Create a private GitHub repository for this project
               </label>
               {createGithub && githubPlanError && (
                 <span className="field-issue" role="alert">
@@ -555,8 +560,9 @@ export function ProjectWizard({ onClose, onCreated }: ProjectWizardProps) {
                   </small>
                 ) : (
                   <small>
-                    No GitHub token is saved yet, so only a local Git folder is created. Save a
-                    token in Settings &gt; Connectors to create repositories here.
+                    GitHub is not connected: the repository will not be created, only a local Git
+                    folder. Connect GitHub in Settings &gt; Connectors, then add it in Project
+                    settings.
                   </small>
                 ))}
             </fieldset>

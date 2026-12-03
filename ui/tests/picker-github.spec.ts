@@ -85,12 +85,12 @@ test.describe("project wizard: private GitHub repository", () => {
 
   test("no saved token: a local-only project is created with a message", async ({ page }) => {
     const wizard = await openWizardOnGithubStep(page, "&ghtoken=none");
-    await expect(wizard.getByText("No GitHub token is saved yet")).toBeVisible();
+    await expect(wizard.getByText("GitHub is not connected")).toBeVisible();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
-    // Nothing to confirm without a token, so there is no confirm step.
+    // Nothing to confirm once the token is known to be missing, so there is no confirm step.
     const status = wizard.getByRole("status");
-    await expect(status).toContainText("No GitHub token is saved");
+    await expect(status).toContainText("GitHub is not connected");
     await expect(status).toContainText("Settings > Connectors");
     await expect(
       wizard.getByRole("region", { name: "Confirm the new GitHub repository" }),

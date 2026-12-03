@@ -16,6 +16,8 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     await wizard.getByRole("button", { name: "Next" }).click();
 
     await wizard.getByLabel("Report language").selectOption("en");
+    // A GitHub repository is created by default; this flow only needs a local project.
+    await wizard.getByLabel("Create a private GitHub repository").uncheck();
     await wizard
       .getByLabel("Automatically save a Markdown (.md) note to a local folder after processing")
       .check();

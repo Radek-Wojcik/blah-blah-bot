@@ -1998,7 +1998,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       if (!(await githubStatus()).tokenSet)
         return localOnly(
           "no_token",
-          "No GitHub token is saved, so only a local project folder was created. Save a token in Settings > Connectors to create the repository next time.",
+          "GitHub is not connected: the repository was not created, only a local project folder. Connect GitHub in Settings > Connectors, then add it in Project settings.",
         );
       const full = `${owner || MOCK_GITHUB_LOGIN}/${name}`;
       if (opts.githubCreateFault === "offline")
