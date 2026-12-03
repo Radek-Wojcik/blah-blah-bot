@@ -288,6 +288,8 @@ pub fn run() {
             project_commands::wizard_create_project,
             project_github::github_repo_status,
             project_github::wizard_create_project_with_github,
+            project_github::create_project_github_repo,
+            project_github::preview_github_repo_change,
             project_commands::import_meeting,
             project_commands::cancel_import_meeting,
             project_commands::export_meeting_markdown,

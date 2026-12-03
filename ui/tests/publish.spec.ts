@@ -702,10 +702,8 @@ test.describe("the rule of a target is chosen explicitly", () => {
     await page.goto(PROJECT);
     await page.getByRole("button", { name: "Project settings" }).click();
     await page.getByRole("tab", { name: "Integrations" }).click();
-    for (const [target, label] of [
-      ["GitHub", "Commit meeting reports to the repository"],
-      ["Discord", "Post a summary to a Discord channel"],
-    ] as const) {
+    // GitHub has no on/off checkbox any more: its rule is always shown (see the repository section).
+    for (const [target, label] of [["Discord", "Post a summary to a Discord channel"]] as const) {
       await page.getByRole("button", { name: `${target} details` }).click();
       const box = page.getByRole("checkbox", { name: label });
       await box.uncheck();
@@ -1210,10 +1208,9 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     // In Project Settings -> Integrations, GitHub rule switch is disabled with the connect hint.
     await page.getByRole("button", { name: "Project settings" }).click();
     await page.getByRole("tab", { name: "Integrations" }).click();
-    const ghCheck = page.getByRole("checkbox", {
-      name: "Commit meeting reports to the repository",
-    });
-    if (!(await ghCheck.isChecked())) await ghCheck.check();
+    await expect(page.getByRole("group", { name: "Project repository" })).toContainText(
+      "Local only (no GitHub)",
+    );
     await page.getByRole("button", { name: "GitHub details" }).click();
     const settingsRule = page.getByRole("radiogroup", { name: "GitHub publishing rule" });
     await expect(settingsRule.getByRole("radio", { name: "Automatic" })).toBeDisabled();

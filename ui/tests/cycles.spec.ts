@@ -890,7 +890,8 @@ test.describe("project integrations and reprocess UX", () => {
 
     const box = await modal.boundingBox();
     expect(box).not.toBeNull();
-    expect(box!.height).toBeLessThanOrEqual(760);
+    // The repository section made the tab taller than before; it must still fit the window.
+    expect(box!.height).toBeLessThanOrEqual(768);
   });
 
   test("done meeting shows Reprocess with confirmation dialog and disables published ones", async ({

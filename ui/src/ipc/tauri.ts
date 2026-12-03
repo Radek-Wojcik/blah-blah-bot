@@ -123,6 +123,10 @@ export function createTauriBackend(): Backend {
     testGithubAccess: (cycleId) => invoke("test_github_access", { cycleId }),
     setGithubRepo: (repoId, githubRepo, githubApi) =>
       invoke("set_github_repo", { repoId, githubRepo, githubApi }),
+    createProjectGithubRepo: (cycleId, github) =>
+      invoke("create_project_github_repo", { cycleId, github }),
+    previewGithubRepoChange: (repoId, githubRepo, githubApi, creating) =>
+      invoke("preview_github_repo_change", { repoId, githubRepo, githubApi, creating }),
     setTargetSecret: (reference, value) => invoke("set_target_secret", { reference, value }),
     clearTargetSecret: (reference) => invoke("clear_target_secret", { reference }),
     testDiscordWebhook: (reference) => invoke("test_discord_webhook", { reference }),

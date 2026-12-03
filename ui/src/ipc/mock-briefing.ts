@@ -170,6 +170,17 @@ export function createMockBriefing(cycles: CycleStore) {
     return map;
   };
   return {
+    /** Local ticks of GitHub issues (`#N`) of a project, for the repository change. */
+    issueTicks: {
+      count: (cycleId: string): number =>
+        [...cycleCompletions(cycleId).keys()].filter((k) => k.startsWith("#")).length,
+      forget: (cycleId: string): number => {
+        const map = cycleCompletions(cycleId);
+        const keys = [...map.keys()].filter((k) => k.startsWith("#"));
+        keys.forEach((k) => map.delete(k));
+        return keys.length;
+      },
+    },
     /**
      * The recorder window asks the main window to show a briefing. The mock has one page per
      * window, so without a main window listening the page itself becomes the main window.

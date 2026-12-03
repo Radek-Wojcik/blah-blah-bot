@@ -59,7 +59,9 @@ pub async fn test_github_access(
 }
 
 /// Links a registered repository to a GitHub repository (`owner/name`) and API address, or
-/// clears the link with empty values.
+/// clears the link with empty values. Switching a linked project to a different repository is
+/// refused while the project is busy and clears the old repository's issue cache and the local
+/// ticks of its issues.
 #[tauri::command]
 pub fn set_github_repo(
     app: AppHandle,
@@ -68,18 +70,33 @@ pub fn set_github_repo(
     github_repo: Option<String>,
     github_api: Option<String>,
 ) -> IpcResult<RepoDto> {
-    let setting = state.update_settings(|s| {
-        publish_secrets::set_github_repo(
-            &mut s.cycle_repos,
-            &repo_id,
-            github_repo.as_deref(),
-            github_api.as_deref(),
-        )
+    // The recorder is asked first, with nothing locked. Lock order of the application: store,
+    // then settings. The old issue state is cleared only after the settings were saved.
+    let active = state.recorder.meeting_id();
+    let (setting, warning) = state.with_store_ipc(|store| {
+        let (setting, switching) = state.update_settings(|s| {
+            crate::project_github::apply_github_repo(
+                store,
+                s,
+                &repo_id,
+                github_repo.as_deref(),
+                github_api.as_deref(),
+                active.as_deref(),
+            )
+        })?;
+        let warning = if switching {
+            crate::project_github::clear_with_warning(store, &setting)
+        } else {
+            None
+        };
+        Ok((setting, warning))
     })?;
     if let Err(e) = app.emit(EVENT_CYCLES, ()) {
         tracing::warn!(error = %e, "could not emit the projects change");
     }
-    Ok(cycles::repo_dto(&setting))
+    let mut dto = cycles::repo_dto(&setting);
+    dto.warning = warning;
+    Ok(dto)
 }
 
 /// Stores the value behind a `cred:` reference of a cycle (a Discord webhook is validated
