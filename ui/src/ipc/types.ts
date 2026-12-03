@@ -267,6 +267,7 @@ export type IpcErrorCode =
   | "not_latest"
   | "needs_recovery"
   | "invalid"
+  | "cancelled"
   | "not_found"
   | "duplicate"
   | "io"
@@ -1665,6 +1666,12 @@ export interface ImportMeetingInput {
   meetingType?: string | null;
   outputLanguage?: string | null;
   processNow: boolean;
+}
+
+export interface ImportProgress {
+  fraction: number;
+  message: string;
+  etaSeconds: number | null;
 }
 
 export interface DetectedVisionModel {

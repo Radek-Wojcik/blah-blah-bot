@@ -1,7 +1,7 @@
 //! Runs stages one at a time and records every transition.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,12 +34,23 @@ pub enum QueueError {
 #[error("{message}")]
 pub struct RunError {
     pub message: String,
+    /// The stage was stopped on request before it finished (not a failure of the stage).
+    pub cancelled: bool,
 }
 
 impl RunError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            cancelled: false,
+        }
+    }
+
+    /// The stage was interrupted through its cancel flag and left its work unfinished.
+    pub fn cancelled() -> Self {
+        Self {
+            message: "the stage was stopped before it finished".into(),
+            cancelled: true,
         }
     }
 }
@@ -68,6 +79,26 @@ impl Drop for ActiveCancel<'_> {
     fn drop(&mut self) {
         if let Ok(mut active) = self.0.lock() {
             *active = None;
+        }
+    }
+}
+
+/// Marks a job as starting its step (between planning and taking the run lock), so a preempt
+/// that arrives in that window is not lost. On drop it clears the mark and any preempt entry
+/// of that job that nobody consumed, so a stale request cannot hit a later stage.
+struct StartingMark<'a> {
+    starting: &'a Mutex<Option<String>>,
+    preempt: &'a Mutex<HashSet<String>>,
+    meeting_id: &'a str,
+}
+
+impl Drop for StartingMark<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.starting.lock() {
+            *s = None;
+        }
+        if let Ok(mut p) = self.preempt.lock() {
+            p.remove(self.meeting_id);
         }
     }
 }
@@ -119,6 +150,9 @@ pub enum StepOutcome {
         meeting_id: String,
         scheduled_unix_ms: i64,
     },
+    /// A running stage was cleanly interrupted so a forced job can run immediately; the
+    /// interrupted stage was reset to `Pending` and will resume later without data loss.
+    Preempted { stage: Stage },
     /// Another stage is running; only one model process may exist.
     Busy,
     /// The job is blocked by an earlier failure.
@@ -177,10 +211,17 @@ pub struct Supervisor {
     active_cancel: Mutex<Option<(String, Arc<AtomicBool>)>>,
     /// Meetings whose abort was requested; a stage about to start checks it before running.
     cancel_requested: Mutex<HashSet<String>>,
+    /// Meetings whose currently running stage was preempted by a forced job and should be
+    /// cleanly re-queued (reset to `Pending`) instead of aborted.
+    preempt_requested: Mutex<HashSet<String>>,
+    /// Meeting whose step is starting but does not hold the run lock yet.
+    starting: Mutex<Option<String>>,
     /// Why each job is waiting, for the queue screen.
     waiting: Mutex<HashMap<String, String>>,
-    /// Jobs explicitly forced by the user to bypass schedule and GPU guard checks.
-    forced: Mutex<HashSet<String>>,
+    /// Jobs explicitly forced by the user to bypass schedule and GPU guard checks, mapped to a
+    /// monotonic priority sequence (higher = forced more recently).
+    forced: Mutex<HashMap<String, u64>>,
+    force_seq: AtomicU64,
     listener: Mutex<Option<Listener>>,
     /// A stage that crashed this many times in a row is marked failed instead of retried.
     max_attempts: u32,
@@ -200,8 +241,11 @@ impl Supervisor {
             running: Mutex::new(()),
             active_cancel: Mutex::new(None),
             cancel_requested: Mutex::new(HashSet::new()),
+            preempt_requested: Mutex::new(HashSet::new()),
+            starting: Mutex::new(None),
             waiting: Mutex::new(HashMap::new()),
-            forced: Mutex::new(HashSet::new()),
+            forced: Mutex::new(HashMap::new()),
+            force_seq: AtomicU64::new(1),
             listener: Mutex::new(None),
             max_attempts,
         }
@@ -250,12 +294,47 @@ impl Supervisor {
 
     /// Mark a job as forced so it bypasses any future `scheduled_unix_ms` and the `GpuGate`.
     pub fn force_job(&self, meeting_id: &str) {
+        let seq = self.force_seq.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut f) = self.forced.lock() {
-            f.insert(meeting_id.to_string());
+            f.insert(meeting_id.to_string(), seq);
         }
         if let Ok(store) = self.store() {
             let _ = store.set_job_schedule(meeting_id, None);
         }
+    }
+
+    /// Interrupt any currently running stage belonging to a different meeting so that
+    /// `target_meeting_id` can start immediately. The interrupted stage is cleanly reset to
+    /// `Pending` once its worker exits, preserving all completed stages and partial work.
+    /// Returns the meeting id that was signalled, if any.
+    pub fn preempt_other(&self, target_meeting_id: &str) -> Option<String> {
+        let active = self.active_cancel.lock().ok()?;
+        let Some((active_id, flag)) = active.as_ref() else {
+            // No stage runs yet. A step of another meeting may be starting (planning, before
+            // the run lock): remember the request, the step honours it before it runs.
+            let starting = self.starting.lock().ok()?.clone()?;
+            if starting == target_meeting_id {
+                return None;
+            }
+            self.preempt_requested.lock().ok()?.insert(starting.clone());
+            return Some(starting);
+        };
+        if active_id == target_meeting_id {
+            return None;
+        }
+        let preempted = active_id.clone();
+        if let Ok(mut p) = self.preempt_requested.lock() {
+            p.insert(preempted.clone());
+        }
+        flag.store(true, Ordering::SeqCst);
+        Some(preempted)
+    }
+
+    /// Force `meeting_id` to the front of the queue and immediately preempt any other meeting
+    /// currently running a stage. Returns the preempted meeting id, if any.
+    pub fn force_and_preempt(&self, meeting_id: &str) -> Option<String> {
+        self.force_job(meeting_id);
+        self.preempt_other(meeting_id)
     }
 
     /// Clear the forced flag for a job.
@@ -265,12 +344,19 @@ impl Supervisor {
         }
     }
 
-    /// Whether a job is currently marked as forced.
-    pub fn is_forced(&self, meeting_id: &str) -> bool {
+    /// Monotonic force priority for `meeting_id` (`0` = not forced; higher = forced more
+    /// recently).
+    pub fn force_priority(&self, meeting_id: &str) -> u64 {
         self.forced
             .lock()
-            .map(|f| f.contains(meeting_id))
-            .unwrap_or(false)
+            .ok()
+            .and_then(|f| f.get(meeting_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// Whether a job is currently marked as forced.
+    pub fn is_forced(&self, meeting_id: &str) -> bool {
+        self.force_priority(meeting_id) > 0
     }
 
     /// Remove a queued job that has not started any stage yet. Returns `Ok(true)` if removed,
@@ -319,6 +405,9 @@ impl Supervisor {
         };
         if let Ok(mut requested) = self.cancel_requested.lock() {
             requested.remove(meeting_id);
+        }
+        if let Ok(mut preempted) = self.preempt_requested.lock() {
+            preempted.remove(meeting_id);
         }
         self.set_waiting(meeting_id, None);
         self.clear_force(meeting_id);
@@ -463,6 +552,14 @@ impl Supervisor {
             }
         }
 
+        if let Ok(mut s) = self.starting.lock() {
+            *s = Some(meeting_id.to_string());
+        }
+        let _starting = StartingMark {
+            starting: &self.starting,
+            preempt: &self.preempt_requested,
+            meeting_id,
+        };
         let kind = match self.plan(meeting_id, &job, stage)? {
             Plan::Run(kind) => kind,
             Plan::Skip(note) => {
@@ -513,6 +610,14 @@ impl Supervisor {
                 reason: "Aborted".into(),
                 countdown: false,
             });
+        }
+        let preempt_pending = self
+            .preempt_requested
+            .lock()
+            .map(|mut p| p.remove(meeting_id))
+            .unwrap_or(false);
+        if preempt_pending {
+            return Ok(StepOutcome::Preempted { stage });
         }
 
         if !forced && stage.needs_gpu(kind) {
@@ -566,6 +671,51 @@ impl Supervisor {
             ))
         });
         if cancel.load(Ordering::SeqCst) {
+            let was_preempted = self
+                .preempt_requested
+                .lock()
+                .map(|mut p| p.remove(meeting_id))
+                .unwrap_or(false);
+            let was_aborted = self
+                .cancel_requested
+                .lock()
+                .map(|r| r.contains(meeting_id))
+                .unwrap_or(false);
+            if was_preempted && !was_aborted {
+                if result.is_ok() {
+                    // The stage finished just as the request landed: keep the finished work.
+                    self.store()?.set_stage_status(
+                        meeting_id,
+                        stage.as_str(),
+                        StageStatus::Done,
+                        None,
+                        now_ms(),
+                    )?;
+                    self.emit(QueueEvent::StageDone {
+                        meeting_id: meeting_id.to_string(),
+                        stage,
+                    });
+                    return Ok(StepOutcome::Preempted { stage });
+                }
+                tracing::info!(
+                    meeting = meeting_id,
+                    stage = stage.as_str(),
+                    "stage preempted by forced job; re-queuing cleanly"
+                );
+                let store = self.store()?;
+                store.set_stage_status(
+                    meeting_id,
+                    stage.as_str(),
+                    StageStatus::Pending,
+                    None,
+                    now_ms(),
+                )?;
+                // An interruption on purpose is not a crash: give the attempt back.
+                store.release_attempt(meeting_id, stage.as_str())?;
+                drop(store);
+                self.set_waiting(meeting_id, None);
+                return Ok(StepOutcome::Preempted { stage });
+            }
             tracing::info!(
                 meeting = meeting_id,
                 stage = stage.as_str(),
@@ -1352,6 +1502,127 @@ mod tests {
         assert!(!handle.is_finished());
         assert!(sup.abort_job("m1").unwrap());
         handle.join().unwrap().unwrap();
+    }
+
+    /// Blocks until cancelled, then answers with `on_cancel`; counts the starts.
+    struct Interruptible {
+        starts: AtomicUsize,
+        finish_ok_on_cancel: bool,
+    }
+
+    impl StageRunner for Interruptible {
+        fn run(&self, _m: &str, _s: Stage) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn run_cancellable(
+            &self,
+            _m: &str,
+            _s: Stage,
+            cancel: &AtomicBool,
+        ) -> Result<(), RunError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            while !cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if self.finish_ok_on_cancel {
+                Ok(())
+            } else {
+                Err(RunError::cancelled())
+            }
+        }
+    }
+
+    fn preempt_lab(finish_ok_on_cancel: bool) -> (Arc<Supervisor>, Arc<Interruptible>) {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        for id in ["m1", "m2"] {
+            store
+                .lock()
+                .unwrap()
+                .create_meeting(&Meeting {
+                    id: id.into(),
+                    title: "t".into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+        }
+        let runner = Arc::new(Interruptible {
+            starts: AtomicUsize::new(0),
+            finish_ok_on_cancel,
+        });
+        let sup = Arc::new(Supervisor::new(
+            store,
+            runner.clone(),
+            Arc::new(Gate(AtomicBool::new(true))),
+            3,
+        ));
+        sup.enqueue("m1", "{}").unwrap();
+        sup.enqueue("m2", "{}").unwrap();
+        (sup, runner)
+    }
+
+    /// Starts `step("m1")` in a thread, waits until the stage runs, preempts it and joins.
+    fn preempt_m1_once(sup: &Arc<Supervisor>, runner: &Arc<Interruptible>) -> StepOutcome {
+        let before = runner.starts.load(Ordering::SeqCst);
+        let bg = sup.clone();
+        let handle = std::thread::spawn(move || bg.step("m1"));
+        while runner.starts.load(Ordering::SeqCst) == before {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(sup.preempt_other("m2").as_deref(), Some("m1"));
+        handle.join().unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_stage_that_finished_as_the_preempt_landed_keeps_its_work() {
+        let (sup, runner) = preempt_lab(true);
+        assert_eq!(
+            preempt_m1_once(&sup, &runner),
+            StepOutcome::Preempted { stage: Stage::Asr }
+        );
+        let job = sup.store().unwrap().get_job("m1").unwrap().unwrap();
+        assert_eq!(job.stages[0].status, StageStatus::Done);
+        assert!(sup.preempt_requested.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preemptions_do_not_use_up_the_crash_budget() {
+        let (sup, runner) = preempt_lab(false);
+        for _ in 0..4 {
+            assert_eq!(
+                preempt_m1_once(&sup, &runner),
+                StepOutcome::Preempted { stage: Stage::Asr }
+            );
+        }
+        let job = sup.store().unwrap().get_job("m1").unwrap().unwrap();
+        assert_eq!(job.stages[0].status, StageStatus::Pending);
+        assert_eq!(job.stages[0].attempts, 0);
+        // A real crash after the preemptions is still retried, not failed.
+        sup.store()
+            .unwrap()
+            .set_stage_status("m1", "asr", StageStatus::Running, None, 5)
+            .unwrap();
+        sup.recover().unwrap();
+        let job = sup.store().unwrap().get_job("m1").unwrap().unwrap();
+        assert_eq!(job.stages[0].status, StageStatus::Pending);
+    }
+
+    #[test]
+    fn a_preempt_during_the_start_up_window_is_not_lost() {
+        let (sup, runner) = preempt_lab(false);
+        // m1 is between planning and taking the run lock.
+        *sup.starting.lock().unwrap() = Some("m1".into());
+        assert_eq!(sup.preempt_other("m2").as_deref(), Some("m1"));
+        assert_eq!(sup.preempt_other("m1"), None);
+        *sup.starting.lock().unwrap() = None;
+        assert_eq!(
+            sup.step("m1").unwrap(),
+            StepOutcome::Preempted { stage: Stage::Asr }
+        );
+        assert_eq!(runner.starts.load(Ordering::SeqCst), 0);
+        assert!(sup.preempt_requested.lock().unwrap().is_empty());
     }
 
     #[test]

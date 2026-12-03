@@ -330,4 +330,44 @@ test.describe("UI polish layout regressions", () => {
     expect(ruleLayout.cbPaddingTop).toBe("0px");
     expect(ruleLayout.cbBorderWidth).toBe("0px");
   });
+
+  test("PublishPanel target rows hug their content without 240px empty gaps and section headings align with //", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/?view=main&backend=mock&rate=0&jobms=80&page=draft&meeting=m5");
+    const panel = page.getByRole("region", { name: "Publishing" });
+    await expect(panel).toBeVisible();
+
+    const inheritHeights = await panel
+      .locator(".target-row .rule-choice .rule-inherit")
+      .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(inheritHeights.length).toBeGreaterThanOrEqual(2);
+    for (const h of inheritHeights) {
+      expect(h).toBeGreaterThan(0);
+      expect(h).toBeLessThan(90);
+    }
+
+    for (const view of ["settings", "record", "projects"]) {
+      await page.goto(`/?window=main&backend=mock&page=${view}`);
+      const glitch = page.locator(".page-head h2 .glitch").first();
+      await expect(glitch).toBeVisible();
+      const metrics = await glitch.evaluate((el) => {
+        const h2 = el.closest("h2")!;
+        const gRect = el.getBoundingClientRect();
+        const hRect = h2.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return {
+          overflowX: style.overflowX,
+          overflowY: style.overflowY,
+          verticalAlign: style.verticalAlign,
+          topDelta: Math.abs(gRect.top - hRect.top),
+        };
+      });
+      expect(metrics.overflowX).toBe("clip");
+      expect(metrics.overflowY).toBe("clip");
+      expect(metrics.verticalAlign).toBe("baseline");
+      expect(metrics.topDelta).toBeLessThanOrEqual(4);
+    }
+  });
 });

@@ -1343,7 +1343,7 @@ export function ProjectSettingsModal({
                         </button>
                       </div>
                     </div>
-                    {github && (
+                    {github ? (
                       <>
                         <div className="field-block">
                           <div className="field-label-row">
@@ -1394,6 +1394,12 @@ export function ProjectSettingsModal({
                           />
                         </div>
                       </>
+                    ) : (
+                      <p className="section-hint">
+                        GitHub publishing is disabled for this project. Enable &ldquo;Commit meeting
+                        reports to the repository&rdquo; above to configure the report folder,
+                        GitHub issues, and publishing rule.
+                      </p>
                     )}
                   </div>
                 )}
@@ -1436,261 +1442,279 @@ export function ProjectSettingsModal({
                     type="button"
                     className="btn btn-small btn-ghost"
                     aria-label="Discord details"
-                    aria-expanded={openTargets.discord && discordRef != null}
+                    aria-expanded={openTargets.discord}
                     onClick={() => setOpenTargets((cur) => ({ ...cur, discord: !cur.discord }))}
                   >
-                    {openTargets.discord && discordRef != null ? "Hide" : "Details"}
+                    {openTargets.discord ? "Hide" : "Details"}
                   </button>
                 </div>
-                {openTargets.discord && discordRef && (
+                {openTargets.discord && (
                   <div className="form" style={{ marginTop: "0.75rem" }}>
-                    <div className="field-group">
-                      <span className="field-label">Delivery mode</span>
-                      <div
-                        className="rule-switch"
-                        role="radiogroup"
-                        aria-label="Discord delivery mode"
-                      >
-                        {(["webhook", "bot"] as const).map((mode, i) => {
-                          const on = (discordRef.bot !== undefined) === (mode === "bot");
-                          return (
-                            <button
-                              key={mode}
-                              ref={(el) => {
-                                modeRefs.current[i] = el;
-                              }}
-                              type="button"
-                              role="radio"
-                              aria-checked={on}
-                              tabIndex={on ? 0 : -1}
-                              className={on ? "btn btn-small" : "btn btn-small btn-ghost"}
-                              onClick={() => !on && setDiscordMode(mode)}
-                              onKeyDown={(e) => onModeKey(e, i)}
-                            >
-                              {mode === "bot" ? "Bot" : "Webhook"}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <FieldProblems issues={issues} path="targets.discord" />
-                    </div>
-
-                    {discordRef.bot ? (
+                    {discordRef ? (
                       <>
-                        <label>
-                          Bot token reference
-                          <input
-                            value={discordRef.bot.token}
-                            placeholder={`cred:discord-bot/${slug}`}
-                            onChange={(e) => patchBot({ token: e.target.value })}
-                          />
-                          <small>
-                            The name of a secret in the Windows Credential Manager, written
-                            cred:name. Store the bot token in Settings &gt; Connectors.
-                          </small>
-                        </label>
-                        <FieldProblems issues={issues} path="targets.discord.bot.token" />
-                        <div className="form-row">
-                          <label>
-                            Server (guild) id
-                            <input
-                              value={discordRef.bot.guild}
-                              inputMode="numeric"
-                              placeholder="111111111111111111"
-                              onChange={(e) => patchBot({ guild: e.target.value })}
-                            />
-                          </label>
-                          <label>
-                            Channel id
-                            <input
-                              value={discordRef.bot.channel}
-                              inputMode="numeric"
-                              placeholder="222222222222222222"
-                              onChange={(e) => patchBot({ channel: e.target.value })}
-                            />
-                          </label>
-                        </div>
-                        <FieldProblems issues={issues} path="targets.discord.bot.guild" />
-                        <FieldProblems issues={issues} path="targets.discord.bot.channel" />
-                        <label className="check">
-                          <input
-                            type="checkbox"
-                            checked={discordRef.bot.thread}
-                            onChange={(e) => patchBot({ thread: e.target.checked })}
-                          />
-                          Open one thread per meeting under the summary
-                        </label>
-                        <label className="check">
-                          <input
-                            type="checkbox"
-                            checked={discordRef.bot.editOnCorrection}
-                            onChange={(e) => patchBot({ editOnCorrection: e.target.checked })}
-                          />
-                          Edit the summary when a correction is published
-                        </label>
-                        <div className="actions">
-                          <button
-                            className="btn btn-small btn-ghost"
-                            type="button"
-                            disabled={botChecking}
-                            onClick={checkDiscordBot}
-                          >
-                            {botChecking ? "Checking…" : "Check channel & permissions"}
-                          </button>
-                        </div>
-                        {botCheckError && (
-                          <p className="error" role="alert">
-                            {botCheckError}
-                          </p>
-                        )}
-                        {botCheck && (
+                        <div className="field-group">
+                          <span className="field-label">Delivery mode</span>
                           <div
-                            className={botCheck.ok ? "secret-result" : "error"}
-                            role={botCheck.ok ? "status" : "alert"}
+                            className="rule-switch"
+                            role="radiogroup"
+                            aria-label="Discord delivery mode"
                           >
-                            <p>{botCheck.message}</p>
-                            {botCheck.missing.length > 0 && (
-                              <p>Missing permissions: {botCheck.missing.join(", ")}.</p>
-                            )}
+                            {(["webhook", "bot"] as const).map((mode, i) => {
+                              const on = (discordRef.bot !== undefined) === (mode === "bot");
+                              return (
+                                <button
+                                  key={mode}
+                                  ref={(el) => {
+                                    modeRefs.current[i] = el;
+                                  }}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={on}
+                                  tabIndex={on ? 0 : -1}
+                                  className={on ? "btn btn-small" : "btn btn-small btn-ghost"}
+                                  onClick={() => !on && setDiscordMode(mode)}
+                                  onKeyDown={(e) => onModeKey(e, i)}
+                                >
+                                  {mode === "bot" ? "Bot" : "Webhook"}
+                                </button>
+                              );
+                            })}
                           </div>
-                        )}
-                        <DiscordInviteBox compact />
-                      </>
-                    ) : (
-                      <>
-                        <div className="field-block">
-                          <div className="field-label-row">
-                            <label htmlFor={webhookRefInputId}>Webhook credential reference</label>
-                            <HelpPopover
-                              title="Credential reference"
-                              text="Use cred:name to reference a Discord webhook stored safely in Windows Credential Manager. Never paste raw webhook URLs here."
-                              recommended="cred:discord/project"
-                            />
-                          </div>
-                          <input
-                            id={webhookRefInputId}
-                            value={discordRef.webhook ?? ""}
-                            placeholder={`cred:discord/${slug}`}
-                            onChange={(e) =>
-                              setTargets({ discord: { ...discordRef, webhook: e.target.value } })
-                            }
-                          />
-                          <FieldProblems issues={issues} path="targets.discord.webhook" />
+                          <FieldProblems issues={issues} path="targets.discord" />
                         </div>
 
-                        {validWebhookRef && (
-                          <div
-                            className="secret-form"
-                            role="form"
-                            aria-label={`Webhook for ${trimmedWebhookRef}`}
-                          >
-                            <p className="token-state">
-                              {isWebhookSet
-                                ? matchedSecret?.masked
-                                  ? `Webhook stored: ${matchedSecret.masked}`
-                                  : "Webhook stored"
-                                : "No webhook stored"}
-                            </p>
-                            <label htmlFor={webhookSecretInputId}>
-                              Discord webhook URL
+                        {discordRef.bot ? (
+                          <>
+                            <label>
+                              Bot token reference
                               <input
-                                id={webhookSecretInputId}
-                                aria-label={`Webhook for ${trimmedWebhookRef}`}
-                                type="password"
-                                autoComplete="off"
-                                spellCheck={false}
-                                value={webhookInput}
-                                placeholder={
-                                  isWebhookSet
-                                    ? "Enter a new value to replace it"
-                                    : "https://discord.com/api/webhooks/…"
-                                }
-                                onChange={(e) => {
-                                  setWebhookInput(e.target.value);
-                                  setWebhookMsg(null);
-                                }}
+                                value={discordRef.bot.token}
+                                placeholder={`cred:discord-bot/${slug}`}
+                                onChange={(e) => patchBot({ token: e.target.value })}
                               />
                               <small>
-                                Stored in Windows Credential Manager under {trimmedWebhookRef}; the
-                                URL is never written to Git or shown again.
+                                The name of a secret in the Windows Credential Manager, written
+                                cred:name. Store the bot token in Settings &gt; Connectors.
                               </small>
                             </label>
-                            {webhookMsg && (
-                              <p
-                                className={webhookMsg.kind === "error" ? "error" : "secret-result"}
-                                role={webhookMsg.kind === "error" ? "alert" : "status"}
-                              >
-                                {webhookMsg.text}
-                              </p>
-                            )}
+                            <FieldProblems issues={issues} path="targets.discord.bot.token" />
+                            <div className="form-row">
+                              <label>
+                                Server (guild) id
+                                <input
+                                  value={discordRef.bot.guild}
+                                  inputMode="numeric"
+                                  placeholder="111111111111111111"
+                                  onChange={(e) => patchBot({ guild: e.target.value })}
+                                />
+                              </label>
+                              <label>
+                                Channel id
+                                <input
+                                  value={discordRef.bot.channel}
+                                  inputMode="numeric"
+                                  placeholder="222222222222222222"
+                                  onChange={(e) => patchBot({ channel: e.target.value })}
+                                />
+                              </label>
+                            </div>
+                            <FieldProblems issues={issues} path="targets.discord.bot.guild" />
+                            <FieldProblems issues={issues} path="targets.discord.bot.channel" />
+                            <label className="check">
+                              <input
+                                type="checkbox"
+                                checked={discordRef.bot.thread}
+                                onChange={(e) => patchBot({ thread: e.target.checked })}
+                              />
+                              Open one thread per meeting under the summary
+                            </label>
+                            <label className="check">
+                              <input
+                                type="checkbox"
+                                checked={discordRef.bot.editOnCorrection}
+                                onChange={(e) => patchBot({ editOnCorrection: e.target.checked })}
+                              />
+                              Edit the summary when a correction is published
+                            </label>
                             <div className="actions">
                               <button
-                                type="button"
                                 className="btn btn-small btn-ghost"
-                                disabled={!isWebhookSet || webhookBusy}
-                                onClick={() => void testDiscordSecret()}
-                              >
-                                Test webhook
-                              </button>
-                              <button
                                 type="button"
-                                className="btn btn-small btn-ghost"
-                                disabled={!isWebhookSet || webhookBusy}
-                                onClick={() => void clearDiscordWebhook()}
+                                disabled={botChecking}
+                                onClick={checkDiscordBot}
                               >
-                                Clear
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-small"
-                                disabled={webhookInput.trim() === "" || webhookBusy}
-                                onClick={() => void storeDiscordWebhook()}
-                              >
-                                Store
+                                {botChecking ? "Checking…" : "Check channel & permissions"}
                               </button>
                             </div>
-                          </div>
-                        )}
-                      </>
-                    )}
+                            {botCheckError && (
+                              <p className="error" role="alert">
+                                {botCheckError}
+                              </p>
+                            )}
+                            {botCheck && (
+                              <div
+                                className={botCheck.ok ? "secret-result" : "error"}
+                                role={botCheck.ok ? "status" : "alert"}
+                              >
+                                <p>{botCheck.message}</p>
+                                {botCheck.missing.length > 0 && (
+                                  <p>Missing permissions: {botCheck.missing.join(", ")}.</p>
+                                )}
+                              </div>
+                            )}
+                            <DiscordInviteBox compact />
+                          </>
+                        ) : (
+                          <>
+                            <div className="field-block">
+                              <div className="field-label-row">
+                                <label htmlFor={webhookRefInputId}>
+                                  Webhook credential reference
+                                </label>
+                                <HelpPopover
+                                  title="Credential reference"
+                                  text="Use cred:name to reference a Discord webhook stored safely in Windows Credential Manager. Never paste raw webhook URLs here."
+                                  recommended="cred:discord/project"
+                                />
+                              </div>
+                              <input
+                                id={webhookRefInputId}
+                                value={discordRef.webhook ?? ""}
+                                placeholder={`cred:discord/${slug}`}
+                                onChange={(e) =>
+                                  setTargets({
+                                    discord: { ...discordRef, webhook: e.target.value },
+                                  })
+                                }
+                              />
+                              <FieldProblems issues={issues} path="targets.discord.webhook" />
+                            </div>
 
-                    <label>
-                      Message template
-                      <select
-                        aria-label="Discord template"
-                        value={discordRef.template ?? ""}
-                        onChange={(e) =>
-                          setTargets({
-                            discord: { ...discordRef, template: e.target.value || undefined },
-                          })
-                        }
-                      >
-                        <option value="">Same as report</option>
-                        {templateNames.map((n) => (
-                          <option key={n} value={n}>
-                            {n}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <div className="field-group">
-                      <span className="field-label">When to publish</span>
-                      <RuleChoice
-                        name="Discord"
-                        target="discord"
-                        value={resolvePublishRule(discordRef.publish, globalRules.discord).mode}
-                        inherit={inheritOf(discordRef.publish, globalRules.discord, () =>
-                          setTargets({ discord: { ...discordRef, publish: undefined } }),
+                            {validWebhookRef && (
+                              <div
+                                className="secret-form"
+                                role="form"
+                                aria-label={`Webhook for ${trimmedWebhookRef}`}
+                              >
+                                <p className="token-state">
+                                  {isWebhookSet
+                                    ? matchedSecret?.masked
+                                      ? `Webhook stored: ${matchedSecret.masked}`
+                                      : "Webhook stored"
+                                    : "No webhook stored"}
+                                </p>
+                                <label htmlFor={webhookSecretInputId}>
+                                  Discord webhook URL
+                                  <input
+                                    id={webhookSecretInputId}
+                                    aria-label={`Webhook for ${trimmedWebhookRef}`}
+                                    type="password"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    value={webhookInput}
+                                    placeholder={
+                                      isWebhookSet
+                                        ? "Enter a new value to replace it"
+                                        : "https://discord.com/api/webhooks/…"
+                                    }
+                                    onChange={(e) => {
+                                      setWebhookInput(e.target.value);
+                                      setWebhookMsg(null);
+                                    }}
+                                  />
+                                  <small>
+                                    Stored in Windows Credential Manager under {trimmedWebhookRef};
+                                    the URL is never written to Git or shown again.
+                                  </small>
+                                </label>
+                                {webhookMsg && (
+                                  <p
+                                    className={
+                                      webhookMsg.kind === "error" ? "error" : "secret-result"
+                                    }
+                                    role={webhookMsg.kind === "error" ? "alert" : "status"}
+                                  >
+                                    {webhookMsg.text}
+                                  </p>
+                                )}
+                                <div className="actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-small btn-ghost"
+                                    disabled={!isWebhookSet || webhookBusy}
+                                    onClick={() => void testDiscordSecret()}
+                                  >
+                                    Test webhook
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-small btn-ghost"
+                                    disabled={!isWebhookSet || webhookBusy}
+                                    onClick={() => void clearDiscordWebhook()}
+                                  >
+                                    Clear
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-small"
+                                    disabled={webhookInput.trim() === "" || webhookBusy}
+                                    onClick={() => void storeDiscordWebhook()}
+                                  >
+                                    Store
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </>
                         )}
-                        disabled={!integrationsLoaded}
-                        disabledReason={
-                          !integrationsLoaded || isDiscordConfigured(discordRef, isWebhookSet)
-                            ? undefined
-                            : UNCONFIGURED_TARGET_HINT.discord
-                        }
-                        onChange={(publish) => setTargets({ discord: { ...discordRef, publish } })}
-                      />
-                    </div>
+
+                        <label>
+                          Message template
+                          <select
+                            aria-label="Discord template"
+                            value={discordRef.template ?? ""}
+                            onChange={(e) =>
+                              setTargets({
+                                discord: { ...discordRef, template: e.target.value || undefined },
+                              })
+                            }
+                          >
+                            <option value="">Same as report</option>
+                            {templateNames.map((n) => (
+                              <option key={n} value={n}>
+                                {n}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <div className="field-group">
+                          <span className="field-label">When to publish</span>
+                          <RuleChoice
+                            name="Discord"
+                            target="discord"
+                            value={resolvePublishRule(discordRef.publish, globalRules.discord).mode}
+                            inherit={inheritOf(discordRef.publish, globalRules.discord, () =>
+                              setTargets({ discord: { ...discordRef, publish: undefined } }),
+                            )}
+                            disabled={!integrationsLoaded}
+                            disabledReason={
+                              !integrationsLoaded || isDiscordConfigured(discordRef, isWebhookSet)
+                                ? undefined
+                                : UNCONFIGURED_TARGET_HINT.discord
+                            }
+                            onChange={(publish) =>
+                              setTargets({ discord: { ...discordRef, publish } })
+                            }
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <p className="section-hint">
+                        Discord publishing is disabled for this project. Enable &ldquo;Post a
+                        summary to a Discord channel&rdquo; above to configure a webhook or bot,
+                        message template, and publishing rule.
+                      </p>
+                    )}
                   </div>
                 )}
               </fieldset>
@@ -1728,23 +1752,31 @@ export function ProjectSettingsModal({
                     type="button"
                     className="btn btn-small btn-ghost"
                     aria-label="Notion details"
-                    aria-expanded={openTargets.notion && notion != null}
+                    aria-expanded={openTargets.notion}
                     onClick={() => setOpenTargets((cur) => ({ ...cur, notion: !cur.notion }))}
                   >
-                    {openTargets.notion && notion != null ? "Hide" : "Details"}
+                    {openTargets.notion ? "Hide" : "Details"}
                   </button>
                 </div>
-                {openTargets.notion && notion && (
+                {openTargets.notion && (
                   <div className="form" style={{ marginTop: "0.75rem" }}>
-                    <NotionTargetFields
-                      cycleId={cycleId}
-                      notion={notion}
-                      globalRule={globalRules.notion}
-                      rulesLoading={!integrationsLoaded}
-                      connectionDirty={notionConnectionDirty}
-                      issues={issues}
-                      onChange={(next) => setTargets({ notion: next })}
-                    />
+                    {notion ? (
+                      <NotionTargetFields
+                        cycleId={cycleId}
+                        notion={notion}
+                        globalRule={globalRules.notion}
+                        rulesLoading={!integrationsLoaded}
+                        connectionDirty={notionConnectionDirty}
+                        issues={issues}
+                        onChange={(next) => setTargets({ notion: next })}
+                      />
+                    ) : (
+                      <p className="section-hint">
+                        Notion task export is disabled for this project. Enable &ldquo;Export tasks
+                        to a Notion database&rdquo; above to configure the integration token,
+                        database ID, property mapping, and publishing rule.
+                      </p>
+                    )}
                   </div>
                 )}
               </fieldset>

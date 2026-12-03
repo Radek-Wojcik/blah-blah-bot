@@ -226,6 +226,17 @@ impl Store {
         Ok(())
     }
 
+    /// Give back the attempt that `Running` counted. A stage interrupted on purpose (not by a
+    /// crash) must not use up the crash budget of `recover`.
+    pub fn release_attempt(&self, meeting_id: &str, stage: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE job_stages SET attempts = MAX(attempts - 1, 0)
+             WHERE meeting_id = ?1 AND stage = ?2",
+            params![meeting_id, stage],
+        )?;
+        Ok(())
+    }
+
     /// Mark a stage `done` without running it, with the reason as a note.
     pub fn mark_stage_skipped(
         &self,
@@ -375,6 +386,18 @@ mod tests {
         assert_eq!(st.attempts, 2);
         assert_eq!(st.status, StageStatus::Failed);
         assert_eq!(st.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn release_attempt_gives_back_one_attempt_and_stops_at_zero() {
+        let s = store_with_meeting();
+        s.create_job("m1", &["asr"], "{}", 10).unwrap();
+        s.set_stage_status("m1", "asr", StageStatus::Running, None, 20)
+            .unwrap();
+        s.release_attempt("m1", "asr").unwrap();
+        s.release_attempt("m1", "asr").unwrap();
+        let st = &s.get_job("m1").unwrap().unwrap().stages[0];
+        assert_eq!(st.attempts, 0);
     }
 
     #[test]

@@ -165,6 +165,15 @@ pub fn run() {
             if !recovered.is_empty() {
                 tracing::warn!(count = recovered.len(), "found interrupted recordings");
             }
+            // An import that a crash left unfinished has no meeting; its folder is removed.
+            if let Ok(root) = state.recordings_root() {
+                let removed = state
+                    .with_store(|s| Ok(project_commands::sweep_abandoned_imports(s, &root)))
+                    .unwrap_or(0);
+                if removed > 0 {
+                    tracing::warn!(count = removed, "removed unfinished import folders");
+                }
+            }
             let settings = state.settings()?;
             app.manage(state);
             handle.state::<AppState>().start_browser(handle.clone());
@@ -280,6 +289,7 @@ pub fn run() {
             project_github::github_repo_status,
             project_github::wizard_create_project_with_github,
             project_commands::import_meeting,
+            project_commands::cancel_import_meeting,
             project_commands::export_meeting_markdown,
             project_commands::save_meeting_note_as,
             project_commands::auto_detect_models,

@@ -39,6 +39,7 @@ import type {
   GlobalVoiceProfile,
   VoiceTrimReport,
   ImportMeetingInput,
+  ImportProgress,
   JobView,
   LanguageSetting,
   LlmKind,
@@ -376,6 +377,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   ]);
   const cycleListeners = new Set<{ cb: () => void }>();
   const emitCycles = () => cycleListeners.forEach((l) => l.cb());
+  const importProgressListeners = new Set<{ cb: (progress: ImportProgress) => void }>();
   const cycleOf = (meetingId: string): string | null => reports.get(meetingId)?.cycleId ?? null;
   let meetings = [...demoMeetings];
   let state: RecordingState = {
@@ -2506,6 +2508,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     },
     reportDefaults: async (cycleId) => cycles.reportDefaults(cycleId),
     openExternalUrl: async () => {},
+    cancelImportMeeting: async () => false,
+    onImportProgress: (cb) => subscribe(importProgressListeners, cb),
     onCyclesChanged: (cb) => subscribe(cycleListeners, cb),
     ...briefing,
 
