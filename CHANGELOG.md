@@ -4,33 +4,9 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / 1.0.0 (stabilization)
+## [1.0.0] - 2026-12-02
 
-Draft notes for 1.0.0. Nothing here is released yet.
-
-### Stabilization
-
-Summary of fixes merged on `stage/8-release` toward 1.0.0:
-
-- New Project wizard: replaced the two-card setup and step-2 GitHub checkbox with three explicit cards in step 1 (new private GitHub repository, local-only on this computer, or connect existing repository; defaulting to GitHub when a token is saved and local otherwise), kept step 2 to report language, default report mode, and local Markdown auto-save, and removed the Discord webhook reference field from the wizard (Discord and Notion are configured in Project settings > Integrations).
-- Record tab: placed the project briefing in the right half from top to bottom with current recording controls above Sources on the left (stacking on narrow windows), made the Record button larger and more prominent, collapsed "Recording tips" behind a keyboard-accessible popover with visible shortcut hints, kept the same checkbox-based Sources list while recording (ticking adds a source live, unticking removes it), and added a per-meeting "Report detail" override (Short / Standard / Detailed, defaulting to the project setting and persisted on the meeting across mid-recording restarts without changing the project setting).
-
-- People and task assignment: recognized direct-address spoken names without voice profiles (preserving spoken names instead of dropping them), split compound names (such as "Aleks i Paulina") into separate participants and consolidated duplicate same-utterance tasks into one multi-assignee task, and refreshed draft summaries, auto-generated titles, and speaker-owned task assignees on any speaker rename while respecting hand-edited titles and approved/locked drafts.
-- Notes quality: the extraction and report prompts have an explicit relevance rule (key decisions and reasons, numbers, deadlines, people, open questions; skip digressions and trivia), and a project setting "Report detail level" (Short, Standard, Detailed; default Standard) changes the length and detail of the report. Each project also gets a hidden, local-only memory (goal, roles, terms, ongoing topics, key decisions) that is learned after approved meetings, used only as background for the model, never published or shown, and can be cleared with "Reset project memory" in the project settings. Note: a `cycle.yaml` that sets `report.detail_level` (written only when it is not `standard`) is rejected by older builds, which do not know the key.
-- Publishing of tasks with both project people and an outside assignee (for example "@Aleks, Paulina"): the Notion export lists the outside name after the participants, and the GitHub issue title names it (mentions are defused) while only real accounts are assigned.
-- Publishing: "When to publish" in Preferences is now a global default per target; a project follows it ("Use global setting") and overrides it only with its own rule. Projects with an explicit rule keep it and can return to the global setting with one click.
-- Project settings > Integrations > GitHub: the "Commit meeting reports to the repository" checkbox (it never stopped publishing) is replaced by a "Project repository" section that shows the local folder and the linked repository or "Local only (no GitHub)". For projects created in the app it offers "Create a new private GitHub repository" (confirm step, nothing is created before it; new command `create_project_github_repo`), "Use another existing repository" and "Disconnect". Moving a linked project to a different repository is refused while the project is busy, tells you in a confirm step that old meetings and issues stay in the old repository and the new one starts empty, and clears the app's issue cache and the local ticks of the old issues (`#N`). The report folder, GitHub issues option and "When to publish" are always visible.
-- Publishing and settings polish: removed empty vertical gaps inside GitHub and Discord target rows in the Publishing panel, aligned section headings consistently on the baseline with the `//` prefix, made Project Settings > Integrations "Details" open independently of the enable checkbox across GitHub, Discord, and Notion with a clear disabled notice, and added `?` help popovers plus field placeholders and hints to the template editor.
-- Sample clip playback: allowed `blob:` in `media-src` in the Tauri CSP so voice sample clips play in the UI.
-- Extraction and draft editing for non-participant assignees: added `assignee_name` for task owners outside the project participant list, preserved outside assignees in briefing merges, added "Add to project people" and clear actions in the draft editor, raised inferred certainty for resolved names, and rejected underscore speaker labels.
-- Global voice profiles across projects: added per-project badges, kept `cycle.yaml`, speaker merges, and renames consistent across projects, reset speaker undo state, and hid own-project suggestions.
-- Speakers and voice profiles: displayed colour-coded recognition confidence percentages with accessible labels on the Speakers tab (hidden when a voice was named after someone other than the match), added a configurable **Voice samples per person** limit (3, 4, or 5; default 5) that only stops profiles from growing (a new sample replaces the weakest automatic one only when it is stronger, in one database transaction, with clip files deleted after commit; profiles that already hold more samples are never shrunk automatically) plus an explicit **Trim now** button with a confirmation, kept manually enrolled samples through learning, trimming and profile merges, hardened clip file removal against paths outside the recordings folder, fixed the speaker-picker search input height, and centred the Voice profiles row action buttons.
-- Hotkeys and navigation: added interactive hotkey capture (pausing global hotkeys while capturing, requiring Ctrl/Alt/Super, rolling back on save failure, reporting registration errors), migrated default hotkeys (`Ctrl+Alt+Shift+F9` / `Ctrl+Alt+Shift+F10`), and added mouse side-button navigation and a `BackButton` (including Settings back navigation).
-- Recording levels and processing queue: switched live recording meters to dBFS with peak hold and decay on silence; polled idle GPU countdowns every second while waiting, tidied the queue view, rejected empty queue numeric fields, and kept dialogs keyboard-safe.
-- Queue preemption, streaming media import, and Queue activity indicator: "Force process" now immediately interrupts any currently running stage (safely resetting it to pending so completed stages and partial work are preserved and resumed afterwards), media import runs asynchronously off the UI thread with bounded streaming memory, live percent/ETA progress, cancellation, and graceful error handling, and the main menu shows a subtle `prefers-reduced-motion`-safe spinner next to Queue while a job is processing. Review fixes: the preempt reaches the worker through the app runner, a stage that finished as the preempt landed keeps its result, preemptions no longer count as crashes, an import cancelled during start-up is not lost, import progress is throttled, a half-built import is invisible and swept after a crash, and the import ETA ignores environment setup.
-- Tasks and "What to discuss next" without a repository: the project briefing also reads the local drafts (`work/draft.json`) of meetings that are not published yet, so a local-only project, and any unpublished meeting of a GitHub project, shows its tasks (marked "Not published yet") and topics. The repository wins when both have a meeting; a task ticked before publishing stays done afterwards and gets no GitHub issue, and "All tasks" for a project without a repository lists these tasks and offers "Connect GitHub…" instead of "Sync GitHub issues". No schema or database change.
-- Optional recorder and worker tuning: added opt-in 100 ms microphone buffer and MMCSS registration (`BBB_MIC_TUNING`), opt-in worker batching and parallel extraction knobs, and indexed diarization turn lookup.
-- Installer hardening (**pending manual verification**): hardened NSIS PE/version metadata, added writable install-directory checks, guarded the uninstall hook in update mode, added an optional signing hook, and switched NSIS compression to `zlib` with `webviewInstallMode: skip`. Clean-machine installation and Windows Defender scanning are still pending manual verification; the installer remains unsigned and triggers SmartScreen/Defender warnings.
+First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, and the fixes and improvements from the last test rounds.
 
 ### Added
 
@@ -53,6 +29,23 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 - Read-only dependency audit script, `deny.toml` and an audit job in CI.
 - `NOTICE` completed with every dependency and downloadable model.
 
+- Learned project report style: the report follows the layout of a project's recent approved meetings, and sections you wrote by hand are kept when the report is regenerated.
+- Task assignment: tasks can be assigned to speakers, to people who are only mentioned in the meeting, and to you (the owner), without guessing when the name is unclear. Assignees outside the project participant list can be added to the project people from the draft editor.
+- Continue recording: a new recording of a project can continue into its newest meeting instead of starting a new one.
+- Hidden project memory and report detail level: each project keeps a local-only memory (goal, roles, terms, ongoing topics, key decisions) that is learned after approved meetings and used only as background for the model, never published or shown. **Reset project memory** in the project settings clears it. A new project setting **Report detail level** (Short, Standard, Detailed) changes the length of the report. A `cycle.yaml` that sets `report.detail_level` is rejected by older versions.
+- Processing queue: **Clear all** for finished entries, finished entries expire after a week, waiting entries are numbered, and a date and time picker sets a scheduled start.
+- **Refresh sources** button on the Record tab, with live polling of audio sources and safer removal of a source.
+- Audio capture of whole application process trees (apps that play sound from child processes) and a system audio fallback when no application session can be captured.
+- Voice profiles: an owner flag marks the profile that is you, a refined layout and a threshold gate for automatic speaker matches.
+- Draft editor: working drag and drop, section limits and an automatic publish view; one tasks panel, a one-per-row meetings list and a recording briefing panel.
+- Notes quality: the extraction and report prompts have an explicit relevance rule (key decisions and reasons, numbers, deadlines, people, open questions; skip digressions and trivia).
+- Optional recorder and worker tuning: opt-in 100 ms microphone buffer and MMCSS registration (`BBB_MIC_TUNING`), opt-in worker batching and parallel extraction settings.
+- New project wizard with three explicit choices in step 1: a new private GitHub repository, only on this computer, or an existing repository. Step 2 keeps the report language, default report mode and local Markdown auto-save; Discord and Notion are set in Project settings.
+- Project settings > Integrations > GitHub has a **Project repository** section: it shows the local folder and the linked repository (or "Local only"), and offers a new private repository, another existing repository and Disconnect. Moving to another repository asks first, is refused while the project is busy, keeps the old meetings and issues in the old repository, and forgets the local ticks of the old issues.
+- Tasks and "What to discuss next" without a repository: the project page also reads the local drafts of meetings that are not published yet and shows their tasks (marked "Not published yet") and topics. A task ticked before publishing stays done afterwards and gets no GitHub issue.
+- Record tab: the project briefing sits in the right half, the Record button is larger, recording tips are behind a popover, sources can be ticked and unticked live, and a per-meeting **Report detail** setting (Short, Standard, Detailed) overrides the project setting.
+- Voice profiles show a colour-coded recognition confidence percentage, a **Voice samples per person** limit (3, 4 or 5) that only stops profiles from growing, and a **Trim now** button with a confirmation.
+- The queue button shows a small activity indicator while a job is processing.
 ### Changed
 
 - Global hotkeys: the defaults are now Ctrl+Alt+Shift+F9 (Record / Stop) and Ctrl+Alt+Shift+F10 (region screenshot); the old Ctrl+Alt+R / Ctrl+Alt+S defaults are migrated once, unless that would give both hotkeys the same shortcut. Both can be recorded by pressing the keys in Settings > Preferences or on the Record tab; the shortcut needs Ctrl, Alt or Super (Shift alone only with F1-F24), global hotkeys are paused while a shortcut is being recorded, and a hotkey that another application has taken is reported on the Record tab.
@@ -65,6 +58,12 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 - Audio after processing: the source audio of a meeting is deleted only once the whole job succeeded and the draft exists (the `audio_cleanup` stage now runs last, after `reduce`), never while a job is unfinished or failed. Transcript, draft, key screenshots and voice sample clips are kept; a media file that an import left in the meeting folder is deleted too. Paths are checked to lie inside the meeting folder, the removed file names are logged, and the cleanup can be repeated safely.
 - Settings: **Keep audio after processing** (off by default, with a help popover) in Settings > Processing replaces the three-way audio retention choice. A value saved by an older version as `keepDays` is read as keep. A project can override the global setting in its project settings (use the global setting, keep, or delete).
 
+- Publishing: "When to publish" in Preferences is a global default per target; a project follows it and overrides it only with its own rule, and can return to the global setting with one click.
+- Voice profiles are global across projects: per-project badges, and renames and merges stay consistent across projects.
+- Recording levels are shown in dBFS with peak hold and decay on silence; idle GPU countdowns update every second, the queue view is tidier and empty queue numeric fields are rejected.
+- Mouse side buttons navigate back, and every sub-page has a back button.
+- Installer hardening: NSIS version metadata, writable install-directory checks, a guarded uninstall step in update mode, an optional signing hook, `zlib` compression and no bundled WebView2 bootstrapper.
+- Automatic processing starts when a recording stops, and failures are reported; a task can have several assignees and the queue runs one job at a time.
 ### Fixed
 
 - Continue recording speakers: appended recording parts now match their diarized speakers against the speaker centroids from earlier parts of the same meeting (persisted in `work/diarize/speaker_centroids.json`), reusing existing speaker IDs, `"Speaker N"` labels, voice profile matches, and manual assignments across both the transcript and the Speakers tab; only unmatched voices create new speaker entries.
@@ -85,6 +84,17 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 - The overlay window is read back after it is placed over the monitors and placed again when the system changed its position or size.
 - The regression report keeps the step summary of partial runs and removes its scratch files.
 
+- Voice sample clips play in the interface (the content security policy allows `blob:` media).
+- Task owners outside the participant list are kept when briefings are merged, resolved names get a higher certainty, and speaker labels with underscores are rejected.
+- Publishing: upstream tracking, pushing to an attached repository, closing issues in sync, topic layout and the Discord report.
+- A project cannot be deleted while a recording of that project is running ("Stop the recording first"); other projects delete normally.
+- Dialogs, popovers, window scaling, the setup wizard and the settings layout were polished; external links open in the default browser.
+- Model downloads from the Hugging Face content delivery hosts work again, and **Find model files** scans the usual model folders.
+- Automatic project setup creates the repository by default (after the confirmation step) and says so when no GitHub account is connected.
+- Declining the recording prompt applies only to the current call; a second call asks again.
+- Tasks with several assignees or an assignee outside the project people are kept and named correctly in drafts, Notion and GitHub issues.
+- The same speakers are recognized after **Continue recording**, and manual speaker decisions are carried over.
+- **Force process** interrupts the running stage and resumes afterwards; media import runs off the interface with percent, time left and cancel, and a half-built import is swept after a crash.
 ### Security
 
 - Model downloads are pinned to one commit per repository, and the turbo Whisper model uses its new repository owner. Models downloaded by earlier versions are downloaded once more.
@@ -98,7 +108,9 @@ Summary of fixes merged on `stage/8-release` toward 1.0.0:
 
 ### Known limitations
 
-- The installer is unsigned. The clean-machine installation test has not been done, and Windows 11 has not been tested.
+- The installer is unsigned. Windows SmartScreen and Windows Defender may show a warning. The clean-machine installation test has not been done, and Windows 11 has not been tested.
+- Term recall (about 35%) and speaker separation error (about 29%) on synthetic meetings miss their targets; treat speaker labels as suggestions.
+- The microphone track of a USB microphone showed discontinuity flags in a 10 hour test although the audio was continuous.
 - The first setup downloads several GB (a processing environment of about 7.4 GB plus models).
 - Quality was measured on synthetic meetings only. The full list is in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
