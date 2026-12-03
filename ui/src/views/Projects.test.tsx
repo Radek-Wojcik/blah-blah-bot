@@ -151,6 +151,11 @@ describe("ProjectsView and ProjectWizard", () => {
     expect(idInput.value).toBe("LUNAR-SCOUT");
 
     await act(async () => {
+      findButton("Only on this computer (no GitHub)").click();
+    });
+    await flush();
+
+    await act(async () => {
       findButton("Next").click();
     });
     await flush();
@@ -163,14 +168,7 @@ describe("ProjectsView and ProjectWizard", () => {
       host.querySelector<HTMLSelectElement>('select[aria-label="Default report mode"]')!,
       "template",
     );
-    await setInputValue(
-      host.querySelector<HTMLInputElement>('input[aria-label="GitHub repository"]')!,
-      "demo-org/lunar-scout",
-    );
-    await setInputValue(
-      host.querySelector<HTMLInputElement>('input[aria-label="Discord webhook reference"]')!,
-      "cred:discord/lunar",
-    );
+    expect(host.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
 
     const localSaveCheckbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     await act(async () => {
@@ -190,8 +188,8 @@ describe("ProjectsView and ProjectWizard", () => {
         name: "Lunar Scout",
         outputLanguage: "en",
         defaultReportMode: "template",
-        githubRepo: "demo-org/lunar-scout",
-        discordWebhookRef: "cred:discord/lunar",
+        githubRepo: null,
+        discordWebhookRef: null,
         localSaveEnabled: true,
       }),
     );
@@ -1705,7 +1703,7 @@ describe("native file dialogs", () => {
       "Lunar Scout",
     );
     await act(async () => {
-      findButton("Connect existing repository / URL").click();
+      findButton("Connect existing repository").click();
     });
     await flush();
     await act(async () => {
