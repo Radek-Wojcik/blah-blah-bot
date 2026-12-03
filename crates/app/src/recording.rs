@@ -799,6 +799,7 @@ mod tests {
             report_template: None,
             meeting_type: Some("budget".into()),
             output_language: Some("pl".into()),
+            detail_level: Some("detailed".into()),
         };
         let req = StartRecordingRequest {
             title: None,
@@ -810,6 +811,51 @@ mod tests {
         let id = recorder.stop().unwrap();
         let guard = store.lock().unwrap();
         assert_eq!(guard.get_report_settings(&id).unwrap(), Some(report));
+    }
+
+    #[test]
+    fn detail_level_override_persists_across_restart_mid_recording() {
+        use recorder::session::ToneBackend;
+        let root = test_tmp::TestDir::new("recording-detail-restart");
+        let db_path = root.path().join("bbb.sqlite");
+        let meeting_id = {
+            let store = Arc::new(Mutex::new(Store::open(&db_path).unwrap()));
+            let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+            let report = ReportSettings {
+                cycle_id: Some("NOMAD".into()),
+                report_mode: Some("auto".into()),
+                detail_level: Some("short".into()),
+                ..ReportSettings::default()
+            };
+            let req = StartRecordingRequest {
+                title: Some("Mid-restart meeting".into()),
+                source_ids: vec!["tone:220".into()],
+                report: None,
+                use_last_report: false,
+            };
+            recorder.start(root.path(), req, report).unwrap();
+            let id = recorder
+                .tick()
+                .and_then(|s| s.meeting_id)
+                .expect("recording active");
+            // The override is written when the recording starts, so it is already on disk
+            // here. Stop cleanly (joins the capture threads) so no WAV handle outlives the
+            // temp dir, then drop the store as a restart would.
+            recorder.stop().unwrap();
+            id
+        };
+
+        let reopened = Store::open(&db_path).unwrap();
+        let stored = reopened
+            .get_report_settings(&meeting_id)
+            .unwrap()
+            .expect("meeting row survived restart");
+        assert_eq!(stored.detail_level.as_deref(), Some("short"));
+        assert_eq!(stored.cycle_id.as_deref(), Some("NOMAD"));
+        // Last report remembered for subsequent sessions must not carry the one-off override.
+        let last = crate::cycles::last_report_of(&stored).expect("last report");
+        let next = crate::cycles::resolve_choice(None, true, Some(&last)).unwrap();
+        assert_eq!(next.detail_level, None);
     }
 
     #[test]

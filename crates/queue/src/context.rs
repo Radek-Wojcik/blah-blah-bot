@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 
 use cycle_store::time::format_utc_date;
 use cycle_store::{
-    build_context, ContextRequest, Cycle, IssueLink, LanguageSetting, OpenIssue, ReportMode,
-    Template, Topic,
+    build_context, ContextRequest, Cycle, DetailLevel, IssueLink, LanguageSetting, OpenIssue,
+    ReportMode, Template, Topic,
 };
 use store::Store;
 
@@ -195,6 +195,11 @@ pub fn prepare_context_with(
         .as_deref()
         .map(|l| parse::<LanguageSetting>(l, "output language"))
         .transpose()?;
+    let detail_level = settings
+        .detail_level
+        .as_deref()
+        .map(|d| parse::<DetailLevel>(d, "detail level"))
+        .transpose()?;
 
     let meeting_dir = env.meeting_root.join(&details.meeting.dir);
     let work = meeting_dir.join("work");
@@ -216,6 +221,7 @@ pub fn prepare_context_with(
     req.template = settings.report_template.as_deref();
     // The meeting's own choice wins over the cycle's default.
     req.output_language = output_language;
+    req.detail_level = detail_level;
     req.previous_dirs = &previous_dirs;
     req.exclude_meeting_id = Some(meeting_id);
     let owner_cycle_id = resolve_owner_cycle_participant_id(store, cycle_id, &data.cycle)?;
@@ -515,6 +521,7 @@ mod tests {
                     cycle_id: Some("TEAM".into()),
                     report_mode: Some("auto".into()),
                     output_language: Some("pl".into()),
+                    detail_level: Some("detailed".into()),
                     ..ReportSettings::default()
                 },
             )
@@ -525,8 +532,9 @@ mod tests {
         assert!(cycle_store::schema::validate(Schema::Context, &ctx).is_empty());
         assert_eq!(ctx["cycle"], "TEAM");
         assert_eq!(ctx["mode"], "auto");
-        // The meeting's choice wins over the cycle's `auto`.
+        // The meeting's choice wins over the cycle's `auto` and `standard`.
         assert_eq!(ctx["output_language"], "pl");
+        assert_eq!(ctx["detail_level"], "detailed");
         assert_eq!(ctx["participants"][0]["id"], "alex");
         assert_eq!(ctx["meeting_date"], "2026-11-13");
     }

@@ -696,6 +696,7 @@ mod tests {
             report_template: None,
             meeting_type: None,
             output_language: None,
+            detail_level: None,
         };
         recorder.start(dir.path(), req, report).unwrap();
         let meeting_id = recorder.stop().unwrap();
@@ -759,6 +760,7 @@ mod tests {
             report_template: None,
             meeting_type: None,
             output_language: None,
+            detail_level: None,
         };
         recorder.start(dir.path(), req, report).unwrap();
         let meeting_id = recorder.stop().unwrap();
@@ -822,6 +824,7 @@ mod tests {
             report_template: None,
             meeting_type: None,
             output_language: None,
+            detail_level: None,
         };
         recorder.start(dir.path(), req, report).unwrap();
         let meeting_id = recorder.stop().unwrap();

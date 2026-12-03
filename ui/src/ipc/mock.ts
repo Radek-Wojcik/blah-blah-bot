@@ -370,7 +370,14 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   const reports = new Map<string, RecordingReport>([
     [
       "m5",
-      { cycleId: "NOMAD", mode: "auto", template: null, meetingType: null, outputLanguage: null },
+      {
+        cycleId: "NOMAD",
+        mode: "auto",
+        template: null,
+        meetingType: null,
+        outputLanguage: null,
+        detailLevel: null,
+      },
     ],
   ]);
   const cycleListeners = new Set<{ cb: () => void }>();
@@ -2064,6 +2071,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         template: null,
         meetingType: req.meetingType ?? null,
         outputLanguage: req.outputLanguage ?? null,
+        detailLevel: null,
       });
       plans.set(id, planLlm(id, undefined));
       const newJob: JobView = {
