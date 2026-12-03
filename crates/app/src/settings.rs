@@ -10,6 +10,9 @@ pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Ctrl+Alt+Shift+F10";
 pub const DEFAULT_SPEAKER_RECOGNITION_THRESHOLD: f32 = 0.75;
 pub const MIN_SPEAKER_RECOGNITION_THRESHOLD: f32 = 0.50;
 pub const MAX_SPEAKER_RECOGNITION_THRESHOLD: f32 = 1.00;
+pub const DEFAULT_VOICE_SAMPLES_PER_PERSON: u32 = 5;
+pub const MIN_VOICE_SAMPLES_PER_PERSON: u32 = 3;
+pub const MAX_VOICE_SAMPLES_PER_PERSON: u32 = 5;
 
 /// How mouse side buttons (X1/X2, back/forward) behave in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -27,6 +30,10 @@ fn default_false() -> bool {
 
 fn default_speaker_recognition_threshold() -> f32 {
     DEFAULT_SPEAKER_RECOGNITION_THRESHOLD
+}
+
+fn default_voice_samples_per_person() -> u32 {
+    DEFAULT_VOICE_SAMPLES_PER_PERSON
 }
 
 /// How a cycle repository came to be registered.
@@ -295,6 +302,9 @@ pub struct Settings {
     /// are auto-approved without manual confirmation.
     #[serde(default = "default_speaker_recognition_threshold")]
     pub speaker_recognition_threshold: f32,
+    /// Maximum voice samples kept per person (3..=5, default 5).
+    #[serde(default = "default_voice_samples_per_person")]
+    pub voice_samples_per_person: u32,
 }
 
 impl Default for Settings {
@@ -314,6 +324,7 @@ impl Default for Settings {
             detection: DetectionSettings::default(),
             publish_rules: publishers::rules::GlobalPublishRules::default(),
             speaker_recognition_threshold: DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+            voice_samples_per_person: DEFAULT_VOICE_SAMPLES_PER_PERSON,
         }
     }
 }
@@ -350,6 +361,18 @@ impl Settings {
         Ok(())
     }
 
+    pub fn validate_voice_samples_per_person(&self) -> Result<(), String> {
+        if !(MIN_VOICE_SAMPLES_PER_PERSON..=MAX_VOICE_SAMPLES_PER_PERSON)
+            .contains(&self.voice_samples_per_person)
+        {
+            return Err(format!(
+                "Voice samples per person must be between {} and {}",
+                MIN_VOICE_SAMPLES_PER_PERSON, MAX_VOICE_SAMPLES_PER_PERSON
+            ));
+        }
+        Ok(())
+    }
+
     /// Load settings; a missing or unreadable file yields the defaults.
     pub fn load(path: &Path) -> Self {
         let mut settings: Self = std::fs::read_to_string(path)
@@ -358,6 +381,9 @@ impl Settings {
             .unwrap_or_default();
         if settings.validate_speaker_recognition_threshold().is_err() {
             settings.speaker_recognition_threshold = DEFAULT_SPEAKER_RECOGNITION_THRESHOLD;
+        }
+        if settings.validate_voice_samples_per_person().is_err() {
+            settings.voice_samples_per_person = DEFAULT_VOICE_SAMPLES_PER_PERSON;
         }
         settings.detection.migrate_legacy_meet();
         if settings.migrate_legacy_hotkeys() {
@@ -378,7 +404,7 @@ impl Settings {
     }
 
     /// These settings with the values only the application changes (the repository list,
-    /// the last report and the paired extensions) taken from `current`, so a settings screen
+    /// the last report, the paired extensions and the voice sample limit) taken from `current`, so a settings screen
     /// that does not know them cannot wipe them.
     pub fn keeping_managed_from(mut self, current: &Settings) -> Self {
         self.cycle_repos = current.cycle_repos.clone();
@@ -386,6 +412,8 @@ impl Settings {
         self.bridge.clients = current.bridge.clients.clone();
         self.detection = current.detection.clone();
         self.publish_rules = current.publish_rules;
+        // Changed only by its own command, so a stale settings form cannot overwrite it.
+        self.voice_samples_per_person = current.voice_samples_per_person;
         self.hotkeys_migrated = true;
         if self.last_source_keys.is_empty() {
             self.last_source_keys = current.last_source_keys.clone();
@@ -495,6 +523,7 @@ mod tests {
                 ..publishers::rules::GlobalPublishRules::default()
             },
             speaker_recognition_threshold: 0.80,
+            voice_samples_per_person: 4,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -843,5 +872,53 @@ mod tests {
                 "{invalid} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn voice_samples_per_person_defaults_to_5_and_validates_3_to_5() {
+        assert_eq!(Settings::default().voice_samples_per_person, 5);
+        let legacy: Settings = serde_json::from_str(r#"{"recordingsDir":"C:\\rec"}"#).unwrap();
+        assert_eq!(legacy.voice_samples_per_person, 5);
+        assert!(legacy.validate_voice_samples_per_person().is_ok());
+
+        for valid in [3u32, 4, 5] {
+            let s = Settings {
+                voice_samples_per_person: valid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_voice_samples_per_person().is_ok(),
+                "{valid} should be valid"
+            );
+        }
+
+        for invalid in [0u32, 1, 2, 6, 20] {
+            let s = Settings {
+                voice_samples_per_person: invalid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_voice_samples_per_person().is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_settings_save_keeps_the_voice_sample_limit() {
+        let current = Settings {
+            voice_samples_per_person: 3,
+            ..Settings::default()
+        };
+        let stale_form = Settings {
+            voice_samples_per_person: 5,
+            ..Settings::default()
+        };
+        assert_eq!(
+            stale_form
+                .keeping_managed_from(&current)
+                .voice_samples_per_person,
+            3
+        );
     }
 }

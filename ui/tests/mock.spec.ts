@@ -551,13 +551,13 @@ test.describe("speakers on the mock backend", () => {
     await expect(page.getByRole("status")).toHaveText("0 of 4 voices named");
 
     const auto = voice(page, "SPEAKER_00");
-    await expect(auto.getByText("Recognized automatically · 83%")).toBeVisible();
+    await expect(auto.getByText("Recognized automatically")).toBeVisible();
     await expect(auto.locator(".voice-name")).toHaveText("Alex Demo");
     const autoClips = auto.getByRole("list", { name: /Sample clips/ });
     await expect(autoClips.getByRole("listitem")).toHaveCount(2);
 
     const suggested = voice(page, "SPEAKER_01");
-    await expect(suggested.getByText("Suggested: Kasia Demo? 61%")).toBeVisible();
+    await expect(suggested.getByText("Suggested: Kasia Demo?")).toBeVisible();
     await expect(suggested.getByRole("button", { name: /^Accept/ })).toBeVisible();
     await expect(suggested.getByRole("button", { name: /^Reject/ })).toBeVisible();
 

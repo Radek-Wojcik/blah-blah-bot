@@ -432,6 +432,13 @@ pub fn save_settings(
     })
 }
 
+/// Change only the "voice samples per person" setting. The general settings form never
+/// changes it (a stale form must not overwrite it), so this is the one way to set it.
+#[tauri::command]
+pub fn set_voice_samples_per_person(state: State<'_, AppState>, value: u32) -> IpcResult<()> {
+    state.set_voice_samples_per_person(value)
+}
+
 /// Unregister the global hotkeys while the UI records a new shortcut.
 #[tauri::command]
 pub fn suspend_hotkeys(app: AppHandle) {

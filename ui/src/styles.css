@@ -1899,7 +1899,7 @@ body.overlay-body::after {
 }
 .person-actions {
   display: grid;
-  grid-template-columns: 96px 68px minmax(132px, auto);
+  grid-template-columns: minmax(108px, auto) minmax(84px, auto) minmax(148px, auto);
   gap: 6px;
   align-items: center;
 }
@@ -4353,4 +4353,74 @@ a.task-issue-num:hover {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
+}
+
+/* ---------- Speakers confidence, picker search, voice-profile buttons & sample cap (P9) ---------- */
+.voice-confidence {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+.voice-confidence-green {
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.14);
+}
+.voice-confidence-orange {
+  color: #f97316;
+  background: rgba(249, 115, 22, 0.14);
+}
+.voice-confidence-yellow {
+  color: #eab308;
+  background: rgba(234, 179, 8, 0.14);
+}
+.voice-confidence-red {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.speaker-picker-search {
+  flex: 0 0 auto;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 0.4em 0.6em;
+  line-height: 1.4;
+  box-sizing: border-box;
+}
+
+.person-action-btn,
+.person-tag-remove,
+.person-add-project {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.person-action-btn {
+  padding: 0.4em 0.85em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.voice-sample-limit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+}
+.voice-sample-limit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+}
+.voice-sample-limit-row select {
+  width: auto;
+  min-width: 120px;
+  padding: 0.25em 0.6em;
 }
