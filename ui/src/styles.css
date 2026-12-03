@@ -4549,6 +4549,8 @@ a.task-issue-num:hover {
     right: auto;
     left: 0;
   }
+}
+
 /* P8 polish: Publishing panel flex sizing (B-23) and section heading baseline alignment (B-16) */
 .target-row .rule-choice .rule-inherit,
 .rule-choice .rule-inherit,
