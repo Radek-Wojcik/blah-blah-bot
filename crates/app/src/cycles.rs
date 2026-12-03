@@ -2058,6 +2058,33 @@ pub fn find_participant(store: &Store, id: &str) -> IpcResult<Option<Participant
     Ok(store.list_participants()?.into_iter().find(|p| p.id == id))
 }
 
+/// Splits compound person names like `"Aleks i Paulina"` or `"Aleks, Paulina"` into
+/// separate participant names. Single full names like `"Aleksandra Kowalska"` stay intact.
+pub fn split_participant_names(raw: &str) -> Vec<String> {
+    cycle_store::draft::split_person_names(raw)
+}
+
+/// Adds one or more people (splitting compound names like `"Aleks i Paulina"`) to a cycle
+/// in `cycle.yaml` and in the store. Existing people with the same name are reused.
+pub fn add_cycle_participants(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    cycle_id: &str,
+    raw_name: &str,
+) -> IpcResult<Vec<ParticipantInfo>> {
+    let names = split_participant_names(raw_name);
+    if names.is_empty() {
+        return Ok(vec![add_cycle_participant(
+            repos, store, cycle_id, raw_name,
+        )?]);
+    }
+    let mut added = Vec::with_capacity(names.len());
+    for name in names {
+        added.push(add_cycle_participant(repos, store, cycle_id, &name)?);
+    }
+    Ok(added)
+}
+
 /// Adds a person to a cycle: into `cycle.yaml` (through `cycle-store`, validated) and into
 /// the store. A person with the same name (ignoring case) is reused. Returns the stored row
 /// whose `id` is the key voices are assigned to.

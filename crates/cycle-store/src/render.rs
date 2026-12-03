@@ -217,36 +217,35 @@ fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> S
         return format!("Everyone{mark}");
     }
     let effective = item.effective_assignees();
-    if !effective.is_empty() {
-        let labels: Vec<String> = effective
-            .iter()
-            .map(|id| {
-                let person = participants.iter().find(|p| p.id == *id);
-                if let Some(mention) = person.filter(|_| discord).and_then(discord_mention) {
-                    return mention;
-                }
-                let name = person.map_or(*id, |p| p.name.as_str());
-                format!("@{name}")
-            })
-            .collect();
-        return format!("{}{mark}", labels.join(", "));
-    }
     let outside = item
         .assignee_name
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty());
-    match outside {
-        Some(name) => {
-            let safe_name = if discord {
-                defuse_discord_mentions(name)
-            } else {
-                name.to_string()
-            };
-            format!("@{safe_name}{mark}")
-        }
-        None => "@?".to_string(),
+    let mut labels: Vec<String> = effective
+        .iter()
+        .map(|id| {
+            let person = participants.iter().find(|p| p.id == *id);
+            if let Some(mention) = person.filter(|_| discord).and_then(discord_mention) {
+                return mention;
+            }
+            let name = person.map_or(*id, |p| p.name.as_str());
+            format!("@{name}")
+        })
+        .collect();
+    // A person outside the cycle (spoken name) is shown next to the participants.
+    if let Some(name) = outside {
+        let safe_name = if discord {
+            defuse_discord_mentions(name)
+        } else {
+            name.to_string()
+        };
+        labels.push(format!("@{safe_name}"));
     }
+    if labels.is_empty() {
+        return "@?".to_string();
+    }
+    format!("{}{mark}", labels.join(", "))
 }
 
 fn due_label(item: &Item) -> String {
@@ -744,12 +743,12 @@ mod tests {
         );
         named.assignee_name = Some("   ".into());
         assert_eq!(item_line(&named, &p, Variant::Chat), "- Ping (@?, due ?)");
-        // A participant id wins over a name.
+        // A mixed assignment shows the participant and the outside name.
         named.assignee = Some("alex".into());
         named.assignee_name = Some("Marta Outside".into());
         assert_eq!(
             item_line(&named, &p, Variant::Chat),
-            "- Ping (@Alex Example, due ?)"
+            "- Ping (@Alex Example, @Marta Outside, due ?)"
         );
     }
 

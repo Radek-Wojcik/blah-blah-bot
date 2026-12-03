@@ -83,7 +83,10 @@ not restate the quote in it.
 - A commitment is one person taking one action. Every time someone accepts or takes a task, \
 that is a commitment, even when the same action was already reported for another person or \
 with another due date earlier in the meeting: report each one as a separate item with its own \
-assignee and due date, and do not skip the later ones.
+assignee and due date, and do not skip the later ones. The exception is one shared task that \
+several people take together in one breath ("Aleks i Paulina przygotują prezentację"): report \
+it as ONE task with all people in `assignees` (or comma-separated names in `assignee_name` \
+for people not in Participants), never as duplicates.
 - The `text` of a task is a verb in the infinitive followed by its object, taken from the \
 speech: "zamówić moduł GNSS", "send the report to the client". Never use a noun form \
 ("zamówienie modułu"), a full sentence or the name of the person. Leave the assignee and the \
