@@ -37,6 +37,7 @@ import type {
   CycleDto,
   DetectedModels,
   GlobalVoiceProfile,
+  VoiceTrimReport,
   ImportMeetingInput,
   ImportProgress,
   JobView,
@@ -341,6 +342,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     localSaveDir: "",
     lastSourceKeys: [],
     speakerRecognitionThreshold: 0.75,
+    voiceSamplesPerPerson: 5,
   };
   /** Projects whose hidden memory was reset (the mock holds no memory content). */
   const memoryForgotten = new Set<string>();
@@ -481,6 +483,22 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     [keyOf("NOMAD", "jan"), { sampleCount: 2, speechMs: 7 * MIN + 45_000 }],
     [keyOf("NOMAD", "kasia"), { sampleCount: 3, speechMs: 11 * MIN + 5_000 }],
   ]);
+  /** What "Trim now" removes at this limit: the samples above it (the mock has no manual ones). */
+  const trimPlan = (maxSamples: number): VoiceTrimReport => {
+    const people: VoiceTrimReport["people"] = [];
+    for (const c of cycles.listCycles().filter((x) => x.valid)) {
+      for (const p of cycles.participants(c.id)) {
+        const id = keyOf(c.id, p.id);
+        const over = (stats.get(id)?.sampleCount ?? 0) - maxSamples;
+        if (over > 0) people.push({ id, name: p.name, samples: over, clips: over });
+      }
+    }
+    return {
+      samples: people.reduce((n, p) => n + p.samples, 0),
+      clips: people.reduce((n, p) => n + p.clips, 0),
+      people,
+    };
+  };
   const extraProjects = new Map<string, Set<string>>();
   let ownerProfileId: string | null = null;
   const removedProjects = new Map<string, Set<string>>();
@@ -1435,6 +1453,21 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           if (v.suggestedParticipantId === participantId) v.suggestedParticipantId = null;
         }
     },
+    setVoiceSamplesPerPerson: async (value: number) => {
+      if (!Number.isInteger(value) || value < 3 || value > 5) {
+        fail("invalid", "Voice samples per person must be between 3 and 5");
+      }
+      settings.voiceSamplesPerPerson = value;
+    },
+    previewVoiceTrim: async (maxSamples: number): Promise<VoiceTrimReport> => trimPlan(maxSamples),
+    trimVoiceSamples: async (maxSamples: number): Promise<VoiceTrimReport> => {
+      const plan = trimPlan(maxSamples);
+      for (const person of plan.people) {
+        const st = stats.get(person.id);
+        if (st) stats.set(person.id, { ...st, sampleCount: st.sampleCount - person.samples });
+      }
+      return plan;
+    },
     deleteVoiceData: async () => {
       // Participants stay; profiles, detected voices and clips go.
       voices.clear();
@@ -1755,6 +1788,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         ...(s.speakerRecognitionThreshold === undefined
           ? {}
           : { speakerRecognitionThreshold: s.speakerRecognitionThreshold }),
+        // voiceSamplesPerPerson is changed only by setVoiceSamplesPerPerson (as in the app).
       });
     },
     saveLastSources: async (keys: string[]) => {

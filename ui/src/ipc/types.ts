@@ -140,6 +140,8 @@ export interface Settings {
   publishRules?: GlobalPublishRules;
   /** Cosine similarity threshold (0.50..=1.00) for auto-approving speaker recognition matches. */
   speakerRecognitionThreshold?: number;
+  /** Maximum voice samples kept per person (3..=5, default 5). */
+  voiceSamplesPerPerson?: number;
 }
 
 export type GeneralSettings = Settings;
@@ -629,6 +631,8 @@ export interface VoiceView {
   decision: VoiceDecision;
   /** Cosine similarity of the match, 0 to 1. */
   score?: number | null;
+  /** The person the matcher found, even after the user named the voice after somebody else. */
+  matchedParticipantId?: string | null;
   suggestedParticipantId?: string | null;
   suggestedParticipantName?: string | null;
   suggestedFromProjects?: string[];
@@ -1683,6 +1687,23 @@ export interface DetectedModels {
   visionModels: string[];
   visionPairs?: DetectedVisionModel[];
   defaultLocalSaveDir: string;
+}
+
+/** One person affected by "Trim now" in Settings > Voice profiles. */
+export interface VoiceTrimPerson {
+  id: string;
+  name: string;
+  /** Automatic voice samples removed (or about to be). */
+  samples: number;
+  /** Clip recordings removed with them. */
+  clips: number;
+}
+
+/** What "Trim now" removes (a preview) or removed. Manually enrolled samples are never included. */
+export interface VoiceTrimReport {
+  samples: number;
+  clips: number;
+  people: VoiceTrimPerson[];
 }
 
 export interface GlobalVoiceProfile {
