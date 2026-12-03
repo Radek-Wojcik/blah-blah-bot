@@ -422,6 +422,7 @@ fn start_recording(world: &World) {
                 report_template: None,
                 meeting_type: None,
                 output_language: None,
+                detail_level: None,
             },
         )
         .unwrap();
