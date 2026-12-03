@@ -944,3 +944,97 @@ def test_recognized_voice_that_is_not_a_participant_does_not_get_the_owner() -> 
     warnings = assignment.resolve_item_assignment(item, _ctx(owner_id="radek"), speaker_kind="user")
     assert item["assignee"] is None
     assert [w["code"] for w in warnings] == ["assignee_unknown"]
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Aleks, you do the deployment checklist.",
+        "Aleks, zrób checklistę wdrożenia.",
+        "Aleks, ty przygotujesz raport.",
+    ],
+)
+def test_direct_address_assigns_spoken_name_without_voice_profile(quote: str) -> None:
+    item = _task_item(quote, speaker="Speaker 1", track="discord")
+    warnings = assignment.resolve_item_assignment(item, _ctx(owner_id="radek"))
+    assert item["assignee"] is None
+    assert item["assignee_name"] == "Aleks"
+    assert item["certainty"]["assignee"] == "stated"
+    assert [w["code"] for w in warnings] == ["assignee_unknown"]
+
+
+def test_direct_address_matches_existing_participant_by_name() -> None:
+    people = [*PARTICIPANTS, {"id": "aleks", "name": "Aleksander Nowak"}]
+    item = _task_item("Aleks, you do the slides.", speaker="Speaker 1", track="discord")
+    warnings = assignment.resolve_item_assignment(item, _ctx(participants=people, owner_id="radek"))
+    assert warnings == []
+    assert item["assignee"] == "aleks"
+    assert item["assignee_name"] is None
+    assert item["certainty"]["assignee"] == "stated"
+
+
+def test_model_spoken_name_in_assignee_field_is_kept_as_assignee_name() -> None:
+    item = _task_item("Omówiliśmy budżet.", assignee="Aleks")
+    assignment.normalize_item_assignees(item, PARTICIPANTS)
+    assert item["assignee"] is None
+    assert item["assignee_name"] == "Aleks"
+    assert item["certainty"]["assignee"] == "inferred"
+
+
+def test_compound_names_split_into_separate_participants_or_names() -> None:
+    people = [
+        {"id": "aleks", "name": "Aleks"},
+        {"id": "paulina", "name": "Paulina"},
+    ]
+    # Both in participants -> one task with two assignees.
+    it_both = _task_item("Aleks i Paulina przygotują prezentację.", assignee_name="Aleks i Paulina")
+    warnings = assignment.resolve_item_assignment(it_both, _ctx(participants=people))
+    assert warnings == []
+    assert it_both["assignee"] == "aleks"
+    assert it_both["assignees"] == ["aleks", "paulina"]
+    assert it_both["assignee_name"] is None
+
+    # Compound assignee_name in normalize_item_assignees splits into both participants.
+    it_norm = _task_item("Prezentacja.", assignee_name="Aleks i Paulina")
+    warnings_norm = assignment.normalize_item_assignees(it_norm, people)
+    assert warnings_norm == []
+    assert it_norm["assignee"] == "aleks"
+    assert it_norm["assignees"] == ["aleks", "paulina"]
+    assert it_norm["assignee_name"] is None
+
+    # Neither in participants -> split into comma-separated separate names, never "Aleks i Paulina".
+    it_out = _task_item("Aleks i Paulina przygotują prezentację.", assignee_name="Aleks i Paulina")
+    assignment.normalize_item_assignees(it_out, PARTICIPANTS)
+    assert it_out["assignee"] is None
+    assert it_out["assignees"] == []
+    assert it_out["assignee_name"] == "Aleks, Paulina"
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Słuchaj, zrób checklistę wdrożenia.",
+        "Wiesz, sprawdź budżet.",
+        "Proszę, przygotuj raport.",
+        "Okay, check the deployment.",
+        "Guys, update the board.",
+        "Team, update the board.",
+    ],
+)
+def test_vocative_filler_words_do_not_create_fake_people(quote: str) -> None:
+    item = _task_item(quote, speaker="Speaker 1", track="discord")
+    assignment.resolve_item_assignment(item, _ctx(owner_id="radek"))
+    assert item["assignee_name"] is None
+    assert item["assignee"] is None
+
+
+def test_aleks_does_not_cross_ola_and_olek() -> None:
+    people = [{"id": "aleks", "name": "Aleks"}, {"id": "ola", "name": "Ola"}]
+    item = _task_item("Ola zrobi raport.", speaker="Speaker 1", track="discord")
+    warnings = assignment.resolve_item_assignment(item, _ctx(participants=people, owner_id="radek"))
+    assert item["assignee"] == "ola"
+    assert not any(w["code"] == "assignee_ambiguous" for w in warnings)
+    people2 = [{"id": "aleks", "name": "Aleks"}, {"id": "olek", "name": "Olek"}]
+    item2 = _task_item("Olek zrobi raport.", speaker="Speaker 1", track="discord")
+    assignment.resolve_item_assignment(item2, _ctx(participants=people2, owner_id="radek"))
+    assert item2["assignee"] == "olek"
