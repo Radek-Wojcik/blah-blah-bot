@@ -38,7 +38,8 @@ export function CycleTasksView(props: { cycleId: string; repoId: string }) {
     return (
       <p className="empty">
         This project&apos;s repository is not linked to a GitHub repository, so there are no issues
-        to show. Link it in the project settings, under Integrations.
+        to show; the tasks of its meetings are on the project page. Connect GitHub in the project
+        settings, under Integrations.
       </p>
     );
   }

@@ -708,6 +708,72 @@ pub fn accept_new(repos: &[CycleRepoSetting], meeting_dir: &Path) -> IpcResult<D
     view_of(repos, meeting_dir, &draft, &files)
 }
 
+fn is_meeting_published_in_repo(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    meeting_id: &str,
+) -> IpcResult<bool> {
+    let Some(located) = cycles::locate(repos, cycle_id)? else {
+        return Ok(false);
+    };
+    let configured = located.entry.cycle.as_ref().map(Cycle::meetings_path);
+    for base in configured
+        .into_iter()
+        .chain([cycle_store::DEFAULT_MEETINGS_PATH])
+    {
+        if let Ok(dir) = located.repo.meetings_dir_at(base, cycle_id) {
+            if cycle_store::meeting_ids_in(&dir).contains(meeting_id) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn forget_unpublished_draft_ticks(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    meeting_id: &str,
+    delete: impl FnOnce(&str, &str) -> IpcResult<usize>,
+) {
+    match is_meeting_published_in_repo(repos, cycle_id, meeting_id) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(
+                cycle = %cycle_id,
+                meeting = %meeting_id,
+                error = %e.message,
+                "could not check whether the meeting is published; keeping draft ticks"
+            );
+            return;
+        }
+    }
+    if let Err(e) = delete(cycle_id, &format!("draft:{meeting_id}/")) {
+        tracing::warn!(
+            error = %e.message,
+            "could not forget the ticks of the replaced draft"
+        );
+    }
+}
+
+fn forget_deleted_item_tick(
+    cycle_id: &str,
+    meeting_id: &str,
+    item_id: &str,
+    delete: impl FnOnce(&str, &str) -> IpcResult<usize>,
+) {
+    let key = cycle_store::draft_key(meeting_id, item_id);
+    if let Err(e) = delete(cycle_id, &key) {
+        tracing::warn!(
+            cycle = %cycle_id,
+            key = %key,
+            error = %e.message,
+            "could not forget the tick of the deleted draft item"
+        );
+    }
+}
+
 /// Keeps the edited draft and throws the newer one away.
 pub fn discard_new(repos: &[CycleRepoSetting], meeting_dir: &Path) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
@@ -808,6 +874,11 @@ pub fn delete_draft_item(
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
     let view = delete_item(&state.cycle_repos(), &dir, &item_id);
+    if let Ok(v) = &view {
+        forget_deleted_item_tick(&v.draft.cycle, &v.draft.meeting_id, &item_id, |c, k| {
+            state.with_store(|s| s.delete_task_completion(c, k))
+        });
+    }
     after(&app, &meeting_id, view)
 }
 
@@ -866,7 +937,17 @@ pub fn accept_new_draft(
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
-    let view = accept_new(&state.cycle_repos(), &dir);
+    let repos = state.cycle_repos();
+    let view = accept_new(&repos, &dir);
+    if let Ok(v) = &view {
+        // The new draft numbers its items from `i1` again, so the ticks the user made on the
+        // old items (`draft:<meeting id>/<item>`) would land on different tasks — unless the
+        // meeting is already published in the repository, where those ticks are still needed
+        // as aliases of `<folder>/<item>`.
+        forget_unpublished_draft_ticks(&repos, &v.draft.cycle, &v.draft.meeting_id, |c, p| {
+            state.with_store(|s| s.delete_task_completions_with_prefix(c, p))
+        });
+    }
     after(&app, &meeting_id, view)
 }
 
@@ -1640,5 +1721,175 @@ mod tests {
             .find(|i| i.text == "Team retro")
             .unwrap();
         assert!(added.assign_everyone);
+    }
+
+    #[test]
+    fn accept_new_forgets_ticks_only_when_meeting_is_not_published_in_repo() {
+        let (lab, dir) = lab_with_draft();
+        let draft = DraftFiles::new(&dir).load().unwrap();
+        let mid = draft.meeting_id.clone();
+        let cycle = draft.cycle.clone();
+        let new_path = dir.join("work").join("draft.new.json");
+
+        // Case 1: not yet published in the repo -> draft ticks for this meeting are deleted.
+        fs::write(&new_path, serde_json::to_vec(&draft.to_value()).unwrap()).unwrap();
+        lab.store
+            .set_task_done(&cycle, &cycle_store::draft_key(&mid, "i1"), true, None, 10)
+            .unwrap();
+        lab.store
+            .set_task_done(&cycle, "draft:other/i1", true, None, 10)
+            .unwrap();
+        let view = accept_new(lab.repos(), &dir).unwrap();
+        forget_unpublished_draft_ticks(
+            lab.repos(),
+            &view.draft.cycle,
+            &view.draft.meeting_id,
+            |c, p| {
+                lab.store
+                    .delete_task_completions_with_prefix(c, p)
+                    .map_err(Into::into)
+            },
+        );
+        let keys: Vec<String> = lab
+            .store
+            .list_task_completion_rows(&cycle)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        assert_eq!(keys, ["draft:other/i1"]);
+
+        // Case 2: already published in the repo (meeting.json present) -> draft ticks are kept.
+        let published = lab.repo().meetings_dir(&cycle).unwrap().join(&draft.date);
+        fs::create_dir_all(&published).unwrap();
+        fs::write(
+            published.join("meeting.json"),
+            serde_json::to_vec(&draft.to_value()).unwrap(),
+        )
+        .unwrap();
+        fs::write(&new_path, serde_json::to_vec(&draft.to_value()).unwrap()).unwrap();
+        lab.store
+            .set_task_done(&cycle, &cycle_store::draft_key(&mid, "i1"), true, None, 20)
+            .unwrap();
+        let view = accept_new(lab.repos(), &dir).unwrap();
+        forget_unpublished_draft_ticks(
+            lab.repos(),
+            &view.draft.cycle,
+            &view.draft.meeting_id,
+            |c, p| {
+                lab.store
+                    .delete_task_completions_with_prefix(c, p)
+                    .map_err(Into::into)
+            },
+        );
+        let mut keys: Vec<String> = lab
+            .store
+            .list_task_completion_rows(&cycle)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [cycle_store::draft_key(&mid, "i1"), "draft:other/i1".into()]
+        );
+    }
+
+    #[test]
+    fn deleting_a_draft_item_clears_its_tick_so_a_reused_id_starts_open() {
+        let (lab, dir) = lab_with_draft();
+        let added = add_item(
+            lab.repos(),
+            &dir,
+            NewItemDto {
+                item_type: ItemType::Task,
+                text: "First manual task".into(),
+                assignee: Some("alex".into()),
+                assignees: vec![],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let mid = added.draft.meeting_id.clone();
+        let cycle = added.draft.cycle.clone();
+        let u001 = added
+            .draft
+            .items
+            .iter()
+            .find(|i| i.text == "First manual task")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(u001, "u001");
+
+        // Tick u001 done locally.
+        let key = cycle_store::draft_key(&mid, &u001);
+        lab.store
+            .set_task_done(&cycle, &key, true, None, 10)
+            .unwrap();
+
+        // Delete u001 and clear its completion row (as delete_draft_item does).
+        let after_del = delete_item(lab.repos(), &dir, &u001).unwrap();
+        forget_deleted_item_tick(
+            &after_del.draft.cycle,
+            &after_del.draft.meeting_id,
+            &u001,
+            |c, k| lab.store.delete_task_completion(c, k).map_err(Into::into),
+        );
+
+        // Add a new task: add_item reuses u001, and it must be open in the briefing.
+        let readded = add_item(
+            lab.repos(),
+            &dir,
+            NewItemDto {
+                item_type: ItemType::Task,
+                text: "Replacement manual task".into(),
+                assignee: Some("alex".into()),
+                assignees: vec![],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let reused = readded
+            .draft
+            .items
+            .iter()
+            .find(|i| i.text == "Replacement manual task")
+            .unwrap();
+        assert_eq!(reused.id, "u001");
+
+        let loaded_draft = DraftFiles::new(&dir).load().unwrap();
+        let repos = lab.repos().to_vec();
+        let source = crate::briefing::CycleStoreSource::new(move || repos.clone());
+        let mut briefing = crate::briefing::build_briefing_with(
+            &source,
+            lab.repos(),
+            &cycle,
+            false,
+            1_794_000_000_000,
+            crate::briefing::LocalDrafts::Loaded(&[loaded_draft]),
+        )
+        .unwrap();
+        let completions = lab.store.list_task_completion_rows(&cycle).unwrap();
+        crate::briefing::apply_task_completions(&mut briefing, &completions);
+
+        let open_ids: Vec<&str> = briefing
+            .groups
+            .iter()
+            .flat_map(|g| g.tasks.iter().map(|t| t.id.as_str()))
+            .collect();
+        assert!(
+            open_ids.contains(&key.as_str()),
+            "reused u001 should be open, open={open_ids:?}"
+        );
+        assert!(
+            !briefing.done.iter().any(|t| t.id == key),
+            "reused u001 must not inherit the deleted item's completion"
+        );
     }
 }

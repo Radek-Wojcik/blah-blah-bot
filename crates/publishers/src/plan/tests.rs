@@ -56,6 +56,7 @@ struct Case {
     existing: Vec<OutboxOp>,
     anchors: BTreeMap<String, String>,
     speakers_confirmed: bool,
+    locally_done: Vec<String>,
 }
 
 impl Case {
@@ -79,6 +80,7 @@ impl Case {
             existing: vec![],
             anchors: BTreeMap::from([("i1".to_string(), "t-00-12-25".to_string())]),
             speakers_confirmed: true,
+            locally_done: vec![],
         }
     }
 
@@ -100,6 +102,7 @@ impl Case {
             trigger,
             targets,
             speakers_confirmed: self.speakers_confirmed,
+            locally_done: &self.locally_done,
         })
     }
 
@@ -893,4 +896,25 @@ fn auto_mode_blocks_when_speakers_unconfirmed_while_explicit_approval_is_unaffec
     let explicit_plan = approval_case.explicit(&[PublishTarget::Github, PublishTarget::Discord]);
     assert!(explicit_plan.blocks.is_empty());
     assert!(!explicit_plan.ops.is_empty());
+}
+
+#[test]
+fn a_task_ticked_done_in_the_app_gets_no_issue_and_the_note_says_so() {
+    let mut case = Case::new(cycle(None, None));
+    let before = case.explicit(&GITHUB);
+    assert!(keys(&before).contains(&"issue:i1") && keys(&before).contains(&"issue:i2"));
+
+    case.locally_done = vec!["i1".into()];
+    let plan = case.explicit(&GITHUB);
+    assert!(!keys(&plan).contains(&"issue:i1"), "{:?}", keys(&plan));
+    assert!(keys(&plan).contains(&"issue:i2"));
+    assert!(
+        keys(&plan).contains(&"commit"),
+        "the meeting is still committed"
+    );
+    assert_eq!(plan.summary.issues.len(), 1);
+    assert!(plan
+        .notes
+        .iter()
+        .any(|n| n.starts_with("1 done task will not get a GitHub issue")));
 }

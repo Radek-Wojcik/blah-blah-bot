@@ -505,6 +505,70 @@ export function ProjectDetailView({
     }
   };
 
+  const briefingTaskLists = (
+    <>
+      {!briefing && !error && <p className="empty">Loading tasks…</p>}
+
+      {briefing && sortedTasks.length === 0 && (
+        <p className="empty">No open tasks for this project.</p>
+      )}
+
+      {briefing && topTasks.length > 0 && (
+        <ol className="cycle-rows" aria-label="Open tasks">
+          {topTasks.map((item, i) => (
+            <BriefingTaskRow
+              key={item.task.id}
+              item={item}
+              index={i + 1}
+              today={briefing.today}
+              onToggleDone={toggleTaskDone}
+              onRemove={removeTaskFromList}
+            />
+          ))}
+        </ol>
+      )}
+
+      {briefing && extraTasks.length > 0 && (
+        <details className="brief-done">
+          <summary>
+            Show {extraTasks.length} more {extraTasks.length === 1 ? "task" : "tasks"}
+          </summary>
+          <ol className="cycle-rows" start={TASKS_INITIAL_LIMIT + 1} aria-label="More tasks">
+            {extraTasks.map((item, i) => (
+              <BriefingTaskRow
+                key={item.task.id}
+                item={item}
+                index={TASKS_INITIAL_LIMIT + i + 1}
+                today={briefing.today}
+                onToggleDone={toggleTaskDone}
+                onRemove={removeTaskFromList}
+              />
+            ))}
+          </ol>
+        </details>
+      )}
+
+      {briefing && (
+        <CollapsibleDoneList
+          resetKey={cycleId}
+          items={visibleDoneBriefingTasks}
+          ariaLabel="Done tasks"
+          renderItem={(t, idx) => (
+            <BriefingTaskRow
+              key={t.id}
+              item={{ task: t, assignee: "Completed" }}
+              index={idx}
+              today={briefing.today}
+              done
+              onToggleDone={toggleTaskDone}
+              onRemove={removeTaskFromList}
+            />
+          )}
+        />
+      )}
+    </>
+  );
+
   const title = details?.cycle.name ?? briefing?.cycleName ?? "Project";
 
   return (
@@ -600,14 +664,25 @@ export function ProjectDetailView({
                 >
                   {showAllTasks ? "Urgent briefing" : "All tasks"}
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  disabled={syncingIssues || !details?.repoId}
-                  onClick={() => void handleSyncIssues()}
-                >
-                  {syncingIssues ? "Syncing…" : "Sync GitHub issues"}
-                </button>
+                {tasks &&
+                  (!tasks.repo ? (
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() => setSettingsOpen(true)}
+                    >
+                      Connect GitHub…
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      disabled={syncingIssues || !details?.repoId}
+                      onClick={() => void handleSyncIssues()}
+                    >
+                      {syncingIssues ? "Syncing…" : "Sync GitHub issues"}
+                    </button>
+                  ))}
               </span>
             </div>
 
@@ -630,10 +705,13 @@ export function ProjectDetailView({
               !tasks ? (
                 <p className="empty">Loading GitHub issues…</p>
               ) : !tasks.repo ? (
-                <p className="empty">
-                  This project&apos;s repository is not linked to GitHub. Link it in Project
-                  Settings → Integrations.
-                </p>
+                <>
+                  <p className="brief-status" role="status">
+                    Not linked to GitHub: these are the tasks of the meetings on this computer. Link
+                    a repository in Project Settings → Integrations to turn them into GitHub issues.
+                  </p>
+                  {briefingTaskLists}
+                </>
               ) : (
                 <>
                   <p className="brief-status" role="status">
@@ -700,71 +778,7 @@ export function ProjectDetailView({
                 </>
               )
             ) : (
-              <>
-                {!briefing && !error && <p className="empty">Loading tasks…</p>}
-
-                {briefing && sortedTasks.length === 0 && (
-                  <p className="empty">No open tasks for this project.</p>
-                )}
-
-                {briefing && topTasks.length > 0 && (
-                  <ol className="cycle-rows" aria-label="Open tasks">
-                    {topTasks.map((item, i) => (
-                      <BriefingTaskRow
-                        key={item.task.id}
-                        item={item}
-                        index={i + 1}
-                        today={briefing.today}
-                        onToggleDone={toggleTaskDone}
-                        onRemove={removeTaskFromList}
-                      />
-                    ))}
-                  </ol>
-                )}
-
-                {briefing && extraTasks.length > 0 && (
-                  <details className="brief-done">
-                    <summary>
-                      Show {extraTasks.length} more {extraTasks.length === 1 ? "task" : "tasks"}
-                    </summary>
-                    <ol
-                      className="cycle-rows"
-                      start={TASKS_INITIAL_LIMIT + 1}
-                      aria-label="More tasks"
-                    >
-                      {extraTasks.map((item, i) => (
-                        <BriefingTaskRow
-                          key={item.task.id}
-                          item={item}
-                          index={TASKS_INITIAL_LIMIT + i + 1}
-                          today={briefing.today}
-                          onToggleDone={toggleTaskDone}
-                          onRemove={removeTaskFromList}
-                        />
-                      ))}
-                    </ol>
-                  </details>
-                )}
-
-                {briefing && (
-                  <CollapsibleDoneList
-                    resetKey={cycleId}
-                    items={visibleDoneBriefingTasks}
-                    ariaLabel="Done tasks"
-                    renderItem={(t, idx) => (
-                      <BriefingTaskRow
-                        key={t.id}
-                        item={{ task: t, assignee: "Completed" }}
-                        index={idx}
-                        today={briefing.today}
-                        done
-                        onToggleDone={toggleTaskDone}
-                        onRemove={removeTaskFromList}
-                      />
-                    )}
-                  />
-                )}
-              </>
+              briefingTaskLists
             )}
           </div>
         </section>

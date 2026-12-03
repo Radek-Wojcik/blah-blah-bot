@@ -483,6 +483,81 @@ fn the_tasks_of_a_cycle_come_from_the_last_read_of_its_issues() {
 }
 
 #[test]
+fn ticking_a_task_of_a_draft_queues_nothing_even_in_a_project_linked_to_github() {
+    let gh = publishers::testing::FakeGithub::start();
+    gh.add_repo(REPO, Visibility::Private);
+    gh.require_token(TOKEN);
+    let issue_num = gh.add_issue(REPO, "Design the mount", &["cycle:NOMAD"]);
+
+    let mut lab = Lab::new();
+    lab.make_cycle("NOMAD");
+    let id = lab.settings.cycle_repos[0].id.clone();
+    set_github_repo(
+        &mut lab.settings.cycle_repos,
+        &id,
+        Some(REPO),
+        Some(&gh.api_base()),
+    )
+    .unwrap();
+    // The cache links the issue to the item of the meeting, as issue sync does.
+    IssueCache {
+        repo: REPO.into(),
+        label: "cycle:NOMAD".into(),
+        fetched_unix_ms: Some(1),
+        issues: vec![OpenIssue {
+            number: issue_num,
+            title: "Design the mount".into(),
+            assignee: None,
+            url: None,
+        }],
+        closed: Vec::new(),
+        links: vec![IssueLink {
+            number: issue_num,
+            meeting: MEETING.into(),
+            item: "i1".into(),
+            open: true,
+        }],
+    }
+    .save(&lab.repo().issue_cache_path("NOMAD").unwrap())
+    .unwrap();
+    let rig = Rig::new(
+        lab.dir.path().join("recordings"),
+        lab.repos().to_vec(),
+        None,
+    );
+    crate::publish_secrets::set_github_token(rig.secrets.as_ref(), Some(&gh.api_base()), TOKEN)
+        .unwrap();
+    // A CreateIssue for the same item waits in the outbox.
+    rig.store
+        .lock()
+        .unwrap()
+        .enqueue_op(
+            &store::NewOp {
+                meeting_id: MEETING.into(),
+                target: store::OutboxTarget::Issues,
+                kind: store::OutboxKind::CreateIssue,
+                op_key: "issue:i1".into(),
+                payload: r#"{"cycle":"NOMAD"}"#.into(),
+                after_op_key: None,
+            },
+            1,
+        )
+        .unwrap();
+    assert_eq!(rig.ops().len(), 1);
+
+    let key = format!("draft:{MEETING}/i1");
+    assert!(!rig.publishing.sync_task_done("NOMAD", &key, true).unwrap());
+    assert!(!rig.publishing.sync_task_done("NOMAD", &key, false).unwrap());
+    // The guard comes before the project is even looked up.
+    assert!(!rig.publishing.sync_task_done("NOPE", &key, false).unwrap());
+    let ops = rig.ops();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0].op_key, "issue:i1");
+    assert_eq!(ops[0].state, OpState::Queued);
+    assert!(gh.issues(REPO)[0].open, "the issue is left alone");
+}
+
+#[test]
 fn the_environment_scrubs_every_secret_it_holds() {
     let (rig, _lab) = Rig::local(Some(fixture_cycle(
         Some(PublishMode::OnApproval),
@@ -2023,4 +2098,127 @@ fn auto_publish_gates_on_unconfirmed_speakers_and_proceeds_when_confirmed() {
 
     assert!(rig.publishing.auto_publish(MEETING).unwrap() > 0);
     assert!(!rig.ops().is_empty());
+}
+
+#[test]
+fn locally_ticked_draft_task_skips_issue_creation_on_publish_and_stays_done_in_briefing() {
+    let (rig, lab) = gated(Visibility::Private);
+    let d = fixture_draft(
+        MEETING,
+        vec![
+            task("i1", "Design the mount", Some("alex"), Some("2026-11-20")),
+            task("i2", "Order the wheels", Some("alex"), Some("2026-11-22")),
+        ],
+        vec![],
+    );
+    rig.save_draft(&d);
+
+    // Tick i1 done locally before publishing.
+    let draft_i1 = cycle_store::draft_key(MEETING, "i1");
+    let draft_i2 = cycle_store::draft_key(MEETING, "i2");
+    rig.store
+        .lock()
+        .unwrap()
+        .set_task_done("NOMAD", &draft_i1, true, None, 10)
+        .unwrap();
+    assert!(!rig
+        .publishing
+        .sync_task_done("NOMAD", &draft_i1, true)
+        .unwrap());
+
+    // Publish the meeting to GitHub (commit + issues).
+    let published = rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(
+        published.queued, 2,
+        "expected CommitMeeting + CreateIssue(i2)"
+    );
+    let ops = rig.ops();
+    assert!(
+        ops.iter()
+            .any(|o| o.kind == OutboxKind::CommitMeeting && o.op_key == "commit"),
+        "commit op missing: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|o| o.kind == OutboxKind::CreateIssue && o.op_key == "issue:i2"),
+        "CreateIssue for i2 missing: {ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|o| o.kind == OutboxKind::CreateIssue && o.op_key == "issue:i1"),
+        "locally ticked i1 must not queue CreateIssue: {ops:?}"
+    );
+
+    // Run the outbox dispatcher to execute commit and issue creation.
+    let mut total_done = 0;
+    for _ in 0..4 {
+        let report = rig.tick();
+        total_done += report.done;
+        if report.done == 0 {
+            break;
+        }
+    }
+    assert_eq!(total_done, 2, "ops={:?}", rig.ops());
+    assert!(
+        !rig.ops()
+            .iter()
+            .any(|o| o.kind == OutboxKind::CreateIssue && o.op_key == "issue:i1"),
+        "no CreateIssue for i1 kept after dispatch"
+    );
+    let gh_issues = lab.github.issues(REPO);
+    assert_eq!(gh_issues.len(), 1, "{gh_issues:?}");
+    assert!(gh_issues[0].title.contains("Order the wheels"));
+
+    // Build the briefing from the repo + GitHub issues via PublishingSource (refresh pulls the
+    // committed meeting.json and refreshes the issue cache with links).
+    let repos = rig.repos.lock().unwrap().clone();
+    let repos_for_src = repos.clone();
+    let source = crate::briefing::PublishingSource::new(
+        move || repos_for_src.clone(),
+        rig.secrets.clone(),
+        publishers::http::HttpClient::new,
+    );
+    let mut briefing = crate::briefing::build_briefing_with(
+        &source,
+        &repos,
+        "NOMAD",
+        true,
+        1_794_000_000_000,
+        crate::briefing::LocalDrafts::Loaded(&[d]),
+    )
+    .unwrap();
+    let completions = rig
+        .store
+        .lock()
+        .unwrap()
+        .list_task_completion_rows("NOMAD")
+        .unwrap();
+    crate::briefing::apply_task_completions(&mut briefing, &completions);
+
+    // i1 comes from meeting.json as <folder>/i1 and stays done via its draft:<mid>/i1 alias.
+    assert_eq!(briefing.done.len(), 1, "done={:?}", briefing.done);
+    let done_i1 = &briefing.done[0];
+    assert_eq!(done_i1.id, "2026-11-13/i1");
+    assert_eq!(done_i1.source, "meeting");
+    assert!(
+        done_i1.keys.contains(&draft_i1),
+        "expected draft alias on published task: {:?}",
+        done_i1.keys
+    );
+
+    // i2 is open as a GitHub issue carrying both <folder>/i2 and draft:<mid>/i2 aliases via cache.links.
+    assert_eq!(briefing.open_count, 1, "groups={:?}", briefing.groups);
+    let open_i2 = &briefing.groups[0].tasks[0];
+    assert_eq!(open_i2.source, "issue");
+    assert_eq!(open_i2.issue, Some(gh_issues[0].number));
+    assert!(
+        open_i2.keys.contains(&"2026-11-13/i2".to_string()),
+        "expected meeting alias on linked issue: {:?}",
+        open_i2.keys
+    );
+    assert!(
+        open_i2.keys.contains(&draft_i2),
+        "expected draft alias on linked issue: {:?}",
+        open_i2.keys
+    );
 }

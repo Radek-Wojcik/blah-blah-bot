@@ -192,21 +192,17 @@ impl Store {
             .optional()?)
     }
 
-    /// Meetings of a cycle, newest first.
+    /// Meetings of a cycle, newest first, in one query (no tracks or segments).
     pub fn list_meetings_by_cycle(&self, cycle_id: &str) -> Result<Vec<Meeting>> {
-        let ids: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id FROM meetings WHERE cycle_id = ?1
-                 ORDER BY started_unix_ms DESC, id DESC",
-            )?;
-            let rows = stmt.query_map(params![cycle_id], |r| r.get(0))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, started_unix_ms, duration_ms, state, dir FROM meetings
+             WHERE cycle_id = ?1
+             ORDER BY started_unix_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![cycle_id], crate::meeting_row)?;
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(d) = self.get_meeting(&id)? {
-                out.push(d.meeting);
-            }
+        for row in rows {
+            out.push(row??);
         }
         Ok(out)
     }
@@ -586,7 +582,10 @@ impl Store {
         Ok(())
     }
 
-    /// Marks a project task done (`done = true`) or removes its local completion (`done = false`).
+    /// Marks a project task done (`done = true`) or open (`done = false`). An open task keeps a
+    /// row with `done = 0`, so that its time is known: a task that is known by two keys (its
+    /// draft key and the id it has after publishing) is decided by the newest row of the two.
+    /// [`Store::list_task_completions`] lists the done rows only.
     pub fn set_task_done(
         &self,
         cycle_id: &str,
@@ -600,24 +599,53 @@ impl Store {
                 "project id and task key cannot be empty".into(),
             ));
         }
-        if done {
-            self.conn.execute(
-                "INSERT INTO task_completions
-                    (cycle_id, task_key, done, closed_by_meeting, updated_unix_ms)
-                 VALUES (?1, ?2, 1, ?3, ?4)
-                 ON CONFLICT(cycle_id, task_key) DO UPDATE SET
-                    done = 1,
-                    closed_by_meeting = excluded.closed_by_meeting,
-                    updated_unix_ms = excluded.updated_unix_ms",
-                params![cycle_id, task_key, closed_by_meeting, updated_unix_ms],
-            )?;
-        } else {
-            self.conn.execute(
-                "DELETE FROM task_completions WHERE cycle_id = ?1 AND task_key = ?2",
-                params![cycle_id, task_key],
-            )?;
-        }
+        let closed_by_meeting = if done { closed_by_meeting } else { None };
+        self.conn.execute(
+            "INSERT INTO task_completions
+                (cycle_id, task_key, done, closed_by_meeting, updated_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(cycle_id, task_key) DO UPDATE SET
+                done = excluded.done,
+                closed_by_meeting = excluded.closed_by_meeting,
+                updated_unix_ms = excluded.updated_unix_ms",
+            params![
+                cycle_id,
+                task_key,
+                i64::from(done),
+                closed_by_meeting,
+                updated_unix_ms
+            ],
+        )?;
         Ok(())
+    }
+
+    /// Deletes the completion row for a single `task_key` in `cycle_id` (ticked or unticked).
+    /// Used when a draft item is deleted so a new item that reuses its id starts open.
+    pub fn delete_task_completion(&self, cycle_id: &str, task_key: &str) -> Result<usize> {
+        if task_key.is_empty() {
+            return Err(StoreError::Invalid("the task key cannot be empty".into()));
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM task_completions WHERE cycle_id = ?1 AND task_key = ?2",
+            params![cycle_id, task_key],
+        )?)
+    }
+
+    /// Deletes the completion rows of `cycle_id` whose key starts with `prefix` (ticked or
+    /// unticked). Used when the task ids behind `draft:<meeting id>/` stop being the same tasks.
+    pub fn delete_task_completions_with_prefix(
+        &self,
+        cycle_id: &str,
+        prefix: &str,
+    ) -> Result<usize> {
+        if prefix.is_empty() {
+            return Err(StoreError::Invalid("the key prefix cannot be empty".into()));
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, length(?2)) = ?2",
+            params![cycle_id, prefix],
+        )?)
     }
 
     /// Removes the local completions of GitHub issues (keys `#<number>`) of one project and
@@ -645,10 +673,19 @@ impl Store {
 
     /// Returns every task marked done in `cycle_id`.
     pub fn list_task_completions(&self, cycle_id: &str) -> Result<Vec<TaskCompletion>> {
+        Ok(self
+            .list_task_completion_rows(cycle_id)?
+            .into_iter()
+            .filter(|c| c.done)
+            .collect())
+    }
+
+    /// Returns every completion row of `cycle_id`, the open ones (`done == false`) too.
+    pub fn list_task_completion_rows(&self, cycle_id: &str) -> Result<Vec<TaskCompletion>> {
         let mut stmt = self.conn.prepare(
             "SELECT cycle_id, task_key, done, closed_by_meeting, updated_unix_ms
              FROM task_completions
-             WHERE cycle_id = ?1 AND done = 1",
+             WHERE cycle_id = ?1",
         )?;
         let rows = stmt.query_map(params![cycle_id], |r| {
             Ok(TaskCompletion {
@@ -1338,12 +1375,73 @@ mod tests {
             .iter()
             .any(|c| c.task_key == "#12" && c.closed_by_meeting.as_deref() == Some("2026-11-12")));
 
-        // Unticking removes the completion row.
+        // Unticking leaves the task out of the done list but keeps a dated row, so a task
+        // known by two keys can be decided by the newest one.
         s.set_task_done("NOMAD", "2026-11-10/t1", false, None, 300)
             .unwrap();
         let after = s.list_task_completions("NOMAD").unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].task_key, "#12");
+        let rows = s.list_task_completion_rows("NOMAD").unwrap();
+        let open = rows.iter().find(|c| c.task_key == "2026-11-10/t1").unwrap();
+        assert!(!open.done);
+        assert_eq!(open.updated_unix_ms, 300);
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn the_ticks_of_a_replaced_draft_are_deleted_by_key_prefix() {
+        let s = store();
+        for (cycle, key, done) in [
+            ("NOMAD", "draft:m1/i1", true),
+            ("NOMAD", "draft:m1/i2", false),
+            ("NOMAD", "draft:m10/i1", true),
+            ("NOMAD", "draft:m1_/i1", true),
+            ("NOMAD", "#12", true),
+            ("OTHER", "draft:m1/i1", true),
+        ] {
+            s.set_task_done(cycle, key, done, None, 1).unwrap();
+        }
+        assert_eq!(
+            s.delete_task_completions_with_prefix("NOMAD", "draft:m1/")
+                .unwrap(),
+            2
+        );
+        let mut keys: Vec<String> = s
+            .list_task_completion_rows("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["#12", "draft:m10/i1", "draft:m1_/i1"]);
+        assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
+        assert!(s.delete_task_completions_with_prefix("NOMAD", "").is_err());
+    }
+
+    #[test]
+    fn deleting_a_single_task_completion_matches_exact_key_only() {
+        let s = store();
+        for (cycle, key) in [
+            ("NOMAD", "draft:m1/u001"),
+            ("NOMAD", "draft:m1/u0010"),
+            ("OTHER", "draft:m1/u001"),
+        ] {
+            s.set_task_done(cycle, key, true, None, 1).unwrap();
+        }
+        assert_eq!(
+            s.delete_task_completion("NOMAD", "draft:m1/u001").unwrap(),
+            1
+        );
+        let nomad: Vec<String> = s
+            .list_task_completion_rows("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        assert_eq!(nomad, ["draft:m1/u0010"]);
+        assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
+        assert!(s.delete_task_completion("NOMAD", "").is_err());
     }
 
     #[test]
