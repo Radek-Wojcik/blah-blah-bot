@@ -744,7 +744,7 @@ function JobCard(props: {
               </button>
               <HelpPopover
                 title="Force process"
-                text="Ignores the GPU utilization limit and any scheduled delay once, starting this job immediately."
+                text="Ignores the GPU utilization limit and any scheduled delay once, starting this job immediately. Any currently running job is safely paused and resumes automatically afterwards."
               />
             </span>
           )}
