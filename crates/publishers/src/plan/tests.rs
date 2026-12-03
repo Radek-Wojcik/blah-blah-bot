@@ -160,6 +160,88 @@ fn a_task_for_somebody_outside_the_project_is_noted_and_the_issue_stays_unassign
         .any(|n| n.contains("i5") && n.contains("Marta Outside") && n.contains("unassigned")));
 }
 
+fn payload_of<T: serde::de::DeserializeOwned>(plan: &PublishPlan, key: &str) -> T {
+    let op = plan.ops.iter().find(|o| o.op_key == key).unwrap();
+    serde_json::from_str(&op.payload).unwrap()
+}
+
+#[test]
+fn a_mixed_task_keeps_the_outside_name_in_the_issue_title_and_the_real_login_assigned() {
+    let mut case = Case::new(cycle(None, None));
+    let mut mixed = task("i5", "Send the invoice", Some("alex"), None);
+    mixed.assignee_name = Some("Paulina".into());
+    let mut blank = task("i6", "Pay the bill", Some("alex"), None);
+    blank.assignee_name = Some("   ".into());
+    let mut outside_only = task("i7", "Call the vendor", None, None);
+    outside_only.assignee_name = Some("Marta Outside".into());
+    case.draft.items.extend([mixed, blank, outside_only]);
+    let plan = case.explicit(&GITHUB);
+
+    let mixed: IssuePayload = payload_of(&plan, "issue:i5");
+    assert_eq!(mixed.assignee.as_deref(), Some("alex-gh"));
+    assert_eq!(mixed.title, "Send the invoice (@Paulina)");
+    assert_eq!(
+        plan.summary
+            .issues
+            .iter()
+            .find(|i| i.item_id == "i5")
+            .unwrap()
+            .title,
+        mixed.title
+    );
+    // The assignee list holds real accounts only.
+    assert!(!mixed.assignees.iter().any(|l| l.contains("Paulina")));
+
+    let blank: IssuePayload = payload_of(&plan, "issue:i6");
+    assert_eq!(blank.title, "Pay the bill", "a blank name adds nothing");
+
+    let outside_only: IssuePayload = payload_of(&plan, "issue:i7");
+    assert_eq!(outside_only.assignee, None);
+    assert_eq!(outside_only.title, "Call the vendor (@Marta Outside)");
+}
+
+#[test]
+fn a_mixed_task_exports_the_outside_name_to_notion_after_the_participants() {
+    let mut c = cycle(Some(PublishMode::Auto), None);
+    c.targets.notion = Some(cycle_store::NotionTarget {
+        token: "cred:notion/nomad".into(),
+        database: "0123456789abcdef0123456789abcdef".into(),
+        data_source: None,
+        publish: Some(PublishMode::Auto),
+        properties: cycle_store::NotionProperties::default(),
+    });
+    let mut case = Case::new(c);
+    let mut mixed = task("t-mixed", "Pair task", Some("alex"), None);
+    mixed.assignees = vec!["alex".into(), "sam".into()];
+    mixed.assignee_name = Some(" Paulina ".into());
+    let mut dup = task("t-dup", "Solo task", Some("alex"), None);
+    dup.assignee_name = Some("alex example".into());
+    let mut outside_only = task("t-out", "Outside task", None, None);
+    outside_only.assignee_name = Some("Marta Outside".into());
+    case.draft = draft("m", vec![mixed, dup, outside_only], vec![]);
+    let plan = case.explicit(&[PublishTarget::Notion]);
+
+    let mixed: NotionPayload = payload_of(&plan, "notion:t-mixed");
+    assert_eq!(mixed.assignee_id.as_deref(), Some("alex"));
+    assert_eq!(
+        mixed.assignee_names,
+        ["Alex Example", "Sam Sample", "Paulina"]
+    );
+    assert_eq!(
+        mixed.assignee_name.as_deref(),
+        Some("Alex Example, Sam Sample, Paulina")
+    );
+    let dup: NotionPayload = payload_of(&plan, "notion:t-dup");
+    assert_eq!(
+        dup.assignee_names,
+        ["Alex Example"],
+        "no duplicate of a participant"
+    );
+    let out: NotionPayload = payload_of(&plan, "notion:t-out");
+    assert_eq!(out.assignee_id, None);
+    assert_eq!(out.assignee_names, ["Marta Outside"]);
+}
+
 #[test]
 fn payloads_carry_what_the_operation_needs_and_no_secret() {
     let case = Case::new(with_discord(PublishMode::OnApproval));

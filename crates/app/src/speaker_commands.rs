@@ -3,9 +3,11 @@
 //! Voice profiles, embeddings and sample clips are biometric data. They are kept in the local
 //! database and recordings folder only; no command here sends them anywhere.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cycle_store::draft::SpeakerRefreshContext;
 use queue::voices;
 use serde::{Deserialize, Serialize};
 use store::{ParticipantInfo, SampleRow, Store, VoiceDecision, VoiceRow};
@@ -247,9 +249,244 @@ fn snapshot_display_names(store: &Store, meeting_id: &str) -> VoiceDisplaySnapsh
     }
 }
 
+struct MeetingSyncBundle {
+    snap: voices::SpeakerSyncSnapshot,
+    locked: bool,
+    cycle_participants: Vec<(String, String)>,
+    voice_to_participant: HashMap<String, String>,
+    /// The same mapping before the naming decision (empty when unknown).
+    previous_voice_to_participant: HashMap<String, String>,
+    /// Store participant id -> cycle participant id.
+    id_to_cycle_slug: HashMap<String, String>,
+}
+
+/// Maps each voice to the cycle participant it is confirmed as. Unconfirmed (suggested) voices
+/// and participants that are not part of the meeting's cycle are skipped.
+fn confirmed_voice_map(
+    voices: &[store::VoiceRow],
+    id_to_cycle_slug: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let by_id: HashMap<&str, &store::VoiceRow> =
+        voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+    let mut map = HashMap::new();
+    for v in voices {
+        let mut current = v;
+        for _ in 0..voices.len() {
+            match current
+                .merged_into
+                .as_deref()
+                .and_then(|id| by_id.get(id).copied())
+            {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        if !current.confirmed {
+            continue;
+        }
+        if let Some(slug) = current
+            .assigned_participant
+            .as_deref()
+            .and_then(|pid| id_to_cycle_slug.get(pid))
+        {
+            map.insert(v.voice_id.clone(), slug.clone());
+        }
+    }
+    map
+}
+
+fn collect_meeting_sync_bundle(
+    store: &Store,
+    meeting_id: &str,
+    root: &Path,
+) -> Option<MeetingSyncBundle> {
+    let snap = voices::collect_speaker_sync_snapshot(store, meeting_id, root)
+        .map_err(
+            |e| tracing::warn!(meeting = %meeting_id, error = %e, "speaker sync snapshot failed"),
+        )
+        .ok()
+        .flatten()?;
+    let locked = publishers::flow::is_locked(store, meeting_id).unwrap_or(true);
+    let cycle = store
+        .get_report_settings(meeting_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.cycle_id);
+    let scoped_participants = match cycle.as_deref() {
+        Some(cid) => store
+            .participants_for_cycle(cid)
+            .unwrap_or_else(|_| snap.participants.clone()),
+        None => snap.participants.clone(),
+    };
+    let id_to_cycle_slug: HashMap<String, String> = scoped_participants
+        .iter()
+        .map(|p| {
+            let slug = p
+                .cycle_participant_id
+                .clone()
+                .unwrap_or_else(|| p.id.clone());
+            (p.id.clone(), slug)
+        })
+        .collect();
+    let cycle_participants: Vec<(String, String)> = scoped_participants
+        .iter()
+        .map(|p| {
+            let slug = p
+                .cycle_participant_id
+                .clone()
+                .unwrap_or_else(|| p.id.clone());
+            (slug, p.name.clone())
+        })
+        .collect();
+    let voice_to_participant = confirmed_voice_map(&snap.voices, &id_to_cycle_slug);
+    Some(MeetingSyncBundle {
+        snap,
+        locked,
+        cycle_participants,
+        voice_to_participant,
+        previous_voice_to_participant: HashMap::new(),
+        id_to_cycle_slug,
+    })
+}
+
+fn is_generic_speaker_label(label: &str) -> bool {
+    ["Speaker ", "Mówca ", "Mowca "].iter().any(|prefix| {
+        label
+            .strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn push_localized_speaker_replacements(
+    replacements: &mut Vec<(String, String)>,
+    from: &str,
+    to: &str,
+) {
+    replacements.push((from.to_string(), to.to_string()));
+    if let Some(num) = from.strip_prefix("Speaker ") {
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            replacements.push((format!("Mówca {num}"), to.to_string()));
+            replacements.push((format!("Mowca {num}"), to.to_string()));
+        }
+    } else if let Some(num) = from.strip_prefix("Mówca ") {
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            replacements.push((format!("Speaker {num}"), to.to_string()));
+        }
+    }
+}
+
+/// Refreshes `work/transcript.named.json` and, unless the meeting is locked (approved/published),
+/// updates `work/draft.json` (summary, auto short_title, non-edited item text, speaker-assigned
+/// tasks, spoken `assignee_name`s, and resolved warnings) and computes any updated auto-generated
+/// meeting title for SQLite.
+fn apply_meeting_speaker_sync(
+    bundle: &MeetingSyncBundle,
+    extra_replacements: &[(String, String)],
+) -> Result<(bool, Option<String>), String> {
+    let snap = &bundle.snap;
+    let names = voices::speaker_names(&snap.voices, &snap.participants);
+    let mut replacements: Vec<(String, String)> = Vec::new();
+
+    if let Ok(raw) = queue::transcript::TranscriptFiles::new(&snap.meeting_dir).load_raw() {
+        let mut view = queue::transcript::compose(&raw, &queue::transcript::Edits::default());
+        voices::apply_names(&mut view, &snap.voices, &names);
+        for (orig, updated) in raw.speakers.iter().zip(view.speakers.iter()) {
+            if orig.label != updated.label {
+                push_localized_speaker_replacements(&mut replacements, &orig.label, &updated.label);
+            }
+        }
+        if let Err(e) = queue::context::write_named_transcript_from(
+            &snap.meeting_dir,
+            &snap.voices,
+            &snap.participants,
+        ) {
+            tracing::warn!(
+                meeting = %snap.meeting_id,
+                error = %e,
+                "failed to write named transcript"
+            );
+        }
+    }
+    for v in &snap.voices {
+        if let Some(name) = names.get(&v.voice_id) {
+            if v.label != *name {
+                push_localized_speaker_replacements(&mut replacements, &v.label, name);
+            }
+        }
+    }
+    // Only generic labels ("Speaker 2") are replaced across the text. A real name (renaming
+    // "Aleks" to "Paulina") could also be a different person called Aleks in the summary.
+    for (old, new) in extra_replacements {
+        if is_generic_speaker_label(old) {
+            push_localized_speaker_replacements(&mut replacements, old, new);
+        }
+    }
+
+    // Approved / published drafts are locked and must never be overwritten on speaker rename.
+    if bundle.locked {
+        return Ok((false, None));
+    }
+
+    let draft_files = queue::draft::DraftFiles::new(&snap.meeting_dir);
+    let mut changed = false;
+    let mut draft_short_title_edited = false;
+    let mut updated_draft_short_title: Option<String> = None;
+
+    if draft_files.exists() {
+        let had_edits = draft_files.has_user_edits().map_err(|e| e.to_string())?;
+        let mut draft = draft_files.load().map_err(|e| e.to_string())?;
+        draft_short_title_edited = draft.short_title_edited;
+        let old_short_title = draft.short_title.clone();
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &bundle.voice_to_participant,
+            previous_voice_to_participant: &bundle.previous_voice_to_participant,
+            participants: &bundle.cycle_participants,
+            update_short_title: !snap.title_edited,
+        };
+        if draft.refresh_after_speaker_change(&ctx) {
+            draft_files.save(&draft).map_err(|e| e.to_string())?;
+            if !had_edits {
+                let work = snap.meeting_dir.join("work");
+                let base_path = work.join(queue::draft::BASE_HASH_FILE);
+                if base_path.is_file() {
+                    if let Ok(bytes) = std::fs::read(work.join(queue::draft::DRAFT_FILE)) {
+                        let _ =
+                            std::fs::write(&base_path, queue::draft::sha256_hex(&bytes).as_bytes());
+                    }
+                }
+            }
+            if draft.short_title != old_short_title {
+                updated_draft_short_title = draft.short_title.clone();
+            }
+            changed = true;
+        }
+    }
+
+    let mut new_title: Option<String> = None;
+    if !snap.title_edited
+        && !draft_short_title_edited
+        && (snap.title_auto || queue::draft::is_auto_generated_title(&snap.title))
+    {
+        let substituted = queue::draft::substitute_speaker_labels(&snap.title, &replacements);
+        if substituted != snap.title {
+            new_title = Some(substituted);
+            changed = true;
+        } else if let Some(st) = updated_draft_short_title {
+            if st != snap.title {
+                new_title = Some(st);
+                changed = true;
+            }
+        }
+    }
+
+    Ok((changed, new_title))
+}
+
 /// After a naming decision: sync speaker names into the meeting's stored title/description
-/// (without overwriting hand-edited titles) outside the store mutex, then drop the clips of a
-/// meeting whose voices are all confirmed.
+/// and re-resolve speaker-owned tasks (without overwriting hand-edited titles or approved
+/// drafts) outside the store mutex, then drop the clips of a meeting whose voices are all
+/// confirmed.
 fn after_change(
     state: &AppState,
     meeting_id: &str,
@@ -257,23 +494,24 @@ fn after_change(
 ) -> IpcResult<()> {
     let root = state.recordings_root()?;
     let days = state.processing().settings()?.clip_max_days;
-    let snap = state.with_store(|s| {
-        Ok(voices::collect_speaker_sync_snapshot(s, meeting_id, &root)
-            .map_err(|e| tracing::warn!(meeting = %meeting_id, error = %e, "speaker sync snapshot failed"))
-            .ok()
-            .flatten())
-    })?;
+    let mut bundle = state.with_store(|s| Ok(collect_meeting_sync_bundle(s, meeting_id, &root)))?;
+    if let Some(b) = bundle.as_mut() {
+        b.previous_voice_to_participant = confirmed_voice_map(&before.voices, &b.id_to_cycle_slug);
+    }
     let mut new_title: Option<String> = None;
-    if let Some(snap) = snap {
+    if let Some(bundle) = bundle {
         let before_names = voices::voice_display_names(
             &before.voices,
             &before.participants,
-            Some(&snap.meeting_dir),
+            Some(&bundle.snap.meeting_dir),
         );
-        let after_names =
-            voices::voice_display_names(&snap.voices, &snap.participants, Some(&snap.meeting_dir));
+        let after_names = voices::voice_display_names(
+            &bundle.snap.voices,
+            &bundle.snap.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
         let extra = voices::diff_voice_display_names(&before_names, &after_names);
-        match voices::apply_speaker_sync_files(&snap, &extra) {
+        match apply_meeting_speaker_sync(&bundle, &extra) {
             Ok((_, title)) => new_title = title,
             Err(e) => {
                 tracing::warn!(meeting = %meeting_id, error = %e, "speaker name sync failed");
@@ -356,6 +594,7 @@ fn name_voice_after_new(
 }
 
 /// A new participant: of the cycle (also written to `cycle.yaml`) or of the legacy list.
+/// Compound names like `"Aleks i Paulina"` are split into separate participants.
 fn create_participant_in(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -364,33 +603,90 @@ fn create_participant_in(
 ) -> IpcResult<ParticipantDto> {
     let name = clean_name(name)?;
     let duplicate = || IpcError::new("duplicate", "a participant with this name already exists");
+    let parts = cycles::split_participant_names(&name);
+    let names = if parts.len() > 1 { parts } else { vec![name] };
+
     match cycle_id {
         Some(cycle) => {
-            let taken = store
-                .participants_for_cycle(cycle)?
+            let existing = store.participants_for_cycle(cycle)?;
+            if names.len() == 1 {
+                let single = &names[0];
+                let taken = existing.iter().any(|p| cycles::same_name(&p.name, single));
+                if taken {
+                    return Err(duplicate());
+                }
+                return Ok(cycles::add_cycle_participant(repos, store, cycle, single)?.into());
+            }
+            let any_new = names
                 .iter()
-                .any(|p| cycles::same_name(&p.name, &name));
-            if taken {
+                .any(|n| !existing.iter().any(|p| cycles::same_name(&p.name, n)));
+            if !any_new {
                 return Err(duplicate());
             }
-            Ok(cycles::add_cycle_participant(repos, store, cycle, &name)?.into())
+            let added = cycles::add_cycle_participants(repos, store, cycle, &names.join(", "))?;
+            added
+                .into_iter()
+                .next()
+                .map(Into::into)
+                .ok_or_else(duplicate)
         }
         None => {
-            if store.find_participant_by_name_in(None, &name)?.is_some() {
+            if names.len() == 1 {
+                let single = &names[0];
+                if store.find_participant_by_name_in(None, single)?.is_some() {
+                    return Err(duplicate());
+                }
+                let id = new_id();
+                store
+                    .create_participant(&id, single, queue::now_ms())
+                    .map_err(|_| duplicate())?;
+                return Ok(ParticipantDto {
+                    id,
+                    name: single.clone(),
+                    sample_count: 0,
+                    speech_ms: 0,
+                    cycle_id: None,
+                    cycle_participant_id: None,
+                });
+            }
+            let mut first: Option<ParticipantDto> = None;
+            let mut created_any = false;
+            for part in &names {
+                if let Some(existing) = store.find_participant_by_name_in(None, part)? {
+                    if first.is_none() {
+                        let listed = store.list_participants().unwrap_or_default();
+                        let stats = listed.iter().find(|p| p.id == existing.id);
+                        first = Some(ParticipantDto {
+                            id: existing.id.clone(),
+                            name: existing.name,
+                            sample_count: stats.map_or(0, |p| p.sample_count),
+                            speech_ms: stats.map_or(0, |p| p.speech_ms),
+                            cycle_id: None,
+                            cycle_participant_id: None,
+                        });
+                    }
+                    continue;
+                }
+                let id = new_id();
+                store
+                    .create_participant(&id, part, queue::now_ms())
+                    .map_err(|_| duplicate())?;
+                created_any = true;
+                if first.is_none() {
+                    first = Some(ParticipantDto {
+                        id,
+                        name: part.clone(),
+                        sample_count: 0,
+                        speech_ms: 0,
+                        cycle_id: None,
+                        cycle_participant_id: None,
+                    });
+                }
+            }
+            if !created_any {
                 return Err(duplicate());
             }
-            let id = new_id();
-            store
-                .create_participant(&id, &name, queue::now_ms())
-                .map_err(|_| duplicate())?;
-            Ok(ParticipantDto {
-                id,
-                name,
-                sample_count: 0,
-                speech_ms: 0,
-                cycle_id: None,
-                cycle_participant_id: None,
-            })
+            first.ok_or_else(duplicate)
         }
     }
 }
@@ -821,6 +1117,7 @@ pub fn create_participant(
     Ok(created)
 }
 
+#[cfg(test)]
 fn collect_participant_sync_snapshots(
     store: &Store,
     participant_id: &str,
@@ -849,8 +1146,29 @@ fn collect_participant_sync_snapshots(
     Ok(snaps)
 }
 
+fn collect_participant_sync_bundles(
+    store: &Store,
+    participant_id: &str,
+    root: &Path,
+) -> store::Result<Vec<MeetingSyncBundle>> {
+    let mut bundles = Vec::new();
+    for m in store.list_summaries()? {
+        let voices = store.list_meeting_voices(&m.meeting.id)?;
+        if voices
+            .iter()
+            .any(|v| v.assigned_participant.as_deref() == Some(participant_id))
+        {
+            if let Some(bundle) = collect_meeting_sync_bundle(store, &m.meeting.id, root) {
+                bundles.push(bundle);
+            }
+        }
+    }
+    Ok(bundles)
+}
+
 #[tauri::command]
 pub fn rename_participant(
+    app: AppHandle,
     state: State<'_, AppState>,
     participant_id: String,
     name: String,
@@ -867,18 +1185,18 @@ pub fn rename_participant(
         Some(old) if old != new_name => vec![(old, new_name)],
         _ => Vec::new(),
     };
-    let snaps =
-        state.with_store(|s| collect_participant_sync_snapshots(s, &participant_id, &root))?;
+    let bundles =
+        state.with_store(|s| collect_participant_sync_bundles(s, &participant_id, &root))?;
     let mut title_updates: Vec<(String, String)> = Vec::new();
-    for snap in &snaps {
-        match voices::apply_speaker_sync_files(snap, &extra) {
+    for bundle in &bundles {
+        match apply_meeting_speaker_sync(bundle, &extra) {
             Ok((_, Some(updated_title))) => {
-                title_updates.push((snap.meeting_id.clone(), updated_title));
+                title_updates.push((bundle.snap.meeting_id.clone(), updated_title));
             }
             Ok((_, None)) => {}
             Err(e) => {
                 tracing::warn!(
-                    meeting = %snap.meeting_id,
+                    meeting = %bundle.snap.meeting_id,
                     error = %e,
                     "failed to sync speaker names after participant rename"
                 );
@@ -893,6 +1211,7 @@ pub fn rename_participant(
             Ok(())
         })?;
     }
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     Ok(())
 }
 
@@ -2455,5 +2774,294 @@ mod tests {
 
         let err = set_owner_voice_profile_in(&lab.store, Some("does-not-exist")).unwrap_err();
         assert_eq!(err.code, "not_found");
+    }
+
+    #[test]
+    fn create_participant_splits_compound_names_into_separate_participants() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let first =
+            create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Aleks i Paulina")
+                .unwrap();
+        assert_eq!(first.name, "Aleks");
+        let names: Vec<String> = lab
+            .store
+            .participants_for_cycle("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Aleks", "Paulina"]);
+
+        // Calling again when both already exist returns duplicate.
+        let err = create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Aleks i Paulina")
+            .unwrap_err();
+        assert_eq!(err.code, "duplicate");
+    }
+
+    #[test]
+    fn confirmed_voice_map_skips_suggestions_and_participants_outside_the_cycle() {
+        let slugs = HashMap::from([("p-aleks".to_string(), "aleks".to_string())]);
+        let mut confirmed = voice("t:A");
+        confirmed.assigned_participant = Some("p-aleks".into());
+        confirmed.confirmed = true;
+        let mut suggested = voice("t:B");
+        suggested.decision = VoiceDecision::Suggested;
+        suggested.assigned_participant = Some("p-aleks".into());
+        let mut outside = voice("t:C");
+        outside.assigned_participant = Some("p-not-in-cycle".into());
+        outside.confirmed = true;
+        let map = confirmed_voice_map(&[confirmed, suggested, outside], &slugs);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("t:A").map(String::as_str), Some("aleks"));
+    }
+
+    #[test]
+    fn only_generic_speaker_labels_are_replaced_across_the_text() {
+        assert!(is_generic_speaker_label("Speaker 2"));
+        assert!(is_generic_speaker_label("Mówca 12"));
+        assert!(!is_generic_speaker_label("Aleks"));
+        assert!(!is_generic_speaker_label("Speaker X"));
+    }
+
+    #[test]
+    fn naming_unprofiled_speaker_updates_title_draft_and_resolves_tasks() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m1");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        let p_radek =
+            create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Radek").unwrap();
+        lab.store
+            .create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Meeting 2026-11-13 14:25".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        lab.store
+            .set_report_settings(
+                "m1",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut v1 = voice("discord:SPEAKER_00");
+        v1.label = "SPEAKER_00".into();
+        v1.decision = VoiceDecision::Auto;
+        v1.assigned_participant = Some(p_radek.id.clone());
+        v1.confirmed = true;
+
+        let mut v4 = voice("discord:SPEAKER_03");
+        v4.label = "SPEAKER_03".into();
+        v4.decision = VoiceDecision::Unknown;
+        lab.store.put_meeting_voices("m1", &[v1, v4]).unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "pl",
+                "speakers": [
+                    { "id": "discord:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "discord" },
+                    { "id": "discord:SPEAKER_03", "label": "Speaker 4", "kind": "voice", "track": "discord" }
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let draft_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m1",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "pl",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Radek i Mówca 4 omówili harmonogram wdrożenia.",
+            "short_title": "Radek i Speaker 4 harmonogram",
+            "items": [{
+                "id": "i001",
+                "type": "task",
+                "text": "Przygotować harmonogram",
+                "assignee": null,
+                "due": null,
+                "certainty": { "assignee": "unknown", "due": "unknown" },
+                "section": null,
+                "relates_to": null,
+                "source": {
+                    "track": "discord",
+                    "speaker": "discord:SPEAKER_03",
+                    "t_start_ms": 1000,
+                    "t_end_ms": 4000,
+                    "quote": "Ja przygotuję harmonogram.",
+                    "verified": true,
+                    "match": 0.99
+                },
+                "edited": false
+            }],
+            "warnings": [{
+                "code": "assignee_unknown",
+                "message": "First-person task with unrecognized speaker - confirm who owns: Przygotować harmonogram",
+                "t_start_ms": 1000,
+                "t_end_ms": 4000
+            }]
+        })
+        .to_string();
+        std::fs::write(m_dir.join("work").join("draft.json"), &draft_json).unwrap();
+        std::fs::write(
+            m_dir.join("work").join(queue::draft::BASE_HASH_FILE),
+            queue::draft::sha256_hex(draft_json.as_bytes()),
+        )
+        .unwrap();
+
+        // Name Speaker 4 as a new person "Aleks" (no prior voice profile).
+        let before = snapshot_display_names(&lab.store, "m1");
+        assert!(
+            name_voice_after_new(lab.repos(), &lab.store, "m1", "discord:SPEAKER_03", "Aleks")
+                .unwrap()
+        );
+        let bundle = collect_meeting_sync_bundle(&lab.store, "m1", rec_root.path()).unwrap();
+        let before_names = voices::voice_display_names(
+            &before.voices,
+            &before.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let after_names = voices::voice_display_names(
+            &bundle.snap.voices,
+            &bundle.snap.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        let (changed, new_title) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
+        assert!(changed);
+        assert_eq!(new_title.as_deref(), Some("Radek i Aleks harmonogram"));
+
+        let draft_files = queue::draft::DraftFiles::new(&m_dir);
+        let updated = draft_files.load().unwrap();
+        assert_eq!(
+            updated.summary,
+            "Radek i Aleks omówili harmonogram wdrożenia."
+        );
+        assert_eq!(
+            updated.short_title.as_deref(),
+            Some("Radek i Aleks harmonogram")
+        );
+        assert_eq!(updated.items[0].assignee.as_deref(), Some("aleks"));
+        assert_eq!(
+            updated.items[0].certainty.assignee,
+            cycle_store::CertaintyLevel::Stated
+        );
+        assert!(updated.warnings.is_empty());
+        // Unedited draft remains unedited (base hash updated).
+        assert!(!draft_files.has_user_edits().unwrap());
+    }
+
+    #[test]
+    fn approved_locked_draft_is_not_overwritten_on_speaker_rename() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m1");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        lab.meeting("m1", Some("NOMAD"));
+        let mut v = voice("discord:SPEAKER_00");
+        v.label = "SPEAKER_00".into();
+        lab.store.put_meeting_voices("m1", &[v]).unwrap();
+
+        // Mark meeting as approved/locked via a completed publish op.
+        let (op, _) = lab
+            .store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: "m1".into(),
+                    target: store::OutboxTarget::Github,
+                    kind: store::OutboxKind::CommitMeeting,
+                    op_key: "m1:git".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                1,
+            )
+            .unwrap();
+        lab.store.claim_next_op(2, &[]).unwrap();
+        lab.store
+            .complete_op(op.id, r#"{"pushed":true}"#, 3)
+            .unwrap();
+        assert!(publishers::flow::is_locked(&lab.store, "m1").unwrap());
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "en",
+                "speakers": [
+                    { "id": "discord:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "discord" }
+                ],
+                "segments": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            m_dir.join("work").join("draft.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "cycle": "NOMAD",
+                "date": "2026-11-13",
+                "language": "en",
+                "mode": "fixed",
+                "template": null,
+                "meeting_type": null,
+                "sections": [],
+                "summary": "Speaker 1 presented the plan.",
+                "short_title": "Speaker 1 plan",
+                "items": [],
+                "warnings": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let before = snapshot_display_names(&lab.store, "m1");
+        assert!(
+            name_voice_after_new(lab.repos(), &lab.store, "m1", "discord:SPEAKER_00", "Aleks")
+                .unwrap()
+        );
+        let bundle = collect_meeting_sync_bundle(&lab.store, "m1", rec_root.path()).unwrap();
+        assert!(bundle.locked);
+        let before_names = voices::voice_display_names(
+            &before.voices,
+            &before.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let after_names = voices::voice_display_names(
+            &bundle.snap.voices,
+            &bundle.snap.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        let (changed, new_title) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
+        assert!(!changed);
+        assert!(new_title.is_none());
+
+        let unchanged = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(unchanged.summary, "Speaker 1 presented the plan.");
+        assert_eq!(unchanged.short_title.as_deref(), Some("Speaker 1 plan"));
     }
 }

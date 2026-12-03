@@ -481,6 +481,15 @@ impl PublishPlan {
 
 // ----- building -----------------------------------------------------------------------------
 
+/// The spoken assignee outside the project people, trimmed; `None` when it is blank.
+fn outside_assignee(item: &cycle_store::Item) -> Option<String> {
+    item.assignee_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
 fn normalized(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -673,20 +682,31 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 } else {
                     Vec::new()
                 };
-                if !item.assign_everyone && item.effective_assignees().is_empty() {
-                    if let Some(name) = item.assignee_name.as_deref() {
+                let outside = if item.assign_everyone {
+                    None
+                } else {
+                    outside_assignee(item)
+                };
+                if let Some(name) = outside.as_deref() {
+                    if assignee.is_none() {
                         plan.notes.push(format!(
                             "task {} is assigned to \"{name}\" (not in project people): the GitHub issue will be created unassigned",
                             item.id
                         ));
                     }
                 }
+                // GitHub can only assign real accounts, so a person outside the project people
+                // is named in the issue title (mentions are defused when the issue is written).
+                let title = match outside.as_deref() {
+                    Some(name) => format!("{} (@{name})", item.text),
+                    None => item.text.clone(),
+                };
                 let source = item.source.as_ref();
                 let payload = IssuePayload {
                     cycle: cycle_id.clone(),
                     date: date.clone(),
                     item_id: item.id.clone(),
-                    title: item.text.clone(),
+                    title: title.clone(),
                     assignee: assignee.clone(),
                     assignees,
                     due: item.due.clone(),
@@ -696,7 +716,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 };
                 plan.summary.issues.push(PlannedIssue {
                     item_id: item.id.clone(),
-                    title: item.text.clone(),
+                    title,
                     assignee,
                     due: item.due.clone(),
                 });
@@ -765,9 +785,11 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                         )
                     } else {
                         let ids = item.effective_assignees();
+                        let outside = outside_assignee(item);
                         if ids.is_empty() {
-                            let names = item.assignee_name.clone().into_iter().collect();
-                            (None, item.assignee_name.clone(), names)
+                            let names: Vec<String> = outside.into_iter().collect();
+                            let combined = (!names.is_empty()).then(|| names.join(", "));
+                            (None, combined, names)
                         } else {
                             let resolved: Vec<(&str, String)> = ids
                                 .iter()
@@ -779,8 +801,14 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                                 })
                                 .collect();
                             let primary_id = resolved.first().map(|(id, _)| (*id).to_string());
-                            let names: Vec<String> =
+                            let mut names: Vec<String> =
                                 resolved.into_iter().map(|(_, name)| name).collect();
+                            // A person outside the project people stays next to the participants.
+                            if let Some(name) = outside {
+                                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                                    names.push(name);
+                                }
+                            }
                             let combined_name = (!names.is_empty()).then(|| names.join(", "));
                             (primary_id, combined_name, names)
                         }
