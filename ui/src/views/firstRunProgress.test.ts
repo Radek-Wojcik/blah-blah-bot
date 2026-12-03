@@ -7,6 +7,7 @@ import {
   formatElapsed,
   formatFailureMessage,
   formatMb,
+  formatScanProgress,
   formatSetupProgress,
   isBusyError,
   isNetworkFailure,
@@ -107,6 +108,33 @@ describe("formatSetupProgress", () => {
     expect(formatSetupProgress(progress({ phase: "failed", message: "Disk full" }))).toBe(
       "Disk full",
     );
+    expect(
+      formatSetupProgress(
+        progress({
+          task: "uv-sync",
+          phase: "progress",
+          downloadedBytes: null,
+          totalBytes: null,
+          elapsedSecs: 15,
+          message: "Network error, retrying (2/3)...",
+        }),
+      ),
+    ).toBe("Network error, retrying (2/3)... · 15s");
+  });
+});
+
+describe("formatScanProgress", () => {
+  it("formats null, single-model, and multi-model scan progress", () => {
+    expect(formatScanProgress(null)).toBe("Scanning for model files...");
+    expect(formatScanProgress({ currentDir: "D:\\Models", foundCount: 1, scannedCount: 12 })).toBe(
+      "Scanning D:\\Models · 1 model found",
+    );
+    expect(formatScanProgress({ currentDir: "E:\\AI", foundCount: 3, scannedCount: 40 })).toBe(
+      "Scanning E:\\AI · 3 models found",
+    );
+    expect(formatScanProgress({ currentDir: "   ", foundCount: 0, scannedCount: 5 })).toBe(
+      "Scanning for model files · 0 models found",
+    );
   });
 });
 
@@ -119,6 +147,20 @@ describe("network failure detection and setup note", () => {
     expect(formatFailureMessage("Checksum mismatch")).toBe("Checksum mismatch");
     expect(formatFailureMessage("   ")).toBe("The setup task failed.");
     expect(SETUP_TIME_NOTE).toContain("Keep the PC on.");
+
+    for (const nonNetwork of [
+      "Failed to download `foo==1.0` | HTTP status client error (404 Not Found)",
+      "Failed to fetch package: 403 Forbidden",
+      "Failed to download `torch`: There is not enough space on the disk. (os error 112)",
+      "certificate verify failed: self-signed certificate",
+      "Failed to download and build `native-ext==1.0`",
+      "failed building wheel for dnspython",
+      "openssl headers missing",
+      "wheel for async-timeout corrupted",
+      "creating the environment took longer than two hours and was stopped; run it again to continue",
+    ]) {
+      expect(isNetworkFailure(nonNetwork), nonNetwork).toBe(false);
+    }
   });
 
   it("matches exact network failure strings from Rust downloads.rs", () => {

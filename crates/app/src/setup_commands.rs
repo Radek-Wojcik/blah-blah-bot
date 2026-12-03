@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -225,13 +225,27 @@ fn default_model_dir_groups(
     (priority, common)
 }
 
-/// GGUF files below `dir`, or, without a folder, in the usual model folders. Language models
-/// come first; a `mmproj-*` file is marked as a vision projector.
+struct ModelScanGuard {
+    processing: Arc<Processing>,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for ModelScanGuard {
+    fn drop(&mut self) {
+        self.processing.finish_model_scan(&self.token);
+    }
+}
+
+/// GGUF files below `dir`, or, without a folder, in the usual model folders across all fixed
+/// local drives followed by a bounded-depth walk of fixed drive roots. Language models come
+/// first; a `mmproj-*` file is marked as a vision projector. Runs off the main thread, is
+/// cancellable via [`cancel_model_scan`], and emits `model-scan-progress` events.
 #[tauri::command]
 pub async fn find_gguf_models(
     state: State<'_, AppState>,
     dir: Option<String>,
 ) -> IpcResult<Vec<GgufFile>> {
+    let processing = state.processing().clone();
     match dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         Some(d) => {
             let path = setup::validate_path(PathKind::ModelsDir, d)
@@ -242,28 +256,75 @@ pub async fn find_gguf_models(
                     format!("models folder: nothing exists at {d}"),
                 ));
             }
-            tauri::async_runtime::spawn_blocking(move || setup::find_gguf(&[path]))
-                .await
-                .map_err(|e| {
-                    IpcError::new("scan_failed", format!("models folder scan failed: {e}"))
+            let cancel = processing.begin_model_scan();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _guard = ModelScanGuard {
+                    processing: processing.clone(),
+                    token: cancel.clone(),
+                };
+                setup::find_gguf_in_dir_cancellable(&path, &cancel, |progress| {
+                    if !cancel.load(Ordering::Relaxed) {
+                        processing.emit_model_scan_progress(progress);
+                    }
                 })
+            })
+            .await
+            .map_err(|e| IpcError::new("scan_failed", format!("models folder scan failed: {e}")))
         }
         None => {
-            let models_dir = state.processing().settings_snapshot().models_dir;
-            let (priority, common) = default_model_dir_groups(
-                state.processing().downloads_dir(),
-                state.processing().local_data_dir().join("models"),
-                std::env::var_os("BBB_MODELS_DIR"),
-                &models_dir,
-                &DetectEnv::from_process(),
-            );
+            let cancel = processing.begin_model_scan();
+            let models_dir = processing.settings_snapshot().models_dir;
+            let downloads_dir = processing.downloads_dir();
+            let app_models_dir = processing.local_data_dir().join("models");
+            let env_dir = std::env::var_os("BBB_MODELS_DIR");
             tauri::async_runtime::spawn_blocking(move || {
-                setup::find_gguf_prioritized(&priority, &common)
+                let _guard = ModelScanGuard {
+                    processing: processing.clone(),
+                    token: cancel.clone(),
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let env = DetectEnv::from_process();
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let (priority, common) = default_model_dir_groups(
+                    downloads_dir,
+                    app_models_dir,
+                    env_dir,
+                    &models_dir,
+                    &env,
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let drive_roots = setup::ordered_drive_roots(&env);
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                setup::find_gguf_all_drives_cancellable(
+                    &priority,
+                    &common,
+                    &drive_roots,
+                    &cancel,
+                    |progress| {
+                        if !cancel.load(Ordering::Relaxed) {
+                            processing.emit_model_scan_progress(progress);
+                        }
+                    },
+                )
             })
             .await
             .map_err(|e| IpcError::new("scan_failed", format!("models folder scan failed: {e}")))
         }
     }
+}
+
+/// Cancels an active model-file scan started by [`find_gguf_models`].
+#[tauri::command]
+pub fn cancel_model_scan(state: State<'_, AppState>) {
+    state.processing().cancel_model_scan();
 }
 
 /// Checks a path the user typed or chose before it is saved. Reads only.

@@ -45,6 +45,7 @@ import type {
   LlmKind,
   MeetingDetails,
   MeetingSummary,
+  ModelScanProgress,
   ModelsProgress,
   ParticipantView,
   ProcessOptions,
@@ -620,6 +621,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   const progressListeners = new Set<{ cb: (p: ModelsProgress) => void }>();
   const modelsListeners = new Set<{ cb: () => void }>();
   const setupListeners = new Set<{ cb: (p: SetupProgress) => void }>();
+  const modelScanListeners = new Set<{ cb: (p: ModelScanProgress) => void }>();
 
   function runSetupTask(
     task: SetupTask,
@@ -1537,7 +1539,15 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       })),
     setupStatus: async () => readiness(),
     detectLlamaServer: async () => [...world.llamaCandidates],
-    findGgufModels: async (dir) => mockGgufModels(world.ggufs, dir),
+    findGgufModels: async (dir) => {
+      const results = mockGgufModels(world.ggufs, dir);
+      const currentDir = dir?.trim() || "D:\\Models";
+      modelScanListeners.forEach((l) =>
+        l.cb({ currentDir, foundCount: results.length, scannedCount: results.length }),
+      );
+      return results;
+    },
+    cancelModelScan: async () => undefined,
     checkSetupPath: async (kind, path) =>
       mockCheckSetupPath(kind, path, world.active ? world.knownFiles : undefined),
     prepareWorkerEnv: async () => {
@@ -2411,6 +2421,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     onModelsProgress: (cb) => subscribe(progressListeners, cb),
     onModelsChanged: (cb) => subscribe(modelsListeners, cb),
     onSetupProgress: (cb) => subscribe(setupListeners, cb),
+    onModelScanProgress: (cb) => subscribe(modelScanListeners, cb),
 
     // ----- language-model keys and the cloud confirmation -----
     setCloudKey: async (key) => {

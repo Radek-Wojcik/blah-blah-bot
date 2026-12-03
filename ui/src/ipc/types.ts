@@ -586,6 +586,13 @@ export interface GgufFile {
   kind: "llm" | "vision" | "mmproj";
 }
 
+/** Event `model-scan-progress` emitted while scanning local drives or a chosen folder for models. */
+export interface ModelScanProgress {
+  currentDir: string;
+  foundCount: number;
+  scannedCount: number;
+}
+
 export type SetupPathKind = "uv" | "llamaServer" | "llmModel" | "workerDir" | "modelsDir";
 
 export interface SetupPathCheck {
