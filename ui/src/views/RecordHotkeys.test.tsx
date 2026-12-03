@@ -40,6 +40,15 @@ async function mount(backend: ReturnType<typeof createMockBackend>) {
   await flush();
 }
 
+async function openTips() {
+  const toggle = host.querySelector<HTMLButtonElement>(".record-tips-toggle")!;
+  expect(toggle).not.toBeNull();
+  if (toggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => toggle.click());
+    await flush();
+  }
+}
+
 async function press(btn: HTMLElement, init: KeyboardEventInit) {
   await act(async () => {
     btn.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
@@ -55,6 +64,7 @@ describe("RecordView hotkeys", () => {
       onHotkeysSuspended: (v) => events.push(v),
     });
     await mount(backend);
+    await openTips();
     const rec = host.querySelector<HTMLButtonElement>("#record-view-record-hotkey")!;
     expect(rec.textContent).toBe("Ctrl+Alt+Shift+F9");
 
@@ -72,12 +82,14 @@ describe("RecordView hotkeys", () => {
 
     await act(async () => root.render(<div />));
     await mount(backend);
+    await openTips();
     expect(host.querySelector("#record-view-record-hotkey")?.textContent).toBe("Ctrl+Alt+F8");
   });
 
   it("shows why a configured hotkey is not active", async () => {
     const backend = createMockBackend({ clockRate: 0, takenHotkeys: ["Ctrl+Alt+Shift+F9"] });
     await mount(backend);
+    await openTips();
     const msg = host.querySelector("#record-view-record-hotkey-failure");
     expect(msg?.textContent).toContain("Ctrl+Alt+Shift+F9");
     expect(msg?.getAttribute("role")).toBe("alert");
@@ -87,6 +99,7 @@ describe("RecordView hotkeys", () => {
   it("shows the error when saving a taken hotkey is refused", async () => {
     const backend = createMockBackend({ clockRate: 0, takenHotkeys: ["Ctrl+Alt+F8"] });
     await mount(backend);
+    await openTips();
     const rec = host.querySelector<HTMLButtonElement>("#record-view-record-hotkey")!;
     await act(async () => rec.click());
     await press(rec, { code: "F8", key: "F8", ctrlKey: true, altKey: true });
