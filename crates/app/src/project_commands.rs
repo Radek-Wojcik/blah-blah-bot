@@ -1233,6 +1233,7 @@ fn import_meeting_blocking(app: &AppHandle, req: ImportMeetingDto) -> IpcResult<
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        detail_level: None,
     };
 
     let cleanup_failed_import = || {

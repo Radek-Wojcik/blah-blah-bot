@@ -937,6 +937,7 @@ export interface ReportChoice {
   /** For `by-type` mode; must be one of the cycle's meeting types. */
   meetingType?: string | null;
   outputLanguage?: LanguageSetting | null;
+  detailLevel?: DetailLevel | null;
 }
 
 export interface ReportDefaults {
@@ -945,6 +946,7 @@ export interface ReportDefaults {
   defaultTemplate: string;
   defaultMeetingType: string | null;
   outputLanguage: LanguageSetting;
+  detailLevel?: DetailLevel;
   templates: TemplateSummary[];
   meetingTypes: { name: string; template: string }[];
   /** The last choice, when it was made for this cycle. */

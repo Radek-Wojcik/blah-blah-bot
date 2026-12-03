@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::corrections::{self, CorrectionsFile};
-use crate::cycle::Cycle;
+use crate::cycle::{Cycle, DetailLevel};
 use crate::draft::{Draft, ItemType, LanguageSetting, ReportMode};
 use crate::error::{CycleError, Result, ValidationIssue};
 use crate::issues::{IssueLink, OpenIssue};
@@ -49,6 +49,8 @@ pub struct ContextRequest<'a> {
     pub template: Option<&'a str>,
     /// Overrides the cycle's output language.
     pub output_language: Option<LanguageSetting>,
+    /// Overrides the cycle's report detail level.
+    pub detail_level: Option<DetailLevel>,
     /// Directories holding one `<date>/meeting.json` per earlier meeting, typically
     /// `meetings/<ID>`.
     pub previous_dirs: &'a [PathBuf],
@@ -76,6 +78,7 @@ impl<'a> ContextRequest<'a> {
             meeting_type: None,
             template: None,
             output_language: None,
+            detail_level: None,
             previous_dirs: &[],
             exclude_meeting_id: None,
             owner_participant_id: None,
@@ -164,7 +167,7 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         "open_topics": open_topics,
         "open_issues": open_issues,
         "previous_items": previous_items,
-        "detail_level": cycle.report.detail_level,
+        "detail_level": req.detail_level.unwrap_or(cycle.report.detail_level),
     });
     // Only when there are some: a cycle without corrections gets the context it always had.
     if !corrections.is_empty() {
