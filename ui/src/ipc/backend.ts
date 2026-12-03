@@ -86,6 +86,8 @@ import type {
   ParticipantView,
   VoicesData,
   WebhookCheck,
+  GithubRepoChangePreview,
+  GithubRepoOutcome,
   GithubRepoRequest,
   GithubRepoStatus,
   WizardCreateProjectInput,
@@ -346,6 +348,25 @@ export interface Backend {
   testGithubAccess(cycleId: string): Promise<GithubAccess>;
   /** Links a registered repository to a GitHub repository (`owner/name`); empty values clear the link. */
   setGithubRepo(repoId: string, githubRepo?: string, githubApi?: string): Promise<CycleRepoView>;
+  /**
+   * Creates a private GitHub repository for a project made in the app and links it as the
+   * remote. Nothing is sent unless `github.confirmed`. No token, a refusal or a lost connection
+   * is an outcome (`local_only`) and changes nothing. Rejects for a cloned project and while the
+   * project is busy. When the project was linked to another repository, its issue cache and the
+   * local ticks of its issues are cleared.
+   */
+  createProjectGithubRepo(cycleId: string, github: GithubRepoRequest): Promise<GithubRepoOutcome>;
+  /**
+   * What `setGithubRepo` (or, with `creating`, the creation of a new repository) would throw
+   * away: whether the issue state is cleared and how many local ticks are forgotten. Changes
+   * nothing.
+   */
+  previewGithubRepoChange(
+    repoId: string,
+    githubRepo?: string,
+    githubApi?: string,
+    creating?: boolean,
+  ): Promise<GithubRepoChangePreview>;
   /**
    * Write-only value of a `cred:` reference. The value is checked against what the cycles use the
    * reference for and rejects with `invalid_webhook` (a Discord webhook), `invalid_bot_token` (a

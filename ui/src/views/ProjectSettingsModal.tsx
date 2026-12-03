@@ -25,6 +25,7 @@ import type {
   DetectedModels,
   DiscordBotCheck,
   DiscordBotTarget,
+  GithubRepoChangePreview,
   GlobalPublishRules,
   LanguageSetting,
   ProjectPrefs,
@@ -56,6 +57,29 @@ const LANGUAGES: { value: LanguageSetting; label: string }[] = [
   { value: "en", label: "English" },
   { value: "pl", label: "Polish" },
 ];
+
+const REPO_PART = /^[A-Za-z0-9_.-]+$/;
+
+/** A default name for a new repository: the project id as a GitHub-safe slug. */
+function suggestNewRepoName(id: string): string {
+  const cleaned = id
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "");
+  return cleaned === "" ? "meeting-notes" : cleaned;
+}
+
+/** `name` or `owner/name` typed for a new repository; null when GitHub would refuse it. */
+function parseNewRepo(text: string): { owner: string | null; name: string } | null {
+  const parts = text.trim().split("/");
+  if (parts.length > 2) return null;
+  const name = parts[parts.length - 1];
+  const owner = parts.length === 2 ? parts[0] : null;
+  const bad = (p: string) => !REPO_PART.test(p) || /^\.+$/.test(p);
+  if (bad(name) || name.endsWith(".git") || (owner !== null && bad(owner))) return null;
+  return { owner, name };
+}
 
 function FieldProblems({ issues, path }: { issues: CycleIssue[]; path: string }) {
   const here = issuesOf(issues, path);
@@ -112,7 +136,18 @@ export function ProjectSettingsModal({
   const [githubRepoInput, setGithubRepoInput] = useState("");
   const [githubApiInput, setGithubApiInput] = useState("");
   const [repoBusy, setRepoBusy] = useState(false);
-  const [repoMsg, setRepoMsg] = useState<{ text: string; kind: "status" | "error" } | null>(null);
+  const [repoMsg, setRepoMsg] = useState<{
+    text: string;
+    kind: "status" | "error" | "warning";
+  } | null>(null);
+  /** The confirm step of creating a repository, of moving to another one or of disconnecting. */
+  const [repoPanel, setRepoPanel] = useState<"create" | "switch" | "disconnect" | null>(null);
+  /** What the change in the open confirm step would forget (asked from the backend). */
+  const [repoPreview, setRepoPreview] = useState<GithubRepoChangePreview | null>(null);
+  const [createInput, setCreateInput] = useState("");
+  /** The button that opened the confirm step: focus goes back to it on cancel. */
+  const repoTrigger = useRef<HTMLElement | null>(null);
+  const repoConfirmRef = useRef<HTMLElement | null>(null);
 
   const [webhookInput, setWebhookInput] = useState("");
   const [webhookBusy, setWebhookBusy] = useState(false);
@@ -130,6 +165,10 @@ export function ProjectSettingsModal({
   const [botCheckError, setBotCheckError] = useState<string | null>(null);
   const [copiedProjectId, setCopiedProjectId] = useState(false);
   const copyTimer = useRef<number | null>(null);
+  // A confirm step takes the focus: the confirm button, or the name field when one is typed.
+  useEffect(() => {
+    if (repoPanel) repoConfirmRef.current?.focus();
+  }, [repoPanel]);
   useEffect(
     () => () => {
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
@@ -307,6 +346,30 @@ export function ProjectSettingsModal({
     currentRepo !== undefined &&
     (githubRepoInput.trim() !== (currentRepo.githubRepo ?? "") ||
       githubApiInput.trim() !== (currentRepo.githubApi ?? ""));
+  /** The report target as shown; a value is written only when the person changes something. */
+  const githubTarget: NonNullable<CycleDto["targets"]["github"]> = github ?? { path: "meetings" };
+  const repoIsLocal = currentRepo?.kind === "local";
+  const linkedName = currentRepo?.githubRepo ?? null;
+  const repoLinked = Boolean(linkedName ?? currentRepo?.remote);
+  const linkedRepoLabel = !currentRepo
+    ? "loading"
+    : (linkedName ?? currentRepo.remote ?? "Local only (no GitHub)");
+  const newRepoName = githubRepoInput.trim();
+  /** Moving from one repository to a different one: the old issue state is cleared. */
+  const repoSwitchPending =
+    linkedName !== null &&
+    newRepoName !== "" &&
+    (newRepoName.toLowerCase() !== linkedName.toLowerCase() ||
+      githubApiInput.trim() !== (currentRepo?.githubApi ?? ""));
+  const createParsed = parseNewRepo(createInput);
+  const createdRepoPreview = createParsed
+    ? `${createParsed.owner ?? "your account"}/${createParsed.name}`
+    : "(enter a valid name)";
+  const forgottenTicks = repoPreview?.forgottenTicks ?? 0;
+  const forgetSentence = `${forgottenTicks} local tick${forgottenTicks === 1 ? "" : "s"} will be forgotten`;
+  const oldRepoLabel = linkedName ?? currentRepo?.remote ?? "the old repository";
+  /** What replacing the linked repository throws away; the same words for every project kind. */
+  const repoSwitchWarning = `Meetings and issues already published stay in ${oldRepoLabel}; they are not moved. The new repository starts empty. The issue list kept by the app is cleared and ${forgetSentence} (tasks you ticked as done from the old issues). The project must be idle (no recording, processing or publishing).`;
 
   const trimmedWebhookRef = discordRef?.webhook?.trim() ?? "";
   const validWebhookRef = /^cred:[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(trimmedWebhookRef);
@@ -401,20 +464,62 @@ export function ProjectSettingsModal({
       .finally(() => setBotChecking(false));
   };
 
-  const saveGithubLink = async () => {
-    if (!details) return;
+  const closeRepoPanel = () => {
+    setRepoPanel(null);
+    setRepoPreview(null);
+    repoTrigger.current?.focus();
+  };
+
+  /** Opens a confirm step after asking the backend what the change would forget. */
+  const openRepoPanel = async (
+    panel: "create" | "switch" | "disconnect",
+    repo: string,
+    api: string,
+    trigger: HTMLElement | null,
+  ): Promise<boolean> => {
+    if (!details) return false;
+    repoTrigger.current = trigger;
     setRepoMsg(null);
     setRepoBusy(true);
     try {
-      const saved = await backend.setGithubRepo(
+      const p = await backend.previewGithubRepoChange(
         details.repoId,
-        githubRepoInput.trim(),
-        githubApiInput.trim(),
+        repo,
+        api,
+        panel === "create",
       );
+      if (panel === "switch" && !p.clears) return false;
+      setRepoPreview(p);
+      setRepoPanel(panel);
+      return true;
+    } catch (e) {
+      setRepoMsg({ text: errorMessage(e), kind: "error" });
+      return true;
+    } finally {
+      setRepoBusy(false);
+    }
+  };
+
+  const applyGithubLink = async (
+    repo: string,
+    api: string,
+    okText: (saved: CycleRepoView) => string,
+  ) => {
+    if (!details) return;
+    setRepoMsg(null);
+    setRepoPanel(null);
+    setRepoPreview(null);
+    setRepoBusy(true);
+    try {
+      const saved = await backend.setGithubRepo(details.repoId, repo, api);
       setGithubRepoInput(saved.githubRepo ?? "");
       setGithubApiInput(saved.githubApi ?? "");
       setRepos((cur) => cur.map((r) => (r.id === saved.id ? saved : r)));
-      setRepoMsg({ text: "GitHub repository link saved.", kind: "status" });
+      setRepoMsg(
+        saved.warning
+          ? { text: `${okText(saved)} ${saved.warning}`, kind: "warning" }
+          : { text: okText(saved), kind: "status" },
+      );
       onSaved?.();
     } catch (e) {
       setRepoMsg({ text: errorMessage(e), kind: "error" });
@@ -422,6 +527,78 @@ export function ProjectSettingsModal({
       setRepoBusy(false);
     }
   };
+
+  /**
+   * Saves the typed link. Moving to a different repository (any project kind) asks first: it
+   * clears the old issue state. `confirmed` is true after that step.
+   */
+  const saveGithubLink = async (confirmed = false, trigger: HTMLElement | null = null) => {
+    if (!confirmed) {
+      const asked = await openRepoPanel(
+        "switch",
+        githubRepoInput.trim(),
+        githubApiInput.trim(),
+        trigger,
+      );
+      if (asked) return;
+    }
+    await applyGithubLink(
+      githubRepoInput.trim(),
+      githubApiInput.trim(),
+      () => "GitHub repository link saved.",
+    );
+  };
+
+  /** Clears the link after the confirm step. The Git remote is not touched unless it was ours. */
+  const disconnectGithub = () =>
+    applyGithubLink("", "", (saved) =>
+      saved.remote
+        ? `The GitHub link was cleared. The Git remote ${saved.remote} stays on the project folder.`
+        : "Disconnected from GitHub: the project is local only.",
+    );
+
+  /** Creates the private repository after the confirm step; the token never reaches the UI. */
+  const createGithubRepo = async () => {
+    if (!createParsed) return;
+    setRepoMsg(null);
+    setRepoBusy(true);
+    try {
+      const outcome = await backend.createProjectGithubRepo(cycleId, {
+        name: createParsed.name,
+        owner: createParsed.owner,
+        confirmed: true,
+      });
+      const created = outcome.status === "created";
+      // Created but not linked needs the person's attention: not the success style.
+      const kind = !created ? "error" : outcome.linked === false ? "warning" : "status";
+      setRepoMsg({ text: outcome.message, kind });
+      if (created) {
+        setRepoPanel(null);
+        setRepoPreview(null);
+        if (details) loadIntegrations(details.repoId);
+        onSaved?.();
+      }
+    } catch (e) {
+      setRepoMsg({ text: errorMessage(e), kind: "error" });
+    } finally {
+      setRepoBusy(false);
+    }
+  };
+
+  const repoMessage = repoMsg && (
+    <p
+      className={
+        repoMsg.kind === "error"
+          ? "error"
+          : repoMsg.kind === "warning"
+            ? "notice notice-warn"
+            : "secret-result"
+      }
+      role={repoMsg.kind === "status" ? "status" : "alert"}
+    >
+      {repoMsg.text}
+    </p>
+  );
 
   const testGithubLink = async () => {
     setRepoMsg(null);
@@ -1245,36 +1422,180 @@ export function ProjectSettingsModal({
             <div className="form targets">
               <fieldset>
                 <legend>GitHub</legend>
-                <div
-                  className="integration-row"
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "0.75rem",
-                  }}
-                >
-                  <label className="check" style={{ margin: 0 }}>
-                    <input
-                      type="checkbox"
-                      checked={github != null}
-                      onChange={(e) =>
-                        setTargets({
-                          github: e.target.checked ? { path: "meetings" } : null,
-                        })
-                      }
-                    />
-                    Commit meeting reports to the repository
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-small btn-ghost"
-                    aria-label="GitHub details"
-                    aria-expanded={openTargets.github}
-                    onClick={() => setOpenTargets((cur) => ({ ...cur, github: !cur.github }))}
+                <div className="form" role="group" aria-label="Project repository">
+                  <h4 className="field-head">Project repository</h4>
+                  <p className="section-hint">
+                    Linked repository: <strong>{linkedRepoLabel}</strong>. Local folder:{" "}
+                    <code>{currentRepo?.path ?? "loading"}</code>
+                  </p>
+                  <div
+                    className="integration-row"
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                    }}
                   >
-                    {openTargets.github ? "Hide" : "Details"}
-                  </button>
+                    {repoIsLocal && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          disabled={!integrationsLoaded || repoBusy}
+                          onClick={(e) => {
+                            setCreateInput((cur) => cur || suggestNewRepoName(cycle.id));
+                            void openRepoPanel("create", "", "", e.currentTarget);
+                          }}
+                        >
+                          Create a new private GitHub repository
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          disabled={!integrationsLoaded || repoBusy}
+                          onClick={() => {
+                            setRepoMsg(null);
+                            setRepoPanel(null);
+                            setRepoPreview(null);
+                            setOpenTargets((cur) => ({ ...cur, github: true }));
+                          }}
+                        >
+                          Use another existing repository
+                        </button>
+                        {repoLinked && (
+                          <button
+                            type="button"
+                            className="btn btn-small btn-ghost"
+                            disabled={repoBusy}
+                            onClick={(e) =>
+                              void openRepoPanel("disconnect", "", "", e.currentTarget)
+                            }
+                          >
+                            Disconnect
+                          </button>
+                        )}
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      aria-label="GitHub details"
+                      aria-expanded={openTargets.github}
+                      onClick={() => setOpenTargets((cur) => ({ ...cur, github: !cur.github }))}
+                    >
+                      {openTargets.github ? "Hide" : "Details"}
+                    </button>
+                  </div>
+                  {repoPanel === "create" && (
+                    <div
+                      className="field-block"
+                      role="group"
+                      aria-label="Create a GitHub repository"
+                    >
+                      <label>
+                        New repository (name, or owner/name for an organization)
+                        <input
+                          aria-label="New repository name"
+                          ref={(el) => {
+                            repoConfirmRef.current = el;
+                          }}
+                          value={createInput}
+                          autoComplete="off"
+                          onChange={(e) => setCreateInput(e.target.value)}
+                        />
+                      </label>
+                      <p>
+                        This creates a new private GitHub repository{" "}
+                        <strong>{createdRepoPreview}</strong> and links it to this project. Nothing
+                        is created until you confirm.
+                      </p>
+                      {repoPreview?.clears && (
+                        <p className="error" role="alert">
+                          {repoSwitchWarning}
+                        </p>
+                      )}
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          disabled={repoBusy || createParsed === null}
+                          onClick={() => void createGithubRepo()}
+                        >
+                          Create repository
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-small btn-ghost"
+                          disabled={repoBusy}
+                          onClick={closeRepoPanel}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {repoPanel === "switch" && (
+                    <div className="field-block" role="group" aria-label="Switch the repository">
+                      <p className="error" role="alert">
+                        {repoSwitchWarning}
+                      </p>
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          ref={(el) => {
+                            repoConfirmRef.current = el;
+                          }}
+                          disabled={repoBusy}
+                          onClick={() => void saveGithubLink(true)}
+                        >
+                          Switch repository
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-small btn-ghost"
+                          disabled={repoBusy}
+                          onClick={closeRepoPanel}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {repoPanel === "disconnect" && (
+                    <div className="field-block" role="group" aria-label="Disconnect from GitHub">
+                      <p className="error" role="alert">
+                        Disconnect this project from {oldRepoLabel}? Publishing to GitHub stops.
+                        Meetings and issues already published stay there; they are not deleted. The
+                        issue list kept by the app is cleared and {forgetSentence}. If the Git
+                        remote was not added by this link, it stays on the project folder. The
+                        project must be idle (no recording, processing or publishing).
+                      </p>
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          ref={(el) => {
+                            repoConfirmRef.current = el;
+                          }}
+                          disabled={repoBusy}
+                          onClick={() => void disconnectGithub()}
+                        >
+                          Confirm disconnect
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-small btn-ghost"
+                          disabled={repoBusy}
+                          onClick={closeRepoPanel}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {!openTargets.github && repoMessage}
                 </div>
                 {openTargets.github && (
                   <div className="form" style={{ marginTop: "0.75rem" }}>
@@ -1292,6 +1613,7 @@ export function ProjectSettingsModal({
                           onChange={(e) => {
                             setGithubRepoInput(e.target.value);
                             setRepoMsg(null);
+                            setRepoPanel(null);
                           }}
                         />
                         <small>
@@ -1309,18 +1631,18 @@ export function ProjectSettingsModal({
                           onChange={(e) => {
                             setGithubApiInput(e.target.value);
                             setRepoMsg(null);
+                            setRepoPanel(null);
                           }}
                         />
                         <small>Only for GitHub Enterprise servers. Empty uses github.com.</small>
                       </label>
-                      {repoMsg && (
-                        <p
-                          className={repoMsg.kind === "error" ? "error" : "secret-result"}
-                          role={repoMsg.kind === "error" ? "alert" : "status"}
-                        >
-                          {repoMsg.text}
+                      {repoSwitchPending && (
+                        <p className="section-hint">
+                          Pick an empty repository: meetings published earlier stay in the old
+                          repository and their issues are not moved.
                         </p>
                       )}
+                      {repoMessage}
                       <div className="actions">
                         <button
                           type="button"
@@ -1337,72 +1659,67 @@ export function ProjectSettingsModal({
                           type="button"
                           className="btn btn-small"
                           disabled={repoBusy || !repoLinkDirty}
-                          onClick={() => void saveGithubLink()}
+                          onClick={(e) => void saveGithubLink(false, e.currentTarget)}
                         >
                           Save link
                         </button>
                       </div>
                     </div>
-                    {github ? (
-                      <>
-                        <div className="field-block">
-                          <div className="field-label-row">
-                            <label htmlFor={reportFolderInputId}>Folder for meeting reports</label>
-                            <HelpPopover
-                              title="Report folder"
-                              text="Relative folder inside the Git repository where Markdown reports are committed (use forward slashes)."
-                              recommended="meetings"
-                            />
-                          </div>
-                          <input
-                            id={reportFolderInputId}
-                            value={github.path}
-                            onChange={(e) =>
-                              setTargets({ github: { ...github, path: e.target.value } })
-                            }
-                          />
-                          <FieldProblems issues={issues} path="targets.github.path" />
-                        </div>
-                        <label className="check">
-                          <input
-                            type="checkbox"
-                            checked={github.issues !== false}
-                            onChange={(e) =>
-                              setTargets({
-                                github: { ...github, issues: e.target.checked ? undefined : false },
-                              })
-                            }
-                          />
-                          Create GitHub issues for tasks and write back approved status changes
-                        </label>
-                        <div className="field-group">
-                          <span className="field-label">When to publish</span>
-                          <RuleChoice
-                            name="GitHub"
-                            target="github"
-                            value={resolvePublishRule(github.publish, globalRules.github).mode}
-                            inherit={inheritOf(github.publish, globalRules.github, () =>
-                              setTargets({ github: { ...github, publish: undefined } }),
-                            )}
-                            disabled={!integrationsLoaded}
-                            disabledReason={
-                              !integrationsLoaded || currentRepo?.remote || currentRepo?.githubRepo
-                                ? undefined
-                                : UNCONFIGURED_TARGET_HINT.github
-                            }
-                            onChange={(publish) => setTargets({ github: { ...github, publish } })}
-                          />
-                        </div>
-                      </>
-                    ) : (
-                      <p className="section-hint">
-                        GitHub publishing is disabled for this project. Enable &ldquo;Commit meeting
-                        reports to the repository&rdquo; above to configure the report folder,
-                        GitHub issues, and publishing rule.
-                      </p>
-                    )}
                   </div>
                 )}
+                <div className="form" style={{ marginTop: "0.75rem" }}>
+                  <div className="field-block">
+                    <div className="field-label-row">
+                      <label htmlFor={reportFolderInputId}>Folder for meeting reports</label>
+                      <HelpPopover
+                        title="Report folder"
+                        text="Relative folder inside the Git repository where Markdown reports are committed (use forward slashes)."
+                        recommended="meetings"
+                      />
+                    </div>
+                    <input
+                      id={reportFolderInputId}
+                      value={githubTarget.path}
+                      onChange={(e) =>
+                        setTargets({ github: { ...githubTarget, path: e.target.value } })
+                      }
+                    />
+                    <FieldProblems issues={issues} path="targets.github.path" />
+                  </div>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={githubTarget.issues !== false}
+                      onChange={(e) =>
+                        setTargets({
+                          github: {
+                            ...githubTarget,
+                            issues: e.target.checked ? undefined : false,
+                          },
+                        })
+                      }
+                    />
+                    Create GitHub issues for tasks and write back approved status changes
+                  </label>
+                  <div className="field-group">
+                    <span className="field-label">When to publish</span>
+                    <RuleChoice
+                      name="GitHub"
+                      target="github"
+                      value={resolvePublishRule(githubTarget.publish, globalRules.github).mode}
+                      inherit={inheritOf(githubTarget.publish, globalRules.github, () =>
+                        setTargets({ github: { ...githubTarget, publish: undefined } }),
+                      )}
+                      disabled={!integrationsLoaded}
+                      disabledReason={
+                        !integrationsLoaded || currentRepo?.remote || currentRepo?.githubRepo
+                          ? undefined
+                          : UNCONFIGURED_TARGET_HINT.github
+                      }
+                      onChange={(publish) => setTargets({ github: { ...githubTarget, publish } })}
+                    />
+                  </div>
+                </div>
               </fieldset>
 
               <fieldset>

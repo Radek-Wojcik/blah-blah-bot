@@ -385,6 +385,22 @@ export interface CycleStore {
   setGithubRepo(repoId: string, githubRepo?: string, githubApi?: string): CycleRepoView;
 }
 
+/**
+ * The GitHub repository and API a registered repository publishes to (lower case), like the
+ * backend: `githubRepo`, else a github.com remote; null when it is not linked.
+ */
+export function githubIdentity(repo: {
+  githubRepo?: string | null;
+  githubApi?: string | null;
+  remote: string | null;
+}): string | null {
+  const api = repo.githubApi || "https://api.github.com";
+  const named = (repo.githubRepo ?? "").trim();
+  if (named) return `${named.toLowerCase()}@${api}`;
+  const m = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(repo.remote ?? "");
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() + `@${api}` : null;
+}
+
 export function createCycleStore(): CycleStore {
   const repos: RepoState[] = [
     {

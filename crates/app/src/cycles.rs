@@ -631,6 +631,10 @@ pub struct RepoDto {
     pub state_as_of: Option<String>,
     pub offline: bool,
     pub last_error: Option<String>,
+    /// A side effect of the last change that did not work out (the old issue state was not
+    /// fully cleared); the change itself is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -707,6 +711,7 @@ pub fn repo_dto(setting: &CycleRepoSetting) -> RepoDto {
         state_as_of,
         offline,
         last_error,
+        warning: None,
     }
 }
 

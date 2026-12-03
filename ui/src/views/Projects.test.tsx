@@ -901,6 +901,11 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
       findButton("Save link").click();
     });
     await flush();
+    // A clone moving to another repository asks first, like any project.
+    await act(async () => {
+      findButton("Switch repository").click();
+    });
+    await flush();
     expect(setRepoSpy).toHaveBeenCalledWith("team-cycles", "demo-org/updated-nomad", "");
 
     await act(async () => {

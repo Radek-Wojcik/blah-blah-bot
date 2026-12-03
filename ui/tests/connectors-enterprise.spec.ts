@@ -13,6 +13,7 @@ test.describe("GitHub Enterprise and Discord bot fields", () => {
     await page.getByRole("button", { name: "GitHub details" }).click();
     await page.getByLabel("GitHub API address").fill("https://ghe.example.com/api/v3");
     await page.getByRole("button", { name: "Save link" }).click();
+    await page.getByRole("button", { name: "Switch repository" }).click();
     await expect(page.getByText("GitHub repository link saved.")).toBeVisible();
     await page.getByRole("button", { name: "Close", exact: true }).first().click();
 
