@@ -14,7 +14,9 @@
 //! - **Cooldown:** the user answered, or the application is being recorded already. No second
 //!   prompt for the same call. The call ends when the microphone has been unused for the
 //!   end-of-call time (Meet: when the extension reports `left`); a rest period after "Not now"
-//!   may follow.
+//!   may follow. After "Not now" the end-of-call debounce is shortened to 5 s, and a call whose
+//!   process IDs all changed (a new process of the application) counts as a new call and
+//!   prompts again, unless a rest period was configured.
 //!
 //! Browsers are never detected through their audio sessions (a voice search or a video call
 //! in a tab looks the same as a call); Meet comes from the extension.
@@ -54,6 +56,11 @@ pub const MEET_APP: &str = "meet";
 
 /// How long a sound on the playback session of an application counts as "sound now".
 pub const SOUND_MEMORY_MS: u64 = 5_000;
+
+/// How long the microphone must stay unused after "Not now" before the dismissal resets so a
+/// new call prompts again. Long enough to absorb brief audio glitches within the same call,
+/// short enough to re-prompt when the user disconnects and joins a new call shortly after.
+pub const DISMISS_END_DEBOUNCE_MS: u64 = 5_000;
 
 /// Direction of an audio session: playback (render) or microphone (capture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -300,7 +307,7 @@ impl Default for Presets {
                 render: RenderRule::ActiveWithSound,
                 meet_audible_ms: 30_000,
                 end_of_call_ms: 120_000,
-                not_now_extra_ms: 30 * 60_000,
+                not_now_extra_ms: 0,
                 poll_ms: 2_000,
             },
             balanced: Preset {
@@ -413,7 +420,8 @@ pub enum Event {
 }
 
 /// The user's answer to a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Answer {
     /// Recording started (or is being started) for this call.
     Record,
@@ -441,8 +449,11 @@ enum Stage {
     },
     Prompted,
     /// Answered or recorded. `extra_ms` of rest follow the end of the call.
+    /// When `dismissed` is true ("Not now"), the call ends after [`DISMISS_END_DEBOUNCE_MS`]
+    /// or when the active process ID changes.
     Cooldown {
         extra_ms: u64,
+        dismissed: bool,
     },
     /// The call is over; nothing is raised for this key until `until`.
     Rest {
@@ -457,6 +468,8 @@ struct Call {
     stage: Stage,
     /// Since when the call has no signal (microphone unused); `None` while it has one.
     quiet_since: Option<u64>,
+    /// Active capture process IDs observed for this call (empty for Meet).
+    pids: Vec<u32>,
 }
 
 /// The detector. One instance per application run; feed it every poll.
@@ -563,8 +576,20 @@ impl Detector {
             return;
         }
         match answer {
-            Answer::Record => call.stage = Stage::Cooldown { extra_ms: 0 },
-            Answer::NotNow => call.stage = Stage::Cooldown { extra_ms: extra },
+            Answer::Record => {
+                call.stage = Stage::Cooldown {
+                    extra_ms: 0,
+                    dismissed: false,
+                };
+            }
+            Answer::NotNow => {
+                // The end-of-call debounce counts from the answer.
+                call.quiet_since = None;
+                call.stage = Stage::Cooldown {
+                    extra_ms: extra,
+                    dismissed: true,
+                };
+            }
             Answer::Never => {
                 if call.source == Source::Meet || call.app == MEET_APP {
                     self.cfg.meet = false;
@@ -609,20 +634,25 @@ impl Detector {
         }
 
         // Which calls have a signal in this poll.
-        let mut live: BTreeMap<String, (String, Source)> = BTreeMap::new();
+        let mut live: BTreeMap<String, (String, Source, Vec<u32>)> = BTreeMap::new();
         for s in sessions {
             if s.flow == Flow::Capture
                 && s.state == SessionState::Active
                 && self.cfg.watches(&s.app)
             {
-                live.insert(s.app.clone(), (s.app.clone(), Source::Audio));
+                let entry = live
+                    .entry(s.app.clone())
+                    .or_insert_with(|| (s.app.clone(), Source::Audio, Vec::new()));
+                if !entry.2.contains(&s.pid) {
+                    entry.2.push(s.pid);
+                }
             }
         }
         if self.cfg.watches_meet() {
             for tab in self.meet_tabs.keys() {
                 live.insert(
                     format!("{MEET_APP}:{tab}"),
-                    (MEET_APP.to_string(), Source::Meet),
+                    (MEET_APP.to_string(), Source::Meet, Vec::new()),
                 );
             }
         }
@@ -656,8 +686,33 @@ impl Detector {
                 }
             }
 
+            // If a dismissed audio call's process ID changed completely, treat it as a new call.
+            if let (
+                Some((_, Source::Audio, live_pids)),
+                Some(Call {
+                    source: Source::Audio,
+                    stage:
+                        Stage::Cooldown {
+                            dismissed: true,
+                            extra_ms: 0,
+                        },
+                    pids,
+                    ..
+                }),
+            ) = (signal, self.calls.get(&key))
+            {
+                // Only without a configured rest (`extra_ms == 0`): a rest set by the user
+                // after "Not now" must not be bypassed by a new process.
+                let pid_changed = !pids.is_empty()
+                    && !live_pids.is_empty()
+                    && !live_pids.iter().any(|p| pids.contains(p));
+                if pid_changed {
+                    self.calls.remove(&key);
+                }
+            }
+
             if !self.calls.contains_key(&key) {
-                let Some((app, source)) = signal else {
+                let Some((app, source, live_pids)) = signal else {
                     continue;
                 };
                 // A Meet call counts from the moment the extension reported it.
@@ -669,8 +724,13 @@ impl Detector {
                         source: *source,
                         stage: Stage::Candidate { since },
                         quiet_since: None,
+                        pids: live_pids.clone(),
                     },
                 );
+            } else if let Some((_, Source::Audio, live_pids)) = signal {
+                if let Some(call) = self.calls.get_mut(&key) {
+                    call.pids = live_pids.clone();
+                }
             }
 
             let recorded = self
@@ -681,9 +741,15 @@ impl Detector {
                 let c = &self.calls[&key];
                 (c.app.clone(), c.source, c.stage, c.quiet_since)
             };
-            let end_after = match source {
-                Source::Audio => preset.end_of_call_ms,
-                Source::Meet => 0,
+            let end_after = match (source, stage) {
+                (Source::Meet, _) => 0,
+                (
+                    Source::Audio,
+                    Stage::Cooldown {
+                        dismissed: true, ..
+                    },
+                ) => preset.end_of_call_ms.min(DISMISS_END_DEBOUNCE_MS),
+                (Source::Audio, _) => preset.end_of_call_ms,
             };
 
             // Track the end of the call.
@@ -711,7 +777,14 @@ impl Detector {
                     };
                     if long_enough && render_ok {
                         if recorded {
-                            self.set_stage(&key, Stage::Cooldown { extra_ms: 0 }, quiet_since);
+                            self.set_stage(
+                                &key,
+                                Stage::Cooldown {
+                                    extra_ms: 0,
+                                    dismissed: false,
+                                },
+                                quiet_since,
+                            );
                         } else if !prompted {
                             prompted = true;
                             self.set_stage(&key, Stage::Prompted, quiet_since);
@@ -727,7 +800,14 @@ impl Detector {
                 Stage::Prompted => {
                     if recorded {
                         prompted = false;
-                        self.set_stage(&key, Stage::Cooldown { extra_ms: 0 }, quiet_since);
+                        self.set_stage(
+                            &key,
+                            Stage::Cooldown {
+                                extra_ms: 0,
+                                dismissed: false,
+                            },
+                            quiet_since,
+                        );
                         events.push(Event::Cleared { key: key.clone() });
                     } else if ended {
                         prompted = false;
@@ -737,7 +817,7 @@ impl Detector {
                         self.set_stage(&key, Stage::Prompted, quiet_since);
                     }
                 }
-                Stage::Cooldown { extra_ms } => {
+                Stage::Cooldown { extra_ms, .. } => {
                     if ended {
                         if extra_ms > 0 {
                             self.set_stage(
@@ -836,10 +916,7 @@ mod tests {
                 x.poll_ms / 1000,
             )
         };
-        assert_eq!(
-            row(p.low),
-            (20, RenderRule::ActiveWithSound, 30, 120, 30, 2)
-        );
+        assert_eq!(row(p.low), (20, RenderRule::ActiveWithSound, 30, 120, 0, 2));
         assert_eq!(
             row(p.balanced),
             (8, RenderRule::SessionExists, 10, 60, 0, 1)
@@ -983,8 +1060,10 @@ mod tests {
             speaker("discord", SessionState::Inactive, Level::None),
         ];
         assert_eq!(prompts(&run(&mut d, 0, 30, &call)).len(), 1);
-        d.answer("discord", Answer::NotNow);
-        // 40 s without the microphone: still the same call.
+        d.answer("discord", Answer::Record);
+        // Uses Record (full end-of-call time); "Not now" is covered by
+        // `not_now_suppresses_flaps_but_resets_after_short_disconnect`.
+        // 40 s without the microphone during a recorded call: still the same call.
         run(&mut d, 30_000, 40, &[]);
         assert_eq!(d.phase("discord"), Phase::Cooldown);
         assert!(prompts(&run(&mut d, 70_000, 30, &call)).is_empty());
@@ -992,6 +1071,125 @@ mod tests {
         run(&mut d, 100_000, 70, &[]);
         assert_eq!(d.phase("discord"), Phase::Idle);
         assert_eq!(prompts(&run(&mut d, 170_000, 30, &call)), vec![178_000]);
+    }
+
+    #[test]
+    fn not_now_suppresses_flaps_but_resets_after_short_disconnect() {
+        let call = [
+            mic("discord"),
+            speaker("discord", SessionState::Active, Level::High),
+        ];
+        for level in Sensitivity::ALL {
+            let mut d = detector(level);
+            assert_eq!(prompts(&run(&mut d, 0, 30, &call)).len(), 1, "{level}");
+            d.answer("discord", Answer::NotNow);
+            assert_eq!(d.phase("discord"), Phase::Cooldown, "{level}");
+
+            // A brief 3 s mic flap stays dismissed (no nagging within the same call).
+            run(&mut d, 30_000, 3, &[]);
+            assert_eq!(d.phase("discord"), Phase::Cooldown, "{level}");
+            assert!(
+                prompts(&run(&mut d, 33_000, 30, &call)).is_empty(),
+                "{level}"
+            );
+
+            // Disconnecting for 10 s ends the dismissed call; a new call prompts again.
+            run(&mut d, 63_000, 10, &[]);
+            assert_eq!(d.phase("discord"), Phase::Idle, "{level}");
+            assert_eq!(prompts(&run(&mut d, 73_000, 30, &call)).len(), 1, "{level}");
+        }
+    }
+
+    #[test]
+    fn not_now_resets_immediately_when_process_id_changes() {
+        let call_pid_1 = [
+            AppSession {
+                app: "discord".into(),
+                pid: 1,
+                flow: Flow::Capture,
+                state: SessionState::Active,
+                peak: Level::Low,
+            },
+            AppSession {
+                app: "discord".into(),
+                pid: 1,
+                flow: Flow::Render,
+                state: SessionState::Active,
+                peak: Level::High,
+            },
+        ];
+        let call_pid_2 = [
+            AppSession {
+                app: "discord".into(),
+                pid: 2,
+                flow: Flow::Capture,
+                state: SessionState::Active,
+                peak: Level::Low,
+            },
+            AppSession {
+                app: "discord".into(),
+                pid: 2,
+                flow: Flow::Render,
+                state: SessionState::Active,
+                peak: Level::High,
+            },
+        ];
+        let mut d = detector(Sensitivity::Balanced);
+        assert_eq!(prompts(&run(&mut d, 0, 20, &call_pid_1)).len(), 1);
+        d.answer("discord", Answer::NotNow);
+        assert_eq!(d.phase("discord"), Phase::Cooldown);
+
+        // Even after a 1 s gap (shorter than DISMISS_END_DEBOUNCE_MS), a new PID resets dismissal.
+        run(&mut d, 20_000, 1, &[]);
+        assert_eq!(d.phase("discord"), Phase::Cooldown);
+        assert_eq!(prompts(&run(&mut d, 21_000, 15, &call_pid_2)), vec![29_000]);
+    }
+
+    #[test]
+    fn partly_overlapping_process_ids_stay_dismissed() {
+        let call = |pids: &[u32]| -> Vec<AppSession> {
+            pids.iter()
+                .flat_map(|&pid| {
+                    [
+                        AppSession {
+                            app: "discord".into(),
+                            pid,
+                            flow: Flow::Capture,
+                            state: SessionState::Active,
+                            peak: Level::Low,
+                        },
+                        AppSession {
+                            app: "discord".into(),
+                            pid,
+                            flow: Flow::Render,
+                            state: SessionState::Active,
+                            peak: Level::High,
+                        },
+                    ]
+                })
+                .collect()
+        };
+        let mut d = detector(Sensitivity::Balanced);
+        assert_eq!(prompts(&run(&mut d, 0, 20, &call(&[1, 2]))).len(), 1);
+        d.answer("discord", Answer::NotNow);
+        // [A, B] -> [B, C]: B is still there, so this is the same call.
+        assert!(prompts(&run(&mut d, 20_000, 30, &call(&[2, 3]))).is_empty());
+        assert_eq!(d.phase("discord"), Phase::Cooldown);
+    }
+
+    #[test]
+    fn not_now_debounce_counts_from_the_answer() {
+        let call = [
+            mic("discord"),
+            speaker("discord", SessionState::Active, Level::High),
+        ];
+        let mut d = detector(Sensitivity::Balanced);
+        assert_eq!(prompts(&run(&mut d, 0, 20, &call)).len(), 1);
+        // The microphone goes quiet before the answer; the debounce must not count that time.
+        run(&mut d, 20_000, 4, &[]);
+        d.answer("discord", Answer::NotNow);
+        run(&mut d, 24_000, 4, &[]);
+        assert_eq!(d.phase("discord"), Phase::Cooldown);
     }
 
     #[test]
@@ -1072,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn low_rests_for_30_minutes_after_not_now_balanced_and_high_do_not() {
+    fn custom_not_now_extra_ms_rests_after_call_ends_while_defaults_do_not() {
         let call = [
             mic("discord"),
             speaker("discord", SessionState::Active, Level::High),
@@ -1082,17 +1280,24 @@ mod tests {
             let first = prompts(&run(&mut d, 0, 60, &call));
             assert_eq!(first.len(), 1, "{level}");
             d.answer("discord", Answer::NotNow);
-            let end = d.config().preset().end_of_call_ms;
-            // The call ends; two minutes after the end the application is used again.
-            let gap_start = 60_000;
-            run(&mut d, gap_start, end / 1000 + 5, &[]);
-            let again = gap_start + end + 5_000 + 120_000;
-            let ev = run(&mut d, again, 120, &call);
-            let expected = usize::from(level != Sensitivity::Low);
-            assert_eq!(prompts(&ev).len(), expected, "{level}");
+            run(&mut d, 60_000, 10, &[]);
+            let ev = run(&mut d, 70_000, 60, &call);
+            assert_eq!(prompts(&ev).len(), 1, "{level}");
         }
+
+        // An explicit non-zero `not_now_extra_ms` still applies a rest period.
+        let mut cfg = DetectConfig::default();
+        cfg.presets.balanced.not_now_extra_ms = 60_000;
+        let mut d = Detector::new(cfg);
+        assert_eq!(prompts(&run(&mut d, 0, 20, &call)).len(), 1);
+        d.answer("discord", Answer::NotNow);
+        run(&mut d, 20_000, 10, &[]);
+        assert!(prompts(&run(&mut d, 30_000, 30, &call)).is_empty());
+        assert_eq!(prompts(&run(&mut d, 90_000, 20, &call)).len(), 1);
     }
 
+    // Uses Record (full end-of-call time); "Not now" is covered by
+    // `not_now_suppresses_flaps_but_resets_after_short_disconnect`.
     #[test]
     fn back_to_back_calls_are_one_call_when_the_gap_is_shorter_than_the_end_time() {
         let call = [
@@ -1107,7 +1312,7 @@ mod tests {
         ] {
             let mut d = detector(level);
             let mut n = prompts(&run(&mut d, 0, 300, &call)).len();
-            d.answer("discord", Answer::NotNow);
+            d.answer("discord", Answer::Record);
             run(&mut d, 300_000, gap_secs, &[]);
             let ev = run(&mut d, 300_000 + gap_secs * 1000, 300, &call);
             n += prompts(&ev).len();
