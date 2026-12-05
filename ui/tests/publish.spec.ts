@@ -707,7 +707,7 @@ test.describe("the rule of a target is chosen explicitly", () => {
       await page.getByRole("button", { name: `${target} details` }).click();
       const box = page.getByRole("checkbox", { name: label });
       await box.uncheck();
-      await expect(group(page, target)).toHaveCount(0);
+      await expect(group(page, target).getByRole("radio", { name: "Off" })).toBeChecked();
       await box.check();
       // Never Automatic by itself: the rule in use is On approval until one is picked.
       await expect(group(page, target).getByRole("radio")).toHaveText([
@@ -730,6 +730,7 @@ test.describe("the rule of a target is chosen explicitly", () => {
       page.getByRole("status").filter({ hasText: "Project settings saved." }),
     ).toBeVisible();
     await expect(group(page, "Discord").getByRole("radio", { name: "On approval" })).toBeChecked();
+    await page.getByRole("button", { name: "GitHub details" }).click();
     await expect(group(page, "GitHub").getByRole("radio", { name: "On approval" })).toBeChecked();
 
     // A webhook whose secret is not stored leaves the switch disabled; one that is stored enables it.
@@ -1208,10 +1209,10 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     // In Project Settings -> Integrations, GitHub rule switch is disabled with the connect hint.
     await page.getByRole("button", { name: "Project settings" }).click();
     await page.getByRole("tab", { name: "Integrations" }).click();
+    await page.getByRole("button", { name: "GitHub details" }).click();
     await expect(page.getByRole("group", { name: "Project repository" })).toContainText(
       "Local only (no GitHub)",
     );
-    await page.getByRole("button", { name: "GitHub details" }).click();
     const settingsRule = page.getByRole("radiogroup", { name: "GitHub publishing rule" });
     await expect(settingsRule.getByRole("radio", { name: "Automatic" })).toBeDisabled();
     await expect(page.getByText("Connect a GitHub repository first")).toBeVisible();

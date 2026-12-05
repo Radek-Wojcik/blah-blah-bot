@@ -326,6 +326,7 @@ pub fn run() {
             processing_commands::cloud_preview,
             processing_commands::confirm_cloud,
             cycle_commands::list_cycles,
+            cycle_commands::set_project_order,
             cycle_commands::list_cycle_repos,
             cycle_commands::get_cycle,
             cycle_commands::create_cycle,

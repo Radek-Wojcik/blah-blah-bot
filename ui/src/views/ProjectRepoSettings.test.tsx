@@ -62,7 +62,11 @@ async function click(el: HTMLElement) {
 }
 
 /** Opens the Integrations tab of a project. SANDBOX is local-only, NOMAD is a linked clone. */
-async function openIntegrations(backend: ReturnType<typeof createMockBackend>, cycleId: string) {
+async function openIntegrations(
+  backend: ReturnType<typeof createMockBackend>,
+  cycleId: string,
+  expandGithub = true,
+) {
   await act(async () => {
     root.render(
       <BackendProvider value={backend}>
@@ -72,12 +76,45 @@ async function openIntegrations(backend: ReturnType<typeof createMockBackend>, c
   });
   await flush();
   await click(findButton("Integrations"));
+  if (expandGithub) {
+    const ghDetails = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="GitHub details"]',
+    )!;
+    await click(ghDetails);
+  }
 }
 
 const section = () =>
   document.body.querySelector<HTMLElement>('[role="group"][aria-label="Project repository"]')!;
 
-describe("B-17: project repository section", () => {
+describe("B-17 & BUG-11: project repository section", () => {
+  it("BUG-11: starts collapsed for a local-only project without a repo and toggles via Details/Hide", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await openIntegrations(backend, "SANDBOX", false);
+
+    const ghBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="GitHub details"]',
+    )!;
+    expect(ghBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(ghBtn.textContent?.trim()).toBe("Details");
+    expect(
+      document.body.querySelector('[role="group"][aria-label="Project repository"]'),
+    ).toBeNull();
+    expect(document.body.textContent).not.toContain("Folder for meeting reports");
+
+    await click(ghBtn);
+    expect(ghBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(ghBtn.textContent?.trim()).toBe("Hide");
+    expect(section()).not.toBeNull();
+    expect(document.body.textContent).toContain("Folder for meeting reports");
+
+    await click(ghBtn);
+    expect(ghBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      document.body.querySelector('[role="group"][aria-label="Project repository"]'),
+    ).toBeNull();
+  });
+
   it("replaces the do-nothing checkbox and shows the local folder and Local only", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     await openIntegrations(backend, "SANDBOX");
@@ -92,7 +129,7 @@ describe("B-17: project repository section", () => {
     expect(hasButton("Use another existing repository")).toBe(true);
     // Not linked: nothing to disconnect.
     expect(hasButton("Disconnect")).toBe(false);
-    // Folder, issues and the rule are always visible, without opening Details.
+    // Folder, issues and the rule are visible inside Details.
     expect(document.body.textContent).toContain("Folder for meeting reports");
     expect(document.body.textContent).toContain("When to publish");
   });

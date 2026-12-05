@@ -142,6 +142,8 @@ export interface Settings {
   speakerRecognitionThreshold?: number;
   /** Maximum voice samples kept per person (3..=5, default 5). */
   voiceSamplesPerPerson?: number;
+  /** Custom display order of projects (cycle ids) in the Projects tab. */
+  projectOrder?: string[];
 }
 
 export type GeneralSettings = Settings;

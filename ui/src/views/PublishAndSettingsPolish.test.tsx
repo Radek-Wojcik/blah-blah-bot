@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import { createMockBackend } from "../ipc/mock";
 import { ProjectSettingsModal } from "./ProjectSettingsModal";
-import { TemplateEditor } from "./TemplateEditor";
+import { renderTemplatePreview, TemplateEditor } from "./TemplateEditor";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -87,10 +87,16 @@ describe("P8 publishing and settings polish", () => {
     const targets = [
       {
         label: "GitHub details",
-        disabledPattern: /GitHub repository of team-cycles[\s\S]*Save link/,
+        expectedPattern: /GitHub repository of team-cycles[\s\S]*Save link/,
       },
-      { label: "Discord details", disabledPattern: /disabled/i },
-      { label: "Notion details", disabledPattern: /disabled/i },
+      {
+        label: "Discord details",
+        expectedPattern: /Delivery mode[\s\S]*Webhook credential reference/,
+      },
+      {
+        label: "Notion details",
+        expectedPattern: /Integration token reference[\s\S]*Database ID/i,
+      },
     ];
 
     for (const target of targets) {
@@ -106,12 +112,12 @@ describe("P8 publishing and settings polish", () => {
       });
       await flush(2);
 
-      // Clicking Details opens the panel immediately without requiring the checkbox to be ticked.
+      // Clicking Details opens the editable fields immediately without requiring the checkbox to be ticked.
       expect(btn.getAttribute("aria-expanded")).toBe("true");
       expect(btn.textContent?.trim()).toBe("Hide");
 
       const fieldset = btn.closest("fieldset")!;
-      expect(fieldset.textContent).toMatch(target.disabledPattern);
+      expect(fieldset.textContent).toMatch(target.expectedPattern);
 
       // Clicking Hide collapses it back.
       await act(async () => {
@@ -121,6 +127,44 @@ describe("P8 publishing and settings polish", () => {
       expect(btn.getAttribute("aria-expanded")).toBe("false");
       expect(btn.textContent?.trim()).toBe("Details");
     }
+
+    // BUG-8: filling Discord fields while checkbox is unticked keeps publishing off and saves the data.
+    const saveSpy = vi.spyOn(backend, "saveCycle");
+    const discordDetailsBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Discord details"]',
+    )!;
+    await act(async () => {
+      discordDetailsBtn.click();
+    });
+    await flush(2);
+
+    const discordFieldset = discordDetailsBtn.closest("fieldset")!;
+    const discordCheckbox =
+      discordFieldset.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(discordCheckbox.checked).toBe(false);
+
+    const webhookInput = discordFieldset.querySelector<HTMLInputElement>(
+      'input[placeholder="cred:discord/nomad"]',
+    )!;
+    expect(webhookInput).not.toBeNull();
+    await setInputValue(webhookInput, "cred:discord/custom-channel");
+    // Still unchecked (publishing off), yet editable and saveable.
+    expect(discordCheckbox.checked).toBe(false);
+
+    await act(async () => {
+      findButton("Save project settings").click();
+    });
+    await flush();
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targets: expect.objectContaining({
+          discord: expect.objectContaining({
+            webhook: "cred:discord/custom-channel",
+            publish: "off",
+          }),
+        }),
+      }),
+    );
   });
 
   it("B-19: TemplateEditor provides HelpPopover explanations and field placeholders/hints", async () => {
@@ -190,6 +234,43 @@ describe("P8 publishing and settings polish", () => {
       'textarea[aria-label="Template body"]',
     )!;
     expect(bodyTextarea.placeholder.trim().length).toBeGreaterThan(0);
+
+    // BUG-9: inline descriptions with concrete examples are visible on section fields and body.
+    expect(host.textContent).toContain("Example: blockers");
+    expect(host.textContent).toContain("Example: Blockers");
+    expect(host.textContent).toContain("Available placeholders (click to insert)");
+
+    // Custom section Id dynamically appears as a click-to-insert placeholder button.
+    await setInputValue(idInput, "risks");
+    await setInputValue(titleInput, "Key Risks");
+    await setInputValue(descInput, "Delivery risks and owners");
+    const customInsertBtn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Insert {section:risks}"]',
+    );
+    expect(customInsertBtn).not.toBeNull();
+
+    // Clicking a placeholder button inserts it into the body and updates the live preview.
+    await act(async () => {
+      customInsertBtn!.click();
+    });
+    await flush(2);
+    expect(bodyTextarea.value).toContain("{section:risks}");
+
+    const preview = host.querySelector<HTMLElement>('section[aria-label="Live preview"]')!;
+    expect(preview).not.toBeNull();
+    expect(preview.textContent).toContain("Weekly Product Sync");
+    expect(preview.textContent).toContain("## Key Risks");
+    expect(preview.textContent).toContain("Delivery risks and owners");
+
+    // Pure preview renderer handles literal braces and custom sections cleanly.
+    const rendered = renderTemplatePreview({
+      name: "t",
+      sections: [{ id: "risks", title: "Risks", description: "Launch blockers" }],
+      body: "# {title} {{literal}}\n{section:risks}",
+    });
+    expect(rendered).toContain("# Weekly Product Sync {literal}");
+    expect(rendered).toContain("## Risks");
+    expect(rendered).toContain("Launch blockers");
   });
 
   it("B-23 & B-16: styles.css prevents 240px vertical flex stretch in PublishPanel and aligns page-head h2 glitch text on baseline", () => {

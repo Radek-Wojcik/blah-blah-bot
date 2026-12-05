@@ -3,11 +3,34 @@ import { useBackend } from "../backend-context";
 import { plural, summaryLine } from "../briefing";
 import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycles, useMeetings, useRecordingState } from "../hooks";
-import type { Briefing } from "../ipc/types";
+import type { Briefing, CycleListItem } from "../ipc/types";
 import { MODE_NAMES } from "../report-gate";
 import { MeetingRowCard, useMeetingCycles } from "./ProjectDetail";
 import { ProjectWizard } from "./ProjectWizard";
 import { ReadinessBanner } from "./ReadinessBanner";
+
+/** Moves `fromId` to the position of `toId`, returning a new array (or null if unchanged). */
+export function reorderProjectIds(ids: string[], fromId: string, toId: string): string[] | null {
+  if (fromId === toId) return null;
+  const fromIdx = ids.indexOf(fromId);
+  const toIdx = ids.indexOf(toId);
+  if (fromIdx === -1 || toIdx === -1) return null;
+  const next = [...ids];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
+/** Shifts `id` by `delta` (-1 up/earlier, +1 down/later), returning a new array (or null if out of bounds). */
+export function moveProjectId(ids: string[], id: string, delta: -1 | 1): string[] | null {
+  const idx = ids.indexOf(id);
+  if (idx === -1) return null;
+  const target = idx + delta;
+  if (target < 0 || target >= ids.length) return null;
+  const next = [...ids];
+  [next[idx], next[target]] = [next[target], next[idx]];
+  return next;
+}
 
 export interface ProjectsViewProps {
   onOpenProject: (cycleId: string) => void;
@@ -31,6 +54,42 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
   const prevOutboxTickRef = useRef(0);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [optimisticOrder, setOptimisticOrder] = useState<string[] | null>(null);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const draggedIdRef = useRef<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  const orderedCycles = useMemo<CycleListItem[] | null>(() => {
+    if (cycles === null) return null;
+    if (!optimisticOrder || optimisticOrder.length === 0) return cycles;
+    const rank = new Map<string, number>();
+    optimisticOrder.forEach((id, idx) => {
+      if (!rank.has(id)) rank.set(id, idx);
+    });
+    return [...cycles].sort((a, b) => {
+      const ra = rank.get(a.id);
+      const rb = rank.get(b.id);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return 0;
+    });
+  }, [cycles, optimisticOrder]);
+
+  const applyOrder = (nextIds: string[] | null) => {
+    if (!nextIds) return;
+    setError(null);
+    setOptimisticOrder(nextIds);
+    void backend
+      .setProjectOrder(nextIds)
+      .then(() => {
+        setOptimisticOrder(null);
+      })
+      .catch((e) => {
+        setOptimisticOrder(null);
+        setError(errorMessage(e));
+      });
+  };
 
   const { cycleMap, resolved } = useMeetingCycles(meetings);
 
@@ -167,15 +226,15 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
         </p>
       )}
 
-      {cycles === null ? (
+      {orderedCycles === null ? (
         <p className="empty">Loading projects…</p>
-      ) : cycles.length === 0 ? (
+      ) : orderedCycles.length === 0 ? (
         <p className="empty">
           No projects yet. Click &ldquo;New Project&rdquo; to set up your first meeting workspace.
         </p>
       ) : (
         <ul className="cards" aria-label="Projects">
-          {cycles.map((c) => {
+          {orderedCycles.map((c, index) => {
             const b = briefings[c.id];
             const summaryText = b
               ? summaryLine(b)
@@ -183,11 +242,68 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                 ? `Default layout: ${MODE_NAMES[c.defaultMode]}`
                 : "Project configuration needs attention";
             const updatedText = c.stateAsOf ? `Updated ${c.stateAsOf}` : "Local project";
+            const canReorder = orderedCycles.length > 1;
+            const currentIds = orderedCycles.map((item) => item.id);
+            const itemClass = [
+              canReorder ? "project-card-item" : "",
+              draggedId === c.id ? "project-card-dragging" : "",
+              dragOverId === c.id && draggedId !== c.id ? "project-card-dragover" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
             return (
-              <li key={c.id}>
+              <li
+                key={c.id}
+                className={itemClass || undefined}
+                draggable={canReorder}
+                onDragStart={(e) => {
+                  if (!canReorder) return;
+                  draggedIdRef.current = c.id;
+                  setDraggedId(c.id);
+                  setDragOverId(null);
+                  e.dataTransfer?.setData("text/plain", c.id);
+                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+                }}
+                onDragOver={(e) => {
+                  if (!canReorder) return;
+                  e.preventDefault();
+                  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                  if (dragOverId !== c.id) setDragOverId(c.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverId === c.id) setDragOverId(null);
+                }}
+                onDrop={(e) => {
+                  if (!canReorder) return;
+                  e.preventDefault();
+                  const sourceId =
+                    draggedIdRef.current ??
+                    draggedId ??
+                    e.dataTransfer?.getData("text/plain") ??
+                    "";
+                  draggedIdRef.current = null;
+                  setDraggedId(null);
+                  setDragOverId(null);
+                  if (sourceId) applyOrder(reorderProjectIds(currentIds, sourceId, c.id));
+                }}
+                onDragEnd={() => {
+                  draggedIdRef.current = null;
+                  setDraggedId(null);
+                  setDragOverId(null);
+                }}
+              >
                 <article className="panel" aria-label={`Project ${c.name}`}>
                   <div className="panel-body">
                     <h3 className="card-title" title={`Project ID: ${c.id}`}>
+                      {canReorder && (
+                        <span
+                          className="project-drag-handle"
+                          aria-hidden="true"
+                          title="Drag to reorder"
+                        >
+                          ⋮⋮
+                        </span>
+                      )}
                       {c.name}
                       {c.offline && <span className="badge badge-job-failed">Offline</span>}
                       {!c.valid && <span className="badge badge-job-failed">Needs fixing</span>}
@@ -209,6 +325,34 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                       >
                         Open project
                       </button>
+                      {canReorder && (
+                        <span
+                          className="project-card-reorder"
+                          role="group"
+                          aria-label={`Reorder ${c.name}`}
+                        >
+                          <button
+                            type="button"
+                            className="btn btn-small btn-ghost"
+                            aria-label={`Move ${c.name} up`}
+                            title="Move earlier"
+                            disabled={index === 0}
+                            onClick={() => applyOrder(moveProjectId(currentIds, c.id, -1))}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-small btn-ghost"
+                            aria-label={`Move ${c.name} down`}
+                            title="Move later"
+                            disabled={index === orderedCycles.length - 1}
+                            onClick={() => applyOrder(moveProjectId(currentIds, c.id, 1))}
+                          >
+                            ↓
+                          </button>
+                        </span>
+                      )}
                     </div>
                   </div>
                 </article>

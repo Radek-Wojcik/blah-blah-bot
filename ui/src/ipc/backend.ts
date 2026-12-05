@@ -253,6 +253,8 @@ export interface Backend {
 
   /** Cycles of every registered repository, broken ones included (with their issues). */
   listCycles(): Promise<CycleListItem[]>;
+  /** Persist a custom display order for projects in the Projects tab. */
+  setProjectOrder(order: string[]): Promise<string[]>;
   listCycleRepos(): Promise<CycleRepoView[]>;
   getCycle(cycleId: string): Promise<CycleDetails>;
   /** Without `repoId` the cycle goes to the default local repository (created on first use). */
