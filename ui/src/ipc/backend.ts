@@ -39,6 +39,7 @@ import type {
   MeetingDetail,
   MeetingDetails,
   MeetingSummary,
+  ModelScanProgress,
   ModelStatus,
   ModelsProgress,
   NotionAccess,
@@ -219,8 +220,10 @@ export interface Backend {
   setupStatus(): Promise<SetupStatus>;
   /** `llama-server` programs found on this machine. Detection only. */
   detectLlamaServer(): Promise<string[]>;
-  /** GGUF files in `dir`, or in the usual model folders without it. */
+  /** GGUF files in `dir`, or across fixed local drives and common model folders without it. */
   findGgufModels(dir?: string): Promise<GgufFile[]>;
+  /** Cancels an active model-file scan. */
+  cancelModelScan(): Promise<void>;
   /** Checks a path before it is saved; reads only. */
   checkSetupPath(kind: SetupPathKind, path: string): Promise<SetupPathCheck>;
   /** Starts creating the processing environment; follow `onSetupProgress`. */
@@ -571,6 +574,7 @@ export interface Backend {
   onAutoProcessFailed(cb: (event: AutoProcessFailedEvent) => void): Promise<Unsubscribe>;
   onModelsProgress(cb: (progress: ModelsProgress) => void): Promise<Unsubscribe>;
   onSetupProgress(cb: (progress: SetupProgress) => void): Promise<Unsubscribe>;
+  onModelScanProgress(cb: (progress: ModelScanProgress) => void): Promise<Unsubscribe>;
   onImportProgress(cb: (progress: ImportProgress) => void): Promise<Unsubscribe>;
   onModelsChanged(cb: () => void): Promise<Unsubscribe>;
   /** Payload: the id of the meeting whose draft changed. */
