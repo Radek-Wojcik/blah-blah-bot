@@ -1,9 +1,115 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { HelpPopover } from "../components/HelpPopover";
 import { IDENTIFIER, emptyTemplate, issueText, templateDirty } from "../cycles";
 import { errorMessage } from "../hooks";
 import type { TemplateCheck, TemplateDto, TemplateSection, TemplateSummary } from "../ipc/types";
+
+const DEFAULT_PLACEHOLDERS = [
+  "title",
+  "date",
+  "participants",
+  "summary",
+  "summary_section",
+  "sections",
+  "section:<id>",
+  "tasks",
+  "decisions",
+  "topics",
+  "notes",
+  "ideas",
+  "budgets",
+  "transcript_link",
+  "report_link",
+];
+
+const PLACEHOLDER_INFO: Record<string, string> = {
+  title: "Meeting title",
+  date: "Meeting date (YYYY-MM-DD)",
+  participants: "Comma-separated attendee names",
+  summary: "Short plain-text summary",
+  summary_section: "Summary with heading",
+  sections: "All extracted sections",
+  "section:<id>": "One custom section by its Id",
+  tasks: "Action items list",
+  decisions: "Key decisions list",
+  topics: "Discussed topics list",
+  notes: "General meeting notes",
+  ideas: "Ideas and proposals",
+  budgets: "Budget and cost items",
+  transcript_link: "Link to the full transcript",
+  report_link: "Link to the published report",
+};
+
+const SAMPLE_VALUES: Record<string, string> = {
+  title: "Weekly Product Sync",
+  date: "2026-04-15",
+  participants: "Alice, Bob, Charlie",
+  summary: "Agreed on Q2 launch scope and unblocked the API migration.",
+  summary_section: "## Summary\nAgreed on Q2 launch scope and unblocked the API migration.",
+  tasks:
+    "- [ ] **Alice** — Finalize API migration plan (due 2026-04-18)\n- [ ] **Bob** — Share staging benchmarks",
+  decisions: "- Ship v2 endpoints behind a feature flag before general rollout.",
+  topics: "- API migration timeline\n- Staging performance benchmarks",
+  notes: "- Staging environment was upgraded to the latest database version.",
+  ideas: "- Add automated latency alerts to the release checklist.",
+  budgets: "- Cloud hosting budget remains within the $400/month cap.",
+  transcript_link: "[Transcript](2026-04-15-weekly-sync.transcript.md)",
+  report_link:
+    "[Full report](https://github.com/org/repo/blob/main/meetings/2026-04-15-weekly-sync.md)",
+};
+
+function renderSampleSection(section: TemplateSection): string {
+  const heading = section.title.trim() || section.id.trim() || "Untitled section";
+  const detail = section.description.trim()
+    ? `Sample item (${section.description.trim()})`
+    : "Sample item extracted from the meeting.";
+  return `## ${heading}\n- ${detail}`;
+}
+
+/**
+ * Renders a live preview of the template body with realistic sample meeting data,
+ * including any custom front-matter sections defined in the editor.
+ */
+export function renderTemplatePreview(template: TemplateDto): string {
+  const body = template.body;
+  if (body.trim() === "") return "(Empty template body — add text or click a placeholder above.)";
+
+  const leftBraceToken = "\u0000LBRACE\u0000";
+  const rightBraceToken = "\u0000RBRACE\u0000";
+  const escaped = body.replaceAll("{{", leftBraceToken).replaceAll("}}", rightBraceToken);
+
+  const sectionMap = new Map<string, TemplateSection>();
+  for (const s of template.sections) {
+    const id = s.id.trim();
+    if (id !== "") sectionMap.set(id, s);
+  }
+
+  const renderedSections =
+    template.sections.length > 0
+      ? template.sections.map(renderSampleSection).join("\n\n")
+      : `## Decisions\n${SAMPLE_VALUES.decisions}\n\n## Tasks\n${SAMPLE_VALUES.tasks}`;
+
+  const substituted = escaped.replace(/\{([^{}]+)\}/g, (full, rawKey: string) => {
+    const key = rawKey.trim();
+    if (key === "sections") return renderedSections;
+    if (key.startsWith("section:")) {
+      const id = key.slice("section:".length).trim();
+      const found = sectionMap.get(id);
+      if (found) return renderSampleSection(found);
+      if (id === "<id>" || id === "") {
+        return "## Custom section\n- Sample item extracted for this section.";
+      }
+      return `## ${id}\n- Sample item extracted for ${id}.`;
+    }
+    if (Object.prototype.hasOwnProperty.call(SAMPLE_VALUES, key)) {
+      return SAMPLE_VALUES[key];
+    }
+    return full;
+  });
+
+  return substituted.replaceAll(leftBraceToken, "{").replaceAll(rightBraceToken, "}");
+}
 
 /**
  * Templates of one cycle: pick or create one, edit the front matter sections and the body.
@@ -26,6 +132,7 @@ export function TemplateEditor(props: {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const bodyInputId = useId();
+  const bodyRef = useRef<HTMLTextAreaElement | null>(null);
 
   const open = (name: string) => {
     setError(null);
@@ -97,12 +204,53 @@ export function TemplateEditor(props: {
       sections: edited.sections.map((s, j) => (j === i ? { ...s, ...p } : s)),
     });
 
+  const insertPlaceholder = (token: string) => {
+    if (!edited) return;
+    const snippet = `{${token}}`;
+    const el = bodyRef.current;
+    setMessage(null);
+    if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const nextBody = edited.body.slice(0, start) + snippet + edited.body.slice(end);
+      setEdited({ ...edited, body: nextBody });
+      const cursor = start + snippet.length;
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(cursor, cursor);
+      });
+    } else {
+      const sep = edited.body.length > 0 && !edited.body.endsWith("\n") ? " " : "";
+      setEdited({ ...edited, body: `${edited.body}${sep}${snippet}` });
+    }
+  };
+
   const current = check && check.key === key ? check.result : null;
   const dirty = edited !== null && templateDirty(saved, edited);
   const nameProblem =
     newName.trim() !== "" && !IDENTIFIER.test(newName.trim())
       ? "Use letters, digits, - and _ (no spaces or dots)."
       : null;
+
+  const availablePlaceholders = useMemo(() => {
+    const base = current?.placeholders ?? check?.result.placeholders ?? DEFAULT_PLACEHOLDERS;
+    const customSectionTokens = (edited?.sections ?? [])
+      .map((s) => s.id.trim())
+      .filter((id) => id !== "" && IDENTIFIER.test(id))
+      .map((id) => `section:${id}`);
+    const seen = new Set<string>();
+    const combined: string[] = [];
+    for (const p of [...base, ...customSectionTokens]) {
+      if (p === "section:<id>" && customSectionTokens.length > 0) continue;
+      if (!seen.has(p)) {
+        seen.add(p);
+        combined.push(p);
+      }
+    }
+    return combined;
+  }, [current, check, edited?.sections]);
+
+  const previewText = useMemo(() => (edited ? renderTemplatePreview(edited) : ""), [edited]);
 
   return (
     <div className="templates">
@@ -136,6 +284,10 @@ export function TemplateEditor(props: {
               }
             }}
           />
+          <small>
+            Short unique identifier (letters, digits, <code>-</code> or <code>_</code>). Example:{" "}
+            <code>weekly</code> or <code>standup</code>.
+          </small>
         </label>
         <button
           className="btn btn-small"
@@ -208,6 +360,10 @@ export function TemplateEditor(props: {
                     value={s.id}
                     onChange={(e) => setSection(i, { id: e.target.value })}
                   />
+                  <small>
+                    Short key used in <code>{"{section:<id>}"}</code>. Example:{" "}
+                    <code>blockers</code>
+                  </small>
                 </label>
                 <label>
                   Title
@@ -217,6 +373,7 @@ export function TemplateEditor(props: {
                     value={s.title}
                     onChange={(e) => setSection(i, { title: e.target.value })}
                   />
+                  <small>Heading shown in the generated report. Example: Blockers</small>
                 </label>
                 <label>
                   What belongs in it
@@ -226,6 +383,10 @@ export function TemplateEditor(props: {
                     value={s.description}
                     onChange={(e) => setSection(i, { description: e.target.value })}
                   />
+                  <small>
+                    Instruction for the AI on what to extract. Example: Delays and who can unblock
+                    them
+                  </small>
                 </label>
                 <button
                   className="btn btn-small btn-ghost row-remove"
@@ -265,17 +426,46 @@ export function TemplateEditor(props: {
                   extracted meeting data.
                 </p>
                 <p>
-                  Open <strong>Placeholders</strong> below for the full list. Use{" "}
+                  Click any placeholder button below to insert it at the cursor. Use{" "}
                   <code>{"{{"}</code> and <code>{"}}"}</code> for literal braces.
                 </p>
               </HelpPopover>
             </div>
             <p className="section-hint">
-              Markdown layout using placeholders such as <code>{"{title}"}</code>,{" "}
-              <code>{"{summary_section}"}</code>, <code>{"{sections}"}</code>, and{" "}
-              <code>{"{tasks}"}</code>.
+              Markdown layout of the report using placeholders in braces. Example:{" "}
+              <code>{"# {title} ({date})"}</code> followed by <code>{"{summary_section}"}</code> and{" "}
+              <code>{"{sections}"}</code>.
             </p>
+            <div className="template-placeholders-box" aria-label="Available placeholders">
+              <span className="field-label">Available placeholders (click to insert)</span>
+              <div className="template-placeholder-list">
+                {availablePlaceholders.map((p) => {
+                  const info =
+                    PLACEHOLDER_INFO[p] ??
+                    (p.startsWith("section:")
+                      ? `Custom section "${p.slice("section:".length)}"`
+                      : "Template placeholder");
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      className="btn btn-small btn-ghost template-placeholder-btn"
+                      title={info}
+                      aria-label={`Insert {${p}} (${info})`}
+                      onClick={() => insertPlaceholder(p)}
+                    >
+                      <code>{`{${p}}`}</code>
+                    </button>
+                  );
+                })}
+              </div>
+              <small>
+                Click any placeholder to insert it into the body. Write <code>{"{{"}</code> and{" "}
+                <code>{"}}"}</code> for literal braces.
+              </small>
+            </div>
             <textarea
+              ref={bodyRef}
               id={bodyInputId}
               aria-label="Template body"
               className="code"
@@ -291,34 +481,10 @@ export function TemplateEditor(props: {
               }}
             />
           </div>
-          <details className="placeholders">
-            <summary>Placeholders</summary>
-            <p className="section-hint">
-              {(
-                current?.placeholders ??
-                check?.result.placeholders ?? [
-                  "title",
-                  "date",
-                  "participants",
-                  "summary",
-                  "summary_section",
-                  "sections",
-                  "section:<id>",
-                  "tasks",
-                  "decisions",
-                  "topics",
-                  "notes",
-                  "ideas",
-                  "budgets",
-                  "transcript_link",
-                  "report_link",
-                ]
-              ).map((p) => (
-                <code key={p}>{`{${p}}`} </code>
-              ))}
-              Write {"{{"} and {"}}"} for a literal brace.
-            </p>
-          </details>
+          <section className="template-preview" aria-label="Live preview">
+            <h5 className="field-head">Live preview (sample data)</h5>
+            <pre className="template-preview-body">{previewText}</pre>
+          </section>
           {current && current.issues.length > 0 && (
             <div className="issues" role="alert" aria-label="Template problems">
               <ul>

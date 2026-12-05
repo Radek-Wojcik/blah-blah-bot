@@ -6,7 +6,7 @@ import type { Backend } from "../ipc/backend";
 import { createMockBackend } from "../ipc/mock";
 import { MeetingDetailView } from "./MeetingDetail";
 import { ProjectDetailView } from "./ProjectDetail";
-import { ProjectsView } from "./Projects";
+import { moveProjectId, ProjectsView, reorderProjectIds } from "./Projects";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1843,5 +1843,82 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     expect(warnBtn).not.toBeNull();
     expect(warnBtn!.textContent).toContain("Action needed: confirm speakers");
     expect(warnBtn!.title).toContain("Automatic publishing");
+  });
+
+  it("F-8: reorders projects via keyboard Move up/down buttons and drag-and-drop and persists the order", async () => {
+    expect(reorderProjectIds(["A", "B", "C"], "C", "A")).toEqual(["C", "A", "B"]);
+    expect(reorderProjectIds(["A", "B"], "A", "A")).toBeNull();
+    expect(moveProjectId(["A", "B", "C"], "A", -1)).toBeNull();
+    expect(moveProjectId(["A", "B", "C"], "C", 1)).toBeNull();
+    expect(moveProjectId(["A", "B", "C"], "B", -1)).toEqual(["B", "A", "C"]);
+
+    const backend = createMockBackend({ clockRate: 0 });
+    const setOrderSpy = vi.spyOn(backend, "setProjectOrder");
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const cardNames = () =>
+      Array.from(host.querySelectorAll<HTMLElement>('ul[aria-label="Projects"] > li article')).map(
+        (el) => el.getAttribute("aria-label"),
+      );
+
+    const initial = cardNames();
+    expect(initial.length).toBeGreaterThanOrEqual(3);
+    const firstName = initial[0]!.replace(/^Project /, "");
+    const secondName = initial[1]!.replace(/^Project /, "");
+
+    // First project's Move up button is disabled; Move down swaps it with the second.
+    const moveFirstUp = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="Move ${firstName} up"]`,
+    )!;
+    const moveFirstDown = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="Move ${firstName} down"]`,
+    )!;
+    expect(moveFirstUp.disabled).toBe(true);
+    expect(moveFirstDown.disabled).toBe(false);
+
+    await act(async () => {
+      moveFirstDown.click();
+    });
+    await flush();
+
+    expect(setOrderSpy).toHaveBeenCalledTimes(1);
+    expect(cardNames().slice(0, 2)).toEqual([`Project ${secondName}`, `Project ${firstName}`]);
+
+    // Dragging the third card onto the first card reorders and persists.
+    const items = Array.from(
+      host.querySelectorAll<HTMLLIElement>('ul[aria-label="Projects"] > li'),
+    );
+    const thirdLabel = items[2].querySelector("article")!.getAttribute("aria-label")!;
+    await act(async () => {
+      items[2].dispatchEvent(new Event("dragstart", { bubbles: true }));
+      items[0].dispatchEvent(new Event("dragover", { bubbles: true, cancelable: true }));
+      items[0].dispatchEvent(new Event("drop", { bubbles: true, cancelable: true }));
+      items[2].dispatchEvent(new Event("dragend", { bubbles: true }));
+    });
+    await flush();
+
+    expect(setOrderSpy).toHaveBeenCalledTimes(2);
+    expect(cardNames()[0]).toBe(thirdLabel);
+
+    // Persisted order survives remounting ProjectsView.
+    await act(async () => {
+      root.unmount();
+      root = createRoot(host);
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(cardNames()[0]).toBe(thirdLabel);
   });
 });

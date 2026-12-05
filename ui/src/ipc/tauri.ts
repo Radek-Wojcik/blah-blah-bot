@@ -81,6 +81,7 @@ export function createTauriBackend(): Backend {
     cloudPreview: (meetingId) => invoke("cloud_preview", { meetingId }),
     confirmCloud: (meetingId) => invoke("confirm_cloud", { meetingId }),
     listCycles: () => invoke("list_cycles"),
+    setProjectOrder: (order) => invoke("set_project_order", { order }),
     listCycleRepos: () => invoke("list_cycle_repos"),
     getCycle: (cycleId) => invoke("get_cycle", { cycleId }),
     createCycle: (id, name, repoId) => invoke("create_cycle", { id, name, repoId }),

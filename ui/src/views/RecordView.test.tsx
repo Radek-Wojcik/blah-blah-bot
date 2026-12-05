@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -172,5 +174,23 @@ describe("RecordView layout, Sources checklist, and per-meeting detail level", (
       'select[aria-label="Report detail"]',
     )!;
     expect(detailAfter.value).toBe("");
+  });
+
+  it("BUG-3: responsive Record view CSS stretches the Record block across 1280, 1920, and 2560 layouts", () => {
+    const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
+    // Base (1280px): left recorder column gets more space and stretches to 100% width.
+    expect(css).toMatch(
+      /\.record-tab-grid\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1\.25fr\)\s+minmax\(300px,\s*0\.95fr\)/,
+    );
+    expect(css).toMatch(/\.record-tab-left\s+\.record-current-panel\s*\{[\s\S]*?width:\s*100%/);
+    expect(css).toMatch(/\.record-primary-actions\s*\{[\s\S]*?width:\s*100%/);
+    // 1920px (>= 1600px): Record current panel spans full width of the expanded left column.
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*1600px\)\s*\{[\s\S]*?\.record-tab-grid\s*\{[\s\S]*?1\.45fr[\s\S]*?\.record-tab-left\s+\.recorder-panel-full\s*>\s*\.record-current-panel[\s\S]*?grid-column:\s*1\s*\/\s*-1/,
+    );
+    // 2560px (>= 2200px): left recorder column stretches further on ultrawide displays.
+    expect(css).toMatch(
+      /@media\s*\(min-width:\s*2200px\)\s*\{[\s\S]*?\.record-tab-grid\s*\{[\s\S]*?1\.6fr/,
+    );
   });
 });
