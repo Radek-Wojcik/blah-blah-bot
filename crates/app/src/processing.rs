@@ -32,6 +32,8 @@ pub const EVENT_MODELS_PROGRESS: &str = "models-progress";
 pub const EVENT_MODELS_CHANGED: &str = "models-changed";
 /// Progress of the processing environment set-up (`prepare_worker_env`).
 pub const EVENT_SETUP_PROGRESS: &str = "setup-progress";
+/// Progress of a model-file scan (`find_gguf_models`).
+pub const EVENT_MODEL_SCAN_PROGRESS: &str = "model-scan-progress";
 
 /// A stage that crashed this many times in a row is marked failed instead of retried.
 const MAX_CRASHES: u32 = 3;
@@ -486,6 +488,7 @@ pub trait ProcessingHooks: Send + Sync {
     fn emit_models_progress(&self, payload: serde_json::Value);
     fn emit_models_changed(&self);
     fn emit_setup_progress(&self, payload: serde_json::Value);
+    fn emit_model_scan_progress(&self, payload: serde_json::Value);
     fn on_reduce_completed(&self, meeting_id: &str);
     fn speaker_recognition_threshold(&self) -> f32;
 }
@@ -509,6 +512,10 @@ impl ProcessingHooks for TauriProcessingHooks {
 
     fn emit_setup_progress(&self, payload: serde_json::Value) {
         let _ = self.0.emit(EVENT_SETUP_PROGRESS, payload);
+    }
+
+    fn emit_model_scan_progress(&self, payload: serde_json::Value) {
+        let _ = self.0.emit(EVENT_MODEL_SCAN_PROGRESS, payload);
     }
 
     fn on_reduce_completed(&self, meeting_id: &str) {
@@ -542,6 +549,7 @@ impl ProcessingHooks for NoopProcessingHooks {
     fn emit_models_progress(&self, _payload: serde_json::Value) {}
     fn emit_models_changed(&self) {}
     fn emit_setup_progress(&self, _payload: serde_json::Value) {}
+    fn emit_model_scan_progress(&self, _payload: serde_json::Value) {}
     fn on_reduce_completed(&self, _meeting_id: &str) {}
     fn speaker_recognition_threshold(&self) -> f32 {
         crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD
@@ -585,6 +593,7 @@ pub struct Processing {
     llama_cancel: Arc<AtomicBool>,
     llm_busy: Arc<AtomicBool>,
     llm_cancel: Arc<AtomicBool>,
+    scan_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl Processing {
@@ -740,6 +749,7 @@ impl Processing {
             llama_cancel: Arc::default(),
             llm_busy: Arc::default(),
             llm_cancel: Arc::default(),
+            scan_cancel: Arc::default(),
         });
         if let Ok(mut t) = progress_target.lock() {
             *t = Some(Arc::downgrade(&this));
@@ -801,6 +811,7 @@ impl Processing {
             llama_cancel: Arc::default(),
             llm_busy: Arc::default(),
             llm_cancel: Arc::default(),
+            scan_cancel: Arc::default(),
         });
         let weak = Arc::downgrade(&this);
         this.supervisor.set_listener(move |_| {
@@ -1010,11 +1021,38 @@ impl Processing {
         &self.llm_cancel
     }
 
+    pub(crate) fn begin_model_scan(&self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = self.scan_cancel.lock() {
+            if let Some(prev) = slot.replace(token.clone()) {
+                prev.store(true, Ordering::SeqCst);
+            }
+        }
+        token
+    }
+
+    pub(crate) fn finish_model_scan(&self, token: &Arc<AtomicBool>) {
+        if let Ok(mut slot) = self.scan_cancel.lock() {
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, token)) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn cancel_model_scan(&self) {
+        if let Ok(slot) = self.scan_cancel.lock() {
+            if let Some(flag) = slot.as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     pub(crate) fn cancel_setup_tasks(&self) {
         self.env_cancel.store(true, Ordering::SeqCst);
         self.llama_cancel.store(true, Ordering::SeqCst);
         self.llm_cancel.store(true, Ordering::SeqCst);
         self.models_cancel.store(true, Ordering::SeqCst);
+        self.cancel_model_scan();
     }
 
     pub(crate) fn downloads_dir(&self) -> PathBuf {
@@ -1035,6 +1073,12 @@ impl Processing {
     pub(crate) fn emit_setup_event(&self, event: setup::SetupProgressEvent) {
         if let Ok(payload) = serde_json::to_value(event) {
             self.hooks.emit_setup_progress(payload);
+        }
+    }
+
+    pub(crate) fn emit_model_scan_progress(&self, event: &setup::ModelScanProgress) {
+        if let Ok(payload) = serde_json::to_value(event) {
+            self.hooks.emit_model_scan_progress(payload);
         }
     }
 

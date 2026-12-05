@@ -276,6 +276,7 @@ pub fn run() {
             setup_commands::setup_status,
             setup_commands::detect_llama_server,
             setup_commands::find_gguf_models,
+            setup_commands::cancel_model_scan,
             setup_commands::check_setup_path,
             setup_commands::prepare_worker_env,
             setup_commands::cancel_setup_task,

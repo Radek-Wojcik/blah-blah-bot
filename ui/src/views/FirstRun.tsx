@@ -21,6 +21,7 @@ import { errorMessage } from "../hooks";
 import type { Backend } from "../ipc/backend";
 import type {
   GgufFile,
+  ModelScanProgress,
   ModelStatus,
   ProcessingSettings,
   SetupItem,
@@ -33,6 +34,7 @@ import {
   SETUP_TIME_NOTE,
   formatCancelledMessage,
   formatFailureMessage,
+  formatScanProgress,
   formatSetupProgress,
   isBusyError,
   isTaskActive,
@@ -928,16 +930,89 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
   const [dir, setDir] = useState("");
   const [path, setPath] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [scanProgress, setScanProgress] = useState<ModelScanProgress | null>(null);
+  const [scanCancelled, setScanCancelled] = useState(false);
+  const mountedRef = useRef(true);
+  const scanningRef = useRef(false);
+  const scanGenRef = useRef(0);
+  const scanCancelledRef = useRef(false);
   const current = settings?.llm?.managed.modelPath ?? "";
   const skipped = settings?.skipReports ?? false;
   const models = (files ?? []).filter((f) => f.kind === "llm");
 
-  const scan = () =>
+  useEffect(() => {
+    mountedRef.current = true;
+    let off: (() => void) | undefined;
+    let disposed = false;
+    void backend
+      .onModelScanProgress((p) => {
+        if (!disposed) setScanProgress(p);
+      })
+      .then((u) => {
+        if (disposed) u();
+        else off = u;
+      })
+      .catch(() => undefined);
+    return () => {
+      mountedRef.current = false;
+      disposed = true;
+      off?.();
+      if (scanningRef.current) {
+        scanningRef.current = false;
+        void backend.cancelModelScan().catch(() => undefined);
+      }
+    };
+  }, [backend]);
+
+  const scan = (overrideDir?: string) => {
+    if (scanningRef.current) return;
+    const raw = overrideDir !== undefined ? overrideDir : dir;
+    const trimmed = raw.trim();
+    const gen = ++scanGenRef.current;
+    scanningRef.current = true;
+    scanCancelledRef.current = false;
+    setScanning(true);
+    setScanCancelled(false);
+    setScanProgress(null);
     void act(
-      backend.findGgufModels(dir.trim() === "" ? undefined : dir.trim()).then((list) => {
-        setFiles(list);
-      }),
+      backend
+        .findGgufModels(trimmed === "" ? undefined : trimmed)
+        .then((list) => {
+          if (mountedRef.current && scanGenRef.current === gen && !scanCancelledRef.current) {
+            setFiles(list);
+          }
+        })
+        .finally(() => {
+          if (scanGenRef.current === gen) {
+            scanningRef.current = false;
+            if (mountedRef.current) setScanning(false);
+          }
+        }),
     );
+  };
+  const chooseFolder = () => {
+    if (picking || scanningRef.current) return;
+    setPicking(true);
+    void act(
+      backend
+        .pickFolder({ title: "Choose folder to scan" })
+        .then((picked) => {
+          if (picked === null || !mountedRef.current) return;
+          setDir(picked);
+          scan(picked);
+        })
+        .finally(() => {
+          if (mountedRef.current) setPicking(false);
+        }),
+    );
+  };
+  const cancelScan = () => {
+    scanCancelledRef.current = true;
+    setScanCancelled(true);
+    void backend.cancelModelScan().catch(() => undefined);
+  };
   const use = () => {
     setProblem(null);
     void act(
@@ -992,14 +1067,40 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
         <label>
           Folder to scan (optional)
           <input value={dir} spellCheck={false} onChange={(e) => setDir(e.target.value)} />
-          <small>Leave empty to search the usual model folders.</small>
+          <small>Leave empty to search all local drives and common model folders.</small>
         </label>
         <div className="actions">
-          <button type="submit" className="btn btn-small">
+          <button type="submit" className="btn btn-small" disabled={scanning || picking}>
             Find model files
           </button>
+          <button
+            type="button"
+            className="btn btn-small"
+            disabled={scanning || picking}
+            onClick={chooseFolder}
+          >
+            Choose folder to scan
+          </button>
+          {scanning && (
+            <button type="button" className="btn btn-ghost btn-small" onClick={cancelScan}>
+              Cancel scan
+            </button>
+          )}
         </div>
       </form>
+      {scanning && (
+        <div className="setup-run">
+          <ProgressBar label="Scanning for model files" />
+          <p className="setup-progress-text" role="status" aria-live="polite">
+            {formatScanProgress(scanProgress)}
+          </p>
+        </div>
+      )}
+      {!scanning && scanCancelled && (
+        <p className="notice" role="status">
+          Scan cancelled.
+        </p>
+      )}
       {files !== null && (
         <fieldset className="backend-choice">
           <legend>Model files found</legend>
