@@ -28,14 +28,14 @@
 //!
 //! A meeting present in both places is used once (the builder skips repeated meeting ids).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use cycle_store::time::format_utc_date;
 use cycle_store::{
-    build_context, ContextRequest, Cycle, DetailLevel, IssueLink, LanguageSetting, OpenIssue,
-    ReportMode, Template, Topic,
+    build_context, draft_topics, meeting_ids_in, ContextRequest, Cycle, DetailLevel, Draft,
+    IssueLink, LanguageSetting, OpenIssue, ReportMode, TaskCompletionRecord, Template, Topic,
 };
 use store::Store;
 
@@ -220,17 +220,47 @@ pub fn prepare_context_with(
     } else {
         let copied = stage_local_drafts(store, cycle_id, env.meeting_root, meeting_id, &previous)?;
         let mut dirs = data.previous_dirs.clone();
-        dirs.push(previous);
+        dirs.push(previous.clone());
         (copied, dirs)
     };
+
+    // Include open topics raised in unpublished earlier drafts alongside `topics.yaml`,
+    // so the next meeting's model can match and close them too.
+    let mut all_topics = if inbox {
+        Vec::new()
+    } else {
+        data.topics.clone()
+    };
+    if local_drafts > 0 {
+        let mut repo_ids: HashSet<String> = HashSet::new();
+        for dir in &data.previous_dirs {
+            repo_ids.extend(meeting_ids_in(dir));
+        }
+        let staged_drafts = read_staged_drafts(&previous);
+        all_topics.extend(draft_topics(&staged_drafts, &repo_ids, &all_topics));
+    }
+
+    // Local completion rows (tasks marked done and topics marked addressed) must not be
+    // carried into the next meeting's open context.
+    let task_completions: Vec<TaskCompletionRecord> = store
+        .list_task_completion_rows(cycle_id)
+        .map_err(err)?
+        .into_iter()
+        .map(|c| TaskCompletionRecord {
+            task_key: c.task_key,
+            done: c.done,
+            updated_unix_ms: c.updated_unix_ms,
+        })
+        .collect();
 
     let date = local_date(details.meeting.started_unix_ms, env.utc_offset_minutes);
     let mut req = ContextRequest::new(&cycle, &date);
     req.templates = &data.templates;
-    req.topics = &data.topics;
+    req.topics = &all_topics;
     req.issues = &data.issues;
     req.closed_issue_ids = &data.closed_issue_ids;
     req.issue_links = &data.issue_links;
+    req.task_completions = &task_completions;
     req.mode = mode;
     req.meeting_type = settings.meeting_type.as_deref();
     req.template = settings.report_template.as_deref();
@@ -378,6 +408,22 @@ pub fn stage_local_drafts(
         copied += 1;
     }
     Ok(copied)
+}
+
+fn read_staged_drafts(staged_dir: &Path) -> Vec<Draft> {
+    let Ok(entries) = fs::read_dir(staged_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.path().join("meeting.json");
+        if let Ok(text) = fs::read_to_string(&file) {
+            if let Ok(draft) = Draft::from_json_str(&text) {
+                out.push(draft);
+            }
+        }
+    }
+    out
 }
 
 /// Writes `work/transcript.named.json`: the worker's `transcript.json` with every speaker
