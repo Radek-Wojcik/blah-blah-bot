@@ -100,6 +100,52 @@ pub fn draft_key(meeting_id: &str, item_id: &str) -> String {
     format!("draft:{meeting_id}/{item_id}")
 }
 
+/// The key of a discussion topic in the local completions table (`task_completions`).
+pub fn topic_key(topic_id: &str) -> String {
+    format!("topic:{topic_id}")
+}
+
+/// Returns the ids of open `topics` that were covered in `draft` (the next meeting):
+///
+/// * a non-rejected status proposal targeting the topic with `status == Done`, or
+/// * at least one non-`Topic` item (`Decision`, `Task`, `Note`, `Idea`, `Budget`) whose
+///   `relates_to` points to the topic, provided no `Topic` item in `draft` re-raises it.
+///
+/// Topics opened by `draft` itself (`<meeting_id>-...`) are never closed by that same draft.
+/// When nothing matches (or the model omitted links), returns an empty list (deterministic
+/// fallback = unchanged).
+pub fn covered_topic_ids(topics: &[Topic], draft: &Draft) -> Vec<String> {
+    let own_prefix = format!("{}-", draft.meeting_id);
+    let mut covered = Vec::new();
+    for topic in topics.iter().filter(|t| t.status == TopicStatus::Open) {
+        if topic.id.starts_with(&own_prefix) {
+            continue;
+        }
+        let proposed_done = draft.status_proposals.iter().any(|p| {
+            p.status == ProposedStatus::Done
+                && p.decision != Decision::Rejected
+                && p.target.trim().eq_ignore_ascii_case(&topic.id)
+        });
+        let reraise = draft.items.iter().any(|i| {
+            i.item_type == ItemType::Topic
+                && i.relates_to
+                    .as_deref()
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case(&topic.id))
+        });
+        let discussed = !reraise
+            && draft.items.iter().any(|i| {
+                i.item_type != ItemType::Topic
+                    && i.relates_to
+                        .as_deref()
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case(&topic.id))
+            });
+        if (proposed_done || discussed) && !covered.iter().any(|id| id == &topic.id) {
+            covered.push(topic.id.clone());
+        }
+    }
+    covered
+}
+
 fn normalize_text(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -627,6 +673,44 @@ mod tests {
             opened_in: "2026-11-06".into(),
             closed_in: (status == TopicStatus::Closed).then(|| "2026-11-13".to_string()),
         }
+    }
+
+    #[test]
+    fn covered_topics_follow_links_and_status_proposals() {
+        let topics = vec![
+            topic("t-1", "Wheels", TopicStatus::Open),
+            topic("t-2", "Antenna", TopicStatus::Open),
+            topic("t-3", "Battery", TopicStatus::Open),
+            topic("t-4", "Untouched", TopicStatus::Open),
+            topic("t-5", "Old", TopicStatus::Closed),
+            topic("m9-t1", "Own topic", TopicStatus::Open),
+        ];
+        let mut discussed = item("i1", ItemType::Decision, "Use 20 cm wheels");
+        discussed.relates_to = Some("t-1".into());
+        let mut reraised = item("i2", ItemType::Topic, "Antenna still unclear");
+        reraised.relates_to = Some("t-2".into());
+        let mut reraised_note = item("i3", ItemType::Note, "Antenna was mentioned");
+        reraised_note.relates_to = Some("t-2".into());
+        let mut own = item("i4", ItemType::Note, "about own topic");
+        own.relates_to = Some("m9-t1".into());
+        let mut d = draft(vec![discussed, reraised, reraised_note, own]);
+        d.meeting_id = "m9".into();
+        d.status_proposals.push(crate::draft::StatusProposal {
+            id: "s1".into(),
+            target: "T-3".into(),
+            status: ProposedStatus::Done,
+            reason: "agreed".into(),
+            comment: None,
+            source: None,
+            decision: Decision::Proposed,
+            edited: false,
+        });
+        assert_eq!(covered_topic_ids(&topics, &d), ["t-1", "t-3"]);
+
+        // A rejected proposal and no links: unchanged.
+        d.status_proposals[0].decision = Decision::Rejected;
+        d.items.clear();
+        assert!(covered_topic_ids(&topics, &d).is_empty());
     }
 
     fn ids(group: &TaskGroup) -> Vec<&str> {

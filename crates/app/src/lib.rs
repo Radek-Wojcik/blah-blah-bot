@@ -345,6 +345,7 @@ pub fn run() {
             briefing::get_briefing,
             briefing::open_briefing,
             briefing::set_task_done,
+            briefing::set_topic_addressed,
             publish_commands::publishing_secrets,
             publish_commands::set_github_token,
             publish_commands::clear_github_token,

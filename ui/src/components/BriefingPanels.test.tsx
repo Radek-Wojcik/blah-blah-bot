@@ -50,6 +50,22 @@ describe("TopicList", () => {
     expect(more.querySelectorAll("li")).toHaveLength(3);
     expect(more.querySelector(".task-index")!.textContent).toBe("6.");
   });
+
+  it("reports a ticked addressed checkbox with the topic id", () => {
+    const calls: [string, boolean][] = [];
+    act(() =>
+      root.render(
+        <TopicList
+          topics={[topic(1), topic(2)]}
+          onToggleAddressed={(id, addressed) => calls.push([id, addressed])}
+        />,
+      ),
+    );
+    const boxes = host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(boxes).toHaveLength(2);
+    act(() => boxes[1].click());
+    expect(calls).toEqual([[topic(2).id, true]]);
+  });
 });
 
 describe("CollapsibleDoneList", () => {

@@ -523,6 +523,21 @@ impl ProcessingHooks for TauriProcessingHooks {
 
     fn on_reduce_completed(&self, meeting_id: &str) {
         if let Some(state) = self.0.try_state::<crate::state::AppState>() {
+            match crate::briefing::auto_close_covered_topics(&state, meeting_id) {
+                Ok(closed) if !closed.is_empty() => {
+                    if let Err(e) = self.0.emit(crate::cycle_commands::EVENT_CYCLES, ()) {
+                        tracing::warn!(error = %e, "could not emit the projects change");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        meeting = %meeting_id,
+                        error = %e,
+                        "automatic topic closing failed"
+                    );
+                }
+            }
             state.publishing().draft_completed(meeting_id);
             if let Err(e) = crate::local_export::auto_export_if_enabled(&state, meeting_id) {
                 tracing::warn!(

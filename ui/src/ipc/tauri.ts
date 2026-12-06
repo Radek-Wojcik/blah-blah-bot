@@ -101,6 +101,8 @@ export function createTauriBackend(): Backend {
     reportDefaults: (cycleId) => invoke("report_defaults", { cycleId }),
     getBriefing: (cycleId, refresh) => invoke("get_briefing", { cycleId, refresh }),
     setTaskDone: (cycleId, taskKey, done) => invoke("set_task_done", { cycleId, taskKey, done }),
+    setTopicAddressed: (cycleId, topicId, addressed) =>
+      invoke("set_topic_addressed", { cycleId, topicId, addressed }),
     openBriefing: (cycleId) => invoke("open_briefing", { cycleId }),
     getDraft: (meetingId) => invoke("get_draft", { meetingId }),
     updateDraftItem: (meetingId, itemId, patch) =>

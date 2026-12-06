@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   SECTION_ITEM_LIMIT,
+  filterAndSortSectionItems,
+  paginateItems,
   addSection,
   buildColumns,
   certaintyMark,
@@ -235,5 +237,42 @@ describe("reorderTarget", () => {
     const fixedCol = buildColumns(draft({ mode: "fixed" }))[0];
     expect(reorderTarget(fixedCol, 0, 1)).toBeNull();
     expect(SECTION_ITEM_LIMIT).toBe(5);
+  });
+});
+
+describe("Show all filtering, sorting and pagination", () => {
+  const opts = (query: string, sortBy: "default" | "tag" | "date" | "meeting") => ({
+    query,
+    sortBy,
+    draftDate: "2026-11-13",
+    meetingId: "m5",
+    people: [],
+  });
+
+  it("finds items by tag and text across the whole list", () => {
+    const d = draft();
+    const all = d.items;
+    const decisions = filterAndSortSectionItems(all, opts("decisions", "default"));
+    expect(decisions.length).toBeGreaterThan(0);
+    expect(decisions.every((x) => x.item.type === "decision")).toBe(true);
+    expect(filterAndSortSectionItems(all, opts("", "default"))).toHaveLength(all.length);
+    expect(filterAndSortSectionItems(all, opts("zzz-no-such-text", "default"))).toHaveLength(0);
+  });
+
+  it("sorts by tag label and keeps the original index", () => {
+    const d = draft();
+    const sorted = filterAndSortSectionItems(d.items, opts("", "tag"));
+    const labels = sorted.map((x) => x.item.type);
+    expect([...labels].sort()).toHaveLength(labels.length);
+    for (const x of sorted) expect(d.items[x.originalIndex]).toBe(x.item);
+  });
+
+  it("paginates by 50 and clamps the page", () => {
+    const items = Array.from({ length: 120 }, (_, i) => i);
+    const p3 = paginateItems(items, 3);
+    expect(p3.pageItems).toHaveLength(20);
+    expect([p3.start, p3.end, p3.totalPages]).toEqual([101, 120, 3]);
+    expect(paginateItems(items, 99).page).toBe(3);
+    expect(paginateItems([], 1)).toMatchObject({ start: 0, end: 0, totalPages: 1 });
   });
 });

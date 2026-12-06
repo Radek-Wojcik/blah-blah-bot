@@ -292,6 +292,8 @@ export interface Backend {
   getBriefing(cycleId: string, refresh: boolean): Promise<Briefing>;
   /** Marks a project task done or open in local storage (and closes GitHub issue via outbox if applicable). */
   setTaskDone(cycleId: string, taskKey: string, done: boolean): Promise<void>;
+  /** Marks a "What to discuss next" topic as addressed or reopens it. */
+  setTopicAddressed(cycleId: string, topicId: string, addressed: boolean): Promise<void>;
   /** Show the main window on the briefing of a cycle (for the recorder window). */
   openBriefing(cycleId: string): Promise<void>;
 
