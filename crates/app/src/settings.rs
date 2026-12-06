@@ -305,6 +305,10 @@ pub struct Settings {
     /// Maximum voice samples kept per person (3..=5, default 5).
     #[serde(default = "default_voice_samples_per_person")]
     pub voice_samples_per_person: u32,
+    /// Custom display order of projects (cycle ids) in the Projects tab.
+    /// Empty means the default alphabetical-by-id order.
+    #[serde(default)]
+    pub project_order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -325,6 +329,7 @@ impl Default for Settings {
             publish_rules: publishers::rules::GlobalPublishRules::default(),
             speaker_recognition_threshold: DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
             voice_samples_per_person: DEFAULT_VOICE_SAMPLES_PER_PERSON,
+            project_order: Vec::new(),
         }
     }
 }
@@ -414,6 +419,7 @@ impl Settings {
         self.publish_rules = current.publish_rules;
         // Changed only by its own command, so a stale settings form cannot overwrite it.
         self.voice_samples_per_person = current.voice_samples_per_person;
+        self.project_order = current.project_order.clone();
         self.hotkeys_migrated = true;
         if self.last_source_keys.is_empty() {
             self.last_source_keys = current.last_source_keys.clone();
@@ -524,6 +530,7 @@ mod tests {
             },
             speaker_recognition_threshold: 0.80,
             voice_samples_per_person: 4,
+            project_order: vec!["BETA".into(), "ALPHA".into()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -920,5 +927,18 @@ mod tests {
                 .voice_samples_per_person,
             3
         );
+    }
+
+    #[test]
+    fn project_order_defaults_empty_and_survives_settings_saves() {
+        let legacy: Settings = serde_json::from_str("{}").expect("legacy settings deserialize");
+        assert!(legacy.project_order.is_empty());
+
+        let current = Settings {
+            project_order: vec!["BETA".into(), "ALPHA".into()],
+            ..Settings::default()
+        };
+        let merged = Settings::default().keeping_managed_from(&current);
+        assert_eq!(merged.project_order, vec!["BETA", "ALPHA"]);
     }
 }

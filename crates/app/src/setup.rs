@@ -438,6 +438,10 @@ pub struct DetectEnv {
     pub hf_home: Option<PathBuf>,
     /// `HF_HUB_CACHE` or `HUGGINGFACE_HUB_CACHE`.
     pub hf_hub_cache: Option<PathBuf>,
+    /// `OLLAMA_MODELS`.
+    pub ollama_models: Option<PathBuf>,
+    /// Fixed local drive roots (e.g. `C:\`, `D:\`), populated from the OS in [`Self::from_process`].
+    pub fixed_drives: Vec<PathBuf>,
 }
 
 impl DetectEnv {
@@ -451,7 +455,42 @@ impl DetectEnv {
             hf_hub_cache: std::env::var_os("HF_HUB_CACHE")
                 .or_else(|| std::env::var_os("HUGGINGFACE_HUB_CACHE"))
                 .map(PathBuf::from),
+            ollama_models: std::env::var_os("OLLAMA_MODELS").map(PathBuf::from),
+            fixed_drives: fixed_local_drives(),
         }
+    }
+}
+
+/// Returns the root directories of all fixed local drives (never network, removable, or optical
+/// drives). On Windows, queries `GetLogicalDrives` and filters by `DRIVE_FIXED`.
+pub fn fixed_local_drives() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        const DRIVE_FIXED: u32 = 3;
+        extern "system" {
+            fn GetLogicalDrives() -> u32;
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        }
+        // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of drive letters A..Z.
+        let mask = unsafe { GetLogicalDrives() };
+        let mut drives = Vec::new();
+        for bit in 0..26u32 {
+            if (mask & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let root_w: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+            // SAFETY: `root_w` is a valid null-terminated UTF-16 drive root path (e.g. "C:\\\0").
+            let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+            if drive_type == DRIVE_FIXED {
+                drives.push(PathBuf::from(format!("{letter}:\\")));
+            }
+        }
+        drives
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -670,14 +709,38 @@ pub struct GgufFile {
     pub kind: GgufKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelScanProgress {
+    pub current_dir: String,
+    pub found_count: usize,
+    pub scanned_count: usize,
+}
+
 const GGUF_MAX_DEPTH: usize = 5;
+const GGUF_EXPLICIT_MAX_DEPTH: usize = 8;
 const GGUF_MAX_VISITED: usize = 5000;
+const GGUF_EXPLICIT_MAX_VISITED: usize = 20_000;
 const GGUF_MAX_RESULTS: usize = 200;
-const GGUF_MAX_DURATION: Duration = Duration::from_secs(3);
+const GGUF_MAX_DURATION: Duration = Duration::from_secs(4);
+const GGUF_EXPLICIT_MAX_DURATION: Duration = Duration::from_secs(15);
+const DRIVE_ROOT_MAX_DEPTH: usize = 4;
+const DRIVE_ROOT_MAX_VISITED: usize = 4000;
+const DRIVE_ROOT_PER_DRIVE_DURATION: Duration = Duration::from_secs(2);
+const DRIVE_ROOT_TOTAL_DURATION: Duration = Duration::from_secs(6);
+const ALL_DRIVES_TOTAL_DURATION: Duration = Duration::from_secs(10);
+const SCAN_PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 const HF_MAX_REPOS: usize = 200;
 
-fn should_skip_scan_dir(name_lower: &str) -> bool {
-    matches!(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanScope {
+    ExplicitDir,
+    CommonDirs,
+    DriveRoot,
+}
+
+fn should_skip_scan_dir(name_lower: &str, scope: ScanScope) -> bool {
+    let always_skip = matches!(
         name_lower,
         "blobs"
             | "refs"
@@ -688,35 +751,140 @@ fn should_skip_scan_dir(name_lower: &str) -> bool {
             | ".venv"
             | "venv"
             | "__pycache__"
+            | "$recycle.bin"
+            | "system volume information"
+    );
+    if always_skip || scope == ScanScope::ExplicitDir {
+        return always_skip;
+    }
+    let common_skip = matches!(
+        name_lower,
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "recovery"
+            | "perflogs"
+            | "msocache"
+            | "appdata"
+            | "intel"
+            | "amd"
+            | "nvidia"
+            | "drivers"
+            | "target"
+            | "build"
+            | "dist"
+            | ".cargo"
+            | ".rustup"
+            | ".gradle"
+            | ".m2"
+            | ".npm"
+            | "onedrive"
+    );
+    if common_skip || scope == ScanScope::CommonDirs {
+        return common_skip;
+    }
+    matches!(
+        name_lower,
+        "users" | "windows.old" | "$windows.~bt" | "$windows.~ws"
     )
 }
 
-fn scan_one(
-    dir: &Path,
-    depth: usize,
-    visited: &mut usize,
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        raw.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
+    segments.iter().fold(base.to_path_buf(), |p, s| p.join(s))
+}
+
+fn is_cloud_placeholder(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let attrs = meta.file_attributes();
+        (attrs
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+struct ScanState<'a> {
+    scope: ScanScope,
+    max_depth: usize,
     max_visited: usize,
     deadline: Option<Instant>,
-    out: &mut Vec<GgufFile>,
-) {
-    if depth > GGUF_MAX_DEPTH
-        || *visited >= max_visited
-        || out.len() >= GGUF_MAX_RESULTS
-        || deadline.is_some_and(|d| Instant::now() >= d)
-    {
+    cancel: &'a AtomicBool,
+    total_scanned: usize,
+    last_progress: Instant,
+    on_progress: &'a mut dyn FnMut(&ModelScanProgress),
+    seen_paths: HashSet<String>,
+    out: Vec<GgufFile>,
+}
+
+impl<'a> ScanState<'a> {
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+            || self.out.len() >= GGUF_MAX_RESULTS
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    fn maybe_emit_progress(&mut self, dir: &Path, force: bool) {
+        if force || self.last_progress.elapsed() >= SCAN_PROGRESS_THROTTLE {
+            self.last_progress = Instant::now();
+            (self.on_progress)(&ModelScanProgress {
+                current_dir: dir.to_string_lossy().into_owned(),
+                found_count: self.out.len(),
+                scanned_count: self.total_scanned,
+            });
+        }
+    }
+}
+
+fn scan_one(dir: &Path, depth: usize, visited: &mut usize, state: &mut ScanState<'_>) {
+    if depth > state.max_depth || *visited >= state.max_visited || state.stopped() {
         return;
     }
+    state.maybe_emit_progress(dir, false);
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<_> = read.flatten().collect();
+    let remaining = state.max_visited.saturating_sub(*visited);
+    if remaining == 0 {
+        return;
+    }
+    let mut entries = Vec::new();
+    for (idx, item) in read.enumerate() {
+        if (idx & 63) == 0 && state.stopped() {
+            return;
+        }
+        if let Ok(entry) = item {
+            entries.push(entry);
+            if entries.len() >= remaining {
+                break;
+            }
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         *visited += 1;
-        if *visited >= max_visited
-            || out.len() >= GGUF_MAX_RESULTS
-            || deadline.is_some_and(|d| Instant::now() >= d)
-        {
+        state.total_scanned += 1;
+        if *visited > state.max_visited || state.stopped() {
             return;
         }
         let path = entry.path();
@@ -725,19 +893,23 @@ fn scan_one(
         };
         if ft.is_dir() {
             let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if should_skip_scan_dir(&dir_name) {
+            if should_skip_scan_dir(&dir_name, state.scope) {
                 continue;
             }
-            scan_one(&path, depth + 1, visited, max_visited, deadline, out);
+            scan_one(&path, depth + 1, visited, state);
         } else if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         {
+            let key = normalize_path_key(&path);
+            if state.seen_paths.contains(&key) {
+                continue;
+            }
             // A file symlink (Hugging Face snapshots) is followed by `metadata`.
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            if meta.is_file() && is_gguf(&path) {
+            if meta.is_file() && !is_cloud_placeholder(&meta) && is_gguf(&path) {
                 let kind = if is_projector_name(&path) {
                     GgufKind::Mmproj
                 } else if is_vision_model_path(&path) {
@@ -745,45 +917,130 @@ fn scan_one(
                 } else {
                     GgufKind::Llm
                 };
-                out.push(GgufFile {
-                    path: path.to_string_lossy().into_owned(),
-                    size: meta.len(),
-                    kind,
-                });
+                if state.seen_paths.insert(key) {
+                    state.out.push(GgufFile {
+                        path: path.to_string_lossy().into_owned(),
+                        size: meta.len(),
+                        kind,
+                    });
+                    state.maybe_emit_progress(dir, true);
+                }
             }
         }
     }
 }
 
+fn finalize_gguf_results(mut out: Vec<GgufFile>) -> Vec<GgufFile> {
+    let mut seen = HashSet::new();
+    out.retain(|f| seen.insert(normalize_path_key(Path::new(&f.path))));
+    out.sort_by(|a, b| (a.kind.sort_rank(), &a.path).cmp(&(b.kind.sort_rank(), &b.path)));
+    out
+}
+
+#[cfg(test)]
 fn find_gguf_with_limits(
     priority_dirs: &[PathBuf],
     dirs: &[PathBuf],
     max_visited: usize,
     max_duration: Option<Duration>,
 ) -> Vec<GgufFile> {
-    let mut out = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let mut noop = |_: &ModelScanProgress| {};
+    find_gguf_full(
+        priority_dirs,
+        dirs,
+        &[],
+        ScanScope::CommonDirs,
+        GGUF_MAX_DEPTH,
+        max_visited,
+        max_duration,
+        &cancel,
+        &mut noop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_gguf_full(
+    priority_dirs: &[PathBuf],
+    dirs: &[PathBuf],
+    drive_roots: &[PathBuf],
+    dirs_scope: ScanScope,
+    max_depth: usize,
+    max_visited: usize,
+    max_duration: Option<Duration>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&ModelScanProgress),
+) -> Vec<GgufFile> {
+    let scan_started = Instant::now();
+    let mut state = ScanState {
+        scope: ScanScope::ExplicitDir,
+        max_depth,
+        max_visited,
+        deadline: None,
+        cancel,
+        total_scanned: 0,
+        last_progress: scan_started
+            .checked_sub(SCAN_PROGRESS_THROTTLE)
+            .unwrap_or(scan_started),
+        on_progress,
+        seen_paths: HashSet::new(),
+        out: Vec::new(),
+    };
+
     for dir in priority_dirs {
-        if !is_local_dir(dir) {
-            continue;
-        }
-        let mut visited = 0;
-        scan_one(dir, 0, &mut visited, max_visited, None, &mut out);
-    }
-    let deadline = max_duration.map(|d| Instant::now() + d);
-    for dir in dirs {
-        if deadline.is_some_and(|d| Instant::now() >= d) || out.len() >= GGUF_MAX_RESULTS {
+        if state.stopped() {
             break;
         }
         if !is_local_dir(dir) {
             continue;
         }
         let mut visited = 0;
-        scan_one(dir, 0, &mut visited, max_visited, deadline, &mut out);
+        scan_one(dir, 0, &mut visited, &mut state);
     }
-    let mut seen = HashSet::new();
-    out.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
-    out.sort_by(|a, b| (a.kind.sort_rank(), &a.path).cmp(&(b.kind.sort_rank(), &b.path)));
-    out
+
+    state.scope = dirs_scope;
+    state.deadline = max_duration.map(|d| Instant::now() + d);
+    for dir in dirs {
+        if state.stopped() {
+            break;
+        }
+        if !is_local_dir(dir) {
+            continue;
+        }
+        let mut visited = 0;
+        scan_one(dir, 0, &mut visited, &mut state);
+    }
+
+    if !drive_roots.is_empty()
+        && !cancel.load(Ordering::Relaxed)
+        && state.out.len() < GGUF_MAX_RESULTS
+    {
+        let overall_deadline = scan_started + ALL_DRIVES_TOTAL_DURATION;
+        let total_drive_deadline =
+            (Instant::now() + DRIVE_ROOT_TOTAL_DURATION).min(overall_deadline);
+        state.scope = ScanScope::DriveRoot;
+        state.max_depth = DRIVE_ROOT_MAX_DEPTH;
+        state.max_visited = DRIVE_ROOT_MAX_VISITED;
+        for root in drive_roots {
+            let now = Instant::now();
+            if now >= total_drive_deadline
+                || cancel.load(Ordering::Relaxed)
+                || state.out.len() >= GGUF_MAX_RESULTS
+            {
+                break;
+            }
+            if !is_local_dir(root) {
+                continue;
+            }
+            let per_drive_deadline =
+                (now + DRIVE_ROOT_PER_DRIVE_DURATION).min(total_drive_deadline);
+            state.deadline = Some(per_drive_deadline);
+            let mut visited = 0;
+            scan_one(root, 0, &mut visited, &mut state);
+        }
+    }
+
+    finalize_gguf_results(state.out)
 }
 
 #[cfg(test)]
@@ -794,13 +1051,35 @@ fn find_gguf_with_limit(dirs: &[PathBuf], max_visited: usize) -> Vec<GgufFile> {
 /// The GGUF files below `dirs` (depth-limited, time-bounded, no network drives, directory links
 /// are not followed), language models first. A file that does not start with the GGUF marker is
 /// left out.
+#[cfg(test)]
 pub fn find_gguf(dirs: &[PathBuf]) -> Vec<GgufFile> {
     find_gguf_with_limits(&[], dirs, GGUF_MAX_VISITED, Some(GGUF_MAX_DURATION))
+}
+
+/// Scans a user-chosen folder recursively with generous depth/entry budgets, cancellation, and
+/// throttled progress callbacks.
+pub fn find_gguf_in_dir_cancellable(
+    dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&ModelScanProgress),
+) -> Vec<GgufFile> {
+    find_gguf_full(
+        &[],
+        &[dir.to_path_buf()],
+        &[],
+        ScanScope::ExplicitDir,
+        GGUF_EXPLICIT_MAX_DEPTH,
+        GGUF_EXPLICIT_MAX_VISITED,
+        Some(GGUF_EXPLICIT_MAX_DURATION),
+        cancel,
+        &mut on_progress,
+    )
 }
 
 /// Like [`find_gguf`], but scans `priority_dirs` (such as the app's own downloads and models
 /// folders) first without the global time cap so previously downloaded app models are always
 /// found before broad user folders are scanned.
+#[cfg(test)]
 pub fn find_gguf_prioritized(priority_dirs: &[PathBuf], dirs: &[PathBuf]) -> Vec<GgufFile> {
     find_gguf_with_limits(
         priority_dirs,
@@ -810,15 +1089,67 @@ pub fn find_gguf_prioritized(priority_dirs: &[PathBuf], dirs: &[PathBuf]) -> Vec
     )
 }
 
+/// Full multi-drive scan: priority app folders first, then common model folders across all fixed
+/// local drives, then a bounded-depth walk of fixed drive roots (non-home drives first).
+/// Cancellable via `cancel` and reports throttled progress via `on_progress`.
+pub fn find_gguf_all_drives_cancellable(
+    priority_dirs: &[PathBuf],
+    common_dirs: &[PathBuf],
+    drive_roots: &[PathBuf],
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&ModelScanProgress),
+) -> Vec<GgufFile> {
+    find_gguf_full(
+        priority_dirs,
+        common_dirs,
+        drive_roots,
+        ScanScope::CommonDirs,
+        GGUF_MAX_DEPTH,
+        GGUF_MAX_VISITED,
+        Some(GGUF_MAX_DURATION),
+        cancel,
+        &mut on_progress,
+    )
+}
+
+/// Returns fixed local drive roots ordered with secondary (non-home) drives before the drive that
+/// holds `USERPROFILE`, so a large system drive does not delay discovering models on data drives.
+pub fn ordered_drive_roots(env: &DetectEnv) -> Vec<PathBuf> {
+    let home_prefix = env
+        .user_profile
+        .as_ref()
+        .and_then(|p| p.components().next())
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+    let mut secondary = Vec::new();
+    let mut primary = Vec::new();
+    let mut seen = HashSet::new();
+    for drive in &env.fixed_drives {
+        if !is_local_dir(drive) {
+            continue;
+        }
+        let key = drive.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let drive_prefix = drive
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+        if home_prefix.is_some() && drive_prefix == home_prefix {
+            primary.push(drive.clone());
+        } else {
+            secondary.push(drive.clone());
+        }
+    }
+    secondary.extend(primary);
+    secondary
+}
+
 fn push_local_unique(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<String>, candidate: PathBuf) {
     if !is_local_dir(&candidate) {
         return;
     }
-    let key = if cfg!(windows) {
-        candidate.to_string_lossy().to_ascii_lowercase()
-    } else {
-        candidate.to_string_lossy().into_owned()
-    };
+    let key = normalize_path_key(&candidate);
     if seen.insert(key) {
         dirs.push(candidate);
     }
@@ -850,8 +1181,9 @@ fn hf_snapshot_dirs(hub: &Path) -> Vec<PathBuf> {
 }
 
 /// The folders where language models usually are: the models folder of the settings, the
-/// LM Studio, llama.cpp and Hugging Face caches (`hub/models--*/snapshots/*`), and the user's
-/// `Models`, `Downloads` and `Documents` folders. Network and device paths are skipped.
+/// LM Studio, Ollama, llama.cpp and Hugging Face caches (`hub/models--*/snapshots/*`), the user's
+/// `Models`, `Downloads`, `Documents` and `Desktop` folders, and typical model folders on all
+/// fixed local drives. Network and device paths are skipped.
 pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
@@ -859,18 +1191,47 @@ pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
         push_local_unique(&mut dirs, &mut seen, PathBuf::from(models_dir.trim()));
     }
     if let Some(home) = &env.user_profile {
-        push_local_unique(&mut dirs, &mut seen, home.join(".lmstudio/models"));
-        push_local_unique(&mut dirs, &mut seen, home.join(".cache/lm-studio/models"));
+        push_local_unique(
+            &mut dirs,
+            &mut seen,
+            join_segments(home, &[".lmstudio", "models"]),
+        );
+        push_local_unique(
+            &mut dirs,
+            &mut seen,
+            join_segments(home, &[".cache", "lm-studio", "models"]),
+        );
     }
-    let mut hf_hubs = Vec::new();
-    if let Some(hub) = &env.hf_hub_cache {
-        hf_hubs.push(hub.clone());
-    }
-    if let Some(hf_home) = &env.hf_home {
-        hf_hubs.push(hf_home.join("hub"));
+    if let Some(ollama) = &env.ollama_models {
+        push_local_unique(&mut dirs, &mut seen, ollama.clone());
     }
     if let Some(home) = &env.user_profile {
-        hf_hubs.push(home.join(".cache/huggingface/hub"));
+        push_local_unique(
+            &mut dirs,
+            &mut seen,
+            join_segments(home, &[".ollama", "models"]),
+        );
+    }
+    let mut hf_hubs = Vec::new();
+    let mut seen_hubs = HashSet::new();
+    let mut push_hub = |hub: PathBuf| {
+        if seen_hubs.insert(normalize_path_key(&hub)) {
+            hf_hubs.push(hub);
+        }
+    };
+    if let Some(hub) = &env.hf_hub_cache {
+        push_hub(hub.clone());
+    }
+    if let Some(hf_home) = &env.hf_home {
+        push_hub(hf_home.join("hub"));
+    }
+    if let Some(home) = &env.user_profile {
+        push_hub(join_segments(home, &[".cache", "huggingface", "hub"]));
+    }
+    for drive in &env.fixed_drives {
+        push_hub(join_segments(drive, &["HuggingFace", "hub"]));
+        push_hub(join_segments(drive, &["huggingface", "hub"]));
+        push_hub(join_segments(drive, &[".cache", "huggingface", "hub"]));
     }
     for hub in hf_hubs {
         for snap in hf_snapshot_dirs(&hub) {
@@ -883,9 +1244,31 @@ pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
         push_local_unique(&mut dirs, &mut seen, home.join("models"));
         push_local_unique(&mut dirs, &mut seen, home.join("Downloads"));
         push_local_unique(&mut dirs, &mut seen, home.join("Documents"));
+        push_local_unique(&mut dirs, &mut seen, home.join("Desktop"));
     }
     if let Some(local) = &env.local_app_data {
         push_local_unique(&mut dirs, &mut seen, local.join("llama.cpp"));
+    }
+    for drive in &env.fixed_drives {
+        for rel in [
+            &["Models"][..],
+            &["models"],
+            &["AI"],
+            &["LLM"],
+            &["LLMs"],
+            &["GGUF"],
+            &["LMStudio", "models"],
+            &["lm-studio", "models"],
+            &[".lmstudio", "models"],
+            &["Ollama", "models"],
+            &[".ollama", "models"],
+            &["Downloads"],
+            &["Documents"],
+            &["Desktop"],
+            &["llama.cpp"],
+        ] {
+            push_local_unique(&mut dirs, &mut seen, join_segments(drive, rel));
+        }
     }
     dirs
 }
@@ -1586,12 +1969,135 @@ pub fn parse_uv_progress_line(raw: &str, elapsed_secs: u64) -> Option<UvProgress
     })
 }
 
+/// Per-request HTTP timeout passed to `uv` so large wheels (e.g. PyTorch CUDA) and cold
+/// connections do not fail prematurely at `uv`'s 30 s default.
+pub const UV_HTTP_TIMEOUT_SECS: &str = "300";
+/// Number of in-process retries `uv` itself performs on transient HTTP failures.
+pub const UV_HTTP_RETRIES: &str = "5";
+/// Total attempts of `uv sync` on transient network failures before surfacing an error.
+pub const UV_SYNC_MAX_ATTEMPTS: usize = 3;
+/// Backoff delays between automatic `uv sync` retry attempts.
+const UV_SYNC_RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(8)];
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let word_len = word.len();
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(word) {
+        let start = from + pos;
+        let end = start + word_len;
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Returns true when a `uv sync` failure message looks like a transient network or server error
+/// that is worth retrying automatically.
+pub fn is_transient_network_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const NON_TRANSIENT: &[&str] = &[
+        "could not be started",
+        "no space left",
+        "disk full",
+        "not enough space on the disk",
+        "os error 112",
+        "permission denied",
+        "access is denied",
+        "failed to download and build",
+        "took longer than two hours",
+        "certificate",
+        "verify failed",
+        "unknown issuer",
+        "self-signed",
+        "401 unauthorized",
+        "403 forbidden",
+        "404 not found",
+        "client error (401",
+        "client error (403",
+        "client error (404",
+        "status 401",
+        "status 403",
+        "status 404",
+        "status code 401",
+        "status code 403",
+        "status code 404",
+        "status: 401",
+        "status: 403",
+        "status: 404",
+    ];
+    if NON_TRANSIENT.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    if contains_ascii_word(&lower, "dns") || contains_ascii_word(&lower, "timed out") {
+        return true;
+    }
+    const PATTERNS: &[&str] = &[
+        "operation timeout",
+        "request timeout",
+        "read timeout",
+        "connect timeout",
+        "connection timeout",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "early eof",
+        "incomplete message",
+        "stream error",
+        "error decoding response body",
+        "error reading a body",
+        "failed to lookup address",
+        "could not resolve",
+        "temporary failure in name resolution",
+        "no such host",
+        "network error",
+        "network is unreachable",
+        "host is unreachable",
+        "failed to connect",
+        "could not reach",
+        "request failed after",
+        "client error (connect)",
+        "too many requests",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "http status server error",
+        "500 internal server error",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "429 too many requests",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let remaining = duration.saturating_sub(started.elapsed());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    cancel.load(Ordering::SeqCst)
+}
+
 fn uv_sync_command(uv: &Path, worker_dir: &Path, env_dir: &Path, cache_dir: &Path) -> Command {
     let mut cmd = Command::new(uv);
     cmd.args(["sync", "--frozen", "--project"])
         .arg(worker_dir)
         .env("UV_PROJECT_ENVIRONMENT", env_dir)
         .env("UV_CACHE_DIR", cache_dir)
+        .env("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT_SECS)
+        .env("UV_HTTP_RETRIES", UV_HTTP_RETRIES)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1622,6 +2128,8 @@ fn kill_tree(child: &mut std::process::Child) {
 }
 
 /// Runs `uv sync --frozen` for the worker, streaming stdout and stderr lines into `on_progress`.
+/// Automatically retries up to [`UV_SYNC_MAX_ATTEMPTS`] times with backoff on transient network
+/// errors, emitting a `"Network error, retrying (N/M)..."` progress message between attempts.
 /// Stops the child process tree and returns [`UvSyncOutcome::Cancelled`] when `cancel` is set.
 /// Needs the network on the first run. Stopped after two hours.
 pub fn run_uv_sync(
@@ -1632,25 +2140,139 @@ pub fn run_uv_sync(
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(UvSyncOutcome::Cancelled);
-    }
-    let cmd = uv_sync_command(uv, worker_dir, env_dir, cache_dir);
-    run_uv_sync_cmd(cmd, uv, cancel, on_progress)
+    run_uv_sync_with_retries(
+        |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir),
+        uv,
+        UV_SYNC_MAX_ATTEMPTS,
+        &UV_SYNC_RETRY_BACKOFF,
+        cancel,
+        on_progress,
+    )
 }
 
-fn run_uv_sync_cmd(
-    mut cmd: Command,
+enum UvSyncAttemptError {
+    TimedOut(String),
+    Failed(String),
+}
+
+impl UvSyncAttemptError {
+    fn into_message(self) -> String {
+        match self {
+            Self::TimedOut(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
+fn run_uv_sync_with_retries(
+    make_cmd: impl FnMut(usize) -> Command,
     program_label: &Path,
+    max_attempts: usize,
+    backoff: &[Duration],
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<UvSyncOutcome, String> {
+    run_uv_sync_with_retries_timeout(
+        make_cmd,
+        program_label,
+        max_attempts,
+        backoff,
+        ENV_TIMEOUT,
+        cancel,
+        on_progress,
+    )
+}
+
+fn run_uv_sync_with_retries_timeout(
+    mut make_cmd: impl FnMut(usize) -> Command,
+    program_label: &Path,
+    max_attempts: usize,
+    backoff: &[Duration],
+    timeout: Duration,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
+    let attempts = max_attempts.max(1);
+    let started = Instant::now();
+    for attempt in 1..=attempts {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(UvSyncOutcome::Cancelled);
+        }
+        match run_uv_sync_cmd_since(
+            make_cmd(attempt),
+            program_label,
+            started,
+            timeout,
+            cancel,
+            &mut on_progress,
+        ) {
+            Ok(outcome) => return Ok(outcome),
+            Err(UvSyncAttemptError::TimedOut(err)) => return Err(err),
+            Err(UvSyncAttemptError::Failed(err))
+                if attempt < attempts && is_transient_network_error(&err) =>
+            {
+                let next = attempt + 1;
+                tracing::warn!(
+                    attempt,
+                    next_attempt = next,
+                    max_attempts = attempts,
+                    error = %err,
+                    "uv sync hit a transient network error; retrying"
+                );
+                on_progress(UvProgressUpdate {
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    elapsed_secs: started.elapsed().as_secs(),
+                    message: format!("Network error, retrying ({next}/{attempts})..."),
+                });
+                let delay = backoff
+                    .get(attempt - 1)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(5));
+                if sleep_cancellable(delay, cancel) {
+                    return Ok(UvSyncOutcome::Cancelled);
+                }
+            }
+            Err(err) => return Err(err.into_message()),
+        }
+    }
+    unreachable!("attempts >= 1")
+}
+
+#[cfg(test)]
+fn run_uv_sync_cmd(
+    cmd: Command,
+    program_label: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<UvSyncOutcome, String> {
+    run_uv_sync_cmd_since(
+        cmd,
+        program_label,
+        Instant::now(),
+        ENV_TIMEOUT,
+        cancel,
+        on_progress,
+    )
+    .map_err(UvSyncAttemptError::into_message)
+}
+
+fn run_uv_sync_cmd_since(
+    mut cmd: Command,
+    program_label: &Path,
+    started: Instant,
+    timeout: Duration,
+    cancel: &Arc<AtomicBool>,
+    mut on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<UvSyncOutcome, UvSyncAttemptError> {
     if cancel.load(Ordering::SeqCst) {
         return Ok(UvSyncOutcome::Cancelled);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("uv could not be started ({}): {e}", program_label.display()))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        UvSyncAttemptError::Failed(format!(
+            "uv could not be started ({}): {e}",
+            program_label.display()
+        ))
+    })?;
     let (tx, rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -1673,7 +2295,6 @@ fn run_uv_sync_cmd(
     } else {
         drop(tx);
     }
-    let started = Instant::now();
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -1693,23 +2314,27 @@ fn run_uv_sync_cmd(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if started.elapsed() > ENV_TIMEOUT {
+        if started.elapsed() > timeout {
             kill_tree(&mut child);
-            return Err("creating the environment took longer than two hours and was stopped; run it again to continue".into());
+            return Err(UvSyncAttemptError::TimedOut(
+                "creating the environment took longer than two hours and was stopped; run it again to continue".into(),
+            ));
         }
     }
     if cancel.load(Ordering::SeqCst) {
         kill_tree(&mut child);
         return Ok(UvSyncOutcome::Cancelled);
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child
+        .wait()
+        .map_err(|e| UvSyncAttemptError::Failed(e.to_string()))?;
     if status.success() {
         Ok(UvSyncOutcome::Done)
     } else {
-        Err(format!(
+        Err(UvSyncAttemptError::Failed(format!(
             "creating the environment failed: {}",
             tail.into_iter().collect::<Vec<_>>().join(" | ")
-        ))
+        )))
     }
 }
 
@@ -2695,7 +3320,423 @@ mod tests {
             Some("C:/local/worker-venv")
         );
         assert_eq!(env_of("UV_CACHE_DIR").as_deref(), Some("C:/local/uv-cache"));
+        assert_eq!(
+            env_of("UV_HTTP_TIMEOUT").as_deref(),
+            Some(UV_HTTP_TIMEOUT_SECS)
+        );
+        assert_eq!(env_of("UV_HTTP_RETRIES").as_deref(), Some(UV_HTTP_RETRIES));
         assert_eq!(env_of("PYTHONDONTWRITEBYTECODE").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn is_transient_network_error_distinguishes_network_from_local_failures() {
+        for transient in [
+            "creating the environment failed: error: Failed to download `torch==2.5.1` | connection reset by peer",
+            "creating the environment failed: request timed out",
+            "creating the environment failed: dns error: failed to lookup address information",
+            "creating the environment failed: 502 Bad Gateway",
+            "creating the environment failed: unexpected EOF while reading body",
+        ] {
+            assert!(
+                is_transient_network_error(transient),
+                "expected transient: {transient}"
+            );
+        }
+        for local in [
+            "uv could not be started (C:/uv.exe): not found",
+            "creating the environment failed: no space left on device",
+            "creating the environment failed: Disk full",
+            "creating the environment failed: Failed to download `torch==2.5.1` | There is not enough space on the disk. (os error 112)",
+            "creating the environment failed: permission denied",
+            "creating the environment failed: lockfile out of date",
+            "creating the environment failed: Failed to download `foo==1.0` | HTTP status client error (404 Not Found)",
+            "creating the environment failed: Failed to fetch package | 401 Unauthorized",
+            "creating the environment failed: Failed to fetch package | 403 Forbidden",
+            "creating the environment failed: invalid peer certificate: UnknownIssuer (certificate verify failed)",
+            "creating the environment failed: Failed to download and build `my-native-pkg==0.1`",
+            "creating the environment failed: failed building wheel for dnspython",
+            "creating the environment failed: openssl headers missing",
+            "creating the environment failed: rustls compile error",
+            "creating the environment failed: wheel for async-timeout corrupted",
+            "creating the environment took longer than two hours and was stopped; run it again to continue",
+        ] {
+            assert!(
+                !is_transient_network_error(local),
+                "expected non-transient: {local}"
+            );
+        }
+    }
+
+    fn fake_shell_cmd(script_win: &str, script_unix: &str) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", script_win]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
+            c.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", script_unix])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        }
+    }
+
+    #[test]
+    fn run_uv_sync_with_retries_recovers_from_transient_network_error_and_reports_attempt() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut calls = 0usize;
+        let mut messages = Vec::new();
+        let outcome = run_uv_sync_with_retries(
+            |attempt| {
+                calls += 1;
+                if attempt == 1 {
+                    fake_shell_cmd(
+                        "echo connection reset by peer 1>&2 & exit /B 1",
+                        "echo 'connection reset by peer' >&2; exit 1",
+                    )
+                } else {
+                    fake_shell_cmd("echo Installed 10 packages", "echo 'Installed 10 packages'")
+                }
+            },
+            Path::new("fake-uv"),
+            3,
+            &[Duration::from_millis(5), Duration::from_millis(5)],
+            &cancel,
+            |u| messages.push(u.message),
+        )
+        .expect("second attempt should succeed");
+
+        assert_eq!(outcome, UvSyncOutcome::Done);
+        assert_eq!(calls, 2);
+        assert!(
+            messages.iter().any(|m| m.contains("retrying (2/3)")),
+            "expected retrying (2/3) message in {messages:?}"
+        );
+    }
+
+    #[test]
+    fn run_uv_sync_with_retries_exhausts_attempts_and_skips_retry_for_local_errors() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut calls = 0usize;
+        let mut messages = Vec::new();
+        let err = run_uv_sync_with_retries(
+            |_| {
+                calls += 1;
+                fake_shell_cmd(
+                    "echo request timed out 1>&2 & exit /B 1",
+                    "echo 'request timed out' >&2; exit 1",
+                )
+            },
+            Path::new("fake-uv"),
+            3,
+            &[Duration::from_millis(5), Duration::from_millis(5)],
+            &cancel,
+            |u| messages.push(u.message),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(calls, 3);
+        assert!(messages.iter().any(|m| m.contains("retrying (2/3)")));
+        assert!(messages.iter().any(|m| m.contains("retrying (3/3)")));
+
+        // Non-transient error must not retry.
+        let mut local_calls = 0usize;
+        let mut local_messages = Vec::new();
+        let local_err = run_uv_sync_with_retries(
+            |_| {
+                local_calls += 1;
+                fake_shell_cmd(
+                    "echo Disk full 1>&2 & exit /B 1",
+                    "echo 'Disk full' >&2; exit 1",
+                )
+            },
+            Path::new("fake-uv"),
+            3,
+            &[Duration::from_millis(5)],
+            &cancel,
+            |u| local_messages.push(u.message),
+        )
+        .unwrap_err();
+        assert!(local_err.contains("Disk full"), "{local_err}");
+        assert_eq!(local_calls, 1);
+        assert!(!local_messages.iter().any(|m| m.contains("retrying")));
+    }
+
+    #[test]
+    fn run_uv_sync_with_retries_cancels_promptly_during_backoff() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let started = Instant::now();
+        let mut calls = 0usize;
+        let outcome = run_uv_sync_with_retries(
+            |_| {
+                calls += 1;
+                fake_shell_cmd(
+                    "echo connection timed out 1>&2 & exit /B 1",
+                    "echo 'connection timed out' >&2; exit 1",
+                )
+            },
+            Path::new("fake-uv"),
+            3,
+            &[Duration::from_secs(10)],
+            &cancel,
+            |u| {
+                if u.message.contains("retrying") {
+                    cancel_cb.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .expect("cancel during backoff should return Cancelled");
+
+        assert_eq!(outcome, UvSyncOutcome::Cancelled);
+        assert_eq!(calls, 1);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn run_uv_sync_with_retries_does_not_retry_after_overall_timeout() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut calls = 0usize;
+        let mut messages = Vec::new();
+        let err = run_uv_sync_with_retries_timeout(
+            |_| {
+                calls += 1;
+                fake_shell_cmd("ping -n 6 127.0.0.1 >nul", "sleep 5")
+            },
+            Path::new("fake-uv"),
+            3,
+            &[Duration::from_millis(5), Duration::from_millis(5)],
+            Duration::from_millis(100),
+            &cancel,
+            |u| messages.push(u.message),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("longer than two hours"), "{err}");
+        assert_eq!(calls, 1, "timeout must not trigger retry attempts");
+        assert!(!messages.iter().any(|m| m.contains("retrying")));
+    }
+
+    #[test]
+    fn common_model_dirs_covers_desktop_ollama_and_secondary_fixed_drives() {
+        let d = test_tmp::TestDir::new("setup-b2-drives");
+        let home = d.path().join("home");
+        let drive_d = d.path().join("drive-d");
+        let desktop = home.join("Desktop");
+        let ollama = home.join(".ollama").join("models");
+        let d_models = drive_d.join("Models");
+        let d_ai = drive_d.join("AI");
+        let d_hf_snap = drive_d
+            .join("HuggingFace")
+            .join("hub")
+            .join("models--bartowski--gemma")
+            .join("snapshots")
+            .join("rev1");
+
+        fake_gguf(&desktop, "desktop-llm.gguf");
+        fake_gguf(&ollama, "ollama-llm.gguf");
+        fake_gguf(&d_models, "drive-d-llm.gguf");
+        fake_gguf(&d_ai, "drive-d-ai.gguf");
+        fake_gguf(&d_hf_snap, "drive-d-hf.gguf");
+
+        let env = DetectEnv {
+            user_profile: Some(home),
+            fixed_drives: vec![drive_d],
+            ..DetectEnv::default()
+        };
+        let dirs = common_model_dirs("", &env);
+        for expected_dir in [&desktop, &ollama, &d_models, &d_ai, &d_hf_snap] {
+            assert!(
+                dirs.contains(expected_dir),
+                "expected {} in {dirs:?}",
+                expected_dir.display()
+            );
+        }
+        let found = find_gguf(&dirs);
+        let names: Vec<String> = found
+            .iter()
+            .map(|f| {
+                Path::new(&f.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        for expected_file in [
+            "desktop-llm.gguf",
+            "ollama-llm.gguf",
+            "drive-d-llm.gguf",
+            "drive-d-ai.gguf",
+            "drive-d-hf.gguf",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected_file),
+                "expected {expected_file} in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_gguf_all_drives_walks_drive_roots_skips_system_dirs_and_respects_cancel() {
+        let d = test_tmp::TestDir::new("setup-b2-drive-walk");
+        let drive_e = d.path().join("drive-e");
+        fake_gguf(&drive_e.join("CustomFolder/Sub"), "custom-drive-model.gguf");
+        fake_gguf(&drive_e.join("Windows/System32"), "system-ignored.gguf");
+        fake_gguf(&drive_e.join("a/b/c/d/e/f"), "too-deep-drive.gguf");
+
+        let cancel = AtomicBool::new(false);
+        let mut progress_events = Vec::new();
+        let found = find_gguf_all_drives_cancellable(
+            &[],
+            &[],
+            std::slice::from_ref(&drive_e),
+            &cancel,
+            |p| progress_events.push(p.clone()),
+        );
+        let names: Vec<String> = found
+            .iter()
+            .map(|f| {
+                Path::new(&f.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["custom-drive-model.gguf".to_string()]);
+        assert!(
+            progress_events.iter().any(|p| p.found_count == 1),
+            "expected progress event reporting found model: {progress_events:?}"
+        );
+
+        // Pre-cancelled scan returns immediately with no results.
+        let pre_cancelled = AtomicBool::new(true);
+        let empty = find_gguf_in_dir_cancellable(&drive_e, &pre_cancelled, |_| {});
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn ordered_drive_roots_puts_secondary_drives_before_home_drive_and_deduplicates() {
+        let d = test_tmp::TestDir::new("setup-ordered-drives");
+        let dir_a = d.path().join("drive-a");
+        let dir_b = d.path().join("drive-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        // Both fake dirs live on the same OS drive, so test deduplication and ordering when
+        // user_profile is None vs present.
+        let env_no_home = DetectEnv {
+            user_profile: None,
+            fixed_drives: vec![dir_a.clone(), dir_a.clone(), dir_b.clone()],
+            ..DetectEnv::default()
+        };
+        assert_eq!(
+            ordered_drive_roots(&env_no_home),
+            vec![dir_a.clone(), dir_b.clone()]
+        );
+
+        if cfg!(windows) {
+            let env_with_home = DetectEnv {
+                user_profile: Some(PathBuf::from(r"C:\Users\tester")),
+                fixed_drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"C:\")],
+                ..DetectEnv::default()
+            };
+            let roots = ordered_drive_roots(&env_with_home);
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0], PathBuf::from(r"C:\"));
+        }
+    }
+
+    #[test]
+    fn find_gguf_cancels_mid_scan_via_progress_callback() {
+        let d = test_tmp::TestDir::new("setup-mid-cancel");
+        fake_gguf(&d.path().join("a-first"), "first.gguf");
+        fake_gguf(&d.path().join("b-second"), "second.gguf");
+        fake_gguf(&d.path().join("c-third"), "third.gguf");
+
+        let cancel = AtomicBool::new(false);
+        let found = find_gguf_in_dir_cancellable(d.path(), &cancel, |p| {
+            if p.found_count >= 1 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(
+            found.len(),
+            1,
+            "mid-scan cancel should stop after first model: {found:?}"
+        );
+    }
+
+    #[test]
+    fn find_gguf_deduplicates_mixed_separators_between_common_dirs_and_drive_roots() {
+        let d = test_tmp::TestDir::new("setup-dedup-sep");
+        let drive = d.path().join("drive-d");
+        let lm_models = drive.join("LMStudio").join("models");
+        fake_gguf(&lm_models, "shared-model.gguf");
+
+        // Deliberately pass a forward-slash path in common_dirs while drive_roots yields native
+        // separators via read_dir.
+        let common_with_slash = PathBuf::from(format!("{}/LMStudio/models", drive.display()));
+        let cancel = AtomicBool::new(false);
+        let mut max_reported_found = 0usize;
+        let found = find_gguf_all_drives_cancellable(
+            &[],
+            &[common_with_slash],
+            std::slice::from_ref(&drive),
+            &cancel,
+            |p| {
+                max_reported_found = max_reported_found.max(p.found_count);
+            },
+        );
+        assert_eq!(
+            found.len(),
+            1,
+            "duplicate model should be deduplicated: {found:?}"
+        );
+        assert_eq!(
+            max_reported_found, 1,
+            "progress found_count must not double-count duplicate paths"
+        );
+    }
+
+    #[test]
+    fn explicit_dir_scans_user_named_folders_while_drive_root_skips_system_and_users() {
+        let d = test_tmp::TestDir::new("setup-scan-scopes");
+        fake_gguf(&d.path().join("build"), "build-model.gguf");
+        fake_gguf(&d.path().join("Users").join("other"), "other-user.gguf");
+        fake_gguf(&d.path().join("Windows.old"), "old-win.gguf");
+        fake_gguf(&d.path().join("OneDrive"), "cloud-model.gguf");
+        fake_gguf(&d.path().join("CustomModels"), "local-model.gguf");
+
+        let cancel = AtomicBool::new(false);
+        let drive_found =
+            find_gguf_all_drives_cancellable(&[], &[], &[d.path().to_path_buf()], &cancel, |_| {});
+        let drive_names: Vec<String> = drive_found
+            .iter()
+            .map(|f| {
+                Path::new(&f.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(drive_names, vec!["local-model.gguf".to_string()]);
+
+        // Explicit folder scan must not silently skip `build`.
+        let explicit_found = find_gguf_in_dir_cancellable(&d.path().join("build"), &cancel, |_| {});
+        assert_eq!(explicit_found.len(), 1);
+        assert!(explicit_found[0].path.ends_with("build-model.gguf"));
     }
 
     #[test]

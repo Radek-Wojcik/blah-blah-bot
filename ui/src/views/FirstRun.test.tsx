@@ -1,0 +1,258 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BackendProvider } from "../backend-context";
+import { createMockBackend, type MockOptions } from "../ipc/mock";
+import type { GgufFile, ModelScanProgress, SetupProgress } from "../ipc/types";
+import type { StepId } from "../first-run";
+import { FirstRun } from "./FirstRun";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+});
+
+async function flush(ticks = 6) {
+  for (let i = 0; i < ticks; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+function button(label: string): HTMLButtonElement {
+  const el = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+    (b) => b.textContent?.trim() === label,
+  );
+  if (!el) throw new Error(`Button not found: ${label}`);
+  return el;
+}
+
+async function mountWizard(initialStep: StepId, opts: MockOptions = {}) {
+  const backend = createMockBackend({ clockRate: 0, setup: "fresh", ...opts });
+  await act(async () => {
+    root.render(
+      <BackendProvider value={backend}>
+        <FirstRun onClose={() => undefined} initialStep={initialStep} />
+      </BackendProvider>,
+    );
+  });
+  await flush();
+  return backend;
+}
+
+describe("FirstRun wizard: env retry status and folder scan", () => {
+  it("shows retrying (2/3) status during uv-sync retry and keeps manual Retry on failure", async () => {
+    let emitSetup: ((p: SetupProgress) => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onSetupProgress").mockImplementation(async (cb) => {
+      emitSetup = cb;
+      return () => {
+        emitSetup = undefined;
+      };
+    });
+    vi.spyOn(backend, "prepareWorkerEnv").mockResolvedValue(undefined);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="env" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      button("Prepare environment").click();
+    });
+    await flush();
+
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "progress",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 14,
+        message: "Network error, retrying (2/3)...",
+      });
+    });
+    await flush();
+
+    expect(host.querySelector(".setup-progress-text")?.textContent).toContain(
+      "Network error, retrying (2/3)...",
+    );
+    expect(button("Cancel")).not.toBeNull();
+
+    // When all attempts fail, manual Retry is still offered.
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "failed",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 45,
+        message: "creating the environment failed: request timed out",
+      });
+    });
+    await flush();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("No internet connection");
+    expect(button("Retry")).not.toBeNull();
+  });
+
+  it("Choose folder to scan picks a folder, scans it, shows progress, and lets the user pick a model", async () => {
+    let emitScan: ((p: ModelScanProgress) => void) | undefined;
+    let resolveScan: ((files: GgufFile[]) => void) | undefined;
+
+    const backend = createMockBackend({
+      clockRate: 0,
+      setup: "fresh",
+      pick: { folder: "E:\\ExternalModels" },
+    });
+    vi.spyOn(backend, "onModelScanProgress").mockImplementation(async (cb) => {
+      emitScan = cb;
+      return () => {
+        emitScan = undefined;
+      };
+    });
+    const scanSpy = vi.spyOn(backend, "findGgufModels").mockImplementation(
+      () =>
+        new Promise<GgufFile[]>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="llm" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      button("Choose folder to scan").click();
+    });
+    await flush();
+
+    expect(scanSpy).toHaveBeenCalledWith("E:\\ExternalModels");
+    expect(
+      host.querySelector('[role="progressbar"][aria-label="Scanning for model files"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      emitScan?.({ currentDir: "E:\\ExternalModels", foundCount: 1, scannedCount: 5 });
+    });
+    await flush();
+    expect(host.querySelector(".setup-progress-text")?.textContent).toContain(
+      "Scanning E:\\ExternalModels · 1 model found",
+    );
+
+    await act(async () => {
+      resolveScan?.([
+        { path: "E:\\ExternalModels\\gemma-4-12b-q4_k_m.gguf", size: 7_000_000_000, kind: "llm" },
+      ]);
+    });
+    await flush();
+
+    const radio = host.querySelector<HTMLInputElement>('input[type="radio"][name="llm-file"]');
+    expect(radio).not.toBeNull();
+    expect(host.textContent).toContain("gemma-4-12b-q4_k_m.gguf");
+  });
+
+  it("Cancel scan calls cancelModelScan and shows cancelled status", async () => {
+    let resolveScan: ((files: GgufFile[]) => void) | undefined;
+    const backend = await mountWizard("llm");
+    vi.spyOn(backend, "findGgufModels").mockImplementation(
+      () =>
+        new Promise<GgufFile[]>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+    const cancelSpy = vi.spyOn(backend, "cancelModelScan").mockResolvedValue(undefined);
+
+    await act(async () => {
+      button("Find model files").click();
+    });
+    await flush();
+
+    await act(async () => {
+      button("Cancel scan").click();
+    });
+    await flush();
+
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveScan?.([]);
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Scan cancelled.");
+    expect(host.textContent).not.toContain("Model files found");
+  });
+
+  it("Choose folder to scan does nothing when folder picker is cancelled (null)", async () => {
+    const backend = await mountWizard("llm", { pick: { folder: null } });
+    const scanSpy = vi.spyOn(backend, "findGgufModels");
+
+    await act(async () => {
+      button("Choose folder to scan").click();
+    });
+    await flush();
+
+    expect(scanSpy).not.toHaveBeenCalled();
+    expect(button("Find model files").disabled).toBe(false);
+    expect(button("Choose folder to scan").disabled).toBe(false);
+  });
+
+  it("recovers cleanly when findGgufModels rejects", async () => {
+    const backend = await mountWizard("llm");
+    vi.spyOn(backend, "findGgufModels").mockRejectedValue(new Error("Access denied"));
+
+    await act(async () => {
+      button("Find model files").click();
+    });
+    await flush();
+
+    expect(
+      host.querySelector('[role="progressbar"][aria-label="Scanning for model files"]'),
+    ).toBeNull();
+    expect(button("Find model files").disabled).toBe(false);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Access denied");
+  });
+
+  it("cancels an active model scan when LlmStep unmounts", async () => {
+    const backend = await mountWizard("llm");
+    vi.spyOn(backend, "findGgufModels").mockImplementation(
+      () => new Promise<GgufFile[]>(() => undefined),
+    );
+    const cancelSpy = vi.spyOn(backend, "cancelModelScan").mockResolvedValue(undefined);
+
+    await act(async () => {
+      button("Find model files").click();
+    });
+    await flush();
+
+    await act(async () => {
+      root.unmount();
+    });
+    await flush();
+
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+  });
+});
