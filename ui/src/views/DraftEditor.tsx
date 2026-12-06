@@ -35,6 +35,7 @@ import type {
   DraftSection,
   DraftView,
   ItemType,
+  ParticipantView,
   RenderVariant,
   ReportDefaults,
   ReportMode,
@@ -48,6 +49,46 @@ import { BuildDraftDialog } from "./ProcessDialogs";
 import { CorrectionsPanel } from "./CorrectionsPanel";
 import { PublishPanel } from "./PublishPanel";
 import { StatusProposals } from "./StatusProposals";
+
+function splitPersonNames(raw: string): string[] {
+  const chunks: string[] = [];
+  for (const segment of raw.split(/[,&;]/)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean);
+    let current: string[] = [];
+    for (const word of words) {
+      // "i" is matched case-sensitively so a capital "I" (a middle initial) is not a separator.
+      const lower = word.toLowerCase();
+      if (word === "i" || lower === "oraz" || lower === "and") {
+        if (current.length > 0) {
+          chunks.push(current.join(" "));
+          current = [];
+        }
+      } else {
+        current.push(word);
+      }
+    }
+    if (current.length > 0) {
+      chunks.push(current.join(" "));
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const chunk of chunks) {
+    const cleaned = chunk.replace(/^[\s.,;:!?"'()[\]]+|[\s.,;:!?"'()[\]]+$/g, "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+/** The patch that sets exactly these people as the assignees of a task. */
+function assigneePatch(ids: string[]): { assignee: string | null } | { assignees: string[] } {
+  return ids.length > 1 ? { assignees: ids } : { assignee: ids[0] ?? null };
+}
 
 type Pane = "items" | "report";
 
@@ -1086,35 +1127,61 @@ function ItemCard(props: {
   }, [sourceOpen]);
 
   const addToProjectPeople = async (name: string) => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    const target = trimmed.toLowerCase();
-    const existing = people.find((p) => p.name.trim().toLowerCase() === target);
+    const parts = splitPersonNames(name);
+    if (parts.length === 0) {
+      props.onError("Enter at least one person's name.");
+      return;
+    }
+    const resolvedIds: string[] =
+      item.assignees && item.assignees.length > 0
+        ? [...item.assignees]
+        : item.assignee
+          ? [item.assignee]
+          : [];
+    const pushUnique = (id: string) => {
+      if (id && !resolvedIds.includes(id)) resolvedIds.push(id);
+    };
+    const initialCount = resolvedIds.length;
     setAddingPerson(true);
+    let failure: unknown = null;
     try {
-      if (existing) {
-        await props.onUpdate({ assignee: existing.id });
-        return;
-      }
-      const created = await backend.createParticipant(trimmed, draft.cycle);
-      await props.onUpdate({ assignee: created.cycleParticipantId ?? created.id });
-    } catch (e) {
-      if (
-        (isIpcError(e) && e.code === "duplicate") ||
-        errorMessage(e).toLowerCase().includes("duplicate")
-      ) {
+      let cachedParticipants: ParticipantView[] | null = null;
+      for (const part of parts) {
+        const target = part.toLowerCase();
+        const existing = people.find((p) => p.name.trim().toLowerCase() === target);
+        if (existing) {
+          pushUnique(existing.id);
+          continue;
+        }
         try {
-          const listed = await backend.listParticipants(draft.cycle);
-          const match = listed.find((p) => p.name.trim().toLowerCase() === target);
-          if (match) {
-            await props.onUpdate({ assignee: match.cycleParticipantId ?? match.id });
-            return;
+          const created = await backend.createParticipant(part, draft.cycle);
+          pushUnique(created.cycleParticipantId ?? created.id);
+        } catch (e) {
+          if (
+            (isIpcError(e) && e.code === "duplicate") ||
+            errorMessage(e).toLowerCase().includes("duplicate")
+          ) {
+            cachedParticipants ??= await backend.listParticipants(draft.cycle);
+            const match = cachedParticipants.find((p) => p.name.trim().toLowerCase() === target);
+            if (match) {
+              pushUnique(match.cycleParticipantId ?? match.id);
+              continue;
+            }
           }
-        } catch (err) {
-          props.onError(errorMessage(err));
-          return;
+          throw e;
         }
       }
+    } catch (e) {
+      failure = e;
+    }
+    try {
+      // Keep the people that were already created or matched even when a later one failed,
+      // so the UI and the backend do not drift apart.
+      if (resolvedIds.length > initialCount || (failure === null && resolvedIds.length > 0)) {
+        await props.onUpdate(assigneePatch(resolvedIds));
+      }
+      if (failure !== null) props.onError(errorMessage(failure));
+    } catch (e) {
       props.onError(errorMessage(e));
     } finally {
       setAddingPerson(false);
@@ -1254,7 +1321,7 @@ function ItemCard(props: {
                 <Mark level={item.certainty.assignee} />
               </span>
             </div>
-            {item.assignee === null && !item.assignEveryone && item.assigneeName && (
+            {!item.assignEveryone && item.assigneeName && (
               <span className="assignee-unlisted">
                 <span>{item.assigneeName} (not in project people)</span>
                 <button
@@ -1270,7 +1337,15 @@ function ItemCard(props: {
                   className="btn btn-small btn-ghost"
                   aria-label={`Clear the assignee name of: ${item.text}`}
                   disabled={locked || addingPerson}
-                  onClick={() => void props.onUpdate({ assignee: null })}
+                  onClick={() => {
+                    const existingIds =
+                      item.assignees && item.assignees.length > 0
+                        ? item.assignees
+                        : item.assignee
+                          ? [item.assignee]
+                          : [];
+                    void props.onUpdate(assigneePatch(existingIds));
+                  }}
                 >
                   Clear
                 </button>

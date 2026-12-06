@@ -101,6 +101,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
   const [sampleLimit, setSampleLimit] = useState<number>(DEFAULT_VOICE_SAMPLES_PER_PERSON);
   const [sampleLimitBusy, setSampleLimitBusy] = useState(false);
   const [trimMessage, setTrimMessage] = useState<string | null>(null);
+  const [trimPreview, setTrimPreview] = useState<VoiceTrimReport | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [sortBy, setSortBy] = useState<SortMode>("name");
@@ -121,6 +122,22 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
 
   const player = useSampleClipPlayer(setError);
 
+  // Only the newest preview request may update the "Trim now" state.
+  const trimPreviewSeq = useRef(0);
+  const refreshTrimPreview = useCallback(
+    async (limit: number) => {
+      const seq = ++trimPreviewSeq.current;
+      let report: VoiceTrimReport | null;
+      try {
+        report = await backend.previewVoiceTrim(limit);
+      } catch {
+        report = null;
+      }
+      if (seq === trimPreviewSeq.current) setTrimPreview(report);
+    },
+    [backend],
+  );
+
   const load = useCallback(() => {
     void Promise.all([
       backend.listAllVoiceProfiles(),
@@ -130,12 +147,16 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
       .then(([allProfiles, allCycles, settings]) => {
         setProfiles(allProfiles);
         setCycles(allCycles);
+        const nextLimit = settings
+          ? normalizeSampleLimit(settings.voiceSamplesPerPerson)
+          : DEFAULT_VOICE_SAMPLES_PER_PERSON;
         if (settings) {
-          setSampleLimit(normalizeSampleLimit(settings.voiceSamplesPerPerson));
+          setSampleLimit(nextLimit);
         }
+        void refreshTrimPreview(nextLimit);
       })
       .catch((e) => setError(errorMessage(e)));
-  }, [backend]);
+  }, [backend, refreshTrimPreview]);
 
   const updateSampleLimit = useCallback(
     async (next: number) => {
@@ -148,6 +169,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
         // changes (and a stale preferences form cannot overwrite this one).
         await backend.setVoiceSamplesPerPerson(next);
         notifySettingsChanged();
+        await refreshTrimPreview(next);
       } catch (e) {
         setSampleLimit(prev);
         setError(errorMessage(e));
@@ -155,7 +177,7 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
         setSampleLimitBusy(false);
       }
     },
-    [backend, sampleLimit],
+    [backend, sampleLimit, refreshTrimPreview],
   );
 
   useEffect(() => {
@@ -518,22 +540,22 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
               </select>
             </label>
             <p className="person-meta">
-              At most this many voice samples are kept per person. When a new sample is added to a
-              person who already has this many, it replaces their weakest automatic sample (only if
-              it is stronger); the number of samples never drops by itself. Lowering the limit
-              deletes nothing, and people who already have more samples keep them until you press
-              Trim now. Manually enrolled samples are never removed.
+              At most this many voice samples are kept per person. Manually enrolled samples count
+              toward the limit but are never removed; surplus automatic samples are trimmed
+              automatically when a new sample is added, keeping the strongest and most recent ones.
             </p>
-            <div className="actions">
-              <button
-                type="button"
-                className="btn btn-small btn-ghost"
-                disabled={sampleLimitBusy}
-                onClick={() => void askTrim()}
-              >
-                Trim now
-              </button>
-            </div>
+            {trimPreview && trimPreview.samples > 0 && (
+              <div className="actions">
+                <button
+                  type="button"
+                  className="btn btn-small btn-ghost"
+                  disabled={sampleLimitBusy}
+                  onClick={() => void askTrim()}
+                >
+                  Trim now
+                </button>
+              </div>
+            )}
             {trimMessage && (
               <p className="person-meta" role="status">
                 {trimMessage}

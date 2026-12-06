@@ -4,8 +4,9 @@
 //! database and recordings folder only; no command here sends them anywhere.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cycle_store::draft::SpeakerRefreshContext;
 use queue::voices;
@@ -110,6 +111,7 @@ pub struct VoicesData {
 fn to_dto(
     v: VoiceRow,
     clips: &[store::ClipRow],
+    raw_transcript: Option<&queue::transcript::RawTranscript>,
     all_participants: &[ParticipantInfo],
     current_cycle: Option<&str>,
     threshold: f32,
@@ -143,11 +145,28 @@ fn to_dto(
         clips: clips
             .iter()
             .filter(|c| c.voice_id == v.voice_id)
-            .map(|c| ClipDto {
-                idx: c.idx,
-                start_ms: c.start_ms,
-                end_ms: c.end_ms,
-                text: c.text.clone(),
+            .map(|c| {
+                let text = if c.text.trim().is_empty() {
+                    raw_transcript
+                        .map(|raw| {
+                            voices::snippet_for_clip(
+                                raw,
+                                &v.voice_id,
+                                &v.track,
+                                c.start_ms,
+                                c.end_ms,
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    c.text.clone()
+                };
+                ClipDto {
+                    idx: c.idx,
+                    start_ms: c.start_ms,
+                    end_ms: c.end_ms,
+                    text,
+                }
             })
             .collect(),
         suggested_participant_name: suggested_info.map(|p| p.name.clone()),
@@ -196,6 +215,77 @@ fn participants_for(
     Ok(store.list_participants_for(cycle.as_deref())?)
 }
 
+struct VoicesDataSnapshot {
+    cycle_id: Option<String>,
+    participants: Vec<ParticipantInfo>,
+    voices: Vec<VoiceRow>,
+    clips: Vec<store::ClipRow>,
+    all_participants: Vec<ParticipantInfo>,
+    meeting_dir: Option<PathBuf>,
+}
+
+fn load_voices_snapshot(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    id: &str,
+    recordings_root: Option<&Path>,
+) -> IpcResult<VoicesDataSnapshot> {
+    let cycle_id = meeting_cycle(store, id)?;
+    let participants = participants_for(repos, store, cycle_id.as_deref(), Some(id))?;
+    let voices = store.list_meeting_voices(id)?;
+    let clips = store.list_clips(id)?;
+    let meeting_dir = if clips.iter().any(|c| c.text.trim().is_empty()) {
+        recordings_root.and_then(|root| {
+            store
+                .get_meeting(id)
+                .ok()
+                .flatten()
+                .map(|details| root.join(details.meeting.dir))
+        })
+    } else {
+        None
+    };
+    let all_participants = store.list_participants()?;
+    Ok(VoicesDataSnapshot {
+        cycle_id,
+        participants,
+        voices,
+        clips,
+        all_participants,
+        meeting_dir,
+    })
+}
+
+fn build_voices_data(id: &str, threshold: f32, snap: VoicesDataSnapshot) -> VoicesData {
+    let raw_transcript = snap
+        .meeting_dir
+        .as_deref()
+        .and_then(|dir| queue::transcript::TranscriptFiles::new(dir).load_raw().ok());
+    let all_confirmed = voices::all_voices_confirmed(&snap.voices, threshold);
+    // The labels of the transcript ("Speaker 1") are shown as they are; the screen lists voices
+    // by their order of appearance, which is the diarization label order.
+    VoicesData {
+        meeting_id: id.to_string(),
+        voices: snap
+            .voices
+            .into_iter()
+            .map(|v| {
+                to_dto(
+                    v,
+                    &snap.clips,
+                    raw_transcript.as_ref(),
+                    &snap.all_participants,
+                    snap.cycle_id.as_deref(),
+                    threshold,
+                )
+            })
+            .collect(),
+        participants: snap.participants.into_iter().map(Into::into).collect(),
+        all_confirmed,
+        cycle_id: snap.cycle_id,
+    }
+}
+
 #[cfg(test)]
 fn voices_data_in(repos: &[CycleRepoSetting], store: &Store, id: &str) -> IpcResult<VoicesData> {
     voices_data_in_at(
@@ -203,33 +293,20 @@ fn voices_data_in(repos: &[CycleRepoSetting], store: &Store, id: &str) -> IpcRes
         store,
         id,
         crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+        None,
     )
 }
 
+#[cfg(test)]
 fn voices_data_in_at(
     repos: &[CycleRepoSetting],
     store: &Store,
     id: &str,
     threshold: f32,
+    recordings_root: Option<&Path>,
 ) -> IpcResult<VoicesData> {
-    let cycle_id = meeting_cycle(store, id)?;
-    let participants = participants_for(repos, store, cycle_id.as_deref(), Some(id))?;
-    let voices = store.list_meeting_voices(id)?;
-    let clips = store.list_clips(id)?;
-    let all_participants = store.list_participants()?;
-    let all_confirmed = voices::all_voices_confirmed(&voices, threshold);
-    // The labels of the transcript ("Speaker 1") are shown as they are; the screen lists voices
-    // by their order of appearance, which is the diarization label order.
-    Ok(VoicesData {
-        meeting_id: id.to_string(),
-        voices: voices
-            .into_iter()
-            .map(|v| to_dto(v, &clips, &all_participants, cycle_id.as_deref(), threshold))
-            .collect(),
-        participants: participants.into_iter().map(Into::into).collect(),
-        all_confirmed,
-        cycle_id,
-    })
+    let snap = load_voices_snapshot(repos, store, id, recordings_root)?;
+    Ok(build_voices_data(id, threshold, snap))
 }
 
 fn voices_data(state: &AppState, id: &str) -> IpcResult<VoicesData> {
@@ -238,7 +315,9 @@ fn voices_data(state: &AppState, id: &str) -> IpcResult<VoicesData> {
         .settings()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
-    state.with_store_ipc(|s| voices_data_in_at(&repos, s, id, threshold))
+    let root = state.recordings_root().ok();
+    let snap = state.with_store_ipc(|s| load_voices_snapshot(&repos, s, id, root.as_deref()))?;
+    Ok(build_voices_data(id, threshold, snap))
 }
 
 struct VoiceDisplaySnapshot {
@@ -353,12 +432,31 @@ fn collect_meeting_sync_bundle(
     })
 }
 
+fn parse_generic_speaker_label(label: &str) -> Option<(char, &str)> {
+    let sep_idx = label.find([' ', '_', '-'])?;
+    if !matches!(
+        label[..sep_idx].to_lowercase().as_str(),
+        "speaker" | "mówca" | "mowca"
+    ) {
+        return None;
+    }
+    let sep = label[sep_idx..].chars().next()?;
+    let num = &label[sep_idx + sep.len_utf8()..];
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        Some((sep, num))
+    } else {
+        None
+    }
+}
+
 fn is_generic_speaker_label(label: &str) -> bool {
-    ["Speaker ", "Mówca ", "Mowca "].iter().any(|prefix| {
-        label
-            .strip_prefix(prefix)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    })
+    parse_generic_speaker_label(label).is_some()
+}
+
+fn push_unique_replacement(replacements: &mut Vec<(String, String)>, from: String, to: &str) {
+    if !replacements.iter().any(|(existing, _)| existing == &from) {
+        replacements.push((from, to.to_string()));
+    }
 }
 
 fn push_localized_speaker_replacements(
@@ -366,15 +464,51 @@ fn push_localized_speaker_replacements(
     from: &str,
     to: &str,
 ) {
-    replacements.push((from.to_string(), to.to_string()));
-    if let Some(num) = from.strip_prefix("Speaker ") {
-        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-            replacements.push((format!("Mówca {num}"), to.to_string()));
-            replacements.push((format!("Mowca {num}"), to.to_string()));
-        }
-    } else if let Some(num) = from.strip_prefix("Mówca ") {
-        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-            replacements.push((format!("Speaker {num}"), to.to_string()));
+    push_unique_replacement(replacements, from.to_string(), to);
+    if let Some((sep, num)) = parse_generic_speaker_label(from) {
+        if sep == ' ' {
+            for candidate in [
+                format!("Speaker {num}"),
+                format!("SPEAKER {num}"),
+                format!("Mówca {num}"),
+                format!("MÓWCA {num}"),
+                format!("Mowca {num}"),
+                format!("MOWCA {num}"),
+            ] {
+                push_unique_replacement(replacements, candidate, to);
+            }
+        } else {
+            for candidate in [
+                format!("SPEAKER_{num}"),
+                format!("Speaker_{num}"),
+                format!("speaker_{num}"),
+                format!("SPEAKER-{num}"),
+                format!("Speaker-{num}"),
+                format!("MÓWCA_{num}"),
+                format!("Mówca_{num}"),
+                format!("MOWCA_{num}"),
+                format!("Mowca_{num}"),
+                format!("mówca_{num}"),
+                format!("mowca_{num}"),
+                format!("MÓWCA-{num}"),
+                format!("Mówca-{num}"),
+                format!("MOWCA-{num}"),
+                format!("Mowca-{num}"),
+            ] {
+                push_unique_replacement(replacements, candidate, to);
+            }
+            if num.starts_with('0') {
+                for candidate in [
+                    format!("SPEAKER {num}"),
+                    format!("Speaker {num}"),
+                    format!("MÓWCA {num}"),
+                    format!("Mówca {num}"),
+                    format!("MOWCA {num}"),
+                    format!("Mowca {num}"),
+                ] {
+                    push_unique_replacement(replacements, candidate, to);
+                }
+            }
         }
     }
 }
@@ -491,11 +625,37 @@ fn apply_meeting_speaker_sync(
 /// and re-resolve speaker-owned tasks (without overwriting hand-edited titles or approved
 /// drafts) outside the store mutex, then drop the clips of a meeting whose voices are all
 /// confirmed.
+fn meeting_sync_lock(meeting_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(meeting_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn finish_voice_change(
+    app: &AppHandle,
+    state: &AppState,
+    meeting_id: &str,
+    before: &VoiceDisplaySnapshot,
+) -> IpcResult<()> {
+    after_change(state, meeting_id, before)?;
+    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
+    let _ = app.emit(crate::draft_commands::EVENT_DRAFT, meeting_id);
+    Ok(())
+}
+
 fn after_change(
     state: &AppState,
     meeting_id: &str,
     before: &VoiceDisplaySnapshot,
 ) -> IpcResult<()> {
+    let sync_mutex = meeting_sync_lock(meeting_id);
+    let _sync_guard = sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
     let root = state.recordings_root()?;
     let days = state.processing().settings()?.clip_max_days;
     let mut bundle = state.with_store(|s| Ok(collect_meeting_sync_bundle(s, meeting_id, &root)))?;
@@ -503,6 +663,8 @@ fn after_change(
         b.previous_voice_to_participant = confirmed_voice_map(&before.voices, &b.id_to_cycle_slug);
     }
     let mut new_title: Option<String> = None;
+    let mut synced = false;
+    let mut names_changed = false;
     if let Some(bundle) = bundle {
         let before_names = voices::voice_display_names(
             &before.voices,
@@ -515,8 +677,12 @@ fn after_change(
             Some(&bundle.snap.meeting_dir),
         );
         let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        names_changed = !extra.is_empty();
         match apply_meeting_speaker_sync(&bundle, &extra) {
-            Ok((_, title)) => new_title = title,
+            Ok((changed, title)) => {
+                synced = changed;
+                new_title = title;
+            }
             Err(e) => {
                 tracing::warn!(meeting = %meeting_id, error = %e, "speaker name sync failed");
             }
@@ -532,6 +698,15 @@ fn after_change(
         }
         voices::sweep_clips(s, &root, days, queue::now_ms(), threshold).map(|_| ())
     })?;
+    if synced || new_title.is_some() || names_changed {
+        if let Err(e) = crate::local_export::auto_export_if_enabled(state, meeting_id) {
+            tracing::warn!(
+                meeting = %meeting_id,
+                error = %e,
+                "automatic local markdown export after speaker sync failed"
+            );
+        }
+    }
     // If the meeting is in Automatic publishing mode and all speakers are now confirmed,
     // proceed with automatic publishing.
     state.publishing().draft_completed(meeting_id);
@@ -956,8 +1131,7 @@ pub fn assign_voice(
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
-    after_change(&state, &id, &before)?;
-    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
+    finish_voice_change(&app, &state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -998,8 +1172,7 @@ pub fn assign_voice_new(
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
-    after_change(&state, &id, &before)?;
-    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
+    finish_voice_change(&app, &state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -1041,8 +1214,7 @@ pub fn merge_voices(
             "these voices cannot be merged (unknown voice, itself, or a loop)",
         ));
     }
-    after_change(&state, &id, &before)?;
-    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
+    finish_voice_change(&app, &state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -1135,8 +1307,7 @@ pub fn confirm_matches(
         confirm_matches_in_at_limit(&repos, s, &id, threshold, max_samples, root.as_deref())?;
         Ok(before)
     })?;
-    after_change(&state, &id, &before)?;
-    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
+    finish_voice_change(&app, &state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -1265,6 +1436,8 @@ pub fn rename_participant(
         state.with_store(|s| collect_participant_sync_bundles(s, &participant_id, &root))?;
     let mut title_updates: Vec<(String, String)> = Vec::new();
     for bundle in &bundles {
+        let sync_mutex = meeting_sync_lock(&bundle.snap.meeting_id);
+        let _sync_guard = sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
         match apply_meeting_speaker_sync(bundle, &extra) {
             Ok((_, Some(updated_title))) => {
                 title_updates.push((bundle.snap.meeting_id.clone(), updated_title));
@@ -1286,6 +1459,9 @@ pub fn rename_participant(
             }
             Ok(())
         })?;
+    }
+    for bundle in &bundles {
+        let _ = app.emit(crate::draft_commands::EVENT_DRAFT, &bundle.snap.meeting_id);
     }
     let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     Ok(())
@@ -1929,8 +2105,7 @@ pub fn undo_voice_decision(
     if !ok {
         return Err(IpcError::new("not_found", "voice not found"));
     }
-    after_change(&state, &id, &before)?;
-    let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
+    finish_voice_change(&app, &state, &id, &before)?;
     voices_data(&state, &id)
 }
 
@@ -2924,19 +3099,19 @@ mod tests {
         v.auto_confirmed = true;
         lab.store.put_meeting_voices("m1", &[v]).unwrap();
 
-        let at_75 = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.75).unwrap();
+        let at_75 = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.75, None).unwrap();
         assert!(at_75.all_confirmed);
         assert!(at_75.voices[0].confirmed);
 
         // Raising threshold to 0.90 makes the 0.80 auto-confirmed match unconfirmed.
-        let at_90 = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
+        let at_90 = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90, None).unwrap();
         assert!(!at_90.all_confirmed);
         assert!(!at_90.voices[0].confirmed);
 
         // Manual confirmation via confirm_matches_in_at makes it confirmed even at 0.90.
         let n = confirm_matches_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
         assert_eq!(n, 1);
-        let after = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90).unwrap();
+        let after = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90, None).unwrap();
         assert!(after.all_confirmed);
         assert!(after.voices[0].confirmed);
     }
@@ -3267,5 +3442,426 @@ mod tests {
             preview_voice_trim_in(&store, 5).unwrap(),
             VoiceTrimDto::default()
         );
+    }
+
+    #[test]
+    fn naming_unknown_speakers_without_profile_or_cycle_removes_all_speaker_labels_everywhere() {
+        let store = Store::open_in_memory().unwrap();
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m_new");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        store
+            .create_meeting(&store::Meeting {
+                id: "m_new".into(),
+                title: "Speaker_01 and Speaker_04 sync".into(),
+                started_unix_ms: 1_763_043_900_000,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m_new".into(),
+            })
+            .unwrap();
+        let mut v1 = voice("system:SPEAKER_01");
+        v1.label = "SPEAKER_01".into();
+        let mut v4 = voice("system:SPEAKER_04");
+        v4.label = "SPEAKER_04".into();
+        store.put_meeting_voices("m_new", &[v1, v4]).unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m_new",
+                "language": "en",
+                "speakers": [
+                    { "id": "system:SPEAKER_01", "label": "Speaker 1", "kind": "voice", "track": "system" },
+                    { "id": "system:SPEAKER_04", "label": "Speaker 2", "kind": "voice", "track": "system" }
+                ],
+                "segments": [
+                    { "id": 1, "start_ms": 0, "end_ms": 3000, "track": "system", "speaker": "system:SPEAKER_01", "text": "I will send the deck.", "words": [] },
+                    { "id": 2, "start_ms": 3000, "end_ms": 6000, "track": "system", "speaker": "system:SPEAKER_04", "text": "Agreed.", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            m_dir.join("work").join("draft.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m_new",
+                "cycle": "general",
+                "date": "2026-11-13",
+                "language": "en",
+                "mode": "fixed",
+                "template": null,
+                "meeting_type": null,
+                "sections": [],
+                "summary": "Speaker_01 and Speaker_04 reviewed the launch plan.",
+                "short_title": "Speaker_01 and Speaker_04 launch plan",
+                "items": [
+                    {
+                        "id": "i1",
+                        "type": "decision",
+                        "text": "Speaker_04 approved the rollout schedule.",
+                        "assignee": null,
+                        "due": null,
+                        "certainty": { "assignee": "unknown", "due": "unknown" },
+                        "section": null,
+                        "relates_to": null,
+                        "source": null,
+                        "edited": false
+                    },
+                    {
+                        "id": "i2",
+                        "type": "task",
+                        "text": "Speaker_01 to send the deck",
+                        "assignee": null,
+                        "assignee_name": "Speaker_01",
+                        "due": null,
+                        "certainty": { "assignee": "unknown", "due": "unknown" },
+                        "section": null,
+                        "relates_to": null,
+                        "source": {
+                            "track": "system",
+                            "speaker": "system:SPEAKER_01",
+                            "t_start_ms": 0,
+                            "t_end_ms": 3000,
+                            "quote": "I will send the deck.",
+                            "verified": true,
+                            "match": 1.0
+                        },
+                        "edited": false
+                    },
+                    {
+                        "id": "i3",
+                        "type": "task",
+                        "text": "Follow up with Speaker_04",
+                        "assignee": null,
+                        "due": null,
+                        "certainty": { "assignee": "unknown", "due": "unknown" },
+                        "section": null,
+                        "relates_to": null,
+                        "source": {
+                            "track": "system",
+                            "speaker": "system:SPEAKER_04",
+                            "t_start_ms": 3000,
+                            "t_end_ms": 6000,
+                            "quote": "I will follow up.",
+                            "verified": true,
+                            "match": 1.0
+                        },
+                        "edited": false
+                    }
+                ],
+                "warnings": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let repos: Vec<CycleRepoSetting> = Vec::new();
+        let before = snapshot_display_names(&store, "m_new");
+        assert!(
+            name_voice_after_new(&repos, &store, "m_new", "system:SPEAKER_01", "Marek Nowak")
+                .unwrap()
+        );
+        assert!(name_voice_after_new(
+            &repos,
+            &store,
+            "m_new",
+            "system:SPEAKER_04",
+            "Ewa Zielinska"
+        )
+        .unwrap());
+
+        let bundle = collect_meeting_sync_bundle(&store, "m_new", rec_root.path()).unwrap();
+        let before_names = voices::voice_display_names(
+            &before.voices,
+            &before.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let after_names = voices::voice_display_names(
+            &bundle.snap.voices,
+            &bundle.snap.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        let (changed, new_title) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
+        assert!(changed);
+        let new_title = new_title.expect("auto-generated title should update");
+        assert_eq!(new_title, "Marek Nowak and Ewa Zielinska sync");
+        store.rename_meeting_auto("m_new", &new_title).unwrap();
+
+        let draft = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(
+            draft.short_title.as_deref(),
+            Some("Marek Nowak and Ewa Zielinska launch plan")
+        );
+        assert_eq!(
+            draft.summary,
+            "Marek Nowak and Ewa Zielinska reviewed the launch plan."
+        );
+        assert_eq!(
+            draft.items[0].text,
+            "Ewa Zielinska approved the rollout schedule."
+        );
+        assert_eq!(draft.items[1].text, "Marek Nowak to send the deck");
+        assert!(draft.items[1].assignee.is_some());
+        assert_eq!(draft.items[1].assignee_name, None);
+        assert_eq!(draft.items[2].text, "Follow up with Ewa Zielinska");
+        assert!(draft.items[2].assignee.is_some());
+
+        // Rendered draft view, chat/clipboard variant, and local export report all use real names.
+        let view = crate::draft_commands::load_view_with_store(&repos, &store, &m_dir).unwrap();
+        let chat = crate::draft_commands::render_variant_with_store(&repos, &store, &m_dir, "chat")
+            .unwrap();
+        let (_, _, exported_md) =
+            crate::local_export::render_report_markdown(&repos, &store, "m_new", &m_dir).unwrap();
+
+        for (label, text) in [
+            ("draft report", view.report_markdown.as_str()),
+            ("chat/clipboard", chat.as_str()),
+            ("exported report", exported_md.as_str()),
+        ] {
+            assert!(
+                !text.contains("Speaker_") && !text.contains("SPEAKER_"),
+                "{label} still contains Speaker_ placeholder:\n{text}"
+            );
+            assert!(
+                text.contains("Marek Nowak") && text.contains("Ewa Zielinska"),
+                "{label} missing real names:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn voices_data_backfills_empty_clip_text_from_transcript() {
+        let store = Store::open_in_memory().unwrap();
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m_clip");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        store
+            .create_meeting(&store::Meeting {
+                id: "m_clip".into(),
+                title: "Clip test".into(),
+                started_unix_ms: 1_763_043_900_000,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m_clip".into(),
+            })
+            .unwrap();
+        let mut v = voice("system:SPEAKER_00");
+        v.track = "system".into();
+        v.label = "SPEAKER_00".into();
+        store.put_meeting_voices("m_clip", &[v]).unwrap();
+        store
+            .replace_clips(
+                "m_clip",
+                "system:SPEAKER_00",
+                &[store::ClipRow {
+                    voice_id: "system:SPEAKER_00".into(),
+                    idx: 0,
+                    file: "m_clip/clips/system_SPEAKER_00-0.wav".into(),
+                    start_ms: 5_000,
+                    end_ms: 8_000,
+                    text: String::new(),
+                }],
+                100,
+            )
+            .unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m_clip",
+                "language": "en",
+                "speakers": [
+                    { "id": "system:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "system" }
+                ],
+                "segments": [
+                    { "id": 1, "start_ms": 1_000, "end_ms": 4_000, "track": "system", "speaker": "system:SPEAKER_00", "text": "Nearest spoken snippet.", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let data = voices_data_in_at(&[], &store, "m_clip", 0.75, Some(rec_root.path())).unwrap();
+        assert_eq!(data.voices.len(), 1);
+        assert_eq!(data.voices[0].clips.len(), 1);
+        assert_eq!(data.voices[0].clips[0].text, "Nearest spoken snippet.");
+    }
+
+    #[test]
+    fn parse_generic_speaker_label_handles_unicode_without_panicking() {
+        assert_eq!(parse_generic_speaker_label("Speaker 1"), Some((' ', "1")));
+        assert_eq!(parse_generic_speaker_label("SPEAKER_01"), Some(('_', "01")));
+        assert_eq!(parse_generic_speaker_label("Mówca 2"), Some((' ', "2")));
+        assert_eq!(parse_generic_speaker_label("MÓWCA 12"), Some((' ', "12")));
+        assert_eq!(parse_generic_speaker_label("Mowca-03"), Some(('-', "03")));
+        // Case-changing multi-byte Unicode (Turkish İ, German ẞ, Kelvin K) must never panic.
+        assert_eq!(parse_generic_speaker_label("Mówca İİİİİ"), None);
+        assert_eq!(parse_generic_speaker_label("Speaker ẞ1"), None);
+        assert_eq!(parse_generic_speaker_label("İ_1"), None);
+        assert_eq!(parse_generic_speaker_label("K 1"), None);
+        assert_eq!(parse_generic_speaker_label("İİİİİ 1"), None);
+        assert_eq!(parse_generic_speaker_label("Speaker "), None);
+        assert_eq!(parse_generic_speaker_label("Alice 1"), None);
+    }
+
+    #[test]
+    fn push_localized_speaker_replacements_covers_polish_and_skips_lowercase_english_space() {
+        let mut reps = Vec::new();
+        push_localized_speaker_replacements(&mut reps, "Speaker 1", "Ola");
+        let keys: Vec<&str> = reps.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"Speaker 1"));
+        assert!(keys.contains(&"SPEAKER 1"));
+        assert!(keys.contains(&"Mówca 1"));
+        assert!(keys.contains(&"MÓWCA 1"));
+        assert!(keys.contains(&"Mowca 1"));
+        assert!(keys.contains(&"MOWCA 1"));
+        assert!(
+            !keys.contains(&"speaker 1"),
+            "lowercase 'speaker 1' is too risky in English prose"
+        );
+
+        let mut under = Vec::new();
+        push_localized_speaker_replacements(&mut under, "SPEAKER_01", "Ola");
+        let ukeys: Vec<&str> = under.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(ukeys.contains(&"MÓWCA_01"));
+        assert!(ukeys.contains(&"Mówca-01"));
+        assert!(ukeys.contains(&"MÓWCA 01"));
+        assert!(ukeys.contains(&"Speaker 01"));
+    }
+
+    #[test]
+    fn speaker_sync_avoids_prefix_collision_preserves_edited_and_is_idempotent() {
+        let store = Store::open_in_memory().unwrap();
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m_edge");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        store
+            .create_meeting(&store::Meeting {
+                id: "m_edge".into(),
+                title: "Custom Hand Title".into(),
+                started_unix_ms: 1_763_043_900_000,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m_edge".into(),
+            })
+            .unwrap();
+        let mut v1 = voice("system:SPEAKER_00");
+        v1.track = "system".into();
+        v1.label = "SPEAKER_00".into();
+        store.put_meeting_voices("m_edge", &[v1]).unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m_edge",
+                "language": "en",
+                "speakers": [
+                    { "id": "system:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "system" }
+                ],
+                "segments": [
+                    { "id": 1, "start_ms": 0, "end_ms": 5000, "track": "system", "speaker": "system:SPEAKER_00", "text": "Hello", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let draft_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m_edge",
+            "meeting_type": null,
+            "template": null,
+            "cycle": "general",
+            "date": "2026-11-16",
+            "language": "en",
+            "mode": "fixed",
+            "short_title": "Custom Hand Title",
+            "short_title_edited": true,
+            "summary": "Speaker 1 and Speaker 10 checked loudspeaker 1.",
+            "sections": [],
+            "items": [
+                {
+                    "id": "i001",
+                    "type": "task",
+                    "text": "Speaker 1 helps Speaker 10",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": null,
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                },
+                {
+                    "id": "i002",
+                    "type": "task",
+                    "text": "Speaker 1 manually edited task",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": null,
+                    "relates_to": null,
+                    "source": null,
+                    "edited": true
+                }
+            ],
+            "status_proposals": [],
+            "warnings": []
+        });
+        std::fs::write(
+            m_dir.join("work").join("draft.json"),
+            serde_json::to_string_pretty(&draft_json).unwrap(),
+        )
+        .unwrap();
+
+        let before = snapshot_display_names(&store, "m_edge");
+        assert!(name_voice_after_new_at(
+            &[],
+            &store,
+            "m_edge",
+            "system:SPEAKER_00",
+            "Ola",
+            0.75,
+            5,
+            Some(rec_root.path()),
+        )
+        .unwrap());
+
+        let bundle = collect_meeting_sync_bundle(&store, "m_edge", rec_root.path()).unwrap();
+        let before_names = voices::voice_display_names(
+            &before.voices,
+            &before.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let after_names = voices::voice_display_names(
+            &bundle.snap.voices,
+            &bundle.snap.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        let (changed1, title1) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
+        assert!(changed1);
+        assert_eq!(title1, None, "hand-edited meeting title must not change");
+
+        let d1 = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d1.summary, "Ola and Speaker 10 checked loudspeaker 1.");
+        assert_eq!(d1.items[0].text, "Ola helps Speaker 10");
+        assert_eq!(d1.items[1].text, "Speaker 1 manually edited task");
+        assert_eq!(d1.short_title.as_deref(), Some("Custom Hand Title"));
+
+        // Idempotency: running sync a second time produces no further changes.
+        let (changed2, title2) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
+        assert!(!changed2);
+        assert_eq!(title2, None);
     }
 }

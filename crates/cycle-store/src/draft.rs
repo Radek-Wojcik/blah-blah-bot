@@ -344,10 +344,11 @@ impl Draft {
                 continue;
             }
 
-            // 1. Re-resolve spoken `assignee_name` (including compound "Aleks i Paulina")
-            //    against the current cycle participants.
+            // 1. Re-resolve spoken `assignee_name` (including generic speaker labels like
+            //    "Speaker_01" and compound "Aleks i Paulina") against the current participants.
             if let Some(raw_name) = item.assignee_name.clone() {
-                let parts = split_person_names(&raw_name);
+                let substituted_name = substitute_labels(&raw_name, ctx.replacements);
+                let parts = split_person_names(&substituted_name);
                 if !parts.is_empty() {
                     let mut ids: Vec<String> = item
                         .effective_assignees()
@@ -421,6 +422,25 @@ impl Draft {
             }
         }
 
+        // 2b. Substitute speaker labels in non-edited status proposals.
+        for proposal in &mut self.status_proposals {
+            if proposal.edited {
+                continue;
+            }
+            let new_reason = substitute_labels(&proposal.reason, ctx.replacements);
+            if new_reason != proposal.reason {
+                proposal.reason = new_reason;
+                changed = true;
+            }
+            if let Some(comment) = proposal.comment.as_deref() {
+                let new_comment = substitute_labels(comment, ctx.replacements);
+                if new_comment != comment {
+                    proposal.comment = Some(new_comment);
+                    changed = true;
+                }
+            }
+        }
+
         // 3. Drop stale `assignee_unknown` warnings for tasks that are now resolved.
         let resolved_spans: HashSet<(u64, u64)> = self
             .items
@@ -445,6 +465,14 @@ impl Draft {
                 span.is_none_or(|sp| !resolved_spans.contains(&sp))
             });
             if self.warnings.len() != before {
+                changed = true;
+            }
+        }
+
+        for warning in &mut self.warnings {
+            let new_msg = substitute_labels(&warning.message, ctx.replacements);
+            if new_msg != warning.message {
+                warning.message = new_msg;
                 changed = true;
             }
         }
@@ -587,8 +615,10 @@ fn match_participant_name(name: &str, participants: &[(String, String)]) -> Opti
 }
 
 fn is_speaker_unknown_warning(message: &str) -> bool {
-    // Only the first-person warning is about the speaker of the source fragment. The
-    // "assignee 'Speaker 2' is not a participant" warning is about the task addressee.
+    // Only the first-person warning is about the speaker of the source fragment. The joint-task
+    // warning ("Speaker was not recognized for joint task") and the "assignee 'Speaker 2' is
+    // not a participant" warning concern other people too, so naming the speaker alone must not
+    // resolve them.
     message.to_lowercase().contains("unrecognized speaker")
 }
 
@@ -1135,5 +1165,196 @@ mod tests {
         // Task 3: hand-edited item was untouched.
         assert_eq!(d.items[2].text, "Zadanie od Speaker 4");
         assert_eq!(d.items[2].assignee, None);
+    }
+
+    #[test]
+    fn refresh_after_speaker_change_replaces_underscore_labels_in_assignee_name_proposals_and_warnings(
+    ) {
+        let mut task = item("i1", ItemType::Task, "Speaker_01 prepares deployment");
+        task.assignee_name = Some("Speaker_01".into());
+        let mut joint = item("i2", ItemType::Task, "Speaker_04 reviews checklist");
+        joint.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_04".into(),
+            t_start_ms: 5000,
+            t_end_ms: 7000,
+            quote: "Ok, let's check.".into(),
+            verified: true,
+            match_score: 0.9,
+        });
+        let mut d = draft(vec![task, joint]);
+        d.summary = "Speaker_01 and Speaker_04 aligned on the release.".into();
+        d.short_title = Some("Speaker_01 and Speaker_04 release".into());
+        d.status_proposals.push(StatusProposal {
+            id: "s1".into(),
+            target: "#12".into(),
+            status: ProposedStatus::Done,
+            reason: "Speaker_01 confirmed it is done.".into(),
+            comment: Some("Closed by Speaker_01".into()),
+            source: None,
+            decision: Decision::Proposed,
+            edited: false,
+        });
+        d.warnings.push(Warning {
+            code: WarningCode::AssigneeUnknown,
+            message: "Speaker was not recognized for joint task - confirm assignees for: Speaker_04 reviews checklist".into(),
+            t_start_ms: Some(5000),
+            t_end_ms: Some(7000),
+        });
+        d.warnings.push(Warning {
+            code: WarningCode::QuoteUnverified,
+            message: "Could not verify quote from Speaker_01".into(),
+            t_start_ms: None,
+            t_end_ms: None,
+        });
+
+        let replacements = vec![
+            ("Speaker_01".into(), "Marek".into()),
+            ("Speaker_04".into(), "Ewa".into()),
+        ];
+        let mut voice_map = HashMap::new();
+        voice_map.insert("system:SPEAKER_01".into(), "p_marek".into());
+        voice_map.insert("system:SPEAKER_04".into(), "p_ewa".into());
+        let participants = vec![
+            ("p_marek".into(), "Marek".into()),
+            ("p_ewa".into(), "Ewa".into()),
+        ];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: true,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.short_title.as_deref(), Some("Marek and Ewa release"));
+        assert_eq!(d.summary, "Marek and Ewa aligned on the release.");
+        assert_eq!(d.items[0].text, "Marek prepares deployment");
+        assert_eq!(d.items[0].assignee.as_deref(), Some("p_marek"));
+        assert_eq!(d.items[0].assignee_name, None);
+        assert_eq!(d.items[1].text, "Ewa reviews checklist");
+        // A joint task is never resolved by naming only the speaker of its fragment.
+        assert_eq!(d.items[1].assignee, None);
+        assert_eq!(d.status_proposals[0].reason, "Marek confirmed it is done.");
+        assert_eq!(
+            d.status_proposals[0].comment.as_deref(),
+            Some("Closed by Marek")
+        );
+        // The joint-task warning stays (labels replaced); the other warning had its label replaced.
+        assert_eq!(d.warnings.len(), 2);
+        assert_eq!(
+            d.warnings[0].message,
+            "Speaker was not recognized for joint task - confirm assignees for: Ewa reviews checklist"
+        );
+        assert_eq!(d.warnings[1].message, "Could not verify quote from Marek");
+    }
+
+    #[test]
+    fn refresh_after_speaker_change_handles_unknown_speaker_without_profile_single_and_multi() {
+        let mut single = item("i1", ItemType::Task, "Speaker_01 prepares slides");
+        single.assignee_name = Some("Speaker_01".into());
+
+        let mut multi_unmatched = item("i2", ItemType::Task, "Speaker_01 and Speaker_02 test");
+        multi_unmatched.assignee_name = Some("Speaker_01 i Speaker_02".into());
+
+        let mut multi_mixed = item("i3", ItemType::Task, "Speaker_01 and Ewa review");
+        multi_mixed.assignee_name = Some("Speaker_01 i Ewa".into());
+
+        let mut d = draft(vec![single, multi_unmatched, multi_mixed]);
+        let replacements = vec![
+            ("Speaker_01".into(), "Guest Alex".into()),
+            ("Speaker_02".into(), "Guest Bob".into()),
+        ];
+        // Only Ewa has a profile; Guest Alex and Guest Bob have NO profile in `participants`.
+        let participants = vec![("p_ewa".into(), "Ewa".into())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &HashMap::new(),
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        // Single assignee without profile: label replaced in assignee_name, no raw Speaker_01 left.
+        assert_eq!(d.items[0].assignee, None);
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Guest Alex"));
+        assert_eq!(d.items[0].text, "Guest Alex prepares slides");
+        // Multi assignee where neither has a profile: both labels replaced in assignee_name.
+        assert_eq!(d.items[1].assignee, None);
+        assert_eq!(
+            d.items[1].assignee_name.as_deref(),
+            Some("Guest Alex, Guest Bob")
+        );
+        // Mixed multi assignee: matched profile moves to assignee, unmatched stays in assignee_name.
+        assert_eq!(d.items[2].assignee.as_deref(), Some("p_ewa"));
+        assert_eq!(d.items[2].assignee_name.as_deref(), Some("Guest Alex"));
+    }
+
+    #[test]
+    fn refresh_after_speaker_change_preserves_edited_and_avoids_prefix_collision() {
+        let mut t1 = item("i1", ItemType::Task, "Speaker_1 helps Speaker_10");
+        t1.assignee_name = Some("Speaker_1 i Speaker_10".into());
+        let mut edited_item = item("i2", ItemType::Task, "Speaker_1 custom edited text");
+        edited_item.assignee_name = Some("Speaker_1".into());
+        edited_item.edited = true;
+
+        let mut d = draft(vec![t1, edited_item]);
+        d.status_proposals.push(StatusProposal {
+            id: "s1".into(),
+            target: "#12".into(),
+            status: ProposedStatus::Done,
+            reason: "Speaker_1 and Speaker_10 agreed.".into(),
+            comment: Some("Note by Speaker_10 and Speaker_1".into()),
+            source: None,
+            decision: Decision::Proposed,
+            edited: false,
+        });
+        d.status_proposals.push(StatusProposal {
+            id: "s2".into(),
+            target: "#13".into(),
+            status: ProposedStatus::Open,
+            reason: "Speaker_1 edited reason".into(),
+            comment: Some("Speaker_1 edited comment".into()),
+            source: None,
+            decision: Decision::Approved,
+            edited: true,
+        });
+        d.warnings.push(Warning {
+            code: WarningCode::QuoteUnverified,
+            message: "Speaker_10 and Speaker_1 mentioned".into(),
+            t_start_ms: None,
+            t_end_ms: None,
+        });
+
+        let replacements = vec![("Speaker_1".into(), "Ola".into())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &HashMap::new(),
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &[],
+            update_short_title: false,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        // Prefix collision: Speaker_10 must NEVER be turned into Ola0.
+        assert_eq!(d.items[0].text, "Ola helps Speaker_10");
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Ola, Speaker_10"));
+        assert_eq!(d.status_proposals[0].reason, "Ola and Speaker_10 agreed.");
+        assert_eq!(
+            d.status_proposals[0].comment.as_deref(),
+            Some("Note by Speaker_10 and Ola")
+        );
+        assert_eq!(d.warnings[0].message, "Speaker_10 and Ola mentioned");
+
+        // Edited items and edited status proposals must stay untouched.
+        assert_eq!(d.items[1].text, "Speaker_1 custom edited text");
+        assert_eq!(d.items[1].assignee_name.as_deref(), Some("Speaker_1"));
+        assert_eq!(d.status_proposals[1].reason, "Speaker_1 edited reason");
+        assert_eq!(
+            d.status_proposals[1].comment.as_deref(),
+            Some("Speaker_1 edited comment")
+        );
     }
 }

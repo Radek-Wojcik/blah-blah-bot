@@ -45,6 +45,9 @@ pub enum AddOutcome {
     TooShort,
     /// The profile is full of longer samples.
     NotBetter,
+    /// The newcomer was not better than the remaining samples, but surplus automatic samples
+    /// above the limit were evicted so the profile still changed.
+    Trimmed,
 }
 
 /// Samples of one participant.
@@ -81,17 +84,17 @@ impl SampleSet {
     }
 
     /// Offer a confirmed voice under a per-person sample limit; samples whose key satisfies
-    /// `is_protected` are never chosen for replacement (for example the other voices of the
-    /// meeting that is being learned).
+    /// `is_protected` are never chosen for replacement or automatic eviction (for example the
+    /// other voices of the meeting that is being learned).
     ///
-    /// The limit only prevents growth; learning never shrinks a profile:
-    /// - The same key replaces its earlier sample in place.
-    /// - A manually enrolled sample is always added: it is an explicit user action.
+    /// Surplus automatic unprotected samples above `max_samples` are trimmed automatically
+    /// (keeping the longest / most recent per the trim logic):
+    /// - The same key replaces its earlier sample in place and trims any surplus.
+    /// - A manually enrolled sample is always added and trims any automatic surplus.
     /// - Below the limit a new automatic sample is added.
-    /// - At or above the limit (a legacy profile may hold more than the limit) the newcomer
-    ///   replaces the weakest automatic, unprotected sample one-for-one, and only when it has
-    ///   strictly more speech; the sample count never decreases. Without such a sample the
-    ///   newcomer is not added.
+    /// - At or above the limit, any surplus automatic unprotected samples are trimmed to
+    ///   `max_samples` first, then the newcomer replaces the weakest remaining automatic,
+    ///   unprotected sample if it has strictly more speech.
     pub fn add_protected(
         &mut self,
         sample: Sample,
@@ -101,11 +104,22 @@ impl SampleSet {
         if sample.speech_ms < MIN_SAMPLE_MS {
             return AddOutcome::TooShort;
         }
-        if let Some(existing) = self.samples.iter_mut().find(|s| s.key == sample.key) {
-            *existing = sample;
+        if let Some(pos) = self.samples.iter().position(|s| s.key == sample.key) {
+            let updated_key = sample.key.clone();
+            self.samples.remove(pos);
+            self.samples.push(sample);
+            self.trim_unprotected_to_limit(max_samples, &|k| k == updated_key || is_protected(k));
             return AddOutcome::Replaced;
         }
-        if is_manual_source_key(&sample.key) || self.samples.len() < max_samples {
+        if is_manual_source_key(&sample.key) {
+            self.samples.push(sample);
+            self.trim_unprotected_to_limit(max_samples, &is_protected);
+            return AddOutcome::Added;
+        }
+        let trimmed = !self
+            .trim_unprotected_to_limit(max_samples, &is_protected)
+            .is_empty();
+        if self.samples.len() < max_samples {
             self.samples.push(sample);
             return AddOutcome::Added;
         }
@@ -117,36 +131,56 @@ impl SampleSet {
             .min_by_key(|(_, s)| s.speech_ms)
             .map(|(i, s)| (i, s.speech_ms))
         else {
-            return AddOutcome::NotBetter;
+            return if trimmed {
+                AddOutcome::Trimmed
+            } else {
+                AddOutcome::NotBetter
+            };
         };
         if sample.speech_ms > weakest {
             self.samples[idx] = sample;
             AddOutcome::Replaced
+        } else if trimmed {
+            AddOutcome::Trimmed
         } else {
             AddOutcome::NotBetter
         }
     }
 
-    /// Drop the weakest (least speech, oldest first on ties) automatically collected samples
-    /// until at most `max_samples` remain or only manual enrollments are left. Manual samples
-    /// are never removed. Used only by the explicit "Trim now" action, never by learning.
-    /// Returns the removed source keys.
-    pub fn trim_to_limit(&mut self, max_samples: usize) -> Vec<String> {
+    fn remove_weakest_unprotected(
+        &mut self,
+        is_protected: &impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let idx = self
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !is_manual_source_key(&s.key) && !is_protected(&s.key))
+            .min_by_key(|(_, s)| s.speech_ms)
+            .map(|(i, _)| i)?;
+        Some(self.samples.remove(idx).key)
+    }
+
+    fn trim_unprotected_to_limit(
+        &mut self,
+        max_samples: usize,
+        is_protected: &impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         let mut removed = Vec::new();
         while self.samples.len() > max_samples {
-            let Some(idx) = self
-                .samples
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !is_manual_source_key(&s.key))
-                .min_by_key(|(_, s)| s.speech_ms)
-                .map(|(i, _)| i)
-            else {
+            let Some(key) = self.remove_weakest_unprotected(is_protected) else {
                 break;
             };
-            removed.push(self.samples.remove(idx).key);
+            removed.push(key);
         }
         removed
+    }
+
+    /// Drop the weakest (least speech, oldest first on ties) automatically collected samples
+    /// until at most `max_samples` remain or only manual enrollments are left. Manual samples
+    /// are never removed. Returns the removed source keys.
+    pub fn trim_to_limit(&mut self, max_samples: usize) -> Vec<String> {
+        self.trim_unprotected_to_limit(max_samples, &|_| false)
     }
 
     /// Remove the sample that came from one source. Returns whether one was removed.
@@ -325,24 +359,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_profile_above_the_limit_is_never_shrunk_by_learning() {
+    fn surplus_samples_above_limit_are_trimmed_automatically_when_adding() {
         let mut set = SampleSet::default();
         for i in 0..12u64 {
             set.add(sample(&format!("m{i}/v"), &[1.0, 0.0], 6_000 + i * 100));
         }
         assert_eq!(set.len(), 12);
-        // Limit 5: a shorter newcomer is rejected, a longer one swaps one-for-one.
+        // Limit 5: even when the newcomer is weaker than the top 5, surplus is trimmed to 5
+        // and the caller is told the profile changed (`Trimmed`).
         assert_eq!(
             set.add_with_limit(sample("new1/v", &[1.0, 0.0], 5_100), 5),
-            AddOutcome::NotBetter
+            AddOutcome::Trimmed
         );
-        assert_eq!(set.len(), 12);
+        assert_eq!(set.len(), 5);
+        let keys: Vec<&str> = set.samples().iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, vec!["m7/v", "m8/v", "m9/v", "m10/v", "m11/v"]);
+        // A stronger newcomer replaces the weakest of the remaining 5.
         assert_eq!(
             set.add_with_limit(sample("new2/v", &[1.0, 0.0], 90_000), 5),
             AddOutcome::Replaced
         );
-        assert_eq!(set.len(), 12);
-        assert!(!set.samples().iter().any(|s| s.key == "m0/v"));
+        assert_eq!(set.len(), 5);
+        assert!(set.samples().iter().any(|s| s.key == "new2/v"));
+        assert!(!set.samples().iter().any(|s| s.key == "m7/v"));
     }
 
     #[test]
@@ -384,5 +423,47 @@ mod tests {
         }
         assert!(manual.trim_to_limit(1).is_empty());
         assert_eq!(manual.len(), 3);
+    }
+
+    #[test]
+    fn auto_trim_never_evicts_protected_or_manual_samples() {
+        let mut set = SampleSet::new(vec![
+            sample("manual_enroll", &[1.0, 0.0], 5_500),
+            sample("cur/pinned", &[1.0, 0.0], 5_200),
+            sample("old/weak", &[1.0, 0.0], 6_000),
+            sample("old/mid", &[1.0, 0.0], 8_000),
+            sample("old/strong", &[1.0, 0.0], 12_000),
+        ]);
+        // Limit 3: `old/weak` and `old/mid` are evicted; manual and protected (`cur/`) stay
+        // despite having shorter speech_ms than the evicted automatic samples.
+        let out = set.add_protected(sample("cur/new", &[1.0, 0.0], 5_100), 3, |k| {
+            k.starts_with("cur/")
+        });
+        assert_eq!(out, AddOutcome::Trimmed);
+        let keys: Vec<&str> = set.samples().iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, vec!["manual_enroll", "cur/pinned", "old/strong"]);
+    }
+
+    #[test]
+    fn replacing_existing_key_above_limit_preserves_updated_sample_even_when_shorter() {
+        let mut set = SampleSet::new(vec![
+            sample("m1/v", &[1.0, 0.0], 10_000),
+            sample("m2/v", &[1.0, 0.0], 12_000),
+            sample("m3/v", &[1.0, 0.0], 14_000),
+            sample("m4/v", &[1.0, 0.0], 16_000),
+        ]);
+        // Re-learn `m1/v` with shorter speech (6_000 ms) while trimming to limit 3:
+        // `m1/v` must NOT be evicted immediately when `Replaced` is returned.
+        let out = set.add_with_limit(sample("m1/v", &[0.0, 1.0], 6_000), 3);
+        assert_eq!(out, AddOutcome::Replaced);
+        let keys: Vec<&str> = set.samples().iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains(&"m1/v"), "updated sample must stay: {keys:?}");
+        assert!(
+            !keys.contains(&"m2/v"),
+            "weakest other sample evicted: {keys:?}"
+        );
+        // Updated sample is moved to the end (treated as newest on ties).
+        assert_eq!(keys.last().copied(), Some("m1/v"));
     }
 }

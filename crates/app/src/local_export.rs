@@ -303,7 +303,7 @@ pub fn render_report_markdown(
 
     let files = DraftFiles::new(meeting_dir);
     if files.exists() {
-        if let Ok(view) = draft_commands::load_view(repos, meeting_dir) {
+        if let Ok(view) = draft_commands::load_view_with_store(repos, store, meeting_dir) {
             let cycle = if view.draft.cycle.trim().is_empty() {
                 fallback_cycle
             } else {
@@ -739,5 +739,70 @@ mod tests {
             .unwrap();
         let prefs = store.get_project_prefs("NOMAD").unwrap();
         assert_eq!(prefs.local_save_dir, "D:/CustomNotes");
+    }
+
+    #[test]
+    fn render_report_markdown_resolves_store_only_participant_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let meeting_dir = dir.path().join("m-store-p");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-store-p".into(),
+                title: "Ad-hoc sync".into(),
+                started_unix_ms: 1_700_000_000_000,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m-store-p".into(),
+            })
+            .unwrap();
+        store
+            .create_participant("pmarek", "Marek Nowak", 1_700_000_000_000)
+            .unwrap();
+        let draft = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m-store-p",
+            "meeting_type": null,
+            "template": null,
+            "cycle": "general",
+            "date": "2026-11-16",
+            "language": "en",
+            "mode": "fixed",
+            "short_title": "Ad-hoc sync",
+            "summary": "Quick sync.",
+            "sections": [],
+            "items": [{
+                "id": "i001",
+                "type": "task",
+                "text": "Send follow-up notes",
+                "assignee": "pmarek",
+                "assignees": ["pmarek"],
+                "due": null,
+                "certainty": { "assignee": "stated", "due": "unknown" },
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            }],
+            "status_proposals": [],
+            "warnings": []
+        });
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::to_string_pretty(&draft).unwrap(),
+        )
+        .unwrap();
+
+        let (_, _, md) = render_report_markdown(&[], &store, "m-store-p", &meeting_dir).unwrap();
+        assert!(
+            md.contains("Marek Nowak"),
+            "exported markdown should resolve store-only participant: {md}"
+        );
+        assert!(
+            !md.contains("pmarek"),
+            "exported markdown must not leak raw store participant id: {md}"
+        );
     }
 }

@@ -138,6 +138,152 @@ describe("DraftEditor assigneeName", () => {
     expect(updateDraftItem).toHaveBeenCalledWith("m1", "i001", { assignee: "marek" });
   });
 
+  it("keeps all assignees when adding two non-member people to project people", async () => {
+    const view = makeView(makeTask({ assigneeName: "Marek Nowak, Ewa Zielinska" }));
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const createParticipant = vi
+      .spyOn(backend, "createParticipant")
+      .mockResolvedValueOnce({
+        id: "NOMAD:marek-nowak",
+        name: "Marek Nowak",
+        sampleCount: 0,
+        speechMs: 0,
+        cycleId: "NOMAD",
+        cycleParticipantId: "marek-nowak",
+      })
+      .mockResolvedValueOnce({
+        id: "NOMAD:ewa-zielinska",
+        name: "Ewa Zielinska",
+        sampleCount: 0,
+        speechMs: 0,
+        cycleId: "NOMAD",
+        cycleParticipantId: "ewa-zielinska",
+      });
+    const updateDraftItem = vi.spyOn(backend, "updateDraftItem").mockResolvedValue({
+      ...view,
+      draft: {
+        ...view.draft,
+        items: [
+          makeTask({
+            assignee: "marek-nowak",
+            assignees: ["marek-nowak", "ewa-zielinska"],
+            assigneeName: null,
+          }),
+        ],
+      },
+    });
+
+    mountEditor(backend);
+    await flush();
+
+    expect(host.textContent).toContain("Marek Nowak, Ewa Zielinska (not in project people)");
+    clickButton("Add to project people");
+    await flush();
+
+    expect(createParticipant).toHaveBeenCalledTimes(2);
+    expect(createParticipant).toHaveBeenNthCalledWith(1, "Marek Nowak", "NOMAD");
+    expect(createParticipant).toHaveBeenNthCalledWith(2, "Ewa Zielinska", "NOMAD");
+    expect(updateDraftItem).toHaveBeenCalledWith("m1", "i001", {
+      assignees: ["marek-nowak", "ewa-zielinska"],
+    });
+  });
+
+  it("keeps the people created before a later one failed and reports the error", async () => {
+    const view = makeView(makeTask({ assigneeName: "Marek Nowak, Ewa Zielinska" }));
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    vi.spyOn(backend, "createParticipant")
+      .mockResolvedValueOnce({
+        id: "NOMAD:marek-nowak",
+        name: "Marek Nowak",
+        sampleCount: 0,
+        speechMs: 0,
+        cycleId: "NOMAD",
+        cycleParticipantId: "marek-nowak",
+      })
+      .mockRejectedValueOnce(new Error("disk full"));
+    const updateDraftItem = vi.spyOn(backend, "updateDraftItem").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Add to project people");
+    await flush();
+
+    expect(updateDraftItem).toHaveBeenCalledWith("m1", "i001", { assignee: "marek-nowak" });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("disk full");
+  });
+
+  it("tells the user when the name has no usable person in it", async () => {
+    const view = makeView(makeTask({ assigneeName: "and" }));
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const createParticipant = vi.spyOn(backend, "createParticipant");
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Add to project people");
+    await flush();
+
+    expect(createParticipant).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("at least one person");
+  });
+
+  it("splits names on separators but keeps a capital I as an initial", async () => {
+    const view = makeView(
+      makeTask({ assigneeName: "Ala & Bob; Cy oraz Dan and Eve i Jan I Kowalski" }),
+    );
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const createParticipant = vi
+      .spyOn(backend, "createParticipant")
+      .mockImplementation(async (name: string) => ({
+        id: `NOMAD:${name}`,
+        name,
+        sampleCount: 0,
+        speechMs: 0,
+        cycleId: "NOMAD",
+        cycleParticipantId: name,
+      }));
+    vi.spyOn(backend, "updateDraftItem").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Add to project people");
+    await flush();
+
+    expect(createParticipant.mock.calls.map((c) => c[0])).toEqual([
+      "Ala",
+      "Bob",
+      "Cy",
+      "Dan",
+      "Eve",
+      "Jan I Kowalski",
+    ]);
+  });
+
+  it("shows the banner and Clear keeps existing assignees when a name is still unresolved", async () => {
+    const view = makeView(
+      makeTask({ assignee: "ewa", assignees: ["ewa", "ola"], assigneeName: "Marek" }),
+    );
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const updateDraftItem = vi.spyOn(backend, "updateDraftItem").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+    expect(host.textContent).toContain("Marek (not in project people)");
+    const clear = host.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Clear the assignee name"]',
+    );
+    expect(clear).not.toBeNull();
+    act(() => {
+      clear!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(updateDraftItem).toHaveBeenCalledWith("m1", "i001", { assignees: ["ewa", "ola"] });
+  });
+
   it("reuses existing participant case-insensitively without calling createParticipant", async () => {
     const view = makeView(makeTask({ assigneeName: "marek" }), {
       participants: [

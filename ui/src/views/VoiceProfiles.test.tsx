@@ -305,10 +305,9 @@ describe("VoiceProfiles action button styling (B-9) and sample limit (B-11)", ()
     expect(select).not.toBeNull();
     expect(select?.value).toBe("5");
     expect(Array.from(select!.options).map((o) => o.value)).toEqual(["3", "4", "5"]);
-    // The text says precisely when samples are removed.
-    expect(host.textContent).toContain("only if it is stronger");
-    expect(host.textContent).toContain("Lowering the limit deletes nothing");
-    expect(host.textContent).toContain("keep them until you press Trim now");
+    // The text says precisely when samples are trimmed automatically.
+    expect(host.textContent).toContain("trimmed automatically when a new sample is added");
+    expect(host.textContent).toContain("count toward the limit but are never removed");
 
     await act(async () => {
       select!.value = "3";
@@ -405,16 +404,46 @@ describe("VoiceProfiles action button styling (B-9) and sample limit (B-11)", ()
     expect(host.textContent).toContain("Removed 9 voice samples and 7 clip recordings.");
   });
 
-  it("Trim now with nothing above the limit shows a message and no dialog", async () => {
+  it("hides Trim now when nothing is above the limit", async () => {
     const backend = createMockBackend({ clockRate: 0 });
-    const trimSpy = vi.spyOn(backend, "trimVoiceSamples");
     await renderView(backend);
+    expect(buttonByText("Trim now")).toBeUndefined();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("shows Trim now after lowering the limit and hides it again after the trim ran", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    let surplus = true;
+    vi.spyOn(backend, "previewVoiceTrim").mockImplementation(async (limit: number) =>
+      limit < 5 && surplus
+        ? { samples: 2, clips: 1, people: [{ id: "p1", name: "Alice", samples: 2, clips: 1 }] }
+        : { samples: 0, clips: 0, people: [] },
+    );
+    vi.spyOn(backend, "trimVoiceSamples").mockImplementation(async () => {
+      surplus = false;
+      return { samples: 2, clips: 1, people: [] };
+    });
+    await renderView(backend);
+    expect(buttonByText("Trim now")).toBeUndefined();
+
+    const select = host.querySelector<HTMLSelectElement>(
+      'select[aria-label="Voice samples per person"]',
+    );
+    await act(async () => {
+      select!.value = "3";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(buttonByText("Trim now")).toBeDefined();
+
     await act(async () => {
       buttonByText("Trim now")!.click();
     });
     await flush();
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(host.textContent).toContain("Nothing to trim");
-    expect(trimSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      buttonByText("Remove samples")!.click();
+    });
+    await flush();
+    expect(buttonByText("Trim now")).toBeUndefined();
   });
 });
