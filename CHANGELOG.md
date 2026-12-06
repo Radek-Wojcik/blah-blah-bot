@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Default local **Inbox** project for one-off meetings, created at startup when it does not exist yet, also for installations that already have projects. It cannot be deleted, publishes nowhere, carries no style or memory between meetings, has no "What to discuss next" section and lists only the owner's tasks.
+
 ## [1.0.0] - 2026-12-02
 
 First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, and the fixes and improvements from the last test rounds.

@@ -204,14 +204,33 @@ pub fn prepare_context_with(
     let meeting_dir = env.meeting_root.join(&details.meeting.dir);
     let work = meeting_dir.join("work");
     let previous = work.join(PREVIOUS_DIR);
-    let local_drafts =
-        stage_local_drafts(store, cycle_id, env.meeting_root, meeting_id, &previous)?;
-    let mut previous_dirs = data.previous_dirs.clone();
-    previous_dirs.push(previous.clone());
+    // The Inbox keeps meetings apart: nothing from earlier recordings (items, style, memory).
+    let inbox = data.cycle.is_inbox();
+    let mut cycle = data.cycle.clone();
+    if inbox {
+        cycle.enforce_inbox_rules();
+    }
+    let (local_drafts, previous_dirs) = if inbox {
+        match fs::remove_dir_all(&previous) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
+        }
+        (0, Vec::new())
+    } else {
+        let copied = stage_local_drafts(store, cycle_id, env.meeting_root, meeting_id, &previous)?;
+        let mut dirs = data.previous_dirs.clone();
+        dirs.push(previous.clone());
+        (copied, dirs)
+    };
 
     // Include open topics raised in unpublished earlier drafts alongside `topics.yaml`,
     // so the next meeting's model can match and close them too.
-    let mut all_topics = data.topics.clone();
+    let mut all_topics = if inbox {
+        Vec::new()
+    } else {
+        data.topics.clone()
+    };
     if local_drafts > 0 {
         let mut repo_ids: HashSet<String> = HashSet::new();
         for dir in &data.previous_dirs {
@@ -235,7 +254,7 @@ pub fn prepare_context_with(
         .collect();
 
     let date = local_date(details.meeting.started_unix_ms, env.utc_offset_minutes);
-    let mut req = ContextRequest::new(&data.cycle, &date);
+    let mut req = ContextRequest::new(&cycle, &date);
     req.templates = &data.templates;
     req.topics = &all_topics;
     req.issues = &data.issues;
@@ -253,8 +272,9 @@ pub fn prepare_context_with(
     let owner_cycle_id = resolve_owner_cycle_participant_id(store, cycle_id, &data.cycle)?;
     req.owner_participant_id = owner_cycle_id.as_deref();
     // The hidden project memory (local only; a missing or corrupt file starts fresh).
-    let memory = cycle_store::memory::load_or_seed(env.meeting_root, cycle_id, &data.cycle.name);
-    req.project_memory = Some(&memory);
+    let memory = (!inbox)
+        .then(|| cycle_store::memory::load_or_seed(env.meeting_root, cycle_id, &data.cycle.name));
+    req.project_memory = memory.as_ref();
     let context = build_context(&req).map_err(|e| RunError::new(format!("context: {e}")))?;
 
     write_atomic(
@@ -274,7 +294,7 @@ fn parse<T: serde::de::DeserializeOwned>(value: &str, what: &str) -> Result<T, R
         .map_err(|_| RunError::new(format!("unknown {what} {value:?}")))
 }
 
-fn resolve_owner_cycle_participant_id(
+pub fn resolve_owner_cycle_participant_id(
     store: &Store,
     cycle_id: &str,
     cycle: &Cycle,
@@ -707,6 +727,49 @@ mod tests {
             ["Prepare the monitor mount design", "Add a second arm"]
         );
         assert_eq!(ctx["previous_items"][0]["meeting"], "2026-11-06");
+    }
+
+    #[test]
+    fn the_inbox_carries_nothing_from_earlier_meetings() {
+        let lab = lab();
+        let inbox_source = |id: &str| -> Result<Option<CycleData>, RunError> {
+            Ok((id == cycle_store::INBOX_ID).then(|| {
+                let mut data = cycle_data(vec![]);
+                data.cycle = Cycle::new(cycle_store::INBOX_ID, "Inbox");
+                // A stale style must not reach the model either.
+                data.cycle.report.style = Some(cycle_store::ProjectStyle::default());
+                data
+            }))
+        };
+        lab.meeting("old", NOON - 7 * 86_400_000, Some("inbox"));
+        lab.meeting("now", NOON, Some("inbox"));
+        let mut earlier = Draft::from_json_str(DRAFT).unwrap();
+        earlier.date = "2026-11-06".into();
+        earlier.meeting_id = "old".into();
+        fs::write(
+            lab.work("old").join("draft.json"),
+            serde_json::to_vec(&earlier.to_value()).unwrap(),
+        )
+        .unwrap();
+        let memory = cycle_store::ProjectMemory {
+            goal: "Remembered goal".into(),
+            ..Default::default()
+        };
+        cycle_store::memory::save(lab.root.path(), "inbox", &memory).unwrap();
+
+        let out = prepare_context(&lab.store, &inbox_source, &lab.env(), "now").unwrap();
+        match out {
+            ContextOutcome::Written { local_drafts, .. } => assert_eq!(local_drafts, 0),
+            other => panic!("{other:?}"),
+        }
+        assert!(!lab.work("now").join(PREVIOUS_DIR).exists());
+        let ctx = read(&lab.work("now").join(CONTEXT_FILE));
+        assert!(cycle_store::schema::validate(Schema::Context, &ctx).is_empty());
+        assert!(ctx["previous_items"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()));
+        assert!(ctx.get("project_memory").is_none());
+        assert!(ctx.get("project_style").is_none());
     }
 
     #[test]

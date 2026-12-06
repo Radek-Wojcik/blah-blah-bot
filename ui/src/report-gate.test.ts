@@ -155,6 +155,15 @@ describe("the last choice", () => {
     expect(initialCycleId(null, [cycle("A"), cycle("B")])).toBe("");
     expect(initialCycleId(null, [cycle("A", false)])).toBe("");
   });
+
+  it("falls back to the Inbox when nothing was used before, but keeps the last choice", () => {
+    const inbox = cycle("inbox");
+    expect(initialCycleId(null, [cycle("A"), inbox])).toBe("inbox");
+    expect(initialCycleId(null, [cycle("A"), cycle("inbox", false)])).toBe("A");
+    expect(initialCycleId(null, [cycle("A", false), cycle("inbox", false)])).toBe("");
+    const last = { cycleId: "A", mode: "fixed" as const };
+    expect(initialCycleId(last, [cycle("A"), inbox])).toBe("A");
+  });
 });
 
 describe("gateMessage", () => {

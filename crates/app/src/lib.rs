@@ -174,6 +174,14 @@ pub fn run() {
                     tracing::warn!(count = removed, "removed unfinished import folders");
                 }
             }
+            // Every start makes sure the Inbox for one-off meetings exists. A failure only
+            // costs the default project: the app starts regardless.
+            let data_dir = state.data_dir().to_path_buf();
+            match state.update_settings(|s| cycles::ensure_inbox(s, &data_dir)) {
+                Ok(true) => tracing::info!("created the Inbox project"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e.message, "could not create the Inbox project"),
+            }
             let settings = state.settings()?;
             app.manage(state);
             handle.state::<AppState>().start_browser(handle.clone());

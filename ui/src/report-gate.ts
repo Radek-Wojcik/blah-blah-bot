@@ -1,3 +1,4 @@
+import { INBOX_CYCLE_ID } from "./cycles";
 import type {
   CycleListItem,
   DetailLevel,
@@ -120,13 +121,17 @@ export function usableLast(
   return cycles.some((c) => c.id === last.cycleId && c.valid) ? last : null;
 }
 
-/** The cycle the gate starts with: the last used one, else the only valid one, else none. */
+/**
+ * The cycle the gate starts with: the last used one, else the Inbox (the default target of a
+ * one-off recording), else the only valid one, else none.
+ */
 export function initialCycleId(
   last: LastReport | null | undefined,
   cycles: CycleListItem[],
 ): string {
   const usable = usableLast(last, cycles);
   if (usable) return usable.cycleId;
+  if (cycles.some((c) => c.id === INBOX_CYCLE_ID && c.valid)) return INBOX_CYCLE_ID;
   const valid = cycles.filter((c) => c.valid);
   return valid.length === 1 ? valid[0].id : "";
 }

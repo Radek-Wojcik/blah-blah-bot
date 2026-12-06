@@ -298,7 +298,7 @@ impl LocalDrafts<'_> {
     }
 }
 
-/// Builds the screen of `cycle_id` without local drafts (see [`build_briefing_with`]). With
+/// Builds the screen of `cycle_id` without local drafts (see [`build_briefing_scoped`]). With
 /// `refresh` a cloned repository is pulled first; a failure is part of the result, not an
 /// error. `now_ms` is the moment of the briefing (its UTC date is the day overdue is counted
 /// against).
@@ -411,8 +411,30 @@ fn add_local(
     topics.open.extend(open_topics(&local_topics));
 }
 
+/// Whose tasks a briefing lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskScope<'a> {
+    /// Everybody's.
+    All,
+    /// Only the tasks assigned to this participant of the project (the app owner, "me");
+    /// `None` when the owner is not a participant of the project, which lists nothing.
+    Owner(Option<&'a str>),
+}
+
+/// Keeps only the groups of the owner. Counts are recomputed by the caller.
+fn only_owner(groups: Vec<TaskGroup>, owner: Option<&str>) -> Vec<TaskGroup> {
+    groups
+        .into_iter()
+        .filter(|g| {
+            g.kind == GroupKind::Participant
+                && owner.is_some_and(|o| g.participant_id.as_deref() == Some(o))
+        })
+        .collect()
+}
+
 /// [`build_briefing`] with the drafts of the project's meetings that are on this computer
 /// (`local`, see [`local_draft_files`]); they fill in what the repository does not have yet.
+#[cfg(test)]
 pub fn build_briefing_with(
     source: &dyn BriefingSource,
     repos: &[CycleRepoSetting],
@@ -420,6 +442,28 @@ pub fn build_briefing_with(
     refresh: bool,
     now_ms: u64,
     local: LocalDrafts<'_>,
+) -> IpcResult<Briefing> {
+    build_briefing_scoped(
+        source,
+        repos,
+        cycle_id,
+        refresh,
+        now_ms,
+        local,
+        TaskScope::All,
+    )
+}
+
+/// `build_briefing_with` for a chosen [`TaskScope`]. The Inbox project never lists topics
+/// ("What to discuss next" is not for one-off meetings).
+pub fn build_briefing_scoped(
+    source: &dyn BriefingSource,
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    refresh: bool,
+    now_ms: u64,
+    local: LocalDrafts<'_>,
+    scope: TaskScope<'_>,
 ) -> IpcResult<Briefing> {
     let located = cycles::locate(repos, cycle_id)?.ok_or_else(|| {
         IpcError::new(
@@ -483,8 +527,20 @@ pub fn build_briefing_with(
     }
 
     let today = format_utc_date(now_ms);
-    let groups = group_tasks(&tasks.open, &people, &today);
-    let done_groups = group_tasks(&tasks.done, &people, &today);
+    let mut groups = group_tasks(&tasks.open, &people, &today);
+    let mut done_groups = group_tasks(&tasks.done, &people, &today);
+    if let TaskScope::Owner(owner) = scope {
+        groups = only_owner(groups, owner);
+        done_groups = only_owner(done_groups, owner);
+        if owner.is_none() {
+            warnings.push(
+                "set yourself as the owner in Speakers to see your tasks in the Inbox".to_string(),
+            );
+        }
+    }
+    if cycle_store::is_inbox(cycle_id) {
+        topics.open.clear();
+    }
     let repo = cycles::repo_dto(&located.setting);
     Ok(Briefing {
         cycle_id: cycle_id.to_string(),
@@ -790,6 +846,22 @@ pub fn local_draft_files(
 
 // ----- the command -----------------------------------------------------------------------
 
+/// The participant id, in `cycle.yaml`, of the app owner in `cycle_id`; `None` when there is
+/// no owner or the owner is not a participant of the project.
+fn inbox_owner(state: &AppState, repos: &[CycleRepoSetting], cycle_id: &str) -> Option<String> {
+    let cycle = cycles::locate(repos, cycle_id)
+        .ok()
+        .flatten()
+        .and_then(|l| l.entry.cycle)?;
+    state
+        .with_store_ipc(|store| {
+            queue::context::resolve_owner_cycle_participant_id(store, cycle_id, &cycle)
+                .map_err(|e| IpcError::new("internal", e.message))
+        })
+        .ok()
+        .flatten()
+}
+
 /// The briefing of a cycle. With `refresh` a cloned repository is pulled first, in the
 /// background: the window stays usable meanwhile. Offline or after a failed pull the answer is
 /// the state of the last successful pull, with its date.
@@ -814,14 +886,25 @@ pub async fn get_briefing(
                 .map(|meetings| local_draft_files(&root, &meetings))
         })
         .unwrap_or_default();
+    // The Inbox lists only the tasks of the owner ("me").
+    let owner = if cycle_store::is_inbox(&cycle_id) {
+        Some(inbox_owner(&state, &repos, &cycle_id))
+    } else {
+        None
+    };
     let mut result = tauri::async_runtime::spawn_blocking(move || {
-        build_briefing_with(
+        let scope = match &owner {
+            Some(o) => TaskScope::Owner(o.as_deref()),
+            None => TaskScope::All,
+        };
+        build_briefing_scoped(
             source.as_ref(),
             &repos,
             &id,
             refresh,
             now_unix_ms(),
             LocalDrafts::Files(&draft_files),
+            scope,
         )
     })
     .await
@@ -1263,6 +1346,84 @@ mod tests {
         assert_eq!(b.overdue_count, 1);
         assert_eq!(b.state_as_of.as_deref(), Some("2026-11-12"));
         assert!(b.from_cache);
+    }
+
+    /// Two open tasks (one per person), one done task of each and one open topic.
+    struct TwoPeopleSource;
+
+    impl BriefingSource for TwoPeopleSource {
+        fn tasks(&self, _cycle_id: &str) -> IpcResult<TaskFeed> {
+            let task = |id: &str, who: &str| TaskItem {
+                id: id.into(),
+                aliases: Vec::new(),
+                text: format!("Task {id}"),
+                origin: TaskOrigin::Issue,
+                github: Some(who.into()),
+                participant: None,
+                assignee_name: None,
+                due: None,
+                issue: None,
+                relates_to: None,
+                url: None,
+                meeting: None,
+            };
+            Ok(TaskFeed {
+                open: vec![task("#1", "alex-example"), task("#2", "sam-sample")],
+                done: vec![task("#3", "alex-example"), task("#4", "sam-sample")],
+                ..TaskFeed::default()
+            })
+        }
+
+        fn topics(&self, _cycle_id: &str) -> IpcResult<TopicFeed> {
+            Ok(TopicFeed {
+                open: vec![topic("t1", "Open question", TopicStatus::Open)],
+                as_of: None,
+            })
+        }
+    }
+
+    #[test]
+    fn the_inbox_lists_only_the_owners_tasks_and_no_topics() {
+        let lab = Lab::new();
+        lab.make_cycle("inbox");
+        let repo = lab.repo();
+        let mut cycle = repo.load_cycle("inbox").unwrap();
+        cycle.participants = vec![
+            person("alex", "Alex Example", Some("alex-example")),
+            person("sam", "Sam Sample", Some("sam-sample")),
+        ];
+        repo.save_cycle(&cycle).unwrap();
+        let build = |scope| {
+            build_briefing_scoped(
+                &TwoPeopleSource,
+                lab.repos(),
+                "inbox",
+                false,
+                NOW_MS,
+                LocalDrafts::Loaded(&[]),
+                scope,
+            )
+            .unwrap()
+        };
+
+        let mine = build(TaskScope::Owner(Some("alex")));
+        assert_eq!(names(&mine), ["Alex Example"]);
+        assert_eq!(mine.open_count, 1);
+        let done: Vec<&str> = mine.done.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(done, ["#3"]);
+        assert!(mine.topics.is_empty(), "the Inbox has no topics");
+        assert!(mine.warnings.is_empty());
+
+        // Without an owner nothing is listed and the user is told why.
+        let nobody = build(TaskScope::Owner(None));
+        assert_eq!(nobody.open_count, 0);
+        assert!(nobody.done.is_empty());
+        assert!(nobody.warnings.iter().any(|w| w.contains("owner")));
+
+        // Another project keeps everything, topics included.
+        lab.make_cycle("NOMAD");
+        let all = build_briefing(&TwoPeopleSource, lab.repos(), "NOMAD", false, NOW_MS).unwrap();
+        assert_eq!(all.topics.len(), 1);
     }
 
     #[test]

@@ -33,6 +33,10 @@ pub fn refresh_cycle_issues(
     cycle_id: &str,
     client: HttpClient,
 ) -> Option<IssueList> {
+    // The Inbox never reads GitHub.
+    if cycle_store::is_inbox(cycle_id) {
+        return None;
+    }
     let (github_repo, api) = github_identity(setting).ok()?;
     let host = publishers::github::api_host(&api)?;
     let token = store

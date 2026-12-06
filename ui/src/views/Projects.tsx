@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { plural, summaryLine } from "../briefing";
+import { isInboxCycle } from "../cycles";
 import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycles, useMeetings, useRecordingState } from "../hooks";
 import type { Briefing, CycleListItem } from "../ipc/types";
@@ -32,6 +33,10 @@ export function moveProjectId(ids: string[], id: string, delta: -1 | 1): string[
   return next;
 }
 
+/** One line under the Inbox card: what makes it different from a regular project. */
+export const INBOX_HINT =
+  "For one-off meetings. Stays on this computer, remembers nothing between meetings and shows only your tasks.";
+
 export interface ProjectsViewProps {
   onOpenProject: (cycleId: string) => void;
   onOpenMeeting: (meetingId: string) => void;
@@ -61,19 +66,24 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
 
   const orderedCycles = useMemo<CycleListItem[] | null>(() => {
     if (cycles === null) return null;
-    if (!optimisticOrder || optimisticOrder.length === 0) return cycles;
+    // The Inbox always comes first, whatever order was saved or is being dragged.
+    const inboxFirst = (list: CycleListItem[]) =>
+      [...list].sort((a, b) => Number(isInboxCycle(b.id)) - Number(isInboxCycle(a.id)));
+    if (!optimisticOrder || optimisticOrder.length === 0) return inboxFirst(cycles);
     const rank = new Map<string, number>();
     optimisticOrder.forEach((id, idx) => {
       if (!rank.has(id)) rank.set(id, idx);
     });
-    return [...cycles].sort((a, b) => {
-      const ra = rank.get(a.id);
-      const rb = rank.get(b.id);
-      if (ra !== undefined && rb !== undefined) return ra - rb;
-      if (ra !== undefined) return -1;
-      if (rb !== undefined) return 1;
-      return 0;
-    });
+    return inboxFirst(
+      [...cycles].sort((a, b) => {
+        const ra = rank.get(a.id);
+        const rb = rank.get(b.id);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return 0;
+      }),
+    );
   }, [cycles, optimisticOrder]);
 
   const applyOrder = (nextIds: string[] | null) => {
@@ -242,7 +252,10 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                 ? `Default layout: ${MODE_NAMES[c.defaultMode]}`
                 : "Project configuration needs attention";
             const updatedText = c.stateAsOf ? `Updated ${c.stateAsOf}` : "Local project";
-            const canReorder = orderedCycles.length > 1;
+            const isInbox = isInboxCycle(c.id);
+            // The Inbox stays first and cannot be moved; the others move among themselves.
+            const canReorder = orderedCycles.length > 1 && !isInbox;
+            const firstMovable = isInboxCycle(orderedCycles[0]?.id) ? 1 : 0;
             const currentIds = orderedCycles.map((item) => item.id);
             const itemClass = [
               canReorder ? "project-card-item" : "",
@@ -305,12 +318,18 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                         </span>
                       )}
                       {c.name}
+                      {isInbox && <span className="badge">Default</span>}
                       {c.offline && <span className="badge badge-job-failed">Offline</span>}
                       {!c.valid && <span className="badge badge-job-failed">Needs fixing</span>}
                     </h3>
                     <p className="card-when">
                       {plural(c.participantsCount, "participant", "participants")} · {updatedText}
                     </p>
+                    {isInbox && (
+                      <p className="card-when" data-testid="inbox-hint">
+                        {INBOX_HINT}
+                      </p>
+                    )}
                     <p className="summary-text">{summaryText}</p>
                     {!c.valid && c.issues[0] && (
                       <p className="error">
@@ -336,7 +355,7 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                             className="btn btn-small btn-ghost"
                             aria-label={`Move ${c.name} up`}
                             title="Move earlier"
-                            disabled={index === 0}
+                            disabled={index <= firstMovable}
                             onClick={() => applyOrder(moveProjectId(currentIds, c.id, -1))}
                           >
                             ↑

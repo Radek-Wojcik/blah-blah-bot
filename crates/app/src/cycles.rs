@@ -795,6 +795,12 @@ pub fn normalize_project_order(order: Vec<String>) -> Vec<String> {
 /// Orders `items` according to `order` (by `id`), placing any unlisted projects afterwards in
 /// their default alphabetical-by-id order. An empty `order` keeps the default order unchanged.
 pub fn sort_cycles_by_order(items: &mut [CycleListItem], order: &[String]) {
+    sort_by_saved_order(items, order);
+    // The Inbox is always first, whatever order the user saved.
+    items.sort_by_key(|i| !cycle_store::is_inbox(&i.id));
+}
+
+fn sort_by_saved_order(items: &mut [CycleListItem], order: &[String]) {
     if order.is_empty() {
         items.sort_by(|a, b| a.id.cmp(&b.id));
         return;
@@ -957,8 +963,40 @@ pub fn create_cycle(
         ));
     }
     let repo = Repo::open(&target.path)?;
-    repo.create_cycle(&Cycle::new(id, name))?;
+    let mut cycle = Cycle::new(id, name);
+    if cycle.is_inbox() {
+        cycle.enforce_inbox_rules();
+    }
+    repo.create_cycle(&cycle)?;
     get_cycle(std::slice::from_ref(target), id)
+}
+
+/// Creates the Inbox project (the default local project for one-off meetings) in the default
+/// local repository when no project with its id exists, whatever other projects there are.
+/// Returns whether it was created. It never duplicates: an existing `inbox` project makes this
+/// a no-op. The Inbox cannot be deleted (see [`plan_project_deletion`]); the user may rename it.
+pub fn ensure_inbox(settings: &mut Settings, data_dir: &Path) -> IpcResult<bool> {
+    if locate(&settings.cycle_repos, cycle_store::INBOX_ID)?.is_some() {
+        return Ok(false);
+    }
+    let target = resolve_target_repo(settings, None, data_dir)?;
+    create_cycle(
+        &settings.cycle_repos,
+        &target,
+        cycle_store::INBOX_ID,
+        cycle_store::INBOX_NAME,
+    )?;
+    Ok(true)
+}
+
+fn inbox_refuses(cycle_id: &str, what: &str) -> IpcResult<()> {
+    if cycle_store::is_inbox(cycle_id) {
+        return Err(IpcError::new(
+            "inbox",
+            format!("the Inbox project has no {what}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether two names are the same person's, ignoring case (Unicode-aware) and the space
@@ -1055,6 +1093,9 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
     for p in &mut cycle.participants {
         p.name = p.name.trim().to_string();
     }
+    if cycle.is_inbox() {
+        cycle.enforce_inbox_rules();
+    }
     let templates = located.repo.list_templates(&cycle.id)?;
     let mut issues = cycle.validate(&templates);
     issues.extend(name_issues(&cycle));
@@ -1141,8 +1182,8 @@ pub fn learn_style_from_meeting(
     cycle_id: &str,
     current_draft: &Draft,
 ) -> IpcResult<bool> {
-    // The style is only learned from and for Auto reports.
-    if current_draft.mode != ReportMode::Auto {
+    // The style is only learned from and for Auto reports; the Inbox learns none.
+    if current_draft.mode != ReportMode::Auto || cycle_store::is_inbox(cycle_id) {
         return Ok(false);
     }
     let Some(located) = locate(repos, cycle_id)? else {
@@ -1244,6 +1285,10 @@ pub fn learn_memory_from_meeting(
     project_name: &str,
     draft: &Draft,
 ) -> Result<bool, String> {
+    // Every meeting of the Inbox stands alone: nothing is remembered.
+    if cycle_store::is_inbox(&draft.cycle) {
+        return Ok(false);
+    }
     cycle_store::memory::learn_from_meeting(
         recordings_root,
         &draft.cycle,
@@ -1293,6 +1338,7 @@ pub fn set_target_rule(
     target: &str,
     mode: Option<PublishMode>,
 ) -> IpcResult<TargetsDto> {
+    inbox_refuses(cycle_id, "publishing integrations")?;
     let located = locate_or_err(repos, cycle_id)?;
     let mut cycle = load_valid(&located)?;
     let changed = match target {
@@ -1358,6 +1404,7 @@ pub fn set_notion_mapping(
     data_source: Option<&str>,
     properties: NotionPropertiesDto,
 ) -> IpcResult<TargetsDto> {
+    inbox_refuses(cycle_id, "publishing integrations")?;
     let located = locate_or_err(repos, cycle_id)?;
     let mut cycle = load_valid(&located)?;
     let notion = cycle.targets.notion.as_mut().ok_or_else(|| {
@@ -1515,6 +1562,10 @@ fn meeting_dirs_in(repo: &Repo, cycle: Option<&Cycle>, cycle_id: &str) -> Vec<Pa
 /// The meeting folders of a cycle in the registered repositories that exist: where earlier
 /// meetings of a cycle are kept besides the application's own drafts.
 pub fn previous_meeting_dirs(repos: &[CycleRepoSetting], cycle_id: &str) -> Vec<PathBuf> {
+    // The Inbox has no history: each meeting stands alone.
+    if cycle_store::is_inbox(cycle_id) {
+        return Vec::new();
+    }
     repos
         .iter()
         .filter_map(|setting| Repo::open(&setting.path).ok())
@@ -2686,6 +2737,12 @@ pub fn plan_project_deletion(
 ) -> IpcResult<Option<PathBuf>> {
     if cycle_id.trim().is_empty() {
         return Err(IpcError::new("invalid", "project id cannot be empty"));
+    }
+    if cycle_store::is_inbox(cycle_id) {
+        return Err(IpcError::new(
+            "inbox",
+            "the Inbox project cannot be deleted; you can rename it",
+        ));
     }
     let mut folder: Option<PathBuf> = None;
     if let Some(located) = locate(&settings.cycle_repos, cycle_id)? {
@@ -4933,5 +4990,107 @@ targets:
         sort_cycles_by_order(&mut items, &order);
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["GAMMA", "BETA", "ALPHA", "DELTA"]);
+    }
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::tests::Lab;
+    use super::*;
+
+    #[test]
+    fn the_inbox_is_created_once_on_a_fresh_install() {
+        let dir = test_tmp::TestDir::new("inbox-ensure");
+        let mut settings = Settings::default();
+        assert!(ensure_inbox(&mut settings, dir.path()).unwrap());
+        let listed = list_cycles(&settings.cycle_repos);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, cycle_store::INBOX_ID);
+        assert_eq!(listed[0].name, cycle_store::INBOX_NAME);
+        let details = get_cycle(&settings.cycle_repos, cycle_store::INBOX_ID).unwrap();
+        assert!(!details.cycle.report.follow_style);
+        assert!(details.cycle.targets.github.is_none());
+        // Again: no duplicate, no error.
+        assert!(!ensure_inbox(&mut settings, dir.path()).unwrap());
+        assert_eq!(list_cycles(&settings.cycle_repos).len(), 1);
+
+        // Renaming keeps it the Inbox, and it is still not created a second time.
+        let mut renamed = details.cycle.clone();
+        renamed.name = "One-offs".into();
+        let lab_store = Store::open_in_memory().unwrap();
+        let saved = save_cycle(&settings.cycle_repos, &lab_store, renamed).unwrap();
+        assert!(saved.saved, "{:?}", saved.issues);
+        assert!(!ensure_inbox(&mut settings, dir.path()).unwrap());
+        assert_eq!(list_cycles(&settings.cycle_repos)[0].name, "One-offs");
+    }
+
+    #[test]
+    fn the_inbox_is_added_next_to_existing_projects_once() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let mut settings = lab.settings.clone();
+        assert!(ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert!(locate(&settings.cycle_repos, cycle_store::INBOX_ID)
+            .unwrap()
+            .is_some());
+        assert!(locate(&settings.cycle_repos, "NOMAD").unwrap().is_some());
+        // The second start creates no duplicate.
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert_eq!(list_cycles(&settings.cycle_repos).len(), 2);
+    }
+
+    #[test]
+    fn the_inbox_cannot_be_deleted() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        ensure_inbox(&mut settings, lab.dir.path()).unwrap();
+        let before = settings.clone();
+        let e = plan_project_deletion(&mut settings, lab.dir.path(), "inbox", true).unwrap_err();
+        assert_eq!(e.code, "inbox");
+        assert_eq!(settings, before);
+        assert_eq!(list_cycles(&settings.cycle_repos).len(), 1);
+    }
+
+    #[test]
+    fn saving_the_inbox_drops_integrations_and_style() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        ensure_inbox(&mut settings, lab.dir.path()).unwrap();
+        let mut dto = get_cycle(&settings.cycle_repos, "inbox").unwrap().cycle;
+        dto.targets.github = Some(GithubTargetDto {
+            path: "meetings".into(),
+            publish: None,
+            issues: true,
+        });
+        dto.report.follow_style = true;
+        let saved = save_cycle(&settings.cycle_repos, &lab.store, dto).unwrap();
+        assert!(saved.saved, "{:?}", saved.issues);
+        let cycle = saved.details.unwrap().cycle;
+        assert!(cycle.targets.github.is_none());
+        assert!(!cycle.report.follow_style);
+        // Publishing rules cannot be added behind the form's back either.
+        let e = set_target_rule(&settings.cycle_repos, "inbox", "github", None).unwrap_err();
+        assert_eq!(e.code, "inbox");
+        let e = set_notion_mapping(
+            &settings.cycle_repos,
+            "inbox",
+            None,
+            NotionPropertiesDto::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "inbox");
+    }
+
+    #[test]
+    fn the_inbox_has_no_history_and_is_listed_first() {
+        let lab = Lab::new();
+        lab.make_cycle("ALPHA");
+        create_cycle(lab.repos(), &lab.repos()[0], "inbox", "Inbox").unwrap();
+        assert!(previous_meeting_dirs(lab.repos(), "inbox").is_empty());
+
+        let mut items = list_cycles(lab.repos());
+        sort_cycles_by_order(&mut items, &["ALPHA".into(), "inbox".into()]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["inbox", "ALPHA"]);
     }
 }

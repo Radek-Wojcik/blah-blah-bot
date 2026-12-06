@@ -258,6 +258,8 @@ export interface BridgeStatus {
 }
 
 export type IpcErrorCode =
+  /** The Inbox project refuses the change (deleting it, publishing integrations). */
+  | "inbox"
   | "already_recording"
   | "not_recording"
   | "source_not_found"
