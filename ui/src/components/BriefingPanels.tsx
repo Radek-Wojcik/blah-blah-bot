@@ -85,13 +85,15 @@ export function saveDismissedTasks(cycleId: string, keys: ReadonlySet<string>): 
   }
 }
 
-/** Numbered open topics list with initial limit and collapsible overflow. */
+/** Numbered open topics list with "addressed" checkboxes, initial limit, and collapsible overflow. */
 export function TopicList({
   topics,
   initialLimit = TOPICS_INITIAL_LIMIT,
+  onToggleAddressed,
 }: {
   topics: BriefingTopic[];
   initialLimit?: number;
+  onToggleAddressed?: (topicId: string, addressed: boolean) => void;
 }) {
   if (topics.length === 0) {
     return <p className="empty">No open discussion topics right now.</p>;
@@ -103,6 +105,14 @@ export function TopicList({
       <span className="task-index" aria-hidden="true">
         {idx + 1}.
       </span>
+      <label className="check task-check">
+        <input
+          type="checkbox"
+          checked={false}
+          aria-label={`Mark "${t.text}" as addressed`}
+          onChange={(e) => onToggleAddressed?.(t.id, e.target.checked)}
+        />
+      </label>
       <div className="cycle-main">
         <span className="cycle-name">{t.text}</span>
         <span className="person-meta">Raised in meeting {t.openedIn}</span>

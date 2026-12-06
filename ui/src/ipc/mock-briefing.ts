@@ -256,7 +256,7 @@ export function createMockBriefing(cycles: CycleStore) {
         topics: [
           ...details.topics.filter((t) => t.status === "open"),
           ...(demo ? [DEMO_BRIEFING_TOPIC] : []),
-        ],
+        ].filter((t) => !completions.has(`topic:${t.id}`) && !completions.has(t.id)),
         hasRemote: current.remote !== null,
         stateAsOf: current.stateAsOf,
         offline: current.offline,
@@ -272,6 +272,20 @@ export function createMockBriefing(cycles: CycleStore) {
         map.set(taskKey, null);
       } else {
         map.delete(taskKey);
+      }
+    },
+    setTopicAddressed: async (
+      cycleId: string,
+      topicId: string,
+      addressed: boolean,
+    ): Promise<void> => {
+      const map = cycleCompletions(cycleId);
+      const key = `topic:${topicId}`;
+      if (addressed) {
+        map.set(key, null);
+      } else {
+        map.delete(key);
+        map.delete(topicId);
       }
     },
   };
