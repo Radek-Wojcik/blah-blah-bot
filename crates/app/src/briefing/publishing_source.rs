@@ -140,6 +140,10 @@ fn merge(
 
 impl BriefingSource for PublishingSource {
     fn tasks(&self, cycle_id: &str) -> IpcResult<TaskFeed> {
+        // The Inbox never reads GitHub, even when its repository is linked to one.
+        if cycle_store::is_inbox(cycle_id) {
+            return self.fallback.tasks(cycle_id);
+        }
         let located = self.fallback.locate(cycle_id)?;
         let dto = tasks_of(&located, cycle_id)?;
         // Not on GitHub, or the issues were never read: the cycle files are all there is.
@@ -185,6 +189,9 @@ impl BriefingSource for PublishingSource {
     }
 
     fn refresh(&self, located: &Located, cycle_id: &str) -> Option<SourceRefresh> {
+        if cycle_store::is_inbox(cycle_id) {
+            return None;
+        }
         let list = refresh_cycle_issues(
             self.secrets.as_ref(),
             &located.setting,

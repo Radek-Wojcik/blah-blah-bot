@@ -764,6 +764,13 @@ impl Publishing {
     }
 
     fn ensure_publishable(&self, meeting_id: &str, loaded: &Loaded) -> IpcResult<()> {
+        // The Inbox is local only: its meetings are never sent to GitHub, Discord or Notion.
+        if cycle_store::is_inbox(&loaded.draft.cycle) {
+            return Err(IpcError::new(
+                "inbox",
+                "meetings of the Inbox project stay on this computer and are not published",
+            ));
+        }
         self.with_store_ipc(|s| ensure_draft_idle(s, meeting_id))?;
         if loaded.draft.meeting_id != meeting_id {
             return Err(IpcError::new(
@@ -941,6 +948,9 @@ impl Publishing {
     }
 
     pub fn cycle_has_auto_target(&self, cycle_id: &str) -> bool {
+        if cycle_store::is_inbox(cycle_id) {
+            return false;
+        }
         let Ok(ctx) = self.env.context(cycle_id) else {
             return false;
         };
@@ -959,6 +969,9 @@ impl Publishing {
     /// draft, a repository that was not confirmed).
     pub fn auto_publish(&self, meeting_id: &str) -> IpcResult<usize> {
         let loaded = self.load(meeting_id)?;
+        if cycle_store::is_inbox(&loaded.draft.cycle) {
+            return Ok(0);
+        }
         let rules = flow::target_rules(self.env.as_ref(), &loaded.ctx);
         let any_auto = [
             PublishTarget::Github,
@@ -1150,7 +1163,7 @@ impl Publishing {
     pub fn sync_task_done(&self, cycle_id: &str, task_key: &str, done: bool) -> IpcResult<bool> {
         // A task of an unpublished draft has no issue, and its key holds a colon, which no
         // path built below may contain.
-        if task_key.starts_with("draft:") {
+        if task_key.starts_with("draft:") || cycle_store::is_inbox(cycle_id) {
             return Ok(false);
         }
         let Some(located) = cycles::locate(&self.env.repos(), cycle_id)? else {
@@ -1313,7 +1326,12 @@ fn apply_local_completions(dto: &mut CycleTasksDto, completions: &[store::TaskCo
 
 /// The tasks of a cycle from the issue cache next to its clone.
 pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
-    let identity = github_identity(&located.setting).ok();
+    // The Inbox is never linked to GitHub, even when its repository is.
+    let identity = if cycle_store::is_inbox(cycle_id) {
+        None
+    } else {
+        github_identity(&located.setting).ok()
+    };
     let mut cache = located
         .repo
         .issue_cache_path(cycle_id)

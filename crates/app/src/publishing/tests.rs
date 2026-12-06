@@ -1340,6 +1340,21 @@ fn local_only_project_with_auto_github_plans_no_ops_and_keeps_draft_editable() {
     assert!(ensure_draft_unlocked(&rig.store.lock().unwrap(), MEETING).is_ok());
 }
 
+#[test]
+fn meetings_of_the_inbox_are_never_published() {
+    let (rig, lab) = Rig::local(None);
+    lab.repo().create_cycle(&Cycle::inbox()).unwrap();
+    let mut d = draft();
+    d.cycle = cycle_store::INBOX_ID.to_string();
+    rig.save_draft(&d);
+
+    let e = rig.publishing.publish(MEETING, &github_only()).unwrap_err();
+    assert_eq!(e.code, "inbox");
+    assert_eq!(rig.publishing.auto_publish(MEETING).unwrap(), 0);
+    assert!(!rig.publishing.cycle_has_auto_target(cycle_store::INBOX_ID));
+    assert!(rig.ops().is_empty());
+}
+
 fn stale_op(kind: OutboxKind, key: &str, after: Option<&str>) -> store::NewOp {
     store::NewOp {
         meeting_id: MEETING.to_string(),

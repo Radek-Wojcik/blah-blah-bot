@@ -15,6 +15,7 @@ import {
   tasksSummaryLine,
   TopicList,
 } from "../components/BriefingPanels";
+import { isInboxCycle } from "../cycles";
 import { formatDateTimeUtc, formatDuration } from "../format";
 import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycleFacts, useMeetings, useRecordingState } from "../hooks";
@@ -314,6 +315,8 @@ export function ProjectDetailView({
   const [briefing, setBriefing] = useState<Briefing | null>(null);
   const [refreshing, setRefreshing] = useState(true);
   const [showAllTasks, setShowAllTasks] = useState(false);
+  // The Inbox has no GitHub link and no "What to discuss next": only the owner's tasks.
+  const isInbox = isInboxCycle(cycleId);
   const [syncingIssues, setSyncingIssues] = useState(false);
   const [issueSyncNote, setIssueSyncNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -607,44 +610,46 @@ export function ProjectDetailView({
         </p>
       )}
 
-      <div className="project-top-grid">
-        <section className="panel" aria-label="What to discuss next">
-          <div className="panel-body">
-            <div className="publish-head">
-              <h3 className="sub-head">What to discuss next</h3>
-              {briefing?.offline && <span className="badge badge-job-failed">Offline</span>}
-              <button
-                type="button"
-                className="btn btn-small"
-                disabled={refreshing}
-                onClick={() => loadBriefing(true)}
-              >
-                {refreshing ? "Refreshing…" : "Refresh"}
-              </button>
+      <div className={isInbox ? "project-top-grid project-top-grid-single" : "project-top-grid"}>
+        {!isInbox && (
+          <section className="panel" aria-label="What to discuss next">
+            <div className="panel-body">
+              <div className="publish-head">
+                <h3 className="sub-head">What to discuss next</h3>
+                {briefing?.offline && <span className="badge badge-job-failed">Offline</span>}
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  disabled={refreshing}
+                  onClick={() => loadBriefing(true)}
+                >
+                  {refreshing ? "Refreshing…" : "Refresh"}
+                </button>
+              </div>
+
+              {status && (
+                <p
+                  className={status.tone === "stale" ? "brief-status brief-stale" : "brief-status"}
+                  role="status"
+                >
+                  {status.text}
+                </p>
+              )}
+
+              {briefing?.warnings && briefing.warnings.length > 0 && (
+                <ul className="brief-warnings" aria-label="Briefing warnings">
+                  {briefing.warnings.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              )}
+
+              {!briefing && !error && <p className="empty">Loading project briefing…</p>}
+
+              {briefing && <TopicList topics={briefing.topics} />}
             </div>
-
-            {status && (
-              <p
-                className={status.tone === "stale" ? "brief-status brief-stale" : "brief-status"}
-                role="status"
-              >
-                {status.text}
-              </p>
-            )}
-
-            {briefing?.warnings && briefing.warnings.length > 0 && (
-              <ul className="brief-warnings" aria-label="Briefing warnings">
-                {briefing.warnings.map((w) => (
-                  <li key={w}>{w}</li>
-                ))}
-              </ul>
-            )}
-
-            {!briefing && !error && <p className="empty">Loading project briefing…</p>}
-
-            {briefing && <TopicList topics={briefing.topics} />}
-          </div>
-        </section>
+          </section>
+        )}
 
         <section className="panel" aria-label="Tasks">
           <div className="panel-body">
@@ -656,15 +661,18 @@ export function ProjectDetailView({
                 </span>
               )}
               <span className="head-actions">
-                <button
-                  type="button"
-                  className="btn btn-small btn-ghost"
-                  aria-pressed={showAllTasks}
-                  onClick={() => setShowAllTasks((v) => !v)}
-                >
-                  {showAllTasks ? "Urgent briefing" : "All tasks"}
-                </button>
-                {tasks &&
+                {!isInbox && (
+                  <button
+                    type="button"
+                    className="btn btn-small btn-ghost"
+                    aria-pressed={showAllTasks}
+                    onClick={() => setShowAllTasks((v) => !v)}
+                  >
+                    {showAllTasks ? "Urgent briefing" : "All tasks"}
+                  </button>
+                )}
+                {!isInbox &&
+                  tasks &&
                   (!tasks.repo ? (
                     <button
                       type="button"
@@ -701,7 +709,13 @@ export function ProjectDetailView({
               </p>
             )}
 
-            {showAllTasks ? (
+            {isInbox && (
+              <p className="brief-status" role="status">
+                Only the tasks assigned to you are listed here.
+              </p>
+            )}
+
+            {showAllTasks && !isInbox ? (
               !tasks ? (
                 <p className="empty">Loading GitHub issues…</p>
               ) : !tasks.repo ? (

@@ -3,7 +3,7 @@
  * the rules and issue paths of `cycle.schema.json` and `cycle.rs`, templates, the report mode
  * gate and participants. No files and no Git.
  */
-import { githubPathProblem } from "../cycles";
+import { githubPathProblem, isInboxCycle } from "../cycles";
 import { resolvePublishRule } from "../publish";
 import { DEFAULT_TEMPLATE_TEXT, PLACEHOLDERS, validateTemplateDto } from "./mock-render";
 import { IDENTIFIER, fail } from "./mock-util";
@@ -401,6 +401,13 @@ export function githubIdentity(repo: {
   return m ? `${m[1]}/${m[2]}`.toLowerCase() + `@${api}` : null;
 }
 
+/** Like the backend: the Inbox has no publishing targets and follows no learned style. */
+function enforceInboxRules(cycle: CycleDto): void {
+  cycle.targets = {};
+  cycle.report.followStyle = false;
+  cycle.report.style = null;
+}
+
 export function createCycleStore(): CycleStore {
   const repos: RepoState[] = [
     {
@@ -549,9 +556,11 @@ export function createCycleStore(): CycleStore {
         fail("invalid", "enter a name of 1 to 120 characters");
       if (entries.has(id)) fail("duplicate", `a project with the id ${id} already exists`);
       const target = repoId ? repoOf(repoId).id : DEFAULT_REPO_ID;
+      const cycle = emptyCycle(id, name);
+      if (isInboxCycle(id)) enforceInboxRules(cycle);
       const e: Entry = {
         repoId: target,
-        cycle: emptyCycle(id, name),
+        cycle,
         templates: templatesOf(DEFAULT_TEMPLATE),
         topics: [],
       };
@@ -561,6 +570,7 @@ export function createCycleStore(): CycleStore {
     saveCycle: (dto) => {
       const e = entryOf(dto.id);
       const cycle = normalize(dto);
+      if (isInboxCycle(cycle.id)) enforceInboxRules(cycle);
       // Like the backend: a form without a style does not wipe the stored one.
       if (dto.report.resetStyle !== true && !cycle.report.style && e.cycle.report.style)
         cycle.report.style = structuredClone(e.cycle.report.style);
@@ -570,6 +580,7 @@ export function createCycleStore(): CycleStore {
       return { saved: true, issues: [], warnings: [], details: details(e) };
     },
     deleteCycle: (id) => {
+      if (isInboxCycle(id)) fail("inbox", "the Inbox project cannot be deleted; you can rename it");
       const e = entries.get(id);
       if (!e) return;
       entries.delete(id);

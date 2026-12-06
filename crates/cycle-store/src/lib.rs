@@ -40,6 +40,7 @@ pub use context::{build_context, Context, ContextRequest, DEFAULT_MAX_PREVIOUS_I
 pub use corrections::{Correction, CorrectionMarker, CorrectionsFile};
 pub use cycle::normalize_notion_id;
 pub use cycle::repo_path_problem;
+pub use cycle::{is_inbox, INBOX_ID, INBOX_NAME};
 pub use cycle::{
     Cycle, DetailLevel, DiscordBot, DiscordMode, DiscordRef, DiscordTarget, GithubTarget,
     GlossaryEntry, Languages, NotionProperties, NotionTarget, Participant, PublishMode, Report,

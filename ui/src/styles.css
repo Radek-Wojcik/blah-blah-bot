@@ -3422,6 +3422,10 @@ a.task-issue-num:hover {
   margin-bottom: var(--gap);
 }
 
+.project-top-grid.project-top-grid-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .queue-layout-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(300px, 24vw, 480px);

@@ -404,7 +404,38 @@ pub struct Cycle {
     pub targets: Targets,
 }
 
+/// Id of the default local project for one-off meetings.
+pub const INBOX_ID: &str = "inbox";
+/// Display name the Inbox project is created with (the user may rename it).
+pub const INBOX_NAME: &str = "Inbox";
+
+/// Whether `id` is the Inbox project: no integrations, no style or memory carried between
+/// meetings, only tasks of the owner. It cannot be deleted.
+pub fn is_inbox(id: &str) -> bool {
+    id == INBOX_ID
+}
+
 impl Cycle {
+    /// The Inbox project: a local project that follows no learned style and publishes nowhere.
+    pub fn inbox() -> Self {
+        let mut cycle = Self::new(INBOX_ID, INBOX_NAME);
+        cycle.enforce_inbox_rules();
+        cycle
+    }
+
+    /// Whether this cycle is the Inbox project.
+    pub fn is_inbox(&self) -> bool {
+        is_inbox(&self.id)
+    }
+
+    /// Drops what the Inbox must not have: publishing targets, the learned style and the
+    /// following of it. Applied on every save, so the file cannot drift from the rules.
+    pub fn enforce_inbox_rules(&mut self) {
+        self.targets = Targets::default();
+        self.report.follow_style = false;
+        self.report.style = None;
+    }
+
     /// A cycle with defaults: automatic languages, no participants, fixed report mode.
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
@@ -580,6 +611,29 @@ fn mode_name(mode: ReportMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inbox_follows_no_style_and_publishes_nowhere() {
+        let inbox = Cycle::inbox();
+        assert!(inbox.is_inbox());
+        assert_eq!(inbox.name, INBOX_NAME);
+        assert!(!inbox.report.follow_style);
+        assert!(inbox.targets.is_empty());
+        assert!(!Cycle::new("other", "Other").is_inbox());
+
+        let mut edited = Cycle::inbox();
+        edited.targets.github = Some(GithubTarget {
+            path: "meetings".into(),
+            publish: None,
+            issues: true,
+        });
+        edited.report.follow_style = true;
+        edited.report.style = Some(ProjectStyle::default());
+        edited.enforce_inbox_rules();
+        assert!(edited.targets.is_empty());
+        assert!(!edited.report.follow_style);
+        assert!(edited.report.style.is_none());
+    }
 
     pub(crate) const FULL: &str = r#"
 id: NOMAD

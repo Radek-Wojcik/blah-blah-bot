@@ -14,6 +14,7 @@ import {
 import { HelpPopover } from "../components/HelpPopover";
 import { HotkeyCapture } from "../components/HotkeyCapture";
 import { RecorderPanel } from "../components/RecorderPanel";
+import { isInboxCycle } from "../cycles";
 import { errorMessage } from "../hooks";
 import {
   DEFAULT_RECORD_HOTKEY,
@@ -402,12 +403,14 @@ export function RecordView(props: RecordViewProps = {}) {
 
                   {briefing && (
                     <div className="record-briefing-sections">
-                      <div>
-                        <h4 className="field-head" style={{ marginTop: 0 }}>
-                          What to discuss next
-                        </h4>
-                        <TopicList topics={briefing.topics} />
-                      </div>
+                      {!isInboxCycle(selectedCycleId) && (
+                        <div>
+                          <h4 className="field-head" style={{ marginTop: 0 }}>
+                            What to discuss next
+                          </h4>
+                          <TopicList topics={briefing.topics} />
+                        </div>
+                      )}
 
                       <div>
                         <div className="publish-head">
