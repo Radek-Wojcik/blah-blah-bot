@@ -263,6 +263,7 @@ test.describe("draft editor on the mock backend", () => {
     await expect(page.getByRole("heading", { name: "Draft" })).toBeVisible();
 
     await page.goto(`${MAIN}&page=queue`);
+    await page.getByLabel("Show finished").check();
     await page.getByRole("button", { name: "Open the draft of ORBIT weekly sync" }).click();
     await expect(page.getByRole("heading", { name: "Draft" })).toBeVisible();
     await expect(page.getByLabel("Report mode", { exact: true })).toHaveValue("auto");
@@ -764,9 +765,14 @@ test.describe("cloud confirmation on the mock backend", () => {
       .getByRole("button", { name: "Process", exact: true })
       .click();
     await page.getByRole("button", { name: "Queue", exact: true }).click();
+    // Finished jobs leave the main list; "Show finished" brings them back.
+    await expect(page.getByRole("article", { name: "Kickoff" })).toHaveCount(0, {
+      timeout: 20_000,
+    });
+    await page.getByLabel("Show finished").check();
     await expect(
       page.getByRole("article", { name: "Kickoff" }).getByText("Processed", { exact: true }),
-    ).toBeVisible({ timeout: 20_000 });
+    ).toBeVisible();
     await page.getByRole("button", { name: "Projects", exact: true }).click();
     await page
       .getByRole("list", { name: "Standalone meetings" })
@@ -803,6 +809,7 @@ test.describe("cloud confirmation on the mock backend", () => {
     await build.getByRole("button", { name: "Cancel" }).click();
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.getByRole("button", { name: "Queue", exact: true }).click();
+    await page.getByLabel("Show finished").check();
     const job = page.getByRole("article", { name: "Kickoff" });
     await expect(job.getByText("Processed", { exact: true })).toBeVisible();
     await expect(job.getByText("Skipped: the meeting has no project")).toHaveCount(2);

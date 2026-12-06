@@ -295,7 +295,10 @@ test.describe("processing pipeline on the mock backend", () => {
     await expect(stages.getByRole("listitem").filter({ hasText: "Running" })).toHaveCount(1);
     await expect(job.getByRole("progressbar")).toBeVisible();
 
-    await expect(job.getByText("Processed", { exact: true })).toBeVisible({ timeout: 20_000 });
+    // Finished jobs disappear from the main Queue list immediately until "Show finished" is on.
+    await expect(job).toHaveCount(0, { timeout: 20_000 });
+    await page.getByLabel("Show finished").check();
+    await expect(job.getByText("Processed", { exact: true })).toBeVisible();
     await expect(stages.getByRole("listitem").filter({ hasText: "Done" })).toHaveCount(7);
     // A meeting without a cycle has nothing to extract: the two stages say so.
     const skipped = stages
@@ -317,12 +320,43 @@ test.describe("processing pipeline on the mock backend", () => {
     await expect(page.getByText("Language: en")).toBeVisible();
   });
 
+  test("a running job can be paused and resumed from the queue", async ({ page }) => {
+    await page.goto("/?view=main&backend=mock&page=queue");
+    const job = page.getByRole("article", { name: "Thruster review" });
+    await job.getByRole("button", { name: "Pause" }).click();
+    await expect(job.getByText("Paused", { exact: true })).toBeVisible();
+    await expect(job.getByRole("button", { name: "Pause" })).toHaveCount(0);
+
+    await job.getByRole("button", { name: "Resume" }).click();
+    await expect(job.getByRole("button", { name: "Resume" })).toHaveCount(0);
+    await expect(job.getByText("Paused", { exact: true })).toHaveCount(0);
+  });
+
+  test("cancelling a running job asks for confirmation first", async ({ page }) => {
+    await page.goto("/?view=main&backend=mock&page=queue");
+    const job = page.getByRole("article", { name: "Thruster review" });
+    await job.getByRole("button", { name: "Cancel" }).click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    // Keep leaves the job alone and closes the dialog.
+    await dialog.getByRole("button", { name: "Keep" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(job).toBeVisible();
+
+    await job.getByRole("button", { name: "Cancel" }).click();
+    await dialog.getByRole("button", { name: "Cancel processing" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(job).toHaveCount(0);
+  });
+
   test("the queue shows running, waiting and failed jobs", async ({ page }) => {
     await page.goto("/?view=main&backend=mock&page=queue");
     const running = page.getByRole("article", { name: "Thruster review" });
     await expect(running.getByText("Separating speakers")).toBeVisible();
     await expect(running.getByText("Running 40%")).toBeVisible();
-    await expect(running.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+    await expect(running.getByRole("button", { name: "Pause" })).toBeVisible();
+    await expect(running.getByRole("button", { name: "Cancel" })).toBeVisible();
     await expect(running.getByRole("button", { name: "Remove from list" })).toHaveCount(0);
 
     const waiting = page.getByRole("article", { name: "Budget check-in" });
@@ -335,6 +369,8 @@ test.describe("processing pipeline on the mock backend", () => {
     await expect(failed.getByRole("button", { name: "Remove from list" })).toBeVisible();
 
     const finished = page.getByRole("article", { name: "ORBIT weekly sync" });
+    await expect(finished).toHaveCount(0);
+    await page.getByLabel("Show finished").check();
     await expect(finished.getByRole("button", { name: "Remove from list" })).toBeVisible();
     await finished.getByRole("button", { name: "Remove from list" }).click();
     await expect(finished).toHaveCount(0);
@@ -353,7 +389,9 @@ test.describe("processing pipeline on the mock backend", () => {
     const job = page.getByRole("article", { name: "Ground station planning" });
     await job.getByRole("button", { name: "Retry" }).click();
     await expect(job.getByText(/access to the model was denied/)).toHaveCount(0);
-    await expect(job.getByText("Processed", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(job).toHaveCount(0, { timeout: 20_000 });
+    await page.getByLabel("Show finished").check();
+    await expect(job.getByText("Processed", { exact: true })).toBeVisible();
   });
 
   test("the process prompt after a recording starts or skips processing", async ({ page }) => {

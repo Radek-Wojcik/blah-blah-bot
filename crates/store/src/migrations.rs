@@ -339,6 +339,12 @@ fn ensure_ux_schema(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !has_column(conn, "jobs", "paused")? {
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     if !has_column(conn, "participants", "sample_clip_file")? {
         conn.execute(
             "ALTER TABLE participants ADD COLUMN sample_clip_file TEXT",
@@ -1283,5 +1289,50 @@ mod tests {
 
         let reopened = Store::open(&path).unwrap();
         assert!(reopened.get_job("m1").unwrap().unwrap().dismissed);
+    }
+
+    #[test]
+    fn existing_v8_database_without_jobs_paused_column_gains_it_and_double_ensure_ux_is_idempotent()
+    {
+        let dir = crate::test_tmp::TestDir::new("store-v8-jobs-paused");
+        let path = dir.join("legacy-v8.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in MIGRATIONS {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", LATEST).unwrap();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_unix_ms, state, dir)
+                 VALUES ('m1', 'Legacy Weekly', 100, 'stopped', 'm1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (meeting_id, created_unix_ms, updated_unix_ms, options)
+                 VALUES ('m1', 100, 100, '{}')",
+                [],
+            )
+            .unwrap();
+            assert!(!has_column(&conn, "jobs", "paused").unwrap());
+        }
+
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST);
+        assert!(has_column(&s.conn, "jobs", "paused").unwrap());
+        // Calling ensure_ux_schema twice must succeed without error.
+        ensure_ux_schema(&s.conn).unwrap();
+        ensure_ux_schema(&s.conn).unwrap();
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(!job.paused);
+        assert!(s.set_job_paused("m1", true, 555).unwrap());
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(job.paused);
+        assert_eq!(job.updated_unix_ms, 555);
+        drop(s);
+
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.get_job("m1").unwrap().unwrap().paused);
     }
 }

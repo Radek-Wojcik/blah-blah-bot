@@ -92,6 +92,10 @@ pub struct RecordingState {
     pub screenshot_count: u32,
     #[serde(default)]
     pub continuing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 
 impl RecordingState {
@@ -103,6 +107,8 @@ impl RecordingState {
             sources: Vec::new(),
             screenshot_count: 0,
             continuing: false,
+            cycle_id: None,
+            project_name: None,
         }
     }
 }

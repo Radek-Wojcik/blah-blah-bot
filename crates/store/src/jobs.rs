@@ -67,6 +67,9 @@ pub struct JobRow {
     /// Whether the user manually hid this finished or failed job from the queue list.
     #[serde(default)]
     pub dismissed: bool,
+    /// Whether the user paused this job (excluded from the active queue until resumed).
+    #[serde(default)]
+    pub paused: bool,
     pub stages: Vec<StageRow>,
 }
 
@@ -112,7 +115,7 @@ impl Store {
         let head = self
             .conn
             .query_row(
-                "SELECT created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed
+                "SELECT created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed, paused
                  FROM jobs WHERE meeting_id = ?1",
                 params![meeting_id],
                 |r| {
@@ -122,11 +125,13 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)? != 0,
                     ))
                 },
             )
             .optional()?;
-        let Some((created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed)) = head
+        let Some((created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed, paused)) =
+            head
         else {
             return Ok(None);
         };
@@ -165,6 +170,7 @@ impl Store {
             options,
             scheduled_unix_ms,
             dismissed,
+            paused,
             stages,
         }))
     }
@@ -298,6 +304,16 @@ impl Store {
         Ok(self.conn.execute(
             "UPDATE jobs SET dismissed = ?2 WHERE meeting_id = ?1",
             params![meeting_id, i64::from(dismissed)],
+        )? > 0)
+    }
+
+    /// Pause or unpause a job. A paused job stays in the store with its finished stages intact
+    /// but is skipped by the queue driver until resumed.
+    /// Returns `false` when the meeting has no job.
+    pub fn set_job_paused(&self, meeting_id: &str, paused: bool, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET paused = ?2, updated_unix_ms = ?3 WHERE meeting_id = ?1",
+            params![meeting_id, i64::from(paused), now_ms],
         )? > 0)
     }
 
@@ -459,6 +475,22 @@ mod tests {
         assert!(s.get_job("m1").unwrap().unwrap().dismissed);
         assert!(s.set_job_dismissed("m1", false).unwrap());
         assert!(!s.get_job("m1").unwrap().unwrap().dismissed);
+    }
+
+    #[test]
+    fn job_paused_flag_can_be_toggled() {
+        let s = store_with_meeting();
+        assert!(!s.set_job_paused("m1", true, 15).unwrap());
+        s.create_job("m1", &["asr"], "{}", 10).unwrap();
+        assert!(!s.get_job("m1").unwrap().unwrap().paused);
+        assert!(s.set_job_paused("m1", true, 20).unwrap());
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(job.paused);
+        assert_eq!(job.updated_unix_ms, 20);
+        assert!(s.set_job_paused("m1", false, 30).unwrap());
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(!job.paused);
+        assert_eq!(job.updated_unix_ms, 30);
     }
 
     #[test]

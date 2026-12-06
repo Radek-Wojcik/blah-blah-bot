@@ -27,6 +27,7 @@ import { Widget } from "./Widget";
 
 let host: HTMLDivElement;
 let root: Root;
+let initialUrl = "/";
 
 async function flush(ticks = 5) {
   for (let i = 0; i < ticks; i += 1) {
@@ -46,6 +47,7 @@ async function setInputValue(el: HTMLInputElement, value: string) {
 }
 
 beforeEach(() => {
+  initialUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -55,7 +57,12 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.restoreAllMocks();
+  window.history.replaceState({}, "", initialUrl);
 });
+
+function buttonIn(scope: ParentNode | null, text: string): HTMLButtonElement | undefined {
+  return Array.from(scope?.querySelectorAll("button") ?? []).find((b) => b.textContent === text);
+}
 
 describe("RecordView", () => {
   it("renders full RecorderPanel, hotkey tips, HelpPopover, and handles post-stop ProcessPrompt", async () => {
@@ -582,7 +589,7 @@ describe("QueueView", () => {
     expect(forceSpy).toHaveBeenCalledWith("m3");
   });
 
-  it("hides jobs finished before local midnight by default and reveals them with Show finished", async () => {
+  it("hides finished jobs immediately by default and reveals them with Show finished", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     const baseQueue = await backend.queueState();
     const midnight = startOfLocalDayMs();
@@ -619,7 +626,7 @@ describe("QueueView", () => {
     await flush(6);
 
     expect(host.querySelector('article[aria-label="Thruster review"]')).not.toBeNull();
-    expect(host.querySelector('article[aria-label="Finished today meeting"]')).not.toBeNull();
+    expect(host.querySelector('article[aria-label="Finished today meeting"]')).toBeNull();
     expect(host.querySelector('article[aria-label="Finished yesterday meeting"]')).toBeNull();
 
     const toggle = host.querySelector(
@@ -634,6 +641,7 @@ describe("QueueView", () => {
     await flush();
 
     expect(toggle.checked).toBe(true);
+    expect(host.querySelector('article[aria-label="Finished today meeting"]')).not.toBeNull();
     expect(host.querySelector('article[aria-label="Finished yesterday meeting"]')).not.toBeNull();
   });
 
@@ -827,6 +835,15 @@ describe("QueueView", () => {
       );
     });
     await flush(6);
+
+    // Turn on "Show finished" so the done card is visible alongside running, waiting, and failed.
+    const showFinished = host.querySelector(
+      '.queue-show-finished input[type="checkbox"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      showFinished.click();
+    });
+    await flush(4);
 
     const runningCard = host.querySelector('article[aria-label="Thruster review"]')!;
     const waitingCard = host.querySelector('article[aria-label="Budget check-in"]')!;
@@ -1357,5 +1374,215 @@ describe("QueueView", () => {
     expect(queueBtn()?.querySelector(".nav-queue-spinner")).toBeNull();
     expect(queueBtn()?.hasAttribute("aria-describedby")).toBe(false);
     expect(document.getElementById("nav-queue-status")).toBeNull();
+  });
+
+  it("shows project name labels on queue items (F-3)", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const baseQueue = await backend.queueState();
+    const running = baseQueue.jobs.find((j) => j.state === "running")!;
+    vi.spyOn(backend, "queueState").mockResolvedValue({
+      gpuOverride: null,
+      jobs: [{ ...running, projectName: "Nomad rover" }],
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    const card = host.querySelector('article[aria-label="Thruster review"]')!;
+    expect(card.querySelector(".badge-project")?.textContent).toBe("Nomad rover");
+  });
+
+  it("supports pausing, resuming, and cancelling a running job with confirmation (F-9)", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const pauseSpy = vi.spyOn(backend, "pauseJob");
+    const resumeSpy = vi.spyOn(backend, "resumeJob");
+    const cancelSpy = vi.spyOn(backend, "cancelJob");
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    const card = () => host.querySelector('article[aria-label="Thruster review"]');
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    const doneCount = () => card()?.querySelectorAll(".step-done").length ?? 0;
+    const doneBefore = doneCount();
+    expect(doneBefore).toBeGreaterThan(0);
+
+    // Pause the running job: it transitions to Paused and shows Resume + Cancel.
+    await act(async () => {
+      buttonIn(card(), "Pause")!.click();
+    });
+    await flush(4);
+    expect(pauseSpy).toHaveBeenCalledWith("m4");
+    expect(card()?.querySelector(".badge-job-paused")?.textContent).toBe("Paused");
+    expect(card()?.textContent).toContain("Completed stages are kept");
+    expect(buttonIn(card(), "Pause")).toBeUndefined();
+    expect(doneCount()).toBe(doneBefore);
+
+    // Resume re-queues the job: the paused badge and the Resume button are gone.
+    await act(async () => {
+      buttonIn(card(), "Resume")!.click();
+    });
+    await flush(4);
+    expect(resumeSpy).toHaveBeenCalledWith("m4");
+    expect(card()?.querySelector(".badge-job-paused")).toBeNull();
+    expect(buttonIn(card(), "Resume")).toBeUndefined();
+    expect(card()?.textContent).not.toContain("Completed stages are kept");
+    expect(doneCount()).toBe(doneBefore);
+
+    // Cancel on a paused job asks for confirmation; Keep closes the dialog without cancelling.
+    await act(async () => {
+      await backend.pauseJob("m4");
+    });
+    await flush(4);
+    await act(async () => {
+      buttonIn(card(), "Cancel")!.click();
+    });
+    await flush(2);
+    expect(dialog()).not.toBeNull();
+    expect(dialog()?.textContent).toContain("Cancel processing");
+    await act(async () => {
+      buttonIn(dialog(), "Keep")!.click();
+    });
+    await flush(2);
+    expect(dialog()).toBeNull();
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    // Open again and confirm: the job is cancelled and the dialog goes away.
+    await act(async () => {
+      buttonIn(card(), "Cancel")!.click();
+    });
+    await flush(2);
+    await act(async () => {
+      buttonIn(dialog(), "Cancel processing")!.click();
+    });
+    await flush(4);
+    expect(cancelSpy).toHaveBeenCalledWith("m4");
+    expect(card()).toBeNull();
+    expect(dialog()).toBeNull();
+  });
+
+  it("cancels a RUNNING job through the confirmation modal and closes the dialog", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const cancelSpy = vi.spyOn(backend, "cancelJob");
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+
+    const card = () => host.querySelector('article[aria-label="Thruster review"]');
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    expect(card()?.querySelector(".badge-job-running")).not.toBeNull();
+
+    await act(async () => {
+      buttonIn(card(), "Cancel")!.click();
+    });
+    await flush(2);
+    // A running job is never cancelled without asking first.
+    expect(dialog()).not.toBeNull();
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      buttonIn(dialog(), "Cancel processing")!.click();
+    });
+    await flush(4);
+    expect(cancelSpy).toHaveBeenCalledWith("m4");
+    expect(card()).toBeNull();
+    expect(dialog()).toBeNull();
+    expect((await backend.queueState()).jobs.some((j) => j.meetingId === "m4")).toBe(false);
+  });
+
+  it("closes the cancel dialog when the job stops being cancellable", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <QueueView />
+        </BackendProvider>,
+      );
+    });
+    await flush(6);
+    const card = () => host.querySelector('article[aria-label="Thruster review"]');
+    await act(async () => {
+      buttonIn(card(), "Cancel")!.click();
+    });
+    await flush(2);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    // The job disappears behind the open dialog (cancelled elsewhere): the dialog must go too.
+    await act(async () => {
+      await backend.cancelJob("m4");
+    });
+    await flush(4);
+    expect(card()).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("shows no project label in the recorder panel when the recording has no project name", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    vi.spyOn(backend, "recordingState").mockResolvedValue({
+      status: "recording",
+      meetingId: "m-free",
+      elapsedMs: 1000,
+      sources: [],
+      screenshotCount: 0,
+      continuing: false,
+      cycleId: null,
+      projectName: null,
+    });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecorderPanel />
+        </BackendProvider>,
+      );
+    });
+    await flush(8);
+    expect(host.textContent).toContain("Recording");
+    expect(host.querySelector(".recording-project-label")).toBeNull();
+  });
+
+  it("shows the active project name in Record view and sidebar recording indicator while recording (F-2)", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await backend.setFirstRunDone(true);
+    window.history.replaceState({}, "", "/?page=record");
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <Main />
+        </BackendProvider>,
+      );
+    });
+    await flush(8);
+
+    // Start recording for the NOMAD project.
+    await act(async () => {
+      await backend.startRecording({
+        sourceIds: ["mic:default"],
+        report: { cycleId: "NOMAD", mode: "auto" },
+      });
+    });
+    await flush(6);
+
+    const recordLabel = host.querySelector(".recording-project-label");
+    expect(recordLabel?.textContent).toBe("Nomad rover");
+    const sideLive = host.querySelector(".side-live");
+    expect(sideLive?.textContent).toContain("Nomad rover");
   });
 });

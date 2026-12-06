@@ -43,7 +43,10 @@ test.describe("import a meeting with the file picker", () => {
     await page.getByRole("button", { name: "Queue", exact: true }).click();
     const job = page.getByRole("article", { name: "ground-station-sync" });
     await expect(job).toBeVisible();
-    await expect(job.getByText("Processed", { exact: true })).toBeVisible({ timeout: 20_000 });
+    // Finished jobs leave the main list; they are shown with "Show finished".
+    await expect(job).toHaveCount(0, { timeout: 20_000 });
+    await page.getByLabel("Show finished").check();
+    await expect(job.getByText("Processed", { exact: true })).toBeVisible();
   });
 
   test("a cancelled dialog changes nothing and nothing is imported", async ({ page }) => {

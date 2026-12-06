@@ -260,6 +260,10 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const doubled = doubleRecording(displaySources, recording ? live.map((l) => l.id) : picked);
   const noCycles = cycles !== null && cycles.length === 0;
   const activeCycle = cycles?.find((c) => c.id === activeCycleId) ?? null;
+  // While recording, only the recording state counts: never the project selected in the form.
+  const recordingProjectName =
+    state.projectName ??
+    (state.cycleId ? (cycles?.find((c) => c.id === state.cycleId)?.name ?? null) : null);
   const selectedDefaults = defaults?.cycleId === activeCycleId ? defaults : null;
   const gateProblem = validateGate(effectiveForm, defaults);
 
@@ -354,10 +358,20 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
     >
       <div className="panel record-current-panel">
         <div className="panel-body">
-          <span className={recording ? "chip chip-live" : "chip"}>
-            <span className={recording ? "dot dot-live" : "dot"} aria-hidden="true" />
-            {recording ? (state.continuing ? "Continuing" : "Recording") : "Standby"}
-          </span>
+          <div className="recording-status-row">
+            <span className={recording ? "chip chip-live" : "chip"}>
+              <span className={recording ? "dot dot-live" : "dot"} aria-hidden="true" />
+              {recording ? (state.continuing ? "Continuing" : "Recording") : "Standby"}
+            </span>
+            {recording && recordingProjectName && (
+              <span
+                className="badge badge-project recording-project-label"
+                aria-label={`Project ${recordingProjectName}`}
+              >
+                {recordingProjectName}
+              </span>
+            )}
+          </div>
           <div className="readout">
             <span
               className={recording ? "timer glitch glitch-fast" : "timer glitch"}

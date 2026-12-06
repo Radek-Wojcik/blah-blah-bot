@@ -98,6 +98,8 @@ export interface RecordingState {
   sources: ActiveSource[];
   screenshotCount: number;
   continuing?: boolean;
+  cycleId?: string | null;
+  projectName?: string | null;
 }
 
 /** Live 12-bar audio energy levels emitted while recording (dB-normalized 0..1). */
@@ -372,7 +374,7 @@ export type StageName =
   | "reduce"
   | "audio_cleanup";
 export type StageStatus = "pending" | "running" | "done" | "failed";
-export type JobState = "queued" | "waiting" | "running" | "failed" | "done";
+export type JobState = "queued" | "waiting" | "running" | "paused" | "failed" | "done";
 
 export interface StageView {
   stage: StageName;
@@ -389,6 +391,8 @@ export interface StageView {
 export interface JobView {
   meetingId: string;
   title: string;
+  /** Display name of the meeting's project, when the meeting belongs to one. */
+  projectName?: string | null;
   state: JobState;
   /** Overall progress, 0 to 1. */
   progress: number;
