@@ -564,6 +564,66 @@ describe("DraftEditor reordering & section limits", () => {
     await flush();
     expect(moveDraftItem).toHaveBeenCalledWith("m1", "i5", "sec-a", undefined);
   });
+
+  function setInput(el: HTMLInputElement, value: string) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("Show all: Add item first, 50 per page, search and sort span all pages", async () => {
+    const view = makeSectionedView(120);
+    view.draft.items[104] = { ...view.draft.items[104], type: "decision", text: "Pick the vendor" };
+    view.draft.items[3] = { ...view.draft.items[3], due: "2026-12-01" };
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (120)"),
+    )!;
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
+    expect(dialog.querySelectorAll("li.item").length).toBe(50);
+    // The add button comes before the list of items.
+    const add = dialog.querySelector('button[aria-label="Add item to Section A"]')!;
+    const list = dialog.querySelector('ul[aria-label="All items of Section A"]')!;
+    expect(add.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const next = [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Next page")!;
+    act(() => {
+      next.click();
+    });
+    await flush();
+    expect(dialog.textContent).toContain("51-100 of 120");
+
+    // A search from page 2 finds an item that lives on page 3 and returns to page 1.
+    setInput(
+      dialog.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!,
+      "decisions",
+    );
+    await flush();
+    expect(dialog.querySelectorAll("li.item").length).toBe(1);
+    expect(dialog.textContent).toContain("Pick the vendor");
+
+    setInput(dialog.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!, "");
+    await flush();
+    const sort = dialog.querySelector<HTMLSelectElement>('select[aria-label="Sort items"]')!;
+    act(() => {
+      sort.value = "date";
+      sort.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    const first = dialog.querySelector("li.item")!;
+    expect(first.textContent).toContain("Item 4");
+  });
 });
 
 describe("PublishPanel Automatic mode visibility", () => {

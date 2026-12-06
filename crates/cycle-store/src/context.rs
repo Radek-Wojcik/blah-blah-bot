@@ -23,6 +23,15 @@ pub const DEFAULT_MAX_PREVIOUS_ITEMS: usize = 80;
 /// Default cap on the corrections of earlier meetings put into the context.
 pub const DEFAULT_MAX_CORRECTIONS: usize = 30;
 
+/// Local completion state of a task or discussion topic (mirrors `store::TaskCompletion`
+/// without pulling the database crate into `cycle-store`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCompletionRecord {
+    pub task_key: String,
+    pub done: bool,
+    pub updated_unix_ms: i64,
+}
+
 /// Inputs of [`build_context`].
 pub struct ContextRequest<'a> {
     pub cycle: &'a Cycle,
@@ -60,6 +69,10 @@ pub struct ContextRequest<'a> {
     pub owner_participant_id: Option<&'a str>,
     /// The hidden project memory, background for the model only (never published).
     pub project_memory: Option<&'a ProjectMemory>,
+    /// Local completion rows (`done` and `open`, with timestamps) from the application store.
+    /// Tasks and topics marked done are dropped from `open_issues`, `open_topics` and
+    /// `previous_items`.
+    pub task_completions: &'a [TaskCompletionRecord],
     pub max_previous_items: usize,
     pub max_corrections: usize,
 }
@@ -83,6 +96,7 @@ impl<'a> ContextRequest<'a> {
             exclude_meeting_id: None,
             owner_participant_id: None,
             project_memory: None,
+            task_completions: &[],
             max_previous_items: DEFAULT_MAX_PREVIOUS_ITEMS,
             max_corrections: DEFAULT_MAX_CORRECTIONS,
         }
@@ -131,21 +145,23 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         _ => Vec::new(),
     };
 
+    let completions = CompletionLookup::new(req.task_completions);
     let open_topics: Vec<Value> = req
         .topics
         .iter()
-        .filter(|t| t.status == TopicStatus::Open)
+        .filter(|t| t.status == TopicStatus::Open && !completions.is_topic_done(&t.id))
         .map(|t| json!({"id": t.id, "text": t.text}))
         .collect();
     let open_issues: Vec<Value> = req
         .issues
         .iter()
+        .filter(|i| !completions.is_issue_done(i.number, req.issue_links))
         .map(|i| json!({"id": i.id(), "title": i.title, "assignee": i.assignee}))
         .collect();
 
-    let closed = ClosedThings::new(req.topics, req.closed_issue_ids);
+    let closed = ClosedThings::new(req.topics, req.closed_issue_ids, &completions);
     let earlier = read_earlier(req, &mut warnings);
-    let previous_items = collect_previous_items(req, &earlier, &closed);
+    let previous_items = collect_previous_items(req, &earlier, &closed, &completions);
     let corrections = collect_corrections(req, &earlier, &mut warnings);
 
     let mut value = json!({
@@ -254,6 +270,72 @@ fn resolve_template_name(
     }
 }
 
+struct CompletionLookup<'a> {
+    by_key: HashMap<&'a str, &'a TaskCompletionRecord>,
+}
+
+impl<'a> CompletionLookup<'a> {
+    fn new(records: &'a [TaskCompletionRecord]) -> Self {
+        let mut by_key: HashMap<&'a str, &'a TaskCompletionRecord> =
+            HashMap::with_capacity(records.len());
+        for rec in records {
+            by_key
+                .entry(rec.task_key.as_str())
+                .and_modify(|existing| {
+                    if rec.updated_unix_ms >= existing.updated_unix_ms {
+                        *existing = rec;
+                    }
+                })
+                .or_insert(rec);
+        }
+        Self { by_key }
+    }
+
+    fn is_done(&self, primary: &str, aliases: &[&str]) -> bool {
+        if self.by_key.is_empty() {
+            return false;
+        }
+        std::iter::once(primary)
+            .chain(aliases.iter().copied())
+            .filter_map(|k| self.by_key.get(k).copied())
+            .max_by_key(|c| (c.updated_unix_ms, c.task_key == primary))
+            .is_some_and(|c| c.done)
+    }
+
+    fn is_topic_done(&self, topic_id: &str) -> bool {
+        let primary = crate::briefing::topic_key(topic_id);
+        self.is_done(&primary, &[topic_id])
+    }
+
+    fn is_issue_done(&self, issue_number: u64, links: &[IssueLink]) -> bool {
+        if self.by_key.is_empty() {
+            return false;
+        }
+        let primary = format!("#{issue_number}");
+        let draft_keys: Vec<String> = links
+            .iter()
+            .filter(|l| l.number == issue_number)
+            .map(|l| crate::briefing::draft_key(&l.meeting, &l.item))
+            .collect();
+        let aliases: Vec<&str> = draft_keys.iter().map(String::as_str).collect();
+        self.is_done(&primary, &aliases)
+    }
+
+    fn done_issue_refs(&self) -> Vec<String> {
+        self.by_key
+            .values()
+            .filter(|c| c.done)
+            .filter_map(|c| {
+                c.task_key
+                    .starts_with('#')
+                    .then(|| crate::briefing::issue_number(&c.task_key))
+                    .flatten()
+                    .map(|n| n.to_string())
+            })
+            .collect()
+    }
+}
+
 struct ClosedThings {
     refs: HashSet<String>,
     topic_texts: HashSet<String>,
@@ -270,11 +352,36 @@ fn normalize_text(s: &str) -> String {
         .to_lowercase()
 }
 
+fn task_signature(item: &crate::draft::Item) -> (String, String) {
+    let owner = item
+        .assignee
+        .clone()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            item.assignee_name
+                .as_deref()
+                .map(normalize_text)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_default();
+    (normalize_text(&item.text), owner)
+}
+
 impl ClosedThings {
-    fn new(topics: &[Topic], closed_issue_ids: &[String]) -> Self {
+    fn new(
+        topics: &[Topic],
+        closed_issue_ids: &[String],
+        completions: &CompletionLookup<'_>,
+    ) -> Self {
         let mut refs: HashSet<String> = closed_issue_ids.iter().map(|r| normalize_ref(r)).collect();
+        for issue_ref in completions.done_issue_refs() {
+            refs.insert(issue_ref);
+        }
         let mut topic_texts = HashSet::new();
-        for t in topics.iter().filter(|t| t.status == TopicStatus::Closed) {
+        for t in topics
+            .iter()
+            .filter(|t| t.status == TopicStatus::Closed || completions.is_topic_done(&t.id))
+        {
             refs.insert(normalize_ref(&t.id));
             topic_texts.insert(normalize_text(&t.text));
         }
@@ -371,10 +478,18 @@ fn collect_previous_items(
     req: &ContextRequest<'_>,
     earlier_meetings: &[Earlier],
     closed: &ClosedThings,
+    completions: &CompletionLookup<'_>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
+    let mut done_task_sigs: HashSet<(String, String)> = HashSet::new();
     for earlier in earlier_meetings {
-        for item in earlier.draft.items.iter().filter(|i| !closed.is_closed(i)) {
+        for item in &earlier.draft.items {
+            if closed.is_closed(item) {
+                if item.item_type == ItemType::Task {
+                    done_task_sigs.insert(task_signature(item));
+                }
+                continue;
+            }
             let link = req
                 .issue_links
                 .iter()
@@ -382,7 +497,31 @@ fn collect_previous_items(
             // The issue of the item was closed (by a person or by an approved status
             // change): the item is done.
             if link.is_some_and(|l| !l.open) {
+                if item.item_type == ItemType::Task {
+                    done_task_sigs.insert(task_signature(item));
+                }
                 continue;
+            }
+            if item.item_type == ItemType::Task {
+                let folder_key = format!("{}/{}", earlier.dir_name, item.id);
+                let d_key = crate::briefing::draft_key(&earlier.draft.meeting_id, &item.id);
+                let issue_key = link.map(|l| format!("#{}", l.number)).or_else(|| {
+                    item.relates_to
+                        .as_deref()
+                        .and_then(crate::briefing::issue_number)
+                        .map(|n| format!("#{n}"))
+                });
+                let mut aliases = vec![d_key.as_str()];
+                if let Some(ref ik) = issue_key {
+                    aliases.push(ik.as_str());
+                }
+                if completions.is_done(&folder_key, &aliases) {
+                    done_task_sigs.insert(task_signature(item));
+                    continue;
+                }
+                if done_task_sigs.contains(&task_signature(item)) {
+                    continue;
+                }
             }
             if out.len() >= req.max_previous_items {
                 return out;
@@ -879,6 +1018,71 @@ mod tests {
             .map(|p| p.1)
             .collect();
         assert_eq!(texts, vec!["still open", "battery supplier"]);
+    }
+
+    #[test]
+    fn locally_completed_tasks_and_topics_are_not_carried_into_the_next_meeting() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![
+                item("i1", ItemType::Task, "order the battery"),
+                item("i2", ItemType::Task, "send the invoice"),
+                item("i3", ItemType::Task, "keep open"),
+            ],
+        );
+        let topics = vec![
+            Topic {
+                id: "t-1".into(),
+                text: "Wheels".into(),
+                status: TopicStatus::Open,
+                opened_in: "2026-11-06".into(),
+                closed_in: None,
+            },
+            Topic {
+                id: "t-2".into(),
+                text: "Antenna".into(),
+                status: TopicStatus::Open,
+                opened_in: "2026-11-06".into(),
+                closed_in: None,
+            },
+        ];
+        let rec = |key: &str, done: bool, ts: i64| TaskCompletionRecord {
+            task_key: key.into(),
+            done,
+            updated_unix_ms: ts,
+        };
+        let completions = vec![
+            rec("2026-11-13/i1", true, 10),
+            rec("draft:m1/i2", true, 10),
+            // Reopened later: the newest row wins and the task stays open.
+            rec("2026-11-13/i3", true, 10),
+            rec("2026-11-13/i3", false, 20),
+            rec("topic:t-1", true, 10),
+        ];
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        req.topics = &topics;
+        req.task_completions = &completions;
+        let ctx = build_context(&req).unwrap();
+        let texts: Vec<_> = previous(&ctx).into_iter().map(|p| p.1).collect();
+        assert_eq!(texts, vec!["keep open"]);
+        let open: Vec<_> = ctx.value["open_topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(open, ["t-2"]);
+
+        // Without completion rows nothing is dropped.
+        req.task_completions = &[];
+        assert_eq!(previous(&build_context(&req).unwrap()).len(), 3);
     }
 
     #[test]

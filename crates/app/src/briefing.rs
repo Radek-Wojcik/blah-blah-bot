@@ -22,9 +22,9 @@ pub use publishing_source::PublishingSource;
 use cycle_store::schema::is_identifier;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::{
-    draft_tasks, draft_topics, group_tasks, meeting_ids_in, meeting_tasks, merge_tasks,
-    open_topics, same_task_key, Draft, GroupKind, IssueCache, PullOutcome, TaskEntry, TaskGroup,
-    TaskItem, TaskOrigin, Topic,
+    covered_topic_ids, draft_tasks, draft_topics, group_tasks, meeting_ids_in, meeting_tasks,
+    merge_tasks, open_topics, same_task_key, topic_key, Draft, GroupKind, IssueCache, PullOutcome,
+    TaskEntry, TaskGroup, TaskItem, TaskOrigin, Topic, TopicStatus,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -559,6 +559,159 @@ pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::Tas
     briefing.groups.retain(|g| !g.tasks.is_empty());
     briefing.open_count = briefing.groups.iter().map(|g| g.tasks.len()).sum();
     briefing.overdue_count = briefing.groups.iter().map(|g| g.overdue_count).sum();
+
+    // Filter out topics marked addressed (manually via `topic:<id>` or via an approved status
+    // proposal under `<id>`), using the same newest-timestamp rule.
+    briefing.topics.retain(|t| {
+        let primary = topic_key(&t.id);
+        let done = [primary.as_str(), t.id.as_str()]
+            .into_iter()
+            .filter_map(|k| by_key.get(k).copied())
+            .max_by_key(|c| (c.updated_unix_ms, c.task_key == primary))
+            .is_some_and(|c| c.done);
+        !done
+    });
+}
+
+/// Marks a "What to discuss next" topic as addressed (`addressed = true`) or reopens it
+/// (`addressed = false`) in local `task_completions`. Addressed topics stay closed across
+/// refreshes and are omitted from the next meeting's open-topic context.
+#[tauri::command]
+pub fn set_topic_addressed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cycle_id: String,
+    topic_id: String,
+    addressed: bool,
+) -> IpcResult<()> {
+    let now = now_unix_ms() as i64;
+    let key = topic_key(&topic_id);
+    state.with_store(|s| s.set_task_done(&cycle_id, &key, addressed, None, now))?;
+    if let Err(e) = app.emit(EVENT_CYCLES, ()) {
+        tracing::warn!(error = %e, "could not emit the projects change");
+    }
+    Ok(())
+}
+
+/// Post-processing step after `reduce` finishes: closes open "What to discuss next" topics
+/// that were covered in the newly produced meeting draft. Deterministic fallback: any missing
+/// file, invalid draft, or unmatched topic is left unchanged.
+pub fn auto_close_covered_topics(
+    state: &AppState,
+    meeting_id: &str,
+) -> Result<Vec<String>, String> {
+    let recordings_root = state.recordings_root().map_err(|e| e.message)?;
+    let repos = state.cycle_repos();
+    let now = now_unix_ms() as i64;
+    state
+        .with_store(|store| {
+            auto_close_covered_topics_with(store, &repos, &recordings_root, meeting_id, now)
+        })
+        .map_err(|e| e.message)
+}
+
+/// Pure-store version of [`auto_close_covered_topics`] for unit tests.
+pub fn auto_close_covered_topics_with(
+    store: &store::Store,
+    repos: &[CycleRepoSetting],
+    recordings_root: &std::path::Path,
+    meeting_id: &str,
+    now_unix_ms: i64,
+) -> store::Result<Vec<String>> {
+    let Some(details) = store.get_meeting(meeting_id)? else {
+        return Ok(Vec::new());
+    };
+    let draft_path = recordings_root
+        .join(&details.meeting.dir)
+        .join("work")
+        .join(queue::draft::DRAFT_FILE);
+    let Ok(raw) = std::fs::read_to_string(&draft_path) else {
+        return Ok(Vec::new());
+    };
+    let Ok(draft) = Draft::from_json_str(&raw) else {
+        return Ok(Vec::new());
+    };
+    if draft.cycle.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let cycle_id = &draft.cycle;
+
+    // Gather open topics from `topics.yaml` (if the repo is located) plus unpublished earlier
+    // local drafts of the same project.
+    let mut all_topics: Vec<Topic> = Vec::new();
+    let mut repo_ids: HashSet<String> = HashSet::new();
+    if let Ok(Some(located)) = cycles::locate(repos, cycle_id) {
+        if let Ok(repo_topics) = located.repo.load_topics(cycle_id) {
+            all_topics.extend(repo_topics);
+        }
+        let meetings_dir = match located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.targets.github.as_ref())
+        {
+            Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id),
+            None => located.repo.meetings_dir(cycle_id),
+        };
+        if let Ok(dir) = meetings_dir {
+            repo_ids = meeting_ids_in(&dir);
+        }
+    }
+
+    let earlier_meetings = store.list_meetings_by_cycle(cycle_id)?;
+    let mut earlier_drafts = Vec::new();
+    for m in earlier_meetings {
+        if m.id == meeting_id || m.state == store::MeetingState::Recording {
+            continue;
+        }
+        if repo_ids.contains(&m.id) {
+            continue;
+        }
+        let path = recordings_root
+            .join(&m.dir)
+            .join("work")
+            .join(queue::draft::DRAFT_FILE);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(d) = Draft::from_json_str(&text) {
+                if d.cycle == *cycle_id {
+                    earlier_drafts.push(d);
+                }
+            }
+        }
+    }
+    all_topics.extend(draft_topics(&earlier_drafts, &repo_ids, &all_topics));
+
+    // Skip topics already marked addressed in `task_completions`.
+    let completions = store.list_task_completion_rows(cycle_id)?;
+    let by_key: std::collections::HashMap<&str, &store::TaskCompletion> = completions
+        .iter()
+        .map(|c| (c.task_key.as_str(), c))
+        .collect();
+    let open: Vec<Topic> = all_topics
+        .into_iter()
+        .filter(|t| t.status == TopicStatus::Open)
+        .filter(|t| {
+            let primary = topic_key(&t.id);
+            let done = [primary.as_str(), t.id.as_str()]
+                .into_iter()
+                .filter_map(|k| by_key.get(k).copied())
+                .max_by_key(|c| (c.updated_unix_ms, c.task_key == primary))
+                .is_some_and(|c| c.done);
+            !done
+        })
+        .collect();
+
+    let covered = covered_topic_ids(&open, &draft);
+    for topic_id in &covered {
+        store.set_task_done(
+            cycle_id,
+            &topic_key(topic_id),
+            true,
+            Some(&draft.date),
+            now_unix_ms,
+        )?;
+    }
+    Ok(covered)
 }
 
 /// Marks a task done (or open) in `task_completions` and, when the task is backed by a
@@ -1617,6 +1770,111 @@ mod tests {
         assert_eq!(skipped.len(), 2, "{:?}", b.warnings);
         assert!(skipped.iter().any(|w| w.contains("broken")));
         assert!(skipped.iter().any(|w| w.contains("swapped")));
+    }
+
+    fn topic_fixture(id: &str, text: &str) -> Topic {
+        Topic {
+            id: id.into(),
+            text: text.into(),
+            status: TopicStatus::Open,
+            opened_in: "2026-11-06".into(),
+            closed_in: None,
+        }
+    }
+
+    #[test]
+    fn addressed_topics_stay_closed_and_reopen_with_a_newer_row() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        repo.save_topics(
+            "NOMAD",
+            &[
+                topic_fixture("t1", "Wheels"),
+                topic_fixture("t2", "Antenna"),
+            ],
+        )
+        .unwrap();
+        let repos = lab.repos();
+        let base =
+            build_briefing(&source_of(repos.to_vec()), repos, "NOMAD", false, NOW_MS).unwrap();
+        assert_eq!(base.topics.len(), 2);
+        let row = |done: bool, ts: i64| store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: topic_key("t1"),
+            done,
+            closed_by_meeting: None,
+            updated_unix_ms: ts,
+        };
+        let mut b = base.clone();
+        apply_task_completions(&mut b, &[row(true, 10)]);
+        assert_eq!(
+            b.topics.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["t2"]
+        );
+        let mut b = base;
+        apply_task_completions(&mut b, &[row(true, 10), row(false, 20)]);
+        assert_eq!(b.topics.len(), 2);
+    }
+
+    #[test]
+    fn covered_topics_are_closed_after_the_next_meeting_is_processed() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        repo.save_topics(
+            "NOMAD",
+            &[
+                topic_fixture("t1", "Wheels"),
+                topic_fixture("t2", "Antenna"),
+            ],
+        )
+        .unwrap();
+        let recordings = lab.dir.path().join("recordings");
+        let write_draft = |id: &str, items: Vec<cycle_store::draft::Item>| {
+            lab.store
+                .create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: "Standup".into(),
+                    started_unix_ms: 100,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            let work = recordings.join(id).join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let d = local_draft(id, "2026-11-20", items, vec![]);
+            std::fs::write(
+                work.join(queue::draft::DRAFT_FILE),
+                serde_json::to_vec(&d.to_value()).unwrap(),
+            )
+            .unwrap();
+        };
+        let mut linked = fx::task("i1", "Order 20 cm wheels", Some("alex"), None);
+        linked.relates_to = Some("t1".into());
+        linked.item_type = cycle_store::draft::ItemType::Decision;
+        write_draft("m-2026-11-20", vec![linked]);
+
+        let closed = auto_close_covered_topics_with(
+            &lab.store,
+            lab.repos(),
+            &recordings,
+            "m-2026-11-20",
+            500,
+        )
+        .unwrap();
+        assert_eq!(closed, ["t1"]);
+        let rows = lab.store.list_task_completion_rows("NOMAD").unwrap();
+        assert!(rows.iter().any(|r| r.task_key == "topic:t1" && r.done));
+        assert!(!rows.iter().any(|r| r.task_key == "topic:t2"));
+
+        // Unknown meeting or missing draft file: unchanged.
+        assert!(
+            auto_close_covered_topics_with(&lab.store, lab.repos(), &recordings, "nope", 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

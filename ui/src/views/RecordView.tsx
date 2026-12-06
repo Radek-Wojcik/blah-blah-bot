@@ -174,6 +174,18 @@ export function RecordView(props: RecordViewProps = {}) {
     [backend, selectedCycleId, loadBriefing],
   );
 
+  const toggleTopicAddressed = useCallback(
+    (topicId: string, addressed: boolean) => {
+      if (!selectedCycleId) return;
+      setBriefingError(null);
+      void backend
+        .setTopicAddressed(selectedCycleId, topicId, addressed)
+        .catch((e) => setBriefingError(errorMessage(e)))
+        .finally(() => loadBriefing(selectedCycleId, false));
+    },
+    [backend, selectedCycleId, loadBriefing],
+  );
+
   const recordHotkey = settings?.recordHotkey ?? DEFAULT_RECORD_HOTKEY;
   const screenshotHotkey = settings?.screenshotHotkey ?? DEFAULT_SCREENSHOT_HOTKEY;
   const hasHotkeyIssue = Boolean(
@@ -406,7 +418,10 @@ export function RecordView(props: RecordViewProps = {}) {
                         <h4 className="field-head" style={{ marginTop: 0 }}>
                           What to discuss next
                         </h4>
-                        <TopicList topics={briefing.topics} />
+                        <TopicList
+                          topics={briefing.topics}
+                          onToggleAddressed={toggleTopicAddressed}
+                        />
                       </div>
 
                       <div>

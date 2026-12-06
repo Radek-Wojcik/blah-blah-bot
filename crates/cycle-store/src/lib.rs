@@ -32,11 +32,13 @@ pub mod time;
 pub mod topics;
 
 pub use briefing::{
-    draft_key, draft_tasks, draft_topics, group_tasks, issue_number, meeting_ids_in, meeting_tasks,
-    merge_tasks, open_topics, same_task_key, GroupKind, MergedTasks, TaskEntry, TaskGroup,
-    TaskItem, TaskOrigin,
+    covered_topic_ids, draft_key, draft_tasks, draft_topics, group_tasks, issue_number,
+    meeting_ids_in, meeting_tasks, merge_tasks, open_topics, same_task_key, topic_key, GroupKind,
+    MergedTasks, TaskEntry, TaskGroup, TaskItem, TaskOrigin,
 };
-pub use context::{build_context, Context, ContextRequest, DEFAULT_MAX_PREVIOUS_ITEMS};
+pub use context::{
+    build_context, Context, ContextRequest, TaskCompletionRecord, DEFAULT_MAX_PREVIOUS_ITEMS,
+};
 pub use corrections::{Correction, CorrectionMarker, CorrectionsFile};
 pub use cycle::normalize_notion_id;
 pub use cycle::repo_path_problem;
