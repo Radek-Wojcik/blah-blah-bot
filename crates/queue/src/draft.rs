@@ -302,27 +302,42 @@ pub fn is_auto_generated_title(title: &str) -> bool {
 
 fn contains_generic_speaker_label(text: &str) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    for label in ["Speaker ", "Mówca "] {
-        let mut offset = 0;
-        while let Some(rel) = text[offset..].find(label) {
-            let start = offset + rel;
-            let before_ok = text[..start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !is_word(c));
-            let after_prefix = &text[start + label.len()..];
-            let digits = after_prefix
-                .bytes()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            let after_ok = after_prefix[digits..]
-                .chars()
-                .next()
-                .is_none_or(|c| !is_word(c));
-            if before_ok && digits > 0 && after_ok {
-                return true;
+    let capitalized_prefixes = ["Speaker", "SPEAKER", "Mówca", "MÓWCA", "Mowca", "MOWCA"];
+    let lowercase_underscore_prefixes = ["speaker", "mówca", "mowca"];
+
+    for (prefixes, allow_space_or_hyphen) in [
+        (&capitalized_prefixes[..], true),
+        (&lowercase_underscore_prefixes[..], false),
+    ] {
+        for prefix in prefixes {
+            let mut offset = 0;
+            while let Some(rel) = text[offset..].find(prefix) {
+                let start = offset + rel;
+                let before_ok = text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_word(c) && c != '-');
+                let after_prefix = &text[start + prefix.len()..];
+                if before_ok {
+                    if let Some(sep) = after_prefix.chars().next() {
+                        let sep_ok =
+                            sep == '_' || (allow_space_or_hyphen && matches!(sep, ' ' | '-'));
+                        if sep_ok {
+                            let after_sep = &after_prefix[sep.len_utf8()..];
+                            let digits =
+                                after_sep.bytes().take_while(|b| b.is_ascii_digit()).count();
+                            let after_ok = after_sep[digits..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !is_word(c));
+                            if digits > 0 && after_ok {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                offset = start + prefix.len();
             }
-            offset = start + label.len();
         }
     }
     false
@@ -1686,9 +1701,18 @@ mod tests {
         assert!(is_auto_generated_title("Spotkanie 2026-11-13 14:25"));
         assert!(is_auto_generated_title("Speaker 1 onboarding"));
         assert!(is_auto_generated_title("Speaker 1 and Speaker 2 sync"));
+        assert!(is_auto_generated_title("Speaker_01 and Speaker_04 sync"));
+        assert!(is_auto_generated_title("SPEAKER_00 review"));
         assert!(is_auto_generated_title("Mówca 2 review"));
+        assert!(is_auto_generated_title("Mowca_03 notes"));
+        assert!(is_auto_generated_title("speaker_01 debrief"));
         assert!(!is_auto_generated_title("Q4 Launch Review"));
         assert!(!is_auto_generated_title("MySpeaker 1 review"));
+        assert!(!is_auto_generated_title("MySpeaker_01 review"));
+        assert!(!is_auto_generated_title("Fix speaker 2 audio"));
+        assert!(!is_auto_generated_title("Keynote speaker 1 notes"));
+        assert!(!is_auto_generated_title("smart-speaker-1 launch"));
+        assert!(!is_auto_generated_title("bluetooth-Speaker-2 launch"));
     }
 
     #[test]

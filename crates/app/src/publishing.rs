@@ -703,8 +703,13 @@ impl Publishing {
     }
 
     fn material(&self, loaded: &Loaded) -> IpcResult<Material> {
-        let (report_md, _) =
-            crate::draft_commands::render(Some(&loaded.located), &loaded.draft, Variant::Markdown)?;
+        let store_people = self.with_store(|s| s.list_participants())?;
+        let (report_md, _) = crate::draft_commands::render(
+            Some(&loaded.located),
+            &store_people,
+            &loaded.draft,
+            Variant::Markdown,
+        )?;
         let view = loaded.view.as_ref();
         let transcript_md = view.map(transcript::published_markdown);
         let mut anchors = BTreeMap::new();

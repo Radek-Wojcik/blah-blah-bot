@@ -591,16 +591,122 @@ impl TrackAudio {
     }
 }
 
-fn words_between(raw: &RawTranscript, track: &str, start_ms: u64, end_ms: u64) -> String {
-    let words: Vec<&str> = raw
-        .segments
-        .iter()
-        .filter(|s| s.track == track && s.end_ms >= start_ms && s.start_ms <= end_ms)
+fn segment_distance_ms(s: &crate::transcript::RawSegment, start_ms: u64, end_ms: u64) -> u64 {
+    if s.end_ms < start_ms {
+        start_ms - s.end_ms
+    } else {
+        s.start_ms.saturating_sub(end_ms)
+    }
+}
+
+const MAX_NEAREST_SNIPPET_DISTANCE_MS: u64 = 5_000;
+
+fn intervals_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if b_start == b_end {
+        a_end >= b_start && a_start <= b_end
+    } else {
+        a_end > b_start && a_start < b_end
+    }
+}
+
+fn overlap_words<'a>(
+    segments: impl Iterator<Item = &'a crate::transcript::RawSegment>,
+    start_ms: u64,
+    end_ms: u64,
+) -> String {
+    let words: Vec<&str> = segments
+        .filter(|s| intervals_overlap(s.start_ms, s.end_ms, start_ms, end_ms))
         .flat_map(|s| s.words.iter())
-        .filter(|w| w.start_ms >= start_ms && w.end_ms <= end_ms)
+        .filter(|w| intervals_overlap(w.start_ms, w.end_ms, start_ms, end_ms))
         .map(|w| w.text.trim())
+        .filter(|t| !t.is_empty())
         .collect();
     words.join(" ")
+}
+
+fn overlap_segment_text<'a>(
+    segments: impl Iterator<Item = &'a crate::transcript::RawSegment>,
+    start_ms: u64,
+    end_ms: u64,
+) -> String {
+    let parts: Vec<&str> = segments
+        .filter(|s| intervals_overlap(s.start_ms, s.end_ms, start_ms, end_ms))
+        .map(|s| s.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    parts.join(" ")
+}
+
+fn nearest_segment_text<'a>(
+    segments: impl Iterator<Item = &'a crate::transcript::RawSegment>,
+    start_ms: u64,
+    end_ms: u64,
+    max_distance_ms: u64,
+) -> String {
+    segments
+        .filter(|s| !s.text.trim().is_empty())
+        .filter_map(|s| {
+            let dist = segment_distance_ms(s, start_ms, end_ms);
+            (dist <= max_distance_ms).then_some((dist, s.start_ms, s.text.trim()))
+        })
+        .min_by_key(|(dist, s_start, _)| (*dist, *s_start))
+        .map(|(_, _, text)| text.to_string())
+        .unwrap_or_default()
+}
+
+/// Returns the transcript snippet overlapping `[start_ms, end_ms]` for a voice clip,
+/// exhausting matches for `voice_id` first (words -> segment -> nearby segment within 5 s),
+/// then falling back to unlabeled segments on the same `track`. Never borrows text from a
+/// different speaker or a different track.
+pub fn snippet_for_clip(
+    raw: &RawTranscript,
+    voice_id: &str,
+    track: &str,
+    start_ms: u64,
+    end_ms: u64,
+) -> String {
+    let cand = overlap_words(
+        raw.segments.iter().filter(|s| s.speaker == voice_id),
+        start_ms,
+        end_ms,
+    );
+    if !cand.is_empty() {
+        return cand;
+    }
+    let cand = overlap_segment_text(
+        raw.segments.iter().filter(|s| s.speaker == voice_id),
+        start_ms,
+        end_ms,
+    );
+    if !cand.is_empty() {
+        return cand;
+    }
+    let cand = nearest_segment_text(
+        raw.segments.iter().filter(|s| s.speaker == voice_id),
+        start_ms,
+        end_ms,
+        MAX_NEAREST_SNIPPET_DISTANCE_MS,
+    );
+    if !cand.is_empty() {
+        return cand;
+    }
+    let cand = overlap_words(
+        raw.segments
+            .iter()
+            .filter(|s| s.track == track && s.speaker.is_empty()),
+        start_ms,
+        end_ms,
+    );
+    if !cand.is_empty() {
+        return cand;
+    }
+    overlap_segment_text(
+        raw.segments
+            .iter()
+            .filter(|s| s.track == track && s.speaker.is_empty()),
+        start_ms,
+        end_ms,
+    )
 }
 
 fn file_stem(voice_id: &str) -> String {
@@ -783,14 +889,14 @@ pub fn run_clips(
             fs::create_dir_all(&dir).map_err(err)?;
             write_wav(&dir.join(&name), &pcm).map_err(err)?;
             rows.push(ClipRow {
-                voice_id: id,
+                voice_id: id.clone(),
                 idx,
                 file: format!("{}/clips/{name}", details.meeting.dir),
                 start_ms: span.start_ms,
                 end_ms: span.end_ms,
                 text: raw
                     .as_ref()
-                    .map(|r| words_between(r, &track.name, span.start_ms, span.end_ms))
+                    .map(|r| snippet_for_clip(r, &id, &track.name, span.start_ms, span.end_ms))
                     .unwrap_or_default(),
             });
         }
@@ -985,15 +1091,19 @@ fn learn_with_limit(
         max_samples,
         |key| key.starts_with(&current_meeting_prefix),
     );
-    if !matches!(outcome, AddOutcome::Added | AddOutcome::Replaced) {
-        return Ok(outcome);
-    }
     let kept: HashSet<&str> = set.samples().iter().map(|s| s.key.as_str()).collect();
     let evicted: Vec<String> = before
         .iter()
         .filter(|key| !kept.contains(key.as_str()))
         .cloned()
         .collect();
+    if !matches!(
+        outcome,
+        AddOutcome::Added | AddOutcome::Replaced | AddOutcome::Trimmed
+    ) && evicted.is_empty()
+    {
+        return Ok(outcome);
+    }
     let new_row = set
         .samples()
         .iter()
@@ -3626,30 +3736,149 @@ mod tests {
     }
 
     #[test]
-    fn legacy_profile_over_the_limit_is_not_trimmed_by_learning() {
+    fn surplus_profile_over_limit_is_trimmed_automatically_when_adding_sample() {
         let s = Store::open_in_memory().unwrap();
-        let root = tempdir("legacy-no-trim");
+        let root = tempdir("auto-trim-surplus");
         s.create_participant("p1", "Carol", 1).unwrap();
         for i in 0..12u64 {
             let mid = format!("old{i}");
             seed_voice(&s, &root, &mid, "sys:S0", 6_000 + i * 100, &[1.0, 0.0]);
             put_auto_sample(&s, "p1", &mid, "sys:S0", 6_000 + i * 100, i as i64 + 1);
         }
-        // A shorter newcomer is not added; a longer one swaps one-for-one. Never fewer than 12.
+        // Adding a shorter newcomer still trims the surplus down to the limit (5), keeping the 5 strongest.
         seed_voice(&s, &root, "new1", "sys:S0", 5_100, &[1.0, 0.0]);
         assign_voice_with_limit(&s, "new1", "sys:S0", Some("p1"), 50, 0.75, 5, Some(&root))
             .unwrap();
-        assert_eq!(s.samples_of("p1").unwrap().len(), 12);
+        let keys = sample_keys(&s, "p1");
+        assert_eq!(keys.len(), 5);
+        assert!(!keys.contains(&"old0/sys:S0".to_string()));
+        assert!(keys.contains(&"old11/sys:S0".to_string()));
+        assert!(!root.join("old0/clips/sys_S0-0.wav").exists());
+        assert!(root.join("old11/clips/sys_S0-0.wav").exists());
+
+        // Adding a stronger newcomer replaces the weakest of the remaining 5 and stays at 5.
         seed_voice(&s, &root, "new2", "sys:S0", 90_000, &[1.0, 0.0]);
         assign_voice_with_limit(&s, "new2", "sys:S0", Some("p1"), 60, 0.75, 5, Some(&root))
             .unwrap();
         let keys = sample_keys(&s, "p1");
-        assert_eq!(keys.len(), 12);
+        assert_eq!(keys.len(), 5);
         assert!(keys.contains(&"new2/sys:S0".to_string()));
-        assert!(!keys.contains(&"old0/sys:S0".to_string()));
-        // Only the replaced sample lost its clip.
-        assert!(!root.join("old0/clips/sys_S0-0.wav").exists());
-        assert!(root.join("old1/clips/sys_S0-0.wav").exists());
+        assert!(!keys.contains(&"old7/sys:S0".to_string()));
+        assert!(!root.join("old7/clips/sys_S0-0.wav").exists());
+    }
+
+    #[test]
+    fn snippet_for_clip_falls_back_to_segment_text_and_nearest_segment() {
+        let raw = RawTranscript {
+            version: 1,
+            meeting_id: "m1".into(),
+            language: "en".into(),
+            speakers: vec![],
+            continuations: vec![],
+            segments: vec![
+                crate::transcript::RawSegment {
+                    id: 1,
+                    start_ms: 1_000,
+                    end_ms: 4_000,
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_00".into(),
+                    text: "We ship on Friday.".into(),
+                    words: vec![],
+                },
+                crate::transcript::RawSegment {
+                    id: 2,
+                    start_ms: 10_000,
+                    end_ms: 13_000,
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_01".into(),
+                    text: "Sounds good to me.".into(),
+                    words: vec![],
+                },
+            ],
+        };
+        // Overlapping segment without word-level timestamps falls back to segment text.
+        assert_eq!(
+            snippet_for_clip(&raw, "sys:SPEAKER_00", "sys", 2_000, 3_500),
+            "We ship on Friday."
+        );
+        // Non-overlapping time window falls back to the nearest segment for that speaker.
+        assert_eq!(
+            snippet_for_clip(&raw, "sys:SPEAKER_01", "sys", 7_500, 9_000),
+            "Sounds good to me."
+        );
+    }
+
+    #[test]
+    fn snippet_for_clip_never_borrows_from_another_speaker_or_track_or_touching_boundary() {
+        let raw = RawTranscript {
+            version: 1,
+            meeting_id: "m1".into(),
+            language: "en".into(),
+            speakers: vec![],
+            continuations: vec![],
+            segments: vec![
+                crate::transcript::RawSegment {
+                    id: 1,
+                    start_ms: 1_000,
+                    end_ms: 4_000,
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_00".into(),
+                    text: "Speaker zero line.".into(),
+                    words: vec![],
+                },
+                crate::transcript::RawSegment {
+                    id: 2,
+                    start_ms: 1_000,
+                    end_ms: 4_000,
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_01".into(),
+                    text: "Speaker one overlap.".into(),
+                    words: vec![crate::transcript::Word {
+                        start_ms: 1_500,
+                        end_ms: 2_500,
+                        text: "other".into(),
+                    }],
+                },
+                crate::transcript::RawSegment {
+                    id: 3,
+                    start_ms: 4_000,
+                    end_ms: 6_000,
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_00".into(),
+                    text: "Touching next segment.".into(),
+                    words: vec![],
+                },
+                crate::transcript::RawSegment {
+                    id: 4,
+                    start_ms: 30_000,
+                    end_ms: 32_000,
+                    track: "mic".into(),
+                    speaker: "mic:SPEAKER_00".into(),
+                    text: "Mic track line.".into(),
+                    words: vec![],
+                },
+            ],
+        };
+
+        // Speaker 00's own segment text beats speaker 01's word-level timestamps on the same track.
+        assert_eq!(
+            snippet_for_clip(&raw, "sys:SPEAKER_00", "sys", 1_500, 3_000),
+            "Speaker zero line."
+        );
+        // Touching boundary (end_ms == 4_000 == next.start_ms) must NOT pull in segment 3.
+        assert_eq!(
+            snippet_for_clip(&raw, "sys:SPEAKER_00", "sys", 2_000, 4_000),
+            "Speaker zero line."
+        );
+        // Silent clip for an unknown/distant speaker must NOT borrow from another speaker or track.
+        assert_eq!(
+            snippet_for_clip(&raw, "sys:SPEAKER_02", "sys", 1_500, 3_000),
+            ""
+        );
+        assert_eq!(
+            snippet_for_clip(&raw, "sys:SPEAKER_00", "sys", 30_500, 31_500),
+            ""
+        );
     }
 
     #[test]

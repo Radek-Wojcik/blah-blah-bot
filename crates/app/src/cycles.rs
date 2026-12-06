@@ -4797,9 +4797,13 @@ targets:
 
         // Nothing of it reaches the repository of the project or the published report.
         let located = locate(lab.repos(), "NOMAD").unwrap().unwrap();
-        let (report, _) =
-            crate::draft_commands::render(Some(&located), &draft, cycle_store::Variant::Markdown)
-                .unwrap();
+        let (report, _) = crate::draft_commands::render(
+            Some(&located),
+            &[],
+            &draft,
+            cycle_store::Variant::Markdown,
+        )
+        .unwrap();
         assert!(!report.contains(MARKER));
         let mut files = Vec::new();
         files_under(Path::new(&lab.repos()[0].path), &mut files);
