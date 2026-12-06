@@ -8,10 +8,12 @@ import {
   ITEM_TYPE_LABELS,
   MODE_LABELS,
   SECTION_ITEM_LIMIT,
+  type ShowAllSort,
   addSection,
   buildColumns,
   certaintyMark,
   dropBefore,
+  filterAndSortSectionItems,
   formatClock,
   isIsoDate,
   isUnverified,
@@ -19,6 +21,7 @@ import {
   moveSection,
   moveTargets,
   orphanedItems,
+  paginateItems,
   removeSection,
   renameSection,
   reorderTarget,
@@ -120,6 +123,9 @@ export function DraftEditor(props: {
   } | null>(null);
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const [expandedColumnKey, setExpandedColumnKey] = useState<string | null>(null);
+  const [showAllQuery, setShowAllQuery] = useState("");
+  const [showAllSort, setShowAllSort] = useState<ShowAllSort>("default");
+  const [showAllPage, setShowAllPage] = useState(1);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const latestColumnsRef = useRef<DraftColumn[]>([]);
   const latestDraftRef = useRef<DraftView["draft"] | null>(null);
@@ -218,6 +224,27 @@ export function DraftEditor(props: {
     () => columns.find((c) => c.key === expandedColumnKey) ?? null,
     [columns, expandedColumnKey],
   );
+  // Search and sort run over all items of the section; only then is the result paged.
+  const showAllPeople = view?.participants;
+  const showAllSlice = useMemo(() => {
+    if (!expandedColumn || !view) return null;
+    const matched = filterAndSortSectionItems(expandedColumn.items, {
+      query: showAllQuery,
+      sortBy: showAllSort,
+      draftDate: view.draft.date,
+      meetingId: view.draft.meetingId,
+      people: showAllPeople ?? [],
+    });
+    return paginateItems(matched, showAllPage);
+  }, [expandedColumn, view, showAllQuery, showAllSort, showAllPage, showAllPeople]);
+  const canReorder = showAllQuery.trim() === "" && showAllSort === "default";
+  const closeShowAll = useCallback(() => {
+    setSourceOf(null);
+    setExpandedColumnKey(null);
+    setShowAllQuery("");
+    setShowAllSort("default");
+    setShowAllPage(1);
+  }, []);
 
   const hitTestDrop = useCallback((itemId: string, clientX: number, clientY: number) => {
     const curDraft = latestDraftRef.current;
@@ -727,20 +754,34 @@ export function DraftEditor(props: {
               <Modal
                 title={`${expandedColumn.title} (${expandedColumn.items.length})`}
                 fullscreen
-                onClose={() => {
-                  setSourceOf(null);
-                  setExpandedColumnKey(null);
-                }}
+                onClose={closeShowAll}
                 footer={
                   <div className="actions">
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() => {
-                        setSourceOf(null);
-                        setExpandedColumnKey(null);
-                      }}
-                    >
+                    {showAllSlice && showAllSlice.total > 0 && (
+                      <nav className="pager" aria-label="Pages">
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={showAllSlice.page <= 1}
+                          onClick={() => setShowAllPage(showAllSlice.page - 1)}
+                        >
+                          Previous page
+                        </button>
+                        <span className="pager-info" aria-live="polite">
+                          {showAllSlice.start}-{showAllSlice.end} of {showAllSlice.total} (page{" "}
+                          {showAllSlice.page} of {showAllSlice.totalPages})
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={showAllSlice.page >= showAllSlice.totalPages}
+                          onClick={() => setShowAllPage(showAllSlice.page + 1)}
+                        >
+                          Next page
+                        </button>
+                      </nav>
+                    )}
+                    <button type="button" className="btn btn-ghost" onClick={closeShowAll}>
                       Close
                     </button>
                   </div>
@@ -749,6 +790,49 @@ export function DraftEditor(props: {
                 {expandedColumn.description && (
                   <p className="column-desc">{expandedColumn.description}</p>
                 )}
+                {!locked && (
+                  <AddItemForm
+                    label={`Add item to ${expandedColumn.title}`}
+                    types={expandedColumn.type ? [expandedColumn.type] : ITEM_TYPES}
+                    people={people}
+                    onAdd={(type, text, assignment) =>
+                      addItem(type, text, expandedColumn.id, assignment)
+                    }
+                    compact
+                  />
+                )}
+                <div className="actions show-all-tools">
+                  <input
+                    type="search"
+                    className="input"
+                    aria-label="Search items"
+                    placeholder="Search items (e.g. decisions)"
+                    value={showAllQuery}
+                    onChange={(e) => {
+                      setShowAllQuery(e.target.value);
+                      setShowAllPage(1);
+                    }}
+                  />
+                  <label className="field-inline">
+                    Sort by{" "}
+                    <select
+                      aria-label="Sort items"
+                      value={showAllSort}
+                      onChange={(e) => {
+                        setShowAllSort(e.target.value as ShowAllSort);
+                        setShowAllPage(1);
+                      }}
+                    >
+                      <option value="default">Section order</option>
+                      <option value="tag">Tag</option>
+                      <option value="date">Date</option>
+                      <option value="meeting">Meeting</option>
+                    </select>
+                  </label>
+                </div>
+                {showAllSlice && showAllSlice.total === 0 && (
+                  <p className="empty">No items match the search.</p>
+                )}
                 <ul
                   className="items"
                   aria-label={`All items of ${expandedColumn.title}`}
@@ -756,7 +840,7 @@ export function DraftEditor(props: {
                     movable && !locked && expandedColumn.id !== null ? expandedColumn.id : undefined
                   }
                 >
-                  {expandedColumn.items.map((item, idx) => (
+                  {(showAllSlice?.pageItems ?? []).map(({ item, originalIndex: idx }) => (
                     <ItemCard
                       key={item.id}
                       item={item}
@@ -771,8 +855,8 @@ export function DraftEditor(props: {
                           ? dragTarget.placement
                           : null
                       }
-                      canMoveUp={idx > 0}
-                      canMoveDown={idx < expandedColumn.items.length - 1}
+                      canMoveUp={canReorder && idx > 0}
+                      canMoveDown={canReorder && idx < expandedColumn.items.length - 1}
                       sectionId={movable && !locked ? expandedColumn.id : null}
                       sourceOpen={sourceOf === `modal:${item.id}`}
                       transcriptPresent={view.transcriptPresent}
@@ -796,17 +880,6 @@ export function DraftEditor(props: {
                     />
                   ))}
                 </ul>
-                {!locked && (
-                  <AddItemForm
-                    label={`Add item to ${expandedColumn.title}`}
-                    types={expandedColumn.type ? [expandedColumn.type] : ITEM_TYPES}
-                    people={people}
-                    onAdd={(type, text, assignment) =>
-                      addItem(type, text, expandedColumn.id, assignment)
-                    }
-                    compact
-                  />
-                )}
               </Modal>,
               document.body,
             )}

@@ -233,3 +233,153 @@ export function describeLayout(draft: Draft): string {
   if (draft.mode === "by-type" && draft.meetingType) return `${label}: ${draft.meetingType}`;
   return label;
 }
+
+// ----- "Show all" section modal filtering, sorting, and pagination -----------------------
+
+export const SHOW_ALL_PAGE_SIZE = 50;
+
+export type ShowAllSort = "default" | "tag" | "date" | "meeting";
+
+export interface IndexedDraftItem {
+  item: DraftItem;
+  /** Position in the section's original `items` array (used for reordering). */
+  originalIndex: number;
+}
+
+const ITEM_TYPE_PLURALS: Record<ItemType, string> = {
+  task: "tasks",
+  decision: "decisions",
+  topic: "topics",
+  note: "notes",
+  idea: "ideas",
+  budget: "budgets",
+};
+
+function meetingKeyOf(item: DraftItem, draftDate: string): string {
+  if (item.relatesTo) {
+    const match = /^\d{4}-\d{2}-\d{2}/.exec(item.relatesTo.trim());
+    if (match) return match[0];
+  }
+  return draftDate;
+}
+
+/**
+ * Filters and sorts all items of a section (before pagination) for the "Show all" modal.
+ * Search matches text, tag/type (singular & plural), due date, assignee, relatesTo, quote,
+ * speaker, and meeting date/id.
+ */
+export function filterAndSortSectionItems(
+  items: DraftItem[],
+  opts: {
+    query: string;
+    sortBy: ShowAllSort;
+    draftDate: string;
+    meetingId: string;
+    people: { id: string; name: string }[];
+  },
+): IndexedDraftItem[] {
+  const peopleById = new Map(opts.people.map((p) => [p.id, p.name]));
+  const needle = opts.query.trim().toLowerCase();
+
+  let indexed: IndexedDraftItem[] = items.map((item, originalIndex) => ({
+    item,
+    originalIndex,
+  }));
+
+  if (needle.length > 0) {
+    indexed = indexed.filter(({ item }) => {
+      const assignedIds =
+        item.assignees && item.assignees.length > 0
+          ? item.assignees
+          : item.assignee
+            ? [item.assignee]
+            : [];
+      const assigneeNames = assignedIds.map((id) => peopleById.get(id) ?? id).join(" ");
+      const haystack = [
+        item.text,
+        item.type,
+        ITEM_TYPE_LABELS[item.type],
+        ITEM_TYPE_PLURALS[item.type],
+        item.due ?? "",
+        item.relatesTo ?? "",
+        assigneeNames,
+        item.assigneeName ?? "",
+        item.assignEveryone ? "everyone" : "",
+        item.source?.quote ?? "",
+        item.source?.speaker ?? "",
+        opts.draftDate,
+        opts.meetingId,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+  }
+
+  if (opts.sortBy === "default") {
+    return indexed;
+  }
+
+  return [...indexed].sort((a, b) => {
+    if (opts.sortBy === "tag") {
+      const cmp = ITEM_TYPE_LABELS[a.item.type].localeCompare(ITEM_TYPE_LABELS[b.item.type]);
+      return cmp !== 0 ? cmp : a.originalIndex - b.originalIndex;
+    }
+    if (opts.sortBy === "date") {
+      const da = a.item.due;
+      const db = b.item.due;
+      if (da !== db) {
+        if (da === null) return 1;
+        if (db === null) return -1;
+        const cmp = da.localeCompare(db);
+        if (cmp !== 0) return cmp;
+      }
+      const ta = a.item.source?.tStartMs ?? Number.MAX_SAFE_INTEGER;
+      const tb = b.item.source?.tStartMs ?? Number.MAX_SAFE_INTEGER;
+      if (ta !== tb) return ta - tb;
+      return a.originalIndex - b.originalIndex;
+    }
+    // sortBy === "meeting"
+    const ma = meetingKeyOf(a.item, opts.draftDate);
+    const mb = meetingKeyOf(b.item, opts.draftDate);
+    const cmp = ma.localeCompare(mb);
+    if (cmp !== 0) return cmp;
+    const ta = a.item.source?.tStartMs ?? Number.MAX_SAFE_INTEGER;
+    const tb = b.item.source?.tStartMs ?? Number.MAX_SAFE_INTEGER;
+    if (ta !== tb) return ta - tb;
+    return a.originalIndex - b.originalIndex;
+  });
+}
+
+export interface PageSlice<T> {
+  pageItems: T[];
+  page: number;
+  totalPages: number;
+  /** 1-based start index, or 0 when `total === 0`. */
+  start: number;
+  /** 1-based end index, or 0 when `total === 0`. */
+  end: number;
+  total: number;
+}
+
+/** Slices `items` into pages of `pageSize` (default 50), clamping `page` to `[1, totalPages]`. */
+export function paginateItems<T>(
+  items: T[],
+  page: number,
+  pageSize = SHOW_ALL_PAGE_SIZE,
+): PageSlice<T> {
+  const size = Math.max(1, pageSize);
+  const total = items.length;
+  const totalPages = Math.max(1, Math.ceil(total / size));
+  const safePage = Math.min(Math.max(1, Math.floor(page)), totalPages);
+  const offset = (safePage - 1) * size;
+  const pageItems = items.slice(offset, offset + size);
+  return {
+    pageItems,
+    page: safePage,
+    totalPages,
+    start: total === 0 ? 0 : offset + 1,
+    end: offset + pageItems.length,
+    total,
+  };
+}

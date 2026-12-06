@@ -467,6 +467,23 @@ export function ProjectDetailView({
     [backend, cycleId, loadBriefing, reloadTasks],
   );
 
+  const toggleTopicAddressed = useCallback(
+    (topicId: string, addressed: boolean) => {
+      setError(null);
+      let hadError = false;
+      void backend
+        .setTopicAddressed(cycleId, topicId, addressed)
+        .catch((e) => {
+          hadError = true;
+          setError(errorMessage(e));
+        })
+        .finally(() => {
+          loadBriefing(false, hadError);
+        });
+    },
+    [backend, cycleId, loadBriefing],
+  );
+
   const actOnMeeting = (p: Promise<unknown>) => {
     setError(null);
     void p.then(reloadMeetings).catch((e) => setError(errorMessage(e)));
@@ -642,7 +659,9 @@ export function ProjectDetailView({
 
             {!briefing && !error && <p className="empty">Loading project briefing…</p>}
 
-            {briefing && <TopicList topics={briefing.topics} />}
+            {briefing && (
+              <TopicList topics={briefing.topics} onToggleAddressed={toggleTopicAddressed} />
+            )}
           </div>
         </section>
 
