@@ -1,4 +1,4 @@
-import type { SetupPhase, SetupProgress } from "../ipc/types";
+import type { ModelScanProgress, SetupPhase, SetupProgress } from "../ipc/types";
 
 export const SETUP_TIME_NOTE =
   "This takes 10-30 minutes and needs about 8 GB of free space. Keep the PC on.";
@@ -8,8 +8,11 @@ export const OFFLINE_MESSAGE =
 
 export type TaskAction = "start" | "cancel" | "retry" | "none";
 
+const NON_NETWORK_ERROR_RE =
+  /no space left|disk full|not enough space on the disk|os error 112|permission denied|access is denied|failed to download and build|took longer than two hours|certificate|verify failed|unknown issuer|self-signed|401 unauthorized|403 forbidden|404 not found|client error \(40[134]|status(?: code)?:?\s*40[134]\b/i;
+
 const NETWORK_ERROR_RE =
-  /offline|no internet|no network|network error|connection refused|connection reset|dns|timed?\s*out|unreachable|failed to connect|could not resolve|could not reach|connection to .+ was interrupted|download from .+ was interrupted|secure connection to .+ failed/i;
+  /offline|no internet|no network|network error|connection refused|connection reset|connection aborted|connection closed|broken pipe|unexpected eof|early eof|incomplete message|\bdns\b|\btimed out\b|\b(?:operation|request|read|connect|connection|gateway)\s+timeout\b|network is unreachable|host is unreachable|failed to connect|could not resolve|could not reach|bad gateway|service unavailable|connection to .+ was interrupted|download from .+ was interrupted|secure connection to .+ failed/i;
 
 /** Whether a setup task is currently running and can be cancelled. */
 export function isTaskActive(phase: SetupPhase | null | undefined): boolean {
@@ -69,6 +72,7 @@ export function formatElapsed(elapsedSecs: number): string {
 
 /** True when a failure message indicates a network or offline error. */
 export function isNetworkFailure(message: string): boolean {
+  if (NON_NETWORK_ERROR_RE.test(message)) return false;
   return NETWORK_ERROR_RE.test(message);
 }
 
@@ -100,4 +104,12 @@ export function formatSetupProgress(p: SetupProgress): string {
   }
   const base = p.message.trim() || "Starting...";
   return p.elapsedSecs > 0 ? `${base} · ${formatElapsed(p.elapsedSecs)}` : base;
+}
+
+/** Formats live progress from a model-file scan across local drives or a chosen folder. */
+export function formatScanProgress(p: ModelScanProgress | null): string {
+  if (!p) return "Scanning for model files...";
+  const found = p.foundCount === 1 ? "1 model found" : `${p.foundCount} models found`;
+  const dir = p.currentDir.trim();
+  return dir !== "" ? `Scanning ${dir} · ${found}` : `Scanning for model files · ${found}`;
 }
