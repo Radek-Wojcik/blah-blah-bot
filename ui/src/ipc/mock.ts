@@ -45,6 +45,7 @@ import type {
   LlmKind,
   MeetingDetails,
   MeetingSummary,
+  ModelScanProgress,
   ModelsProgress,
   ParticipantView,
   ProcessOptions,
@@ -343,6 +344,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     lastSourceKeys: [],
     speakerRecognitionThreshold: 0.75,
     voiceSamplesPerPerson: 5,
+    projectOrder: [],
   };
   /** Projects whose hidden memory was reset (the mock holds no memory content). */
   const memoryForgotten = new Set<string>();
@@ -620,6 +622,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   const progressListeners = new Set<{ cb: (p: ModelsProgress) => void }>();
   const modelsListeners = new Set<{ cb: () => void }>();
   const setupListeners = new Set<{ cb: (p: SetupProgress) => void }>();
+  const modelScanListeners = new Set<{ cb: (p: ModelScanProgress) => void }>();
 
   function runSetupTask(
     task: SetupTask,
@@ -1633,7 +1636,15 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       })),
     setupStatus: async () => readiness(),
     detectLlamaServer: async () => [...world.llamaCandidates],
-    findGgufModels: async (dir) => mockGgufModels(world.ggufs, dir),
+    findGgufModels: async (dir) => {
+      const results = mockGgufModels(world.ggufs, dir);
+      const currentDir = dir?.trim() || "D:\\Models";
+      modelScanListeners.forEach((l) =>
+        l.cb({ currentDir, foundCount: results.length, scannedCount: results.length }),
+      );
+      return results;
+    },
+    cancelModelScan: async () => undefined,
     checkSetupPath: async (kind, path) =>
       mockCheckSetupPath(kind, path, world.active ? world.knownFiles : undefined),
     prepareWorkerEnv: async () => {
@@ -2507,6 +2518,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     onModelsProgress: (cb) => subscribe(progressListeners, cb),
     onModelsChanged: (cb) => subscribe(modelsListeners, cb),
     onSetupProgress: (cb) => subscribe(setupListeners, cb),
+    onModelScanProgress: (cb) => subscribe(modelScanListeners, cb),
 
     // ----- language-model keys and the cloud confirmation -----
     setCloudKey: async (key) => {
@@ -2565,7 +2577,37 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     },
 
     // ----- cycles -----
-    listCycles: async () => cycles.listCycles(),
+    listCycles: async () => {
+      const items = cycles.listCycles();
+      const order = settings.projectOrder ?? [];
+      if (order.length === 0) return items;
+      const rank = new Map<string, number>();
+      order.forEach((id, idx) => {
+        if (!rank.has(id)) rank.set(id, idx);
+      });
+      return [...items].sort((a, b) => {
+        const ra = rank.get(a.id);
+        const rb = rank.get(b.id);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return a.id.localeCompare(b.id);
+      });
+    },
+    setProjectOrder: async (order: string[]) => {
+      const seen = new Set<string>();
+      const normalized: string[] = [];
+      for (const raw of order) {
+        const id = raw.trim();
+        if (id !== "" && !seen.has(id)) {
+          seen.add(id);
+          normalized.push(id);
+        }
+      }
+      settings.projectOrder = normalized;
+      emitCycles();
+      return [...normalized];
+    },
     listCycleRepos: async () => cycles.listRepos(),
     getCycle: async (cycleId) => cycles.getCycle(cycleId),
     createCycle: async (id, name, repoId) => {

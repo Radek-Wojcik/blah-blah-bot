@@ -144,6 +144,8 @@ export interface Settings {
   speakerRecognitionThreshold?: number;
   /** Maximum voice samples kept per person (3..=5, default 5). */
   voiceSamplesPerPerson?: number;
+  /** Custom display order of projects (cycle ids) in the Projects tab. */
+  projectOrder?: string[];
 }
 
 export type GeneralSettings = Settings;
@@ -588,6 +590,13 @@ export interface GgufFile {
   size: number;
   /** `vision` and `mmproj` belong to screenshot analysis, not the text-only language model picker. */
   kind: "llm" | "vision" | "mmproj";
+}
+
+/** Event `model-scan-progress` emitted while scanning local drives or a chosen folder for models. */
+export interface ModelScanProgress {
+  currentDir: string;
+  foundCount: number;
+  scannedCount: number;
 }
 
 export type SetupPathKind = "uv" | "llamaServer" | "llmModel" | "workerDir" | "modelsDir";

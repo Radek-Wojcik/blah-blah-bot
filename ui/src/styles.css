@@ -4563,21 +4563,33 @@ a.task-issue-num:hover {
 
 .record-tab-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.95fr);
   gap: var(--gap);
   align-items: stretch;
+  width: 100%;
 }
 
 .record-tab-left {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  width: 100%;
 }
 
 .record-tab-left .recorder-panel-full {
   display: flex;
   flex-direction: column;
   gap: var(--gap);
+  width: 100%;
+  flex: 1 1 auto;
+}
+
+.record-tab-left .record-current-panel {
+  width: 100%;
+}
+
+.record-tab-left .recorder-sources {
+  flex: 1 1 auto;
 }
 
 .record-tab-right {
@@ -4611,6 +4623,7 @@ a.task-issue-num:hover {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  width: 100%;
 }
 
 .btn-record-primary,
@@ -4638,6 +4651,36 @@ a.task-issue-num:hover {
   margin-left: auto;
 }
 
+@media (min-width: 1600px) {
+  .record-tab-grid {
+    grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr);
+  }
+
+  .record-tab-left .recorder-panel-full {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    align-content: start;
+  }
+
+  .record-tab-left .recorder-panel-full > .record-current-panel,
+  .record-tab-left .recorder-panel-full > .error,
+  .record-tab-left .recorder-panel-full > .pick-hint,
+  .record-tab-left .recorder-panel-full > .pick-warning {
+    grid-column: 1 / -1;
+  }
+
+  .record-tab-left .recorder-panel-full:not(:has(> .panel.quiet:not(.grow))) > .recorder-sources {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 2200px) {
+  .record-tab-grid {
+    grid-template-columns: minmax(0, 1.6fr) minmax(420px, 1fr);
+  }
+}
+
 @media (max-width: 1100px) {
   .record-tab-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -4655,6 +4698,83 @@ a.task-issue-num:hover {
 .rule-choice .target-rule-help,
 .rule-choice .target-rule-warn {
   flex: 0 0 auto;
+}
+
+/* ---------- Template editor placeholders & live preview (BUG-9) ---------- */
+.template-placeholders-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+  margin-bottom: 8px;
+}
+
+.template-placeholder-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.template-placeholder-btn {
+  padding: 0.2em 0.55em;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.template-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.template-preview-body {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--cyan);
+  background: rgba(0, 240, 255, 0.03);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+/* ---------- Project card drag-and-drop & keyboard reorder (F-8) ---------- */
+.project-card-item {
+  cursor: grab;
+}
+
+.project-card-item:active {
+  cursor: grabbing;
+}
+
+.project-card-dragging {
+  opacity: 0.45;
+}
+
+.project-card-dragover > .panel {
+  outline: 2px dashed var(--cyan);
+  outline-offset: 2px;
+}
+
+.project-drag-handle {
+  color: var(--muted);
+  margin-right: 6px;
+  letter-spacing: -1px;
+  user-select: none;
+}
+
+.project-card-reorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
 }
 
 .page-head h2 .glitch {

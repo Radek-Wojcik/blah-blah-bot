@@ -371,7 +371,21 @@ export function ProjectSettingsModal({
   /** What replacing the linked repository throws away; the same words for every project kind. */
   const repoSwitchWarning = `Meetings and issues already published stay in ${oldRepoLabel}; they are not moved. The new repository starts empty. The issue list kept by the app is cleared and ${forgetSentence} (tasks you ticked as done from the old issues). The project must be idle (no recording, processing or publishing).`;
 
-  const trimmedWebhookRef = discordRef?.webhook?.trim() ?? "";
+  const slug = (cycle?.id ?? cycleId).toLowerCase();
+  const discordView: NonNullable<CycleDto["targets"]["discord"]> = discordRef ?? {
+    webhook: `cred:discord/${slug}`,
+    publish: "off",
+  };
+  const discordEnabled = discordRef != null && discordRef.publish !== "off";
+  const notionView: NonNullable<CycleDto["targets"]["notion"]> = notion ?? {
+    token: `cred:notion/${slug}`,
+    database: "",
+    properties: { title: "Name", key: "BBB key" },
+    publish: "off",
+  };
+  const notionEnabled = notion != null && notion.publish !== "off";
+
+  const trimmedWebhookRef = discordView.webhook?.trim() ?? "";
   const validWebhookRef = /^cred:[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(trimmedWebhookRef);
   const matchedSecret = validWebhookRef
     ? secrets?.targets.find((t) => t.reference === trimmedWebhookRef)
@@ -390,7 +404,6 @@ export function ProjectSettingsModal({
     savedNotion.token !== currentNotion.token ||
     savedNotion.database !== currentNotion.database ||
     (savedNotion.dataSource ?? "") !== (currentNotion.dataSource ?? "");
-  const slug = (cycle?.id ?? cycleId).toLowerCase();
 
   const defaultBotTarget = (): DiscordBotTarget => ({
     token: `cred:discord-bot/${slug}`,
@@ -402,14 +415,13 @@ export function ProjectSettingsModal({
 
   /** Editing a bot field makes an earlier channel check stale. */
   const patchBot = (p: Partial<DiscordBotTarget>) => {
-    if (!discordRef?.bot) return;
+    if (!discordView.bot) return;
     setBotCheck(null);
     setBotCheckError(null);
-    setTargets({ discord: { ...discordRef, bot: { ...discordRef.bot, ...p } } });
+    setTargets({ discord: { ...discordView, bot: { ...discordView.bot, ...p } } });
   };
 
   const setDiscordMode = (mode: "webhook" | "bot") => {
-    if (!discordRef) return;
     setBotCheck(null);
     setBotCheckError(null);
     if (mode === "bot") {
@@ -421,14 +433,14 @@ export function ProjectSettingsModal({
       discord:
         mode === "bot"
           ? {
-              bot: discordRef.bot ?? defaultBotTarget(),
-              publish: discordRef.publish,
-              ...(discordRef.template ? { template: discordRef.template } : {}),
+              bot: discordView.bot ?? defaultBotTarget(),
+              publish: discordView.publish,
+              ...(discordView.template ? { template: discordView.template } : {}),
             }
           : {
-              webhook: discordRef.webhook ?? `cred:discord/${slug}`,
-              publish: discordRef.publish,
-              ...(discordRef.template ? { template: discordRef.template } : {}),
+              webhook: discordView.webhook ?? `cred:discord/${slug}`,
+              publish: discordView.publish,
+              ...(discordView.template ? { template: discordView.template } : {}),
             },
     });
   };
@@ -1422,304 +1434,320 @@ export function ProjectSettingsModal({
             <div className="form targets">
               <fieldset>
                 <legend>GitHub</legend>
-                <div className="form" role="group" aria-label="Project repository">
-                  <h4 className="field-head">Project repository</h4>
-                  <p className="section-hint">
-                    Linked repository: <strong>{linkedRepoLabel}</strong>. Local folder:{" "}
-                    <code>{currentRepo?.path ?? "loading"}</code>
-                  </p>
-                  <div
-                    className="integration-row"
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      gap: "0.5rem",
-                    }}
+                <div
+                  className="integration-row"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <span className="section-hint" style={{ margin: 0 }}>
+                    Linked repository: <strong>{linkedRepoLabel}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-small btn-ghost"
+                    aria-label="GitHub details"
+                    aria-expanded={openTargets.github}
+                    onClick={() => setOpenTargets((cur) => ({ ...cur, github: !cur.github }))}
                   >
-                    {repoIsLocal && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          disabled={!integrationsLoaded || repoBusy}
-                          onClick={(e) => {
-                            setCreateInput((cur) => cur || suggestNewRepoName(cycle.id));
-                            void openRepoPanel("create", "", "", e.currentTarget);
+                    {openTargets.github ? "Hide" : "Details"}
+                  </button>
+                </div>
+                {!openTargets.github && repoMessage}
+                {openTargets.github && (
+                  <div className="form" style={{ marginTop: "0.75rem" }}>
+                    <div className="form" role="group" aria-label="Project repository">
+                      <h4 className="field-head">Project repository</h4>
+                      <p className="section-hint">
+                        Linked repository: <strong>{linkedRepoLabel}</strong>. Local folder:{" "}
+                        <code>{currentRepo?.path ?? "loading"}</code>
+                      </p>
+                      {repoIsLocal && (
+                        <div
+                          className="integration-row"
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: "0.5rem",
                           }}
                         >
-                          Create a new private GitHub repository
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          disabled={!integrationsLoaded || repoBusy}
-                          onClick={() => {
-                            setRepoMsg(null);
-                            setRepoPanel(null);
-                            setRepoPreview(null);
-                            setOpenTargets((cur) => ({ ...cur, github: true }));
-                          }}
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            disabled={!integrationsLoaded || repoBusy}
+                            onClick={(e) => {
+                              setCreateInput((cur) => cur || suggestNewRepoName(cycle.id));
+                              void openRepoPanel("create", "", "", e.currentTarget);
+                            }}
+                          >
+                            Create a new private GitHub repository
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            disabled={!integrationsLoaded || repoBusy}
+                            onClick={() => {
+                              setRepoMsg(null);
+                              setRepoPanel(null);
+                              setRepoPreview(null);
+                            }}
+                          >
+                            Use another existing repository
+                          </button>
+                          {repoLinked && (
+                            <button
+                              type="button"
+                              className="btn btn-small btn-ghost"
+                              disabled={repoBusy}
+                              onClick={(e) =>
+                                void openRepoPanel("disconnect", "", "", e.currentTarget)
+                              }
+                            >
+                              Disconnect
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {repoPanel === "create" && (
+                        <div
+                          className="field-block"
+                          role="group"
+                          aria-label="Create a GitHub repository"
                         >
-                          Use another existing repository
-                        </button>
-                        {repoLinked && (
+                          <label>
+                            New repository (name, or owner/name for an organization)
+                            <input
+                              aria-label="New repository name"
+                              ref={(el) => {
+                                repoConfirmRef.current = el;
+                              }}
+                              value={createInput}
+                              autoComplete="off"
+                              onChange={(e) => setCreateInput(e.target.value)}
+                            />
+                          </label>
+                          <p>
+                            This creates a new private GitHub repository{" "}
+                            <strong>{createdRepoPreview}</strong> and links it to this project.
+                            Nothing is created until you confirm.
+                          </p>
+                          {repoPreview?.clears && (
+                            <p className="error" role="alert">
+                              {repoSwitchWarning}
+                            </p>
+                          )}
+                          <div className="actions">
+                            <button
+                              type="button"
+                              className="btn btn-small"
+                              disabled={repoBusy || createParsed === null}
+                              onClick={() => void createGithubRepo()}
+                            >
+                              Create repository
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-small btn-ghost"
+                              disabled={repoBusy}
+                              onClick={closeRepoPanel}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {repoPanel === "switch" && (
+                        <div
+                          className="field-block"
+                          role="group"
+                          aria-label="Switch the repository"
+                        >
+                          <p className="error" role="alert">
+                            {repoSwitchWarning}
+                          </p>
+                          <div className="actions">
+                            <button
+                              type="button"
+                              className="btn btn-small"
+                              ref={(el) => {
+                                repoConfirmRef.current = el;
+                              }}
+                              disabled={repoBusy}
+                              onClick={() => void saveGithubLink(true)}
+                            >
+                              Switch repository
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-small btn-ghost"
+                              disabled={repoBusy}
+                              onClick={closeRepoPanel}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {repoPanel === "disconnect" && (
+                        <div
+                          className="field-block"
+                          role="group"
+                          aria-label="Disconnect from GitHub"
+                        >
+                          <p className="error" role="alert">
+                            Disconnect this project from {oldRepoLabel}? Publishing to GitHub stops.
+                            Meetings and issues already published stay there; they are not deleted.
+                            The issue list kept by the app is cleared and {forgetSentence}. If the
+                            Git remote was not added by this link, it stays on the project folder.
+                            The project must be idle (no recording, processing or publishing).
+                          </p>
+                          <div className="actions">
+                            <button
+                              type="button"
+                              className="btn btn-small"
+                              ref={(el) => {
+                                repoConfirmRef.current = el;
+                              }}
+                              disabled={repoBusy}
+                              onClick={() => void disconnectGithub()}
+                            >
+                              Confirm disconnect
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-small btn-ghost"
+                              disabled={repoBusy}
+                              onClick={closeRepoPanel}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      <div
+                        className="form"
+                        role="form"
+                        aria-label={`GitHub repository of ${details.repoId}`}
+                      >
+                        <label>
+                          GitHub repository of {details.repoId} (owner/name)
+                          <input
+                            value={githubRepoInput}
+                            placeholder="owner/name"
+                            autoComplete="off"
+                            onChange={(e) => {
+                              setGithubRepoInput(e.target.value);
+                              setRepoMsg(null);
+                              setRepoPanel(null);
+                            }}
+                          />
+                          <small>
+                            Leave empty when the Git remote is already on github.com; it is read
+                            from the remote automatically.
+                          </small>
+                        </label>
+                        <label>
+                          GitHub API address (optional)
+                          <input
+                            aria-label="GitHub API address"
+                            value={githubApiInput}
+                            placeholder="https://api.github.com"
+                            autoComplete="off"
+                            onChange={(e) => {
+                              setGithubApiInput(e.target.value);
+                              setRepoMsg(null);
+                              setRepoPanel(null);
+                            }}
+                          />
+                          <small>Only for GitHub Enterprise servers. Empty uses github.com.</small>
+                        </label>
+                        {repoSwitchPending && (
+                          <p className="section-hint">
+                            Pick an empty repository: meetings published earlier stay in the old
+                            repository and their issues are not moved.
+                          </p>
+                        )}
+                        {repoMessage}
+                        <div className="actions">
                           <button
                             type="button"
                             className="btn btn-small btn-ghost"
-                            disabled={repoBusy}
-                            onClick={(e) =>
-                              void openRepoPanel("disconnect", "", "", e.currentTarget)
+                            disabled={repoBusy || repoLinkDirty}
+                            title={
+                              repoLinkDirty ? "Save the repository link before testing." : undefined
                             }
+                            onClick={() => void testGithubLink()}
                           >
-                            Disconnect
+                            Test access
                           </button>
+                          <button
+                            type="button"
+                            className="btn btn-small"
+                            disabled={repoBusy || !repoLinkDirty}
+                            onClick={(e) => void saveGithubLink(false, e.currentTarget)}
+                          >
+                            Save link
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="field-block">
+                      <div className="field-label-row">
+                        <label htmlFor={reportFolderInputId}>Folder for meeting reports</label>
+                        <HelpPopover
+                          title="Report folder"
+                          text="Relative folder inside the Git repository where Markdown reports are committed (use forward slashes)."
+                          recommended="meetings"
+                        />
+                      </div>
+                      <input
+                        id={reportFolderInputId}
+                        value={githubTarget.path}
+                        onChange={(e) =>
+                          setTargets({ github: { ...githubTarget, path: e.target.value } })
+                        }
+                      />
+                      <FieldProblems issues={issues} path="targets.github.path" />
+                    </div>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={githubTarget.issues !== false}
+                        onChange={(e) =>
+                          setTargets({
+                            github: {
+                              ...githubTarget,
+                              issues: e.target.checked ? undefined : false,
+                            },
+                          })
+                        }
+                      />
+                      Create GitHub issues for tasks and write back approved status changes
+                    </label>
+                    <div className="field-group">
+                      <span className="field-label">When to publish</span>
+                      <RuleChoice
+                        name="GitHub"
+                        target="github"
+                        value={resolvePublishRule(githubTarget.publish, globalRules.github).mode}
+                        inherit={inheritOf(githubTarget.publish, globalRules.github, () =>
+                          setTargets({ github: { ...githubTarget, publish: undefined } }),
                         )}
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-small btn-ghost"
-                      aria-label="GitHub details"
-                      aria-expanded={openTargets.github}
-                      onClick={() => setOpenTargets((cur) => ({ ...cur, github: !cur.github }))}
-                    >
-                      {openTargets.github ? "Hide" : "Details"}
-                    </button>
-                  </div>
-                  {repoPanel === "create" && (
-                    <div
-                      className="field-block"
-                      role="group"
-                      aria-label="Create a GitHub repository"
-                    >
-                      <label>
-                        New repository (name, or owner/name for an organization)
-                        <input
-                          aria-label="New repository name"
-                          ref={(el) => {
-                            repoConfirmRef.current = el;
-                          }}
-                          value={createInput}
-                          autoComplete="off"
-                          onChange={(e) => setCreateInput(e.target.value)}
-                        />
-                      </label>
-                      <p>
-                        This creates a new private GitHub repository{" "}
-                        <strong>{createdRepoPreview}</strong> and links it to this project. Nothing
-                        is created until you confirm.
-                      </p>
-                      {repoPreview?.clears && (
-                        <p className="error" role="alert">
-                          {repoSwitchWarning}
-                        </p>
-                      )}
-                      <div className="actions">
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          disabled={repoBusy || createParsed === null}
-                          onClick={() => void createGithubRepo()}
-                        >
-                          Create repository
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-small btn-ghost"
-                          disabled={repoBusy}
-                          onClick={closeRepoPanel}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {repoPanel === "switch" && (
-                    <div className="field-block" role="group" aria-label="Switch the repository">
-                      <p className="error" role="alert">
-                        {repoSwitchWarning}
-                      </p>
-                      <div className="actions">
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          ref={(el) => {
-                            repoConfirmRef.current = el;
-                          }}
-                          disabled={repoBusy}
-                          onClick={() => void saveGithubLink(true)}
-                        >
-                          Switch repository
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-small btn-ghost"
-                          disabled={repoBusy}
-                          onClick={closeRepoPanel}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {repoPanel === "disconnect" && (
-                    <div className="field-block" role="group" aria-label="Disconnect from GitHub">
-                      <p className="error" role="alert">
-                        Disconnect this project from {oldRepoLabel}? Publishing to GitHub stops.
-                        Meetings and issues already published stay there; they are not deleted. The
-                        issue list kept by the app is cleared and {forgetSentence}. If the Git
-                        remote was not added by this link, it stays on the project folder. The
-                        project must be idle (no recording, processing or publishing).
-                      </p>
-                      <div className="actions">
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          ref={(el) => {
-                            repoConfirmRef.current = el;
-                          }}
-                          disabled={repoBusy}
-                          onClick={() => void disconnectGithub()}
-                        >
-                          Confirm disconnect
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-small btn-ghost"
-                          disabled={repoBusy}
-                          onClick={closeRepoPanel}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {!openTargets.github && repoMessage}
-                </div>
-                {openTargets.github && (
-                  <div className="form" style={{ marginTop: "0.75rem" }}>
-                    <div
-                      className="form"
-                      role="form"
-                      aria-label={`GitHub repository of ${details.repoId}`}
-                    >
-                      <label>
-                        GitHub repository of {details.repoId} (owner/name)
-                        <input
-                          value={githubRepoInput}
-                          placeholder="owner/name"
-                          autoComplete="off"
-                          onChange={(e) => {
-                            setGithubRepoInput(e.target.value);
-                            setRepoMsg(null);
-                            setRepoPanel(null);
-                          }}
-                        />
-                        <small>
-                          Leave empty when the Git remote is already on github.com; it is read from
-                          the remote automatically.
-                        </small>
-                      </label>
-                      <label>
-                        GitHub API address (optional)
-                        <input
-                          aria-label="GitHub API address"
-                          value={githubApiInput}
-                          placeholder="https://api.github.com"
-                          autoComplete="off"
-                          onChange={(e) => {
-                            setGithubApiInput(e.target.value);
-                            setRepoMsg(null);
-                            setRepoPanel(null);
-                          }}
-                        />
-                        <small>Only for GitHub Enterprise servers. Empty uses github.com.</small>
-                      </label>
-                      {repoSwitchPending && (
-                        <p className="section-hint">
-                          Pick an empty repository: meetings published earlier stay in the old
-                          repository and their issues are not moved.
-                        </p>
-                      )}
-                      {repoMessage}
-                      <div className="actions">
-                        <button
-                          type="button"
-                          className="btn btn-small btn-ghost"
-                          disabled={repoBusy || repoLinkDirty}
-                          title={
-                            repoLinkDirty ? "Save the repository link before testing." : undefined
-                          }
-                          onClick={() => void testGithubLink()}
-                        >
-                          Test access
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          disabled={repoBusy || !repoLinkDirty}
-                          onClick={(e) => void saveGithubLink(false, e.currentTarget)}
-                        >
-                          Save link
-                        </button>
-                      </div>
+                        disabled={!integrationsLoaded}
+                        disabledReason={
+                          !integrationsLoaded || currentRepo?.remote || currentRepo?.githubRepo
+                            ? undefined
+                            : UNCONFIGURED_TARGET_HINT.github
+                        }
+                        onChange={(publish) => setTargets({ github: { ...githubTarget, publish } })}
+                      />
                     </div>
                   </div>
                 )}
-                <div className="form" style={{ marginTop: "0.75rem" }}>
-                  <div className="field-block">
-                    <div className="field-label-row">
-                      <label htmlFor={reportFolderInputId}>Folder for meeting reports</label>
-                      <HelpPopover
-                        title="Report folder"
-                        text="Relative folder inside the Git repository where Markdown reports are committed (use forward slashes)."
-                        recommended="meetings"
-                      />
-                    </div>
-                    <input
-                      id={reportFolderInputId}
-                      value={githubTarget.path}
-                      onChange={(e) =>
-                        setTargets({ github: { ...githubTarget, path: e.target.value } })
-                      }
-                    />
-                    <FieldProblems issues={issues} path="targets.github.path" />
-                  </div>
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={githubTarget.issues !== false}
-                      onChange={(e) =>
-                        setTargets({
-                          github: {
-                            ...githubTarget,
-                            issues: e.target.checked ? undefined : false,
-                          },
-                        })
-                      }
-                    />
-                    Create GitHub issues for tasks and write back approved status changes
-                  </label>
-                  <div className="field-group">
-                    <span className="field-label">When to publish</span>
-                    <RuleChoice
-                      name="GitHub"
-                      target="github"
-                      value={resolvePublishRule(githubTarget.publish, globalRules.github).mode}
-                      inherit={inheritOf(githubTarget.publish, globalRules.github, () =>
-                        setTargets({ github: { ...githubTarget, publish: undefined } }),
-                      )}
-                      disabled={!integrationsLoaded}
-                      disabledReason={
-                        !integrationsLoaded || currentRepo?.remote || currentRepo?.githubRepo
-                          ? undefined
-                          : UNCONFIGURED_TARGET_HINT.github
-                      }
-                      onChange={(publish) => setTargets({ github: { ...githubTarget, publish } })}
-                    />
-                  </div>
-                </div>
               </fieldset>
 
               <fieldset>
@@ -1736,21 +1764,22 @@ export function ProjectSettingsModal({
                   <label className="check" style={{ margin: 0 }}>
                     <input
                       type="checkbox"
-                      checked={discordRef != null}
+                      checked={discordEnabled}
                       onChange={(e) => {
-                        if (!e.target.checked) {
-                          setWebhookInput("");
-                          setWebhookMsg(null);
-                          setBotCheck(null);
-                          setBotCheckError(null);
+                        if (e.target.checked) {
+                          setTargets({
+                            discord: { ...discordView, publish: undefined },
+                          });
+                        } else if (
+                          discordRef?.bot &&
+                          (!discordRef.bot.guild.trim() || !discordRef.bot.channel.trim())
+                        ) {
+                          setTargets({ discord: null });
+                        } else if (discordRef) {
+                          setTargets({
+                            discord: { ...discordRef, publish: "off" },
+                          });
                         }
-                        setTargets({
-                          discord: e.target.checked
-                            ? {
-                                webhook: `cred:discord/${cycle.id.toLowerCase()}`,
-                              }
-                            : null,
-                        });
                       }}
                     />
                     Post a summary to a Discord channel
@@ -1767,271 +1796,261 @@ export function ProjectSettingsModal({
                 </div>
                 {openTargets.discord && (
                   <div className="form" style={{ marginTop: "0.75rem" }}>
-                    {discordRef ? (
-                      <>
-                        <div className="field-group">
-                          <span className="field-label">Delivery mode</span>
-                          <div
-                            className="rule-switch"
-                            role="radiogroup"
-                            aria-label="Discord delivery mode"
-                          >
-                            {(["webhook", "bot"] as const).map((mode, i) => {
-                              const on = (discordRef.bot !== undefined) === (mode === "bot");
-                              return (
-                                <button
-                                  key={mode}
-                                  ref={(el) => {
-                                    modeRefs.current[i] = el;
-                                  }}
-                                  type="button"
-                                  role="radio"
-                                  aria-checked={on}
-                                  tabIndex={on ? 0 : -1}
-                                  className={on ? "btn btn-small" : "btn btn-small btn-ghost"}
-                                  onClick={() => !on && setDiscordMode(mode)}
-                                  onKeyDown={(e) => onModeKey(e, i)}
-                                >
-                                  {mode === "bot" ? "Bot" : "Webhook"}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <FieldProblems issues={issues} path="targets.discord" />
-                        </div>
-
-                        {discordRef.bot ? (
-                          <>
-                            <label>
-                              Bot token reference
-                              <input
-                                value={discordRef.bot.token}
-                                placeholder={`cred:discord-bot/${slug}`}
-                                onChange={(e) => patchBot({ token: e.target.value })}
-                              />
-                              <small>
-                                The name of a secret in the Windows Credential Manager, written
-                                cred:name. Store the bot token in Settings &gt; Connectors.
-                              </small>
-                            </label>
-                            <FieldProblems issues={issues} path="targets.discord.bot.token" />
-                            <div className="form-row">
-                              <label>
-                                Server (guild) id
-                                <input
-                                  value={discordRef.bot.guild}
-                                  inputMode="numeric"
-                                  placeholder="111111111111111111"
-                                  onChange={(e) => patchBot({ guild: e.target.value })}
-                                />
-                              </label>
-                              <label>
-                                Channel id
-                                <input
-                                  value={discordRef.bot.channel}
-                                  inputMode="numeric"
-                                  placeholder="222222222222222222"
-                                  onChange={(e) => patchBot({ channel: e.target.value })}
-                                />
-                              </label>
-                            </div>
-                            <FieldProblems issues={issues} path="targets.discord.bot.guild" />
-                            <FieldProblems issues={issues} path="targets.discord.bot.channel" />
-                            <label className="check">
-                              <input
-                                type="checkbox"
-                                checked={discordRef.bot.thread}
-                                onChange={(e) => patchBot({ thread: e.target.checked })}
-                              />
-                              Open one thread per meeting under the summary
-                            </label>
-                            <label className="check">
-                              <input
-                                type="checkbox"
-                                checked={discordRef.bot.editOnCorrection}
-                                onChange={(e) => patchBot({ editOnCorrection: e.target.checked })}
-                              />
-                              Edit the summary when a correction is published
-                            </label>
-                            <div className="actions">
-                              <button
-                                className="btn btn-small btn-ghost"
-                                type="button"
-                                disabled={botChecking}
-                                onClick={checkDiscordBot}
-                              >
-                                {botChecking ? "Checking…" : "Check channel & permissions"}
-                              </button>
-                            </div>
-                            {botCheckError && (
-                              <p className="error" role="alert">
-                                {botCheckError}
-                              </p>
-                            )}
-                            {botCheck && (
-                              <div
-                                className={botCheck.ok ? "secret-result" : "error"}
-                                role={botCheck.ok ? "status" : "alert"}
-                              >
-                                <p>{botCheck.message}</p>
-                                {botCheck.missing.length > 0 && (
-                                  <p>Missing permissions: {botCheck.missing.join(", ")}.</p>
-                                )}
-                              </div>
-                            )}
-                            <DiscordInviteBox compact />
-                          </>
-                        ) : (
-                          <>
-                            <div className="field-block">
-                              <div className="field-label-row">
-                                <label htmlFor={webhookRefInputId}>
-                                  Webhook credential reference
-                                </label>
-                                <HelpPopover
-                                  title="Credential reference"
-                                  text="Use cred:name to reference a Discord webhook stored safely in Windows Credential Manager. Never paste raw webhook URLs here."
-                                  recommended="cred:discord/project"
-                                />
-                              </div>
-                              <input
-                                id={webhookRefInputId}
-                                value={discordRef.webhook ?? ""}
-                                placeholder={`cred:discord/${slug}`}
-                                onChange={(e) =>
-                                  setTargets({
-                                    discord: { ...discordRef, webhook: e.target.value },
-                                  })
-                                }
-                              />
-                              <FieldProblems issues={issues} path="targets.discord.webhook" />
-                            </div>
-
-                            {validWebhookRef && (
-                              <div
-                                className="secret-form"
-                                role="form"
-                                aria-label={`Webhook for ${trimmedWebhookRef}`}
-                              >
-                                <p className="token-state">
-                                  {isWebhookSet
-                                    ? matchedSecret?.masked
-                                      ? `Webhook stored: ${matchedSecret.masked}`
-                                      : "Webhook stored"
-                                    : "No webhook stored"}
-                                </p>
-                                <label htmlFor={webhookSecretInputId}>
-                                  Discord webhook URL
-                                  <input
-                                    id={webhookSecretInputId}
-                                    aria-label={`Webhook for ${trimmedWebhookRef}`}
-                                    type="password"
-                                    autoComplete="off"
-                                    spellCheck={false}
-                                    value={webhookInput}
-                                    placeholder={
-                                      isWebhookSet
-                                        ? "Enter a new value to replace it"
-                                        : "https://discord.com/api/webhooks/…"
-                                    }
-                                    onChange={(e) => {
-                                      setWebhookInput(e.target.value);
-                                      setWebhookMsg(null);
-                                    }}
-                                  />
-                                  <small>
-                                    Stored in Windows Credential Manager under {trimmedWebhookRef};
-                                    the URL is never written to Git or shown again.
-                                  </small>
-                                </label>
-                                {webhookMsg && (
-                                  <p
-                                    className={
-                                      webhookMsg.kind === "error" ? "error" : "secret-result"
-                                    }
-                                    role={webhookMsg.kind === "error" ? "alert" : "status"}
-                                  >
-                                    {webhookMsg.text}
-                                  </p>
-                                )}
-                                <div className="actions">
-                                  <button
-                                    type="button"
-                                    className="btn btn-small btn-ghost"
-                                    disabled={!isWebhookSet || webhookBusy}
-                                    onClick={() => void testDiscordSecret()}
-                                  >
-                                    Test webhook
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-small btn-ghost"
-                                    disabled={!isWebhookSet || webhookBusy}
-                                    onClick={() => void clearDiscordWebhook()}
-                                  >
-                                    Clear
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-small"
-                                    disabled={webhookInput.trim() === "" || webhookBusy}
-                                    onClick={() => void storeDiscordWebhook()}
-                                  >
-                                    Store
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-                          </>
-                        )}
-
-                        <label>
-                          Message template
-                          <select
-                            aria-label="Discord template"
-                            value={discordRef.template ?? ""}
-                            onChange={(e) =>
-                              setTargets({
-                                discord: { ...discordRef, template: e.target.value || undefined },
-                              })
-                            }
-                          >
-                            <option value="">Same as report</option>
-                            {templateNames.map((n) => (
-                              <option key={n} value={n}>
-                                {n}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <div className="field-group">
-                          <span className="field-label">When to publish</span>
-                          <RuleChoice
-                            name="Discord"
-                            target="discord"
-                            value={resolvePublishRule(discordRef.publish, globalRules.discord).mode}
-                            inherit={inheritOf(discordRef.publish, globalRules.discord, () =>
-                              setTargets({ discord: { ...discordRef, publish: undefined } }),
-                            )}
-                            disabled={!integrationsLoaded}
-                            disabledReason={
-                              !integrationsLoaded || isDiscordConfigured(discordRef, isWebhookSet)
-                                ? undefined
-                                : UNCONFIGURED_TARGET_HINT.discord
-                            }
-                            onChange={(publish) =>
-                              setTargets({ discord: { ...discordRef, publish } })
-                            }
-                          />
-                        </div>
-                      </>
-                    ) : (
+                    {!discordEnabled && (
                       <p className="section-hint">
-                        Discord publishing is disabled for this project. Enable &ldquo;Post a
-                        summary to a Discord channel&rdquo; above to configure a webhook or bot,
-                        message template, and publishing rule.
+                        Discord publishing is currently off. You can fill in and save your webhook
+                        or bot settings below, then enable publishing above when ready.
                       </p>
                     )}
+                    <div className="field-group">
+                      <span className="field-label">Delivery mode</span>
+                      <div
+                        className="rule-switch"
+                        role="radiogroup"
+                        aria-label="Discord delivery mode"
+                      >
+                        {(["webhook", "bot"] as const).map((mode, i) => {
+                          const on = (discordView.bot !== undefined) === (mode === "bot");
+                          return (
+                            <button
+                              key={mode}
+                              ref={(el) => {
+                                modeRefs.current[i] = el;
+                              }}
+                              type="button"
+                              role="radio"
+                              aria-checked={on}
+                              tabIndex={on ? 0 : -1}
+                              className={on ? "btn btn-small" : "btn btn-small btn-ghost"}
+                              onClick={() => !on && setDiscordMode(mode)}
+                              onKeyDown={(e) => onModeKey(e, i)}
+                            >
+                              {mode === "bot" ? "Bot" : "Webhook"}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <FieldProblems issues={issues} path="targets.discord" />
+                    </div>
+
+                    {discordView.bot ? (
+                      <>
+                        <label>
+                          Bot token reference
+                          <input
+                            value={discordView.bot.token}
+                            placeholder={`cred:discord-bot/${slug}`}
+                            onChange={(e) => patchBot({ token: e.target.value })}
+                          />
+                          <small>
+                            The name of a secret in the Windows Credential Manager, written
+                            cred:name. Store the bot token in Settings &gt; Connectors.
+                          </small>
+                        </label>
+                        <FieldProblems issues={issues} path="targets.discord.bot.token" />
+                        <div className="form-row">
+                          <label>
+                            Server (guild) id
+                            <input
+                              value={discordView.bot.guild}
+                              inputMode="numeric"
+                              placeholder="111111111111111111"
+                              onChange={(e) => patchBot({ guild: e.target.value })}
+                            />
+                          </label>
+                          <label>
+                            Channel id
+                            <input
+                              value={discordView.bot.channel}
+                              inputMode="numeric"
+                              placeholder="222222222222222222"
+                              onChange={(e) => patchBot({ channel: e.target.value })}
+                            />
+                          </label>
+                        </div>
+                        <FieldProblems issues={issues} path="targets.discord.bot.guild" />
+                        <FieldProblems issues={issues} path="targets.discord.bot.channel" />
+                        <label className="check">
+                          <input
+                            type="checkbox"
+                            checked={discordView.bot.thread}
+                            onChange={(e) => patchBot({ thread: e.target.checked })}
+                          />
+                          Open one thread per meeting under the summary
+                        </label>
+                        <label className="check">
+                          <input
+                            type="checkbox"
+                            checked={discordView.bot.editOnCorrection}
+                            onChange={(e) => patchBot({ editOnCorrection: e.target.checked })}
+                          />
+                          Edit the summary when a correction is published
+                        </label>
+                        <div className="actions">
+                          <button
+                            className="btn btn-small btn-ghost"
+                            type="button"
+                            disabled={botChecking}
+                            onClick={checkDiscordBot}
+                          >
+                            {botChecking ? "Checking…" : "Check channel & permissions"}
+                          </button>
+                        </div>
+                        {botCheckError && (
+                          <p className="error" role="alert">
+                            {botCheckError}
+                          </p>
+                        )}
+                        {botCheck && (
+                          <div
+                            className={botCheck.ok ? "secret-result" : "error"}
+                            role={botCheck.ok ? "status" : "alert"}
+                          >
+                            <p>{botCheck.message}</p>
+                            {botCheck.missing.length > 0 && (
+                              <p>Missing permissions: {botCheck.missing.join(", ")}.</p>
+                            )}
+                          </div>
+                        )}
+                        <DiscordInviteBox compact />
+                      </>
+                    ) : (
+                      <>
+                        <div className="field-block">
+                          <div className="field-label-row">
+                            <label htmlFor={webhookRefInputId}>Webhook credential reference</label>
+                            <HelpPopover
+                              title="Credential reference"
+                              text="Use cred:name to reference a Discord webhook stored safely in Windows Credential Manager. Never paste raw webhook URLs here."
+                              recommended="cred:discord/project"
+                            />
+                          </div>
+                          <input
+                            id={webhookRefInputId}
+                            value={discordView.webhook ?? ""}
+                            placeholder={`cred:discord/${slug}`}
+                            onChange={(e) =>
+                              setTargets({
+                                discord: { ...discordView, webhook: e.target.value },
+                              })
+                            }
+                          />
+                          <FieldProblems issues={issues} path="targets.discord.webhook" />
+                        </div>
+
+                        {validWebhookRef && (
+                          <div
+                            className="secret-form"
+                            role="form"
+                            aria-label={`Webhook for ${trimmedWebhookRef}`}
+                          >
+                            <p className="token-state">
+                              {isWebhookSet
+                                ? matchedSecret?.masked
+                                  ? `Webhook stored: ${matchedSecret.masked}`
+                                  : "Webhook stored"
+                                : "No webhook stored"}
+                            </p>
+                            <label htmlFor={webhookSecretInputId}>
+                              Discord webhook URL
+                              <input
+                                id={webhookSecretInputId}
+                                aria-label={`Webhook for ${trimmedWebhookRef}`}
+                                type="password"
+                                autoComplete="off"
+                                spellCheck={false}
+                                value={webhookInput}
+                                placeholder={
+                                  isWebhookSet
+                                    ? "Enter a new value to replace it"
+                                    : "https://discord.com/api/webhooks/…"
+                                }
+                                onChange={(e) => {
+                                  setWebhookInput(e.target.value);
+                                  setWebhookMsg(null);
+                                }}
+                              />
+                              <small>
+                                Stored in Windows Credential Manager under {trimmedWebhookRef}; the
+                                URL is never written to Git or shown again.
+                              </small>
+                            </label>
+                            {webhookMsg && (
+                              <p
+                                className={webhookMsg.kind === "error" ? "error" : "secret-result"}
+                                role={webhookMsg.kind === "error" ? "alert" : "status"}
+                              >
+                                {webhookMsg.text}
+                              </p>
+                            )}
+                            <div className="actions">
+                              <button
+                                type="button"
+                                className="btn btn-small btn-ghost"
+                                disabled={!isWebhookSet || webhookBusy}
+                                onClick={() => void testDiscordSecret()}
+                              >
+                                Test webhook
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-small btn-ghost"
+                                disabled={!isWebhookSet || webhookBusy}
+                                onClick={() => void clearDiscordWebhook()}
+                              >
+                                Clear
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-small"
+                                disabled={webhookInput.trim() === "" || webhookBusy}
+                                onClick={() => void storeDiscordWebhook()}
+                              >
+                                Store
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    <label>
+                      Message template
+                      <select
+                        aria-label="Discord template"
+                        value={discordView.template ?? ""}
+                        onChange={(e) =>
+                          setTargets({
+                            discord: { ...discordView, template: e.target.value || undefined },
+                          })
+                        }
+                      >
+                        <option value="">Same as report</option>
+                        {templateNames.map((n) => (
+                          <option key={n} value={n}>
+                            {n}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="field-group">
+                      <span className="field-label">When to publish</span>
+                      <RuleChoice
+                        name="Discord"
+                        target="discord"
+                        value={resolvePublishRule(discordView.publish, globalRules.discord).mode}
+                        inherit={inheritOf(discordView.publish, globalRules.discord, () =>
+                          setTargets({ discord: { ...discordView, publish: undefined } }),
+                        )}
+                        disabled={!integrationsLoaded}
+                        disabledReason={
+                          !integrationsLoaded || isDiscordConfigured(discordView, isWebhookSet)
+                            ? undefined
+                            : UNCONFIGURED_TARGET_HINT.discord
+                        }
+                        onChange={(publish) => setTargets({ discord: { ...discordView, publish } })}
+                      />
+                    </div>
                   </div>
                 )}
               </fieldset>
@@ -2050,18 +2069,23 @@ export function ProjectSettingsModal({
                   <label className="check" style={{ margin: 0 }}>
                     <input
                       type="checkbox"
-                      checked={notion != null}
-                      onChange={(e) =>
-                        setTargets({
-                          notion: e.target.checked
-                            ? {
-                                token: `cred:notion/${slug}`,
-                                database: "",
-                                properties: { title: "Name", key: "BBB key" },
-                              }
-                            : null,
-                        })
-                      }
+                      checked={notionEnabled}
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          setTargets({
+                            notion: { ...notionView, publish: undefined },
+                          });
+                        } else if (
+                          !notion ||
+                          (notion.database.trim() === "" && (notion.dataSource ?? "").trim() === "")
+                        ) {
+                          setTargets({ notion: null });
+                        } else {
+                          setTargets({
+                            notion: { ...notion, publish: "off" },
+                          });
+                        }
+                      }}
                     />
                     Export tasks to a Notion database
                   </label>
@@ -2077,23 +2101,22 @@ export function ProjectSettingsModal({
                 </div>
                 {openTargets.notion && (
                   <div className="form" style={{ marginTop: "0.75rem" }}>
-                    {notion ? (
-                      <NotionTargetFields
-                        cycleId={cycleId}
-                        notion={notion}
-                        globalRule={globalRules.notion}
-                        rulesLoading={!integrationsLoaded}
-                        connectionDirty={notionConnectionDirty}
-                        issues={issues}
-                        onChange={(next) => setTargets({ notion: next })}
-                      />
-                    ) : (
+                    {!notionEnabled && (
                       <p className="section-hint">
-                        Notion task export is disabled for this project. Enable &ldquo;Export tasks
-                        to a Notion database&rdquo; above to configure the integration token,
-                        database ID, property mapping, and publishing rule.
+                        Notion task export is currently off. You can fill in and save your
+                        integration token, database ID, and property mapping below, then enable
+                        publishing above when ready.
                       </p>
                     )}
+                    <NotionTargetFields
+                      cycleId={cycleId}
+                      notion={notionView}
+                      globalRule={globalRules.notion}
+                      rulesLoading={!integrationsLoaded}
+                      connectionDirty={notionConnectionDirty}
+                      issues={issues}
+                      onChange={(next) => setTargets({ notion: next })}
+                    />
                   </div>
                 )}
               </fieldset>
