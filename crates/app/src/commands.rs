@@ -150,6 +150,19 @@ pub fn recording_state(state: State<'_, AppState>) -> RecordingState {
     state.recorder.current()
 }
 
+/// Resolve the human-readable project name for `cycle_id` from configured cycle repositories.
+/// Returns `None` when `cycle_id` is absent/blank or not found (never returns the raw id).
+fn resolve_project_name(
+    repos: &[crate::settings::CycleRepoSetting],
+    cycle_id: Option<&str>,
+) -> Option<String> {
+    let trimmed = cycle_id.map(str::trim).filter(|c| !c.is_empty())?;
+    cycles::list_cycles(repos)
+        .into_iter()
+        .find(|c| c.id == trimmed)
+        .map(|c| c.name)
+}
+
 #[tauri::command]
 pub fn start_recording(
     app: AppHandle,
@@ -169,7 +182,10 @@ pub fn start_recording(
     let root = state.recordings_root()?;
     // The tabs on offer that were not chosen stay out of this recording.
     let chosen = req.source_ids.clone();
-    state.recorder.start(&root, req, report.clone())?;
+    let project_name = resolve_project_name(&repos, report.cycle_id.as_deref());
+    state
+        .recorder
+        .start_with_project_name(&root, req, report.clone(), project_name)?;
     state.browser().begin_recording(&chosen);
     state.browser().sync_recording(state.recorder.meeting_id());
     // Best effort from here on: the recording is running.
@@ -208,10 +224,41 @@ pub async fn continue_recording(app: AppHandle, req: ContinueRecordingRequest) -
             req.abort_processing,
         )?;
         let chosen = req.source_ids.clone();
+        let repos = state.cycle_repos();
+        let cycle_id = state
+            .with_store(|s| {
+                let from_report = match s.get_report_settings(&req.meeting_id) {
+                    Ok(r) => r.and_then(|r| r.cycle_id),
+                    Err(e) => {
+                        tracing::warn!(
+                            meeting = %req.meeting_id,
+                            error = %e,
+                            "could not read report settings for continuation"
+                        );
+                        None
+                    }
+                }
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+                Ok(from_report.or_else(|| {
+                    s.get_publication(&req.meeting_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.cycle_id.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                }))
+            })
+            .ok()
+            .flatten();
+        let project_name = resolve_project_name(&repos, cycle_id.as_deref());
         // Start recording first: a failed start must not cost the user a queued or running job.
-        state
-            .recorder
-            .continue_meeting(&root, &req.meeting_id, req.source_ids, action)?;
+        state.recorder.continue_meeting_with_project_name(
+            &root,
+            &req.meeting_id,
+            req.source_ids,
+            action,
+            project_name,
+        )?;
         if let Err(e) = state
             .processing()
             .commit_continuation(&req.meeting_id, action)
@@ -853,5 +900,34 @@ mod tests {
         assert_eq!(outcome, StopAutoProcessOutcome::Skipped);
         assert!(!failed_called);
         assert_eq!(proc.queue_state().unwrap().jobs.len(), 1);
+    }
+
+    #[test]
+    fn resolve_project_name_trims_maps_known_cycle_and_returns_none_for_unknown_or_blank() {
+        let dir = test_tmp::TestDir::new("w5b-resolve-project-name");
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(repo_dir.join("cycles/NOMAD")).unwrap();
+        std::fs::write(
+            repo_dir.join("cycles/NOMAD/cycle.yaml"),
+            "id: NOMAD\nname: Nomad Project\n",
+        )
+        .unwrap();
+        let repos = vec![crate::settings::CycleRepoSetting {
+            id: "r1".into(),
+            path: repo_dir.to_string_lossy().into_owned(),
+            remote: None,
+            kind: crate::settings::RepoKind::Local,
+            github_repo: None,
+            github_api: None,
+        }];
+
+        assert_eq!(
+            resolve_project_name(&repos, Some("  NOMAD  ")).as_deref(),
+            Some("Nomad Project")
+        );
+        // Unknown cycle id must resolve to None (never leak raw id into project_name).
+        assert_eq!(resolve_project_name(&repos, Some("UNKNOWN")), None);
+        assert_eq!(resolve_project_name(&repos, Some("   ")), None);
+        assert_eq!(resolve_project_name(&repos, None), None);
     }
 }

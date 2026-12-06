@@ -284,8 +284,15 @@ export function Main() {
           </button>
           {recording.status === "recording" && (
             <p className="side-live">
-              <span className="dot dot-live" aria-hidden="true" /> REC{" "}
-              {formatDuration(recording.elapsedMs)}
+              <span className="side-live-time">
+                <span className="dot dot-live" aria-hidden="true" /> REC{" "}
+                {formatDuration(recording.elapsedMs)}
+              </span>
+              {recording.projectName && (
+                <span className="side-live-project" title={recording.projectName}>
+                  {recording.projectName}
+                </span>
+              )}
             </p>
           )}
         </div>

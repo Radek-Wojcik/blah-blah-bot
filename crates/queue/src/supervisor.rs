@@ -90,12 +90,26 @@ struct StartingMark<'a> {
     starting: &'a Mutex<Option<String>>,
     preempt: &'a Mutex<HashSet<String>>,
     meeting_id: &'a str,
+    handed_off: bool,
+}
+
+impl StartingMark<'_> {
+    /// Marks that ownership of cancellation/preemption tracking has been handed off to
+    /// `active_cancel` (and `starting` was already cleared under `active_cancel`).
+    fn mark_handed_off(&mut self) {
+        self.handed_off = true;
+    }
 }
 
 impl Drop for StartingMark<'_> {
     fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
         if let Ok(mut s) = self.starting.lock() {
-            *s = None;
+            if s.as_deref() == Some(self.meeting_id) {
+                *s = None;
+            }
         }
         if let Ok(mut p) = self.preempt.lock() {
             p.remove(self.meeting_id);
@@ -153,6 +167,9 @@ pub enum StepOutcome {
     /// A running stage was cleanly interrupted so a forced job can run immediately; the
     /// interrupted stage was reset to `Pending` and will resume later without data loss.
     Preempted { stage: Stage },
+    /// The job is paused by the user; completed stages are preserved and the interrupted stage
+    /// (if any) was reset to `Pending` until resumed.
+    Paused { stage: Stage },
     /// Another stage is running; only one model process may exist.
     Busy,
     /// The job is blocked by an earlier failure.
@@ -214,8 +231,14 @@ pub struct Supervisor {
     /// Meetings whose currently running stage was preempted by a forced job and should be
     /// cleanly re-queued (reset to `Pending`) instead of aborted.
     preempt_requested: Mutex<HashSet<String>>,
+    /// Meetings whose currently running stage was paused by the user and should be cleanly
+    /// interrupted (reset to `Pending`) while keeping finished stages intact.
+    pause_requested: Mutex<HashSet<String>>,
     /// Meeting whose step is starting but does not hold the run lock yet.
     starting: Mutex<Option<String>>,
+    /// Per-meeting locks serializing `pause_job` and `resume_job` so concurrent requests on
+    /// the same meeting cannot interleave across the `running` wait.
+    meeting_ops: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Why each job is waiting, for the queue screen.
     waiting: Mutex<HashMap<String, String>>,
     /// Jobs explicitly forced by the user to bypass schedule and GPU guard checks, mapped to a
@@ -242,7 +265,9 @@ impl Supervisor {
             active_cancel: Mutex::new(None),
             cancel_requested: Mutex::new(HashSet::new()),
             preempt_requested: Mutex::new(HashSet::new()),
+            pause_requested: Mutex::new(HashSet::new()),
             starting: Mutex::new(None),
+            meeting_ops: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             forced: Mutex::new(HashMap::new()),
             force_seq: AtomicU64::new(1),
@@ -267,6 +292,24 @@ impl Supervisor {
 
     fn store(&self) -> Result<MutexGuard<'_, Store>, QueueError> {
         self.store.lock().map_err(|_| QueueError::Poisoned)
+    }
+
+    fn meeting_op_lock(&self, meeting_id: &str) -> Result<Arc<Mutex<()>>, QueueError> {
+        let mut map = self.meeting_ops.lock().map_err(|_| QueueError::Poisoned)?;
+        Ok(map
+            .entry(meeting_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
+    /// Whether a stage for `meeting_id` is currently executing and has not been signalled to
+    /// stop (used to drop trailing progress lines after cancel/pause).
+    pub fn is_stage_active(&self, meeting_id: &str) -> bool {
+        self.active_cancel.lock().ok().is_some_and(|active| {
+            active
+                .as_ref()
+                .is_some_and(|(id, flag)| id == meeting_id && !flag.load(Ordering::SeqCst))
+        })
     }
 
     /// Create a job for a meeting. Returns whether a new job was created (an existing job
@@ -386,15 +429,22 @@ impl Supervisor {
         if let Ok(mut requested) = self.cancel_requested.lock() {
             requested.insert(meeting_id.to_string());
         }
-        let mut stage_of_this_meeting = false;
-        if let Ok(active) = self.active_cancel.lock() {
+        let stage_of_this_meeting = {
+            let active = self
+                .active_cancel
+                .lock()
+                .map_err(|_| QueueError::Poisoned)?;
             if let Some((active_id, flag)) = active.as_ref() {
                 if active_id == meeting_id {
                     flag.store(true, Ordering::SeqCst);
-                    stage_of_this_meeting = true;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                self.starting.lock().ok().and_then(|s| s.clone()).as_deref() == Some(meeting_id)
             }
-        }
+        };
         // Only a stage of this very meeting is waited for; a stage of another meeting must
         // not block the abort.
         let deleted = if stage_of_this_meeting {
@@ -409,9 +459,102 @@ impl Supervisor {
         if let Ok(mut preempted) = self.preempt_requested.lock() {
             preempted.remove(meeting_id);
         }
+        if let Ok(mut paused) = self.pause_requested.lock() {
+            paused.remove(meeting_id);
+        }
         self.set_waiting(meeting_id, None);
         self.clear_force(meeting_id);
+        if let Ok(mut ops) = self.meeting_ops.lock() {
+            if ops
+                .get(meeting_id)
+                .is_some_and(|l| Arc::strong_count(l) == 1)
+            {
+                ops.remove(meeting_id);
+            }
+        }
         Ok(deleted)
+    }
+
+    /// Pause a job (running, waiting, or queued). If a stage of `meeting_id` is currently
+    /// running, signals cooperative cancellation (reusing the cancel path) and waits until the
+    /// worker exits cleanly; completed stages stay `Done` and the interrupted stage is reset to
+    /// `Pending` without consuming an attempt. Returns `Err(QueueError::NoJob)` when no job
+    /// exists (including if cancelled while waiting), and `Ok(false)` when the job is already
+    /// finished or failed.
+    pub fn pause_job(&self, meeting_id: &str) -> Result<bool, QueueError> {
+        let op_lock = self.meeting_op_lock(meeting_id)?;
+        let _op_guard = op_lock.lock().map_err(|_| QueueError::Poisoned)?;
+        {
+            let store = self.store()?;
+            let job = store
+                .get_job(meeting_id)?
+                .ok_or_else(|| QueueError::NoJob(meeting_id.to_string()))?;
+            if matches!(next_step(&job), Next::Finished | Next::Failed { .. }) {
+                return Ok(false);
+            }
+            store.set_job_paused(meeting_id, true, now_ms())?;
+        }
+        if let Ok(mut requested) = self.pause_requested.lock() {
+            requested.insert(meeting_id.to_string());
+        }
+        let stage_of_this_meeting = {
+            let active = self
+                .active_cancel
+                .lock()
+                .map_err(|_| QueueError::Poisoned)?;
+            if let Some((active_id, flag)) = active.as_ref() {
+                if active_id == meeting_id {
+                    flag.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                self.starting.lock().ok().and_then(|s| s.clone()).as_deref() == Some(meeting_id)
+            }
+        };
+        if stage_of_this_meeting {
+            let _guard = self.running.lock().map_err(|_| QueueError::Poisoned)?;
+        }
+        if let Ok(mut requested) = self.pause_requested.lock() {
+            requested.remove(meeting_id);
+        }
+        if let Ok(mut preempted) = self.preempt_requested.lock() {
+            preempted.remove(meeting_id);
+        }
+        self.set_waiting(meeting_id, None);
+        self.clear_force(meeting_id);
+        // Re-verify the job after releasing `running`: it may have been cancelled, finished, or
+        // failed while we were waiting for the worker to exit.
+        let store = self.store()?;
+        let job = store
+            .get_job(meeting_id)?
+            .ok_or_else(|| QueueError::NoJob(meeting_id.to_string()))?;
+        if matches!(next_step(&job), Next::Finished | Next::Failed { .. }) {
+            if job.paused {
+                store.set_job_paused(meeting_id, false, now_ms())?;
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Resume a paused job so it re-enters the active queue, continuing from its first
+    /// unfinished stage. Returns `Err(QueueError::NoJob)` when no job exists, and `Ok(false)`
+    /// when the job is not paused or is already finished/failed.
+    pub fn resume_job(&self, meeting_id: &str) -> Result<bool, QueueError> {
+        let op_lock = self.meeting_op_lock(meeting_id)?;
+        let _op_guard = op_lock.lock().map_err(|_| QueueError::Poisoned)?;
+        let store = self.store()?;
+        let job = store
+            .get_job(meeting_id)?
+            .ok_or_else(|| QueueError::NoJob(meeting_id.to_string()))?;
+        if !job.paused || matches!(next_step(&job), Next::Finished | Next::Failed { .. }) {
+            return Ok(false);
+        }
+        store.set_job_paused(meeting_id, false, now_ms())?;
+        store.set_job_schedule(meeting_id, None)?;
+        Ok(true)
     }
 
     /// Run after a start: stages left `running` by a crash go back to pending, unless they
@@ -536,36 +679,45 @@ impl Supervisor {
             Next::Run { stage } => stage,
         };
 
+        if job.paused {
+            self.set_waiting(meeting_id, None);
+            return Ok(StepOutcome::Paused { stage });
+        }
+
         let forced = opts.force_gpu || self.is_forced(meeting_id);
         let now = opts.now_unix_ms.unwrap_or_else(now_ms);
-        if let Some(scheduled_unix_ms) = job.scheduled_unix_ms {
-            if scheduled_unix_ms > now {
-                if forced {
-                    self.store()?.set_job_schedule(meeting_id, None)?;
-                } else {
-                    self.set_waiting(meeting_id, None);
-                    return Ok(StepOutcome::Scheduled {
-                        meeting_id: meeting_id.to_string(),
-                        scheduled_unix_ms,
-                    });
-                }
+        let clear_schedule = if let Some(scheduled_unix_ms) = job.scheduled_unix_ms {
+            if scheduled_unix_ms > now && !forced {
+                self.set_waiting(meeting_id, None);
+                return Ok(StepOutcome::Scheduled {
+                    meeting_id: meeting_id.to_string(),
+                    scheduled_unix_ms,
+                });
             }
-        }
+            true
+        } else {
+            false
+        };
 
         if let Ok(mut s) = self.starting.lock() {
             *s = Some(meeting_id.to_string());
         }
-        let _starting = StartingMark {
+        let mut starting_mark = StartingMark {
             starting: &self.starting,
             preempt: &self.preempt_requested,
             meeting_id,
+            handed_off: false,
         };
         let kind = match self.plan(meeting_id, &job, stage)? {
             Plan::Run(kind) => kind,
             Plan::Skip(note) => {
                 self.set_waiting(meeting_id, None);
-                self.store()?
-                    .mark_stage_skipped(meeting_id, stage.as_str(), &note, now_ms())?;
+                let store = self.store()?;
+                if clear_schedule {
+                    store.set_job_schedule(meeting_id, None)?;
+                }
+                store.mark_stage_skipped(meeting_id, stage.as_str(), &note, now_ms())?;
+                drop(store);
                 self.emit(QueueEvent::StageDone {
                     meeting_id: meeting_id.to_string(),
                     stage,
@@ -593,10 +745,21 @@ impl Supervisor {
         let Ok(_guard) = self.running.try_lock() else {
             return Ok(StepOutcome::Busy);
         };
-        // Register the cancel flag at once, so an abort can reach this stage from here on.
+        // Register the cancel flag before clearing `starting` and before checking any pending
+        // cancel/pause/preempt state, so no concurrent request can slip through the hand-off.
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(mut active) = self.active_cancel.lock() {
+        {
+            let mut active = self
+                .active_cancel
+                .lock()
+                .map_err(|_| QueueError::Poisoned)?;
             *active = Some((meeting_id.to_string(), cancel.clone()));
+            if let Ok(mut s) = self.starting.lock() {
+                if s.as_deref() == Some(meeting_id) {
+                    *s = None;
+                }
+            }
+            starting_mark.mark_handed_off();
         }
         let _active = ActiveCancel(&self.active_cancel);
         let abort_pending = self
@@ -611,6 +774,14 @@ impl Supervisor {
                 countdown: false,
             });
         }
+        let pause_pending = self
+            .pause_requested
+            .lock()
+            .map(|mut p| p.remove(meeting_id))
+            .unwrap_or(false);
+        if pause_pending {
+            return Ok(StepOutcome::Paused { stage });
+        }
         let preempt_pending = self
             .preempt_requested
             .lock()
@@ -618,6 +789,34 @@ impl Supervisor {
             .unwrap_or(false);
         if preempt_pending {
             return Ok(StepOutcome::Preempted { stage });
+        }
+
+        // Re-check persisted job state after taking `running` and installing `active_cancel`,
+        // closing the TOCTOU window where pause/cancel completed before `starting` was set.
+        {
+            let store = self.store()?;
+            let Some(fresh_job) = store.get_job(meeting_id)? else {
+                return Ok(StepOutcome::Waiting {
+                    stage,
+                    reason: "Aborted".into(),
+                    countdown: false,
+                });
+            };
+            match next_step(&fresh_job) {
+                Next::Finished => {
+                    drop(store);
+                    self.set_waiting(meeting_id, None);
+                    self.clear_force(meeting_id);
+                    return Ok(StepOutcome::Finished);
+                }
+                Next::Failed { stage } => return Ok(StepOutcome::Blocked { stage }),
+                Next::Run { .. } => {}
+            }
+            if fresh_job.paused {
+                drop(store);
+                self.set_waiting(meeting_id, None);
+                return Ok(StepOutcome::Paused { stage });
+            }
         }
 
         if !forced && stage.needs_gpu(kind) {
@@ -640,15 +839,60 @@ impl Supervisor {
                 });
             }
         }
+
+        // A cancel/pause/preempt may have arrived while we checked the store or GPU gate.
+        if cancel.load(Ordering::SeqCst) {
+            let was_aborted = self
+                .cancel_requested
+                .lock()
+                .map(|r| r.contains(meeting_id))
+                .unwrap_or(false);
+            if was_aborted {
+                return Ok(StepOutcome::Waiting {
+                    stage,
+                    reason: "Aborted".into(),
+                    countdown: false,
+                });
+            }
+            let was_paused = self
+                .pause_requested
+                .lock()
+                .map(|mut p| p.remove(meeting_id))
+                .unwrap_or(false);
+            if was_paused {
+                self.set_waiting(meeting_id, None);
+                return Ok(StepOutcome::Paused { stage });
+            }
+            let was_preempted = self
+                .preempt_requested
+                .lock()
+                .map(|mut p| p.remove(meeting_id))
+                .unwrap_or(false);
+            if was_preempted {
+                self.set_waiting(meeting_id, None);
+                return Ok(StepOutcome::Preempted { stage });
+            }
+            return Ok(StepOutcome::Waiting {
+                stage,
+                reason: "Aborted".into(),
+                countdown: false,
+            });
+        }
         self.set_waiting(meeting_id, None);
 
-        self.store()?.set_stage_status(
-            meeting_id,
-            stage.as_str(),
-            StageStatus::Running,
-            None,
-            now_ms(),
-        )?;
+        {
+            let store = self.store()?;
+            if clear_schedule {
+                store.set_job_schedule(meeting_id, None)?;
+            }
+            store.set_stage_status(
+                meeting_id,
+                stage.as_str(),
+                StageStatus::Running,
+                None,
+                now_ms(),
+            )?;
+        }
         self.emit(QueueEvent::StageStarted {
             meeting_id: meeting_id.to_string(),
             stage,
@@ -676,31 +920,57 @@ impl Supervisor {
                 .lock()
                 .map(|mut p| p.remove(meeting_id))
                 .unwrap_or(false);
+            let was_paused = self
+                .pause_requested
+                .lock()
+                .map(|mut p| p.remove(meeting_id))
+                .unwrap_or(false);
             let was_aborted = self
                 .cancel_requested
                 .lock()
                 .map(|r| r.contains(meeting_id))
                 .unwrap_or(false);
-            if was_preempted && !was_aborted {
+            if (was_preempted || was_paused) && !was_aborted {
+                let outcome = if was_paused {
+                    StepOutcome::Paused { stage }
+                } else {
+                    StepOutcome::Preempted { stage }
+                };
                 if result.is_ok() {
                     // The stage finished just as the request landed: keep the finished work.
-                    self.store()?.set_stage_status(
-                        meeting_id,
-                        stage.as_str(),
-                        StageStatus::Done,
-                        None,
-                        now_ms(),
-                    )?;
+                    let finished = {
+                        let store = self.store()?;
+                        store.set_stage_status(
+                            meeting_id,
+                            stage.as_str(),
+                            StageStatus::Done,
+                            None,
+                            now_ms(),
+                        )?;
+                        let is_done = store
+                            .get_job(meeting_id)?
+                            .is_some_and(|j| matches!(next_step(&j), Next::Finished));
+                        if is_done {
+                            store.set_job_paused(meeting_id, false, now_ms())?;
+                        }
+                        is_done
+                    };
                     self.emit(QueueEvent::StageDone {
                         meeting_id: meeting_id.to_string(),
                         stage,
                     });
-                    return Ok(StepOutcome::Preempted { stage });
+                    if finished {
+                        self.set_waiting(meeting_id, None);
+                        self.clear_force(meeting_id);
+                        return Ok(StepOutcome::Ran { stage });
+                    }
+                    return Ok(outcome);
                 }
                 tracing::info!(
                     meeting = meeting_id,
                     stage = stage.as_str(),
-                    "stage preempted by forced job; re-queuing cleanly"
+                    paused = was_paused,
+                    "stage interrupted cleanly; resetting stage to pending"
                 );
                 let store = self.store()?;
                 store.set_stage_status(
@@ -714,7 +984,7 @@ impl Supervisor {
                 store.release_attempt(meeting_id, stage.as_str())?;
                 drop(store);
                 self.set_waiting(meeting_id, None);
-                return Ok(StepOutcome::Preempted { stage });
+                return Ok(outcome);
             }
             tracing::info!(
                 meeting = meeting_id,
@@ -1652,5 +1922,447 @@ mod tests {
         let out = sup.step("m1").unwrap();
         assert!(matches!(out, StepOutcome::Waiting { .. }), "{out:?}");
         assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn past_scheduled_job_runs_immediately_and_clears_schedule() {
+        let (sup, runner, _) = setup(true);
+        sup.set_schedule("m1", Some(10_000)).unwrap();
+
+        // Scheduled time (10_000) is strictly in the past relative to now (50_000).
+        let out = sup
+            .step_with(
+                "m1",
+                DriveOptions {
+                    force_gpu: false,
+                    now_unix_ms: Some(50_000),
+                },
+            )
+            .unwrap();
+        assert_eq!(out, StepOutcome::Ran { stage: Stage::Asr });
+        assert_eq!(
+            sup.store()
+                .unwrap()
+                .get_job("m1")
+                .unwrap()
+                .unwrap()
+                .scheduled_unix_ms,
+            None
+        );
+        assert_eq!(*runner.calls.lock().unwrap(), vec![Stage::Asr]);
+    }
+
+    #[test]
+    fn pausing_a_running_job_stops_worker_keeps_finished_stages_and_resumes_cleanly() {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .create_meeting(&Meeting {
+                id: "m1".into(),
+                title: "t".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+
+        struct PauseLabRunner {
+            diarize_entered: Arc<AtomicBool>,
+            pause_on_diarize: Arc<AtomicBool>,
+            calls: Arc<Mutex<Vec<Stage>>>,
+        }
+        impl StageRunner for PauseLabRunner {
+            fn run(&self, _meeting_id: &str, stage: Stage) -> Result<(), RunError> {
+                self.calls.lock().unwrap().push(stage);
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                _meeting_id: &str,
+                stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), RunError> {
+                self.calls.lock().unwrap().push(stage);
+                if stage == Stage::Diarize && self.pause_on_diarize.load(Ordering::SeqCst) {
+                    self.diarize_entered.store(true, Ordering::SeqCst);
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    return Err(RunError::cancelled());
+                }
+                Ok(())
+            }
+        }
+
+        let diarize_entered = Arc::new(AtomicBool::new(false));
+        let pause_on_diarize = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(PauseLabRunner {
+            diarize_entered: diarize_entered.clone(),
+            pause_on_diarize: pause_on_diarize.clone(),
+            calls: calls.clone(),
+        });
+        let sup = Arc::new(Supervisor::new(
+            store.clone(),
+            runner,
+            Arc::new(Gate(AtomicBool::new(true))),
+            3,
+        ));
+        sup.enqueue("m1", "{}").unwrap();
+
+        // Finish stage 1 (Asr) before starting stage 2 (Diarize).
+        assert_eq!(
+            sup.step("m1").unwrap(),
+            StepOutcome::Ran { stage: Stage::Asr }
+        );
+
+        let sup_step = sup.clone();
+        let handle = std::thread::spawn(move || sup_step.step("m1").unwrap());
+        while !diarize_entered.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(sup.pause_job("m1").unwrap());
+        let outcome = handle.join().unwrap();
+        assert_eq!(
+            outcome,
+            StepOutcome::Paused {
+                stage: Stage::Diarize
+            }
+        );
+
+        let job = store.lock().unwrap().get_job("m1").unwrap().unwrap();
+        assert!(job.paused);
+        assert_eq!(job.stages[0].status, StageStatus::Done);
+        assert_eq!(job.stages[1].status, StageStatus::Pending);
+        assert_eq!(job.stages[1].attempts, 0);
+
+        // Stepping while paused does not run any stage.
+        assert_eq!(
+            sup.step("m1").unwrap(),
+            StepOutcome::Paused {
+                stage: Stage::Diarize
+            }
+        );
+
+        // Resuming continues from Diarize without redoing Asr.
+        pause_on_diarize.store(false, Ordering::SeqCst);
+        assert!(sup.resume_job("m1").unwrap());
+        assert_eq!(sup.drive("m1").unwrap(), StepOutcome::Finished);
+        let ran = calls.lock().unwrap().clone();
+        assert_eq!(
+            ran.iter().filter(|&&s| s == Stage::Asr).count(),
+            1,
+            "finished Asr stage must not be redone after resume"
+        );
+        assert_eq!(
+            ran.iter().filter(|&&s| s == Stage::Diarize).count(),
+            2,
+            "interrupted Diarize stage runs again on resume"
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_reject_terminal_and_non_paused_states() {
+        let (sup, _, _) = setup(true);
+        // Resume on a non-paused queued job returns Ok(false).
+        assert!(!sup.resume_job("m1").unwrap());
+        // Missing job returns QueueError::NoJob.
+        assert!(matches!(
+            sup.pause_job("missing"),
+            Err(QueueError::NoJob(_))
+        ));
+        assert!(matches!(
+            sup.resume_job("missing"),
+            Err(QueueError::NoJob(_))
+        ));
+        // Drive to Done: pause and resume both return Ok(false).
+        assert_eq!(sup.drive("m1").unwrap(), StepOutcome::Finished);
+        assert!(!sup.pause_job("m1").unwrap());
+        assert!(!sup.resume_job("m1").unwrap());
+        assert!(!sup.store().unwrap().get_job("m1").unwrap().unwrap().paused);
+
+        // Failed job: pause and resume both return Ok(false).
+        let (sup_fail, runner_fail, _) = setup(true);
+        *runner_fail.fail_on.lock().unwrap() = Some(Stage::Asr);
+        assert!(matches!(
+            sup_fail.step("m1").unwrap(),
+            StepOutcome::Failed {
+                stage: Stage::Asr,
+                ..
+            }
+        ));
+        assert!(!sup_fail.pause_job("m1").unwrap());
+        assert!(!sup_fail.resume_job("m1").unwrap());
+        assert!(
+            !sup_fail
+                .store()
+                .unwrap()
+                .get_job("m1")
+                .unwrap()
+                .unwrap()
+                .paused
+        );
+    }
+
+    #[test]
+    fn last_stage_finishing_during_pause_clears_paused_and_returns_ran() {
+        struct FinishLastStageOnCancel {
+            entered: Arc<AtomicBool>,
+        }
+        impl StageRunner for FinishLastStageOnCancel {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), RunError> {
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                _meeting_id: &str,
+                stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), RunError> {
+                if stage == Stage::AudioCleanup {
+                    self.entered.store(true, Ordering::SeqCst);
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    // Simulate the last stage completing right as pause arrives.
+                    return Ok(());
+                }
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .create_meeting(&Meeting {
+                id: "m1".into(),
+                title: "t".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let sup = Arc::new(Supervisor::new(
+            store.clone(),
+            Arc::new(FinishLastStageOnCancel {
+                entered: entered.clone(),
+            }),
+            Arc::new(Gate(AtomicBool::new(true))),
+            3,
+        ));
+        sup.enqueue("m1", "{}").unwrap();
+        // Run all stages before Cleanup (the final stage).
+        for stage in STAGES {
+            if stage == Stage::AudioCleanup {
+                break;
+            }
+            assert_eq!(sup.step("m1").unwrap(), StepOutcome::Ran { stage });
+        }
+
+        let sup_bg = sup.clone();
+        let handle = std::thread::spawn(move || sup_bg.step("m1").unwrap());
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // pause_job sees the job finished after releasing `running`, clears paused, returns false.
+        assert!(!sup.pause_job("m1").unwrap());
+        let outcome = handle.join().unwrap();
+        assert_eq!(
+            outcome,
+            StepOutcome::Ran {
+                stage: Stage::AudioCleanup
+            }
+        );
+        let job = store.lock().unwrap().get_job("m1").unwrap().unwrap();
+        assert!(!job.paused, "finished job must not remain paused");
+        assert!(matches!(next_step(&job), Next::Finished));
+    }
+
+    #[test]
+    fn pause_and_cancel_race_on_running_stage_leaves_job_deleted_and_pause_returns_no_job() {
+        struct HoldRunner {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl StageRunner for HoldRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), RunError> {
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                _meeting_id: &str,
+                _stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), RunError> {
+                self.entered.store(true, Ordering::SeqCst);
+                while !(cancel.load(Ordering::SeqCst) && self.release.load(Ordering::SeqCst)) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(RunError::cancelled())
+            }
+        }
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .create_meeting(&Meeting {
+                id: "m1".into(),
+                title: "t".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sup = Arc::new(Supervisor::new(
+            store.clone(),
+            Arc::new(HoldRunner {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            Arc::new(Gate(AtomicBool::new(true))),
+            3,
+        ));
+        sup.enqueue("m1", "{}").unwrap();
+
+        let sup_step = sup.clone();
+        let step_handle = std::thread::spawn(move || sup_step.step("m1").unwrap());
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let sup_pause = sup.clone();
+        let pause_handle = std::thread::spawn(move || sup_pause.pause_job("m1"));
+        // Wait until pause_job has set paused=true in DB and signalled cancel.
+        while !store.lock().unwrap().get_job("m1").unwrap().unwrap().paused {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let sup_abort = sup.clone();
+        let abort_handle = std::thread::spawn(move || sup_abort.abort_job("m1"));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        release.store(true, Ordering::SeqCst);
+
+        let _ = step_handle.join().unwrap();
+        assert!(abort_handle.join().unwrap().unwrap());
+        let pause_res = pause_handle.join().unwrap();
+        // pause_job either observed NoJob after abort deleted the row, or completed before abort.
+        assert!(
+            matches!(pause_res, Err(QueueError::NoJob(_)) | Ok(true)),
+            "unexpected pause_job result: {pause_res:?}"
+        );
+        assert!(store.lock().unwrap().get_job("m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn pause_and_resume_are_serialized_per_meeting() {
+        struct HoldRunner {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl StageRunner for HoldRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), RunError> {
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                _meeting_id: &str,
+                _stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), RunError> {
+                self.entered.store(true, Ordering::SeqCst);
+                while !(cancel.load(Ordering::SeqCst) && self.release.load(Ordering::SeqCst)) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(RunError::cancelled())
+            }
+        }
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .create_meeting(&Meeting {
+                id: "m1".into(),
+                title: "t".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sup = Arc::new(Supervisor::new(
+            store.clone(),
+            Arc::new(HoldRunner {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            Arc::new(Gate(AtomicBool::new(true))),
+            3,
+        ));
+        sup.enqueue("m1", "{}").unwrap();
+
+        let sup_step = sup.clone();
+        let step_handle = std::thread::spawn(move || sup_step.step("m1").unwrap());
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let sup_pause = sup.clone();
+        let pause_handle = std::thread::spawn(move || sup_pause.pause_job("m1").unwrap());
+        while !store.lock().unwrap().get_job("m1").unwrap().unwrap().paused {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Resume starts while pause_job is still waiting on `running`; per-meeting serialization
+        // ensures resume waits for pause_job to complete and then cleanly unpauses.
+        let sup_resume = sup.clone();
+        let resume_handle = std::thread::spawn(move || sup_resume.resume_job("m1").unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            step_handle.join().unwrap(),
+            StepOutcome::Paused { stage: Stage::Asr }
+        );
+        assert!(pause_handle.join().unwrap());
+        assert!(resume_handle.join().unwrap());
+        assert!(!store.lock().unwrap().get_job("m1").unwrap().unwrap().paused);
+    }
+
+    #[test]
+    fn forced_step_does_not_clear_future_schedule_when_queue_is_busy() {
+        let (sup, _runner, _) = setup(true);
+        sup.set_schedule("m1", Some(99_999_999)).unwrap();
+        let _hold = sup.running.lock().unwrap();
+        let out = sup
+            .step_with(
+                "m1",
+                DriveOptions {
+                    force_gpu: true,
+                    now_unix_ms: Some(1_000),
+                },
+            )
+            .unwrap();
+        assert_eq!(out, StepOutcome::Busy);
+        drop(_hold);
+        assert_eq!(
+            sup.store()
+                .unwrap()
+                .get_job("m1")
+                .unwrap()
+                .unwrap()
+                .scheduled_unix_ms,
+            Some(99_999_999)
+        );
     }
 }

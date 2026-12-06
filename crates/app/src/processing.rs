@@ -361,6 +361,7 @@ pub enum JobState {
     Queued,
     Waiting,
     Running,
+    Paused,
     Failed,
     Done,
 }
@@ -370,6 +371,8 @@ pub enum JobState {
 pub struct JobView {
     pub meeting_id: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub state: JobState,
     pub progress: f32,
     pub waiting_reason: Option<String>,
@@ -688,6 +691,12 @@ impl Processing {
             let target = progress_target.clone();
             let live = live.clone();
             move |meeting_id, stage, fraction, message| {
+                let proc_ref = target.lock().ok().and_then(|t| t.as_ref()?.upgrade());
+                if let Some(p) = &proc_ref {
+                    if !p.supervisor.is_stage_active(meeting_id) {
+                        return;
+                    }
+                }
                 if let Ok(mut l) = live.lock() {
                     l.insert(
                         meeting_id.to_string(),
@@ -698,7 +707,7 @@ impl Processing {
                         },
                     );
                 }
-                if let Some(p) = target.lock().ok().and_then(|t| t.as_ref()?.upgrade()) {
+                if let Some(p) = proc_ref {
                     p.emit_queue_throttled();
                 }
             }
@@ -787,6 +796,17 @@ impl Processing {
         runner: Arc<dyn queue::StageRunner>,
         gate: Arc<dyn GpuGate>,
     ) -> Arc<Self> {
+        Self::new_for_test_with_repos(store, dir, runner, gate, Arc::new(Vec::new))
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test_with_repos(
+        store: Arc<Mutex<Store>>,
+        dir: &Path,
+        runner: Arc<dyn queue::StageRunner>,
+        gate: Arc<dyn GpuGate>,
+        cycle_repos: RepoList,
+    ) -> Arc<Self> {
         let settings_path = dir.join("processing.json");
         let settings = Arc::new(Mutex::new(ProcessingSettings::default()));
         let gpu_override: Arc<Mutex<Option<QueueGpuOverrideDto>>> = Arc::default();
@@ -807,7 +827,7 @@ impl Processing {
             resource_dir: None,
             live: Arc::default(),
             pulls: PullLedger::default(),
-            cycle_repos: Arc::new(Vec::new),
+            cycle_repos,
             last_event: Mutex::new(
                 Instant::now()
                     .checked_sub(EVENT_THROTTLE)
@@ -1156,7 +1176,11 @@ impl Processing {
                 tracing::warn!(count = v.len(), "resuming interrupted processing");
                 self.kick();
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if self.has_runnable() {
+                    self.kick();
+                }
+            }
             Err(e) => tracing::error!(error = %e, "could not recover the queue"),
         }
     }
@@ -1667,6 +1691,9 @@ impl Processing {
     pub fn force_process(self: &Arc<Self>, meeting_id: &str) -> IpcResult<JobView> {
         self.ensure_job_exists(meeting_id)?;
         self.supervisor
+            .resume_job(meeting_id)
+            .map_err(|e| IpcError::new("internal", e.to_string()))?;
+        self.supervisor
             .set_schedule(meeting_id, None)
             .map_err(|e| IpcError::new("internal", e.to_string()))?;
         self.supervisor.force_and_preempt(meeting_id);
@@ -1876,25 +1903,69 @@ impl Processing {
         Ok(())
     }
 
-    pub fn cancel(&self, meeting_id: &str) -> IpcResult<()> {
-        let store = self.store.lock().map_err(poisoned)?;
-        let Some(job) = store.get_job(meeting_id)? else {
-            return Ok(());
-        };
-        if job.stages.iter().any(|s| s.status == StageStatus::Running) {
-            return Err(IpcError::new(
-                "busy",
-                "a stage is running; wait for it to finish",
-            ));
+    pub fn cancel(self: &Arc<Self>, meeting_id: &str) -> IpcResult<()> {
+        self.supervisor
+            .abort_job(meeting_id)
+            .map_err(|e| IpcError::new("internal", e.to_string()))?;
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(meeting_id);
         }
-        store.delete_job(meeting_id)?;
-        drop(store);
-        self.supervisor.clear_force(meeting_id);
-        if !self.has_runnable() {
+        if self.has_runnable() {
+            self.wake_driver();
+        } else {
             self.reset_gpu_override_on_idle();
         }
         self.emit_queue();
         Ok(())
+    }
+
+    /// Pause a running, waiting, or queued job so it leaves the active queue (allowing the next
+    /// queued item to proceed) while keeping all already-finished stages intact.
+    pub fn pause(self: &Arc<Self>, meeting_id: &str) -> IpcResult<JobView> {
+        match self.supervisor.pause_job(meeting_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(IpcError::new(
+                    "invalid_state",
+                    "only an active job can be paused",
+                ));
+            }
+            Err(queue::QueueError::NoJob(_)) => {
+                return Err(IpcError::new("not_found", "job not found"));
+            }
+            Err(e) => return Err(IpcError::new("internal", e.to_string())),
+        }
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(meeting_id);
+        }
+        if self.has_runnable() {
+            self.wake_driver();
+        } else {
+            self.reset_gpu_override_on_idle();
+        }
+        self.emit_queue();
+        self.job_view(meeting_id)
+    }
+
+    /// Resume a paused job so it re-enters the active queue from its first unfinished stage.
+    pub fn resume(self: &Arc<Self>, meeting_id: &str) -> IpcResult<JobView> {
+        match self.supervisor.resume_job(meeting_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(IpcError::new(
+                    "invalid_state",
+                    "only a paused job can be resumed",
+                ));
+            }
+            Err(queue::QueueError::NoJob(_)) => {
+                return Err(IpcError::new("not_found", "job not found"));
+            }
+            Err(e) => return Err(IpcError::new("internal", e.to_string())),
+        }
+        self.had_active_jobs.store(true, Ordering::SeqCst);
+        self.emit_queue();
+        self.wake_driver();
+        self.job_view(meeting_id)
     }
 
     /// Hide a finished or failed job from the queue list without deleting the meeting,
@@ -1970,18 +2041,17 @@ impl Processing {
         let Ok(store) = self.store.lock() else {
             return Vec::new();
         };
-        let ids: Vec<String> = store
-            .list_job_ids()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| {
-                store
-                    .get_job(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|j| matches!(queue::next_step(&j), Next::Run { .. }))
-            })
-            .collect();
+        let ids: Vec<String> =
+            store
+                .list_job_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| {
+                    store.get_job(id).ok().flatten().is_some_and(|j| {
+                        !j.paused && matches!(queue::next_step(&j), Next::Run { .. })
+                    })
+                })
+                .collect();
         self.order_job_ids(ids)
     }
 
@@ -2000,7 +2070,8 @@ impl Processing {
             .into_iter()
             .filter_map(|id| store.get_job(&id).ok().flatten())
             .any(|j| {
-                matches!(queue::next_step(&j), Next::Run { .. })
+                !j.paused
+                    && matches!(queue::next_step(&j), Next::Run { .. })
                     && (j.stages.iter().any(|s| s.status == StageStatus::Running)
                         || j.scheduled_unix_ms.is_some_and(|ts| ts > now))
             })
@@ -2054,9 +2125,15 @@ impl Processing {
                     progressed = true;
                     break;
                 }
-                Ok(StepOutcome::Preempted { .. }) => {
-                    // Interrupted cleanly by a newly forced job: re-loop at once so the forced
-                    // job starts immediately without waiting for the poll interval.
+                Ok(StepOutcome::Preempted { .. }) | Ok(StepOutcome::Paused { .. }) => {
+                    // Interrupted cleanly by a newly forced job or pause request: re-loop at once
+                    // so the next eligible job starts immediately without waiting for the poll interval.
+                    progressed = true;
+                    break;
+                }
+                Ok(StepOutcome::Waiting { ref reason, .. }) if reason == "Aborted" => {
+                    // Cancelled by the user: re-loop at once so the next queued job starts
+                    // immediately without waiting for the poll interval.
                     progressed = true;
                     break;
                 }
@@ -2120,7 +2197,7 @@ impl Processing {
         let store = self.store.lock().map_err(poisoned)?;
         let live = self.live.lock().map_err(poisoned)?.clone();
         let now = queue::now_ms();
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<(Option<String>, JobView)> = Vec::new();
         let mut active_pos: u32 = 0;
         let ordered_ids = self.order_job_ids(store.list_job_ids()?);
         for id in ordered_ids {
@@ -2135,6 +2212,21 @@ impl Processing {
             let title = meeting_details
                 .map(|d| d.meeting.title)
                 .unwrap_or_else(|| id.clone());
+            let cycle_id = store
+                .get_report_settings(&id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.cycle_id)
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .or_else(|| {
+                    store
+                        .get_publication(&id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.cycle_id.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                });
             let live_now = live.get(&id);
             let waiting_reason = self.supervisor.waiting_reason(&id);
             let is_future_scheduled =
@@ -2144,20 +2236,24 @@ impl Processing {
                 Next::Finished => JobState::Done,
                 Next::Failed { .. } => JobState::Failed,
                 Next::Run { stage } => {
-                    let running = job
-                        .stages
-                        .iter()
-                        .any(|s| s.stage == stage.as_str() && s.status == StageStatus::Running);
-                    if !is_future_scheduled {
-                        active_pos += 1;
-                        queue_position = Some(active_pos);
-                    }
-                    if running {
-                        JobState::Running
-                    } else if queue_position == Some(1) && waiting_reason.is_some() {
-                        JobState::Waiting
+                    if job.paused {
+                        JobState::Paused
                     } else {
-                        JobState::Queued
+                        let running = job
+                            .stages
+                            .iter()
+                            .any(|s| s.stage == stage.as_str() && s.status == StageStatus::Running);
+                        if !is_future_scheduled {
+                            active_pos += 1;
+                            queue_position = Some(active_pos);
+                        }
+                        if running {
+                            JobState::Running
+                        } else if queue_position == Some(1) && waiting_reason.is_some() {
+                            JobState::Waiting
+                        } else {
+                            JobState::Queued
+                        }
                     }
                 }
             };
@@ -2189,24 +2285,44 @@ impl Processing {
             } else {
                 None
             };
-            jobs.push(JobView {
-                meeting_id: id,
-                title,
-                state,
-                progress,
-                waiting_reason: if state == JobState::Waiting {
-                    waiting_reason
-                } else {
-                    None
+            jobs.push((
+                cycle_id,
+                JobView {
+                    meeting_id: id,
+                    title,
+                    project_name: None,
+                    state,
+                    progress,
+                    waiting_reason: if state == JobState::Waiting {
+                        waiting_reason
+                    } else {
+                        None
+                    },
+                    queue_position,
+                    scheduled_unix_ms: job.scheduled_unix_ms,
+                    eta_seconds,
+                    finished_unix_ms,
+                    stages,
                 },
-                queue_position,
-                scheduled_unix_ms: job.scheduled_unix_ms,
-                eta_seconds,
-                finished_unix_ms,
-                stages,
-            });
+            ));
         }
         drop(store);
+        let cycle_names: HashMap<String, String> = if jobs.iter().any(|(cid, _)| cid.is_some()) {
+            crate::cycles::list_cycles(&(self.cycle_repos)())
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let jobs: Vec<JobView> = jobs
+            .into_iter()
+            .map(|(cycle_id, mut view)| {
+                view.project_name =
+                    cycle_id.map(|cid| cycle_names.get(&cid).cloned().unwrap_or(cid));
+                view
+            })
+            .collect();
         let has_active = jobs.iter().any(|j| {
             matches!(
                 j.state,
@@ -2246,21 +2362,25 @@ impl Processing {
                 Next::Finished => JobState::Done,
                 Next::Failed { .. } => JobState::Failed,
                 Next::Run { stage } => {
-                    let running = job
-                        .stages
-                        .iter()
-                        .any(|s| s.stage == stage.as_str() && s.status == StageStatus::Running);
-                    let mut queue_position = None;
-                    if !is_future_scheduled {
-                        active_pos += 1;
-                        queue_position = Some(active_pos);
-                    }
-                    if running {
-                        JobState::Running
-                    } else if queue_position == Some(1) && waiting_reason.is_some() {
-                        JobState::Waiting
+                    if job.paused {
+                        JobState::Paused
                     } else {
-                        JobState::Queued
+                        let running = job
+                            .stages
+                            .iter()
+                            .any(|s| s.stage == stage.as_str() && s.status == StageStatus::Running);
+                        let mut queue_position = None;
+                        if !is_future_scheduled {
+                            active_pos += 1;
+                            queue_position = Some(active_pos);
+                        }
+                        if running {
+                            JobState::Running
+                        } else if queue_position == Some(1) && waiting_reason.is_some() {
+                            JobState::Waiting
+                        } else {
+                            JobState::Queued
+                        }
                     }
                 }
             };
@@ -2473,7 +2593,7 @@ pub fn estimate_eta_seconds(
     meeting_duration_ms: Option<i64>,
     now_ms: i64,
 ) -> Option<u64> {
-    if matches!(state, JobState::Done | JobState::Failed) || progress >= 1.0 {
+    if matches!(state, JobState::Done | JobState::Failed | JobState::Paused) || progress >= 1.0 {
         return None;
     }
     let remaining = (1.0 - progress.clamp(0.0, 1.0)).max(0.0);
@@ -4971,5 +5091,746 @@ mod tests {
         // Dropping Processing causes the loop to exit cleanly.
         drop(proc);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn scheduled_job_starts_immediately_after_busy_queue_frees_up_even_when_time_passed() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct BlockingFirstRunner {
+            m1_entered: Arc<AtomicBool>,
+            release_m1: Arc<AtomicBool>,
+        }
+        impl queue::StageRunner for BlockingFirstRunner {
+            fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                if meeting_id == "m1" && stage == Stage::Asr {
+                    self.m1_entered.store(true, Ordering::SeqCst);
+                    while !self.release_m1.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("bug12-past-schedule");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for id in ["m1", "m2"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let m1_entered = Arc::new(AtomicBool::new(false));
+        let release_m1 = Arc::new(AtomicBool::new(false));
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(BlockingFirstRunner {
+                m1_entered: m1_entered.clone(),
+                release_m1: release_m1.clone(),
+            }),
+            Arc::new(AllowGate),
+        );
+
+        // Start m1 processing, wait until it is actively running.
+        proc.process("m1", JobOptions::default()).unwrap();
+        for _ in 0..200 {
+            if m1_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(m1_entered.load(Ordering::SeqCst));
+
+        // Schedule m2 for a time that will pass while m1 is still running.
+        let soon = queue::now_ms() + 30;
+        proc.schedule_job("m2", Some(soon)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Now m2's scheduled time is in the past; let m1 finish.
+        release_m1.store(true, Ordering::SeqCst);
+
+        // Both m1 and m2 should finish promptly (m2 must not stay stuck).
+        for _ in 0..200 {
+            let q = proc.queue_state().unwrap();
+            let all_done = q.jobs.len() == 2 && q.jobs.iter().all(|j| j.state == JobState::Done);
+            if all_done {
+                let m2 = q.jobs.iter().find(|j| j.meeting_id == "m2").unwrap();
+                assert_eq!(m2.scheduled_unix_ms, None);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "scheduled job m2 did not start after m1 finished: {:?}",
+            proc.queue_state().unwrap().jobs
+        );
+    }
+
+    #[test]
+    fn queue_state_includes_project_name_from_meeting_cycle() {
+        let dir = test_tmp::TestDir::new("f3-project-name");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Standup".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+            s.set_report_settings(
+                "m1",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    ..store::ReportSettings::default()
+                },
+            )
+            .unwrap();
+        }
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        proc.enqueue_only("m1", JobOptions::default()).unwrap();
+        let q = proc.queue_state().unwrap();
+        assert_eq!(q.jobs.len(), 1);
+        assert_eq!(q.jobs[0].project_name.as_deref(), Some("NOMAD"));
+    }
+
+    #[test]
+    fn pause_leaves_active_queue_so_next_item_proceeds_and_resume_keeps_finished_stages() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct PauseRunner {
+            m1_diarize_entered: Arc<AtomicBool>,
+            block_m1_diarize: Arc<AtomicBool>,
+            calls: Arc<Mutex<Vec<(String, Stage)>>>,
+        }
+        impl queue::StageRunner for PauseRunner {
+            fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((meeting_id.to_string(), stage));
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                meeting_id: &str,
+                stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), queue::RunError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((meeting_id.to_string(), stage));
+                if meeting_id == "m1"
+                    && stage == Stage::Diarize
+                    && self.block_m1_diarize.load(Ordering::SeqCst)
+                {
+                    self.m1_diarize_entered.store(true, Ordering::SeqCst);
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err(queue::RunError::cancelled());
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("f9-pause-resume");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for id in ["m1", "m2"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let m1_diarize_entered = Arc::new(AtomicBool::new(false));
+        let block_m1_diarize = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(PauseRunner {
+                m1_diarize_entered: m1_diarize_entered.clone(),
+                block_m1_diarize: block_m1_diarize.clone(),
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowGate),
+        );
+
+        proc.enqueue_only("m1", JobOptions::default()).unwrap();
+        proc.enqueue_only("m2", JobOptions::default()).unwrap();
+        proc.process("m1", JobOptions::default()).unwrap();
+
+        for _ in 0..200 {
+            if m1_diarize_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(m1_diarize_entered.load(Ordering::SeqCst));
+
+        // Pausing m1 stops Diarize cleanly, keeps Asr Done, and lets m2 run to completion.
+        let paused = proc.pause("m1").unwrap();
+        assert_eq!(paused.state, JobState::Paused);
+        assert_eq!(paused.queue_position, None);
+        assert_eq!(paused.stages[0].status, StageStatus::Done);
+        assert_eq!(paused.stages[1].status, StageStatus::Pending);
+
+        for _ in 0..200 {
+            let q = proc.queue_state().unwrap();
+            let m2 = q.jobs.iter().find(|j| j.meeting_id == "m2").unwrap();
+            if m2.state == JobState::Done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let q = proc.queue_state().unwrap();
+        assert_eq!(
+            q.jobs.iter().find(|j| j.meeting_id == "m2").unwrap().state,
+            JobState::Done
+        );
+        assert_eq!(
+            q.jobs.iter().find(|j| j.meeting_id == "m1").unwrap().state,
+            JobState::Paused
+        );
+
+        // Resume m1: finishes without redoing Asr.
+        block_m1_diarize.store(false, Ordering::SeqCst);
+        let resumed = proc.resume("m1").unwrap();
+        assert_ne!(resumed.state, JobState::Paused);
+        for _ in 0..200 {
+            let q = proc.queue_state().unwrap();
+            let m1 = q.jobs.iter().find(|j| j.meeting_id == "m1").unwrap();
+            if m1.state == JobState::Done {
+                let asr_runs = calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(id, st)| id == "m1" && *st == Stage::Asr)
+                    .count();
+                assert_eq!(asr_runs, 1, "Asr must not be redone after resume");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("resumed job m1 did not finish in time");
+    }
+
+    #[test]
+    fn cancel_aborts_running_job_and_removes_it_from_queue() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct WaitForCancelRunner {
+            entered: Arc<AtomicBool>,
+        }
+        impl queue::StageRunner for WaitForCancelRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                _meeting_id: &str,
+                _stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), queue::RunError> {
+                self.entered.store(true, Ordering::SeqCst);
+                while !cancel.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(queue::RunError::cancelled())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("f9-cancel-running");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Running meeting".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(WaitForCancelRunner {
+                entered: entered.clone(),
+            }),
+            Arc::new(AllowGate),
+        );
+        proc.process("m1", JobOptions::default()).unwrap();
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::SeqCst));
+
+        proc.cancel("m1").unwrap();
+        let q = proc.queue_state().unwrap();
+        assert!(q.jobs.is_empty());
+    }
+
+    #[test]
+    fn cancel_running_job_wakes_driver_so_queued_job_starts_immediately() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct BlockM1Runner {
+            m1_entered: Arc<AtomicBool>,
+        }
+        impl queue::StageRunner for BlockM1Runner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+            fn run_cancellable(
+                &self,
+                meeting_id: &str,
+                _stage: Stage,
+                cancel: &AtomicBool,
+            ) -> Result<(), queue::RunError> {
+                if meeting_id == "m1" {
+                    self.m1_entered.store(true, Ordering::SeqCst);
+                    while !cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err(queue::RunError::cancelled());
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("w5b-cancel-starts-m2");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for id in ["m1", "m2"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let m1_entered = Arc::new(AtomicBool::new(false));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(BlockM1Runner {
+                m1_entered: m1_entered.clone(),
+            }),
+            Arc::new(AllowGate),
+        );
+        proc.enqueue_only("m1", JobOptions::default()).unwrap();
+        proc.enqueue_only("m2", JobOptions::default()).unwrap();
+        proc.process("m1", JobOptions::default()).unwrap();
+
+        for _ in 0..200 {
+            if m1_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(m1_entered.load(Ordering::SeqCst));
+
+        let t0 = Instant::now();
+        proc.cancel("m1").unwrap();
+        // m2 must start immediately (well under WAIT_POLL = 5s) and finish.
+        for _ in 0..200 {
+            let q = proc.queue_state().unwrap();
+            if q.jobs.len() == 1
+                && q.jobs[0].meeting_id == "m2"
+                && q.jobs[0].state == JobState::Done
+            {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "m2 took too long after m1 cancel: {:?}",
+                    t0.elapsed()
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("queued job m2 did not finish after cancelling running m1");
+    }
+
+    #[test]
+    fn resume_after_restart_with_only_paused_job_kicks_driver_and_finishes() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct OkRunner;
+        impl queue::StageRunner for OkRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("w5b-recover-paused-resume");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Paused before restart".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+            let names: Vec<&str> = queue::STAGES.iter().map(|st| st.as_str()).collect();
+            s.create_job("m1", &names, "{}", 10).unwrap();
+            s.set_job_paused("m1", true, 20).unwrap();
+        }
+        let proc =
+            Processing::new_for_test(store, dir.path(), Arc::new(OkRunner), Arc::new(AllowGate));
+        // Simulate app restart with only a paused job in the DB: recover does not start it.
+        proc.resume_interrupted();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(proc.job_view("m1").unwrap().state, JobState::Paused);
+
+        // Resuming starts the driver and completes the job.
+        proc.resume("m1").unwrap();
+        for _ in 0..200 {
+            if proc.job_view("m1").unwrap().state == JobState::Done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("resumed job after restart did not finish");
+    }
+
+    #[test]
+    fn scheduled_job_waits_for_busy_queue_then_runs_each_stage_once() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct SerialCheckRunner {
+            m1_entered: Arc<AtomicBool>,
+            release_m1: Arc<AtomicBool>,
+            m1_active: Arc<AtomicBool>,
+            overlap_detected: Arc<AtomicBool>,
+            m2_stages: Arc<Mutex<Vec<Stage>>>,
+        }
+        impl queue::StageRunner for SerialCheckRunner {
+            fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                if meeting_id == "m1" {
+                    self.m1_active.store(true, Ordering::SeqCst);
+                    self.m1_entered.store(true, Ordering::SeqCst);
+                    while !self.release_m1.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    self.m1_active.store(false, Ordering::SeqCst);
+                } else if meeting_id == "m2" {
+                    if self.m1_active.load(Ordering::SeqCst) {
+                        self.overlap_detected.store(true, Ordering::SeqCst);
+                    }
+                    self.m2_stages.lock().unwrap().push(stage);
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("w5b-scheduled-after-busy");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for id in ["m1", "m2"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let m1_entered = Arc::new(AtomicBool::new(false));
+        let release_m1 = Arc::new(AtomicBool::new(false));
+        let m1_active = Arc::new(AtomicBool::new(false));
+        let overlap_detected = Arc::new(AtomicBool::new(false));
+        let m2_stages = Arc::new(Mutex::new(Vec::new()));
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(SerialCheckRunner {
+                m1_entered: m1_entered.clone(),
+                release_m1: release_m1.clone(),
+                m1_active: m1_active.clone(),
+                overlap_detected: overlap_detected.clone(),
+                m2_stages: m2_stages.clone(),
+            }),
+            Arc::new(AllowGate),
+        );
+        proc.enqueue_only("m1", JobOptions::default()).unwrap();
+        proc.enqueue_only("m2", JobOptions::default()).unwrap();
+        // Schedule m2 40ms in the future while m1 starts immediately.
+        proc.schedule_job("m2", Some(queue::now_ms() + 40)).unwrap();
+        proc.process("m1", JobOptions::default()).unwrap();
+
+        for _ in 0..200 {
+            if m1_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(m1_entered.load(Ordering::SeqCst));
+        // Wait past m2's scheduled timestamp while m1 is still running: m2 must not start.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            m2_stages.lock().unwrap().is_empty(),
+            "m2 must not start while m1 is running"
+        );
+
+        release_m1.store(true, Ordering::SeqCst);
+        for _ in 0..200 {
+            let q = proc.queue_state().unwrap();
+            let done = q.jobs.iter().all(|j| j.state == JobState::Done);
+            if done && q.jobs.len() == 2 {
+                assert!(!overlap_detected.load(Ordering::SeqCst));
+                let ran = m2_stages.lock().unwrap().clone();
+                // Each non-skipped stage runs at most once (no duplicate stage execution).
+                let unique: std::collections::HashSet<Stage> = ran.iter().copied().collect();
+                assert_eq!(
+                    ran.len(),
+                    unique.len(),
+                    "each m2 stage must run at most once: {ran:?}"
+                );
+                assert!(!ran.is_empty());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("m1 and scheduled m2 did not both finish");
+    }
+
+    #[test]
+    fn pause_scheduled_force_paused_cancel_paused_and_reject_pause_on_terminal() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct FailOnM4Runner;
+        impl queue::StageRunner for FailOnM4Runner {
+            fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                if meeting_id == "m_fail" && stage == Stage::Asr {
+                    return Err(queue::RunError::new("boom"));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("w5b-pause-edge-cases");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for id in ["m_sched", "m_force", "m_done", "m_fail"] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            }
+        }
+        let proc = Processing::new_for_test(
+            store,
+            dir.path(),
+            Arc::new(FailOnM4Runner),
+            Arc::new(AllowGate),
+        );
+
+        // 1. Pause on scheduled job, then cancel on paused job.
+        proc.enqueue_only("m_sched", JobOptions::default()).unwrap();
+        proc.schedule_job("m_sched", Some(queue::now_ms() + 3_600_000))
+            .unwrap();
+        let paused_sched = proc.pause("m_sched").unwrap();
+        assert_eq!(paused_sched.state, JobState::Paused);
+        proc.cancel("m_sched").unwrap();
+        assert!(proc.job_view("m_sched").is_err());
+
+        // 2. force_process on a paused job resumes and finishes it.
+        proc.enqueue_only("m_force", JobOptions::default()).unwrap();
+        assert_eq!(proc.pause("m_force").unwrap().state, JobState::Paused);
+        proc.force_process("m_force").unwrap();
+        for _ in 0..200 {
+            if proc.job_view("m_force").unwrap().state == JobState::Done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(proc.job_view("m_force").unwrap().state, JobState::Done);
+
+        // 3. Pause on Done job returns invalid_state; resume on Done returns invalid_state;
+        //    resume on missing returns not_found.
+        let pause_done = proc.pause("m_force").unwrap_err();
+        assert_eq!(pause_done.code, "invalid_state");
+        let resume_done = proc.resume("m_force").unwrap_err();
+        assert_eq!(resume_done.code, "invalid_state");
+        let resume_missing = proc.resume("no_such_job").unwrap_err();
+        assert_eq!(resume_missing.code, "not_found");
+
+        // 4. Pause on Failed job returns invalid_state.
+        proc.process("m_fail", JobOptions::default()).unwrap();
+        for _ in 0..200 {
+            if proc.job_view("m_fail").unwrap().state == JobState::Failed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(proc.job_view("m_fail").unwrap().state, JobState::Failed);
+        let pause_failed = proc.pause("m_fail").unwrap_err();
+        assert_eq!(pause_failed.code, "invalid_state");
+    }
+
+    #[test]
+    fn queue_state_maps_cycle_id_to_project_name_with_trim_and_fallback() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct OkRunner;
+        impl queue::StageRunner for OkRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+        }
+
+        let dir = test_tmp::TestDir::new("w5b-project-name-map");
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(repo_dir.join("cycles/NOMAD")).unwrap();
+        std::fs::write(
+            repo_dir.join("cycles/NOMAD/cycle.yaml"),
+            "id: NOMAD\nname: Nomad Team\n",
+        )
+        .unwrap();
+        let repo_setting = CycleRepoSetting {
+            id: "r1".into(),
+            path: repo_dir.to_string_lossy().into_owned(),
+            remote: None,
+            kind: crate::settings::RepoKind::Local,
+            github_repo: None,
+            github_api: None,
+        };
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            for (id, cycle) in [
+                ("m_known", Some("  NOMAD  ")),
+                ("m_unknown", Some("UNKNOWN-CYCLE")),
+                ("m_blank", Some("   ")),
+                ("m_none", None),
+            ] {
+                s.create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: store::MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+                s.set_report_settings(
+                    id,
+                    &store::ReportSettings {
+                        cycle_id: cycle.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let proc = Processing::new_for_test_with_repos(
+            store,
+            dir.path(),
+            Arc::new(OkRunner),
+            Arc::new(AllowGate),
+            Arc::new(move || vec![repo_setting.clone()]),
+        );
+        for id in ["m_known", "m_unknown", "m_blank", "m_none"] {
+            proc.enqueue_only(id, JobOptions::default()).unwrap();
+        }
+        let q = proc.queue_state().unwrap();
+        let name_of = |id: &str| {
+            q.jobs
+                .iter()
+                .find(|j| j.meeting_id == id)
+                .unwrap()
+                .project_name
+                .clone()
+        };
+        assert_eq!(name_of("m_known").as_deref(), Some("Nomad Team"));
+        assert_eq!(name_of("m_unknown").as_deref(), Some("UNKNOWN-CYCLE"));
+        assert_eq!(name_of("m_blank"), None);
+        assert_eq!(name_of("m_none"), None);
     }
 }

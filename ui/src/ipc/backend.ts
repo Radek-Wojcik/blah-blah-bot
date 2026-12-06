@@ -165,8 +165,15 @@ export interface Backend {
   processMeeting(id: string, options?: ProcessOptions): Promise<void>;
   queueState(): Promise<QueueState>;
   retryJob(id: string): Promise<void>;
-  /** Removes a job that is not running. */
+  /** Stops (if running) and removes a job from the queue. */
   cancelJob(id: string): Promise<void>;
+  /**
+   * Cleanly pauses an active job and keeps completed stages. The queue screen offers it for
+   * running jobs only; finished or failed jobs are rejected with `invalid_state`.
+   */
+  pauseJob(id: string): Promise<JobView>;
+  /** Re-queues a paused job to continue from its first unfinished stage. */
+  resumeJob(id: string): Promise<JobView>;
   /** Hides a finished or failed job from the queue list without deleting meeting data. */
   dismissJob(id: string): Promise<void>;
   /** Rejects with the code `not_ready` while the meeting has no transcript. */

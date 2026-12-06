@@ -30,6 +30,8 @@ export function createTauriBackend(): Backend {
     queueState: () => invoke("queue_state"),
     retryJob: (id) => invoke("retry_job", { id }),
     cancelJob: (id) => invoke("cancel_job", { id }),
+    pauseJob: (id) => invoke("pause_job", { id }),
+    resumeJob: (id) => invoke("resume_job", { id }),
     dismissJob: (id) => invoke("dismiss_job", { id }),
     getTranscript: (id) => invoke("get_transcript", { id }),
     editSegment: (id, segmentId, edit) => invoke("edit_segment", { id, segmentId, edit }),

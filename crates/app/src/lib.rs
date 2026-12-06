@@ -263,6 +263,8 @@ pub fn run() {
             processing_commands::schedule_job,
             processing_commands::retry_job,
             processing_commands::cancel_job,
+            processing_commands::pause_job,
+            processing_commands::resume_job,
             processing_commands::dismiss_job,
             processing_commands::get_transcript,
             processing_commands::edit_segment,

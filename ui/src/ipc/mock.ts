@@ -732,6 +732,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     levelsListeners.forEach((l) => l.cb(levels));
   };
   const emitMeetings = () => meetingListeners.forEach((l) => l.cb());
+  const projectNameForCycle = (cid: string | null | undefined): string | null => {
+    if (!cid) return null;
+    return cycles.listCycles().find((c) => c.id === cid)?.name ?? cid;
+  };
   const queueSnapshot = (): QueueState => {
     const now = Date.now();
     let activePos = 0;
@@ -739,6 +743,11 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       .filter((j) => !dismissedJobs.has(j.meetingId))
       .map((j) => {
         const clone = structuredClone(j);
+        if (clone.projectName === undefined) {
+          const cid =
+            meetings.find((m) => m.id === clone.meetingId)?.cycleId ?? cycleOf(clone.meetingId);
+          clone.projectName = projectNameForCycle(cid);
+        }
         const isActive =
           clone.state === "running" || clone.state === "waiting" || clone.state === "queued";
         const isFutureScheduled = clone.scheduledUnixMs != null && clone.scheduledUnixMs > now;
@@ -798,6 +807,19 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   function enqueue(id: string) {
     if (!driven.includes(id)) driven.push(id);
     if (!jobTimer) jobTimer = setInterval(tick, stepMs / 4);
+  }
+
+  /** Starts the next queued job that is due (not scheduled for the future), if any. */
+  function startNextDueJob(exceptId: string) {
+    const now = Date.now();
+    const next = jobs.find(
+      (x) =>
+        x.meetingId !== exceptId &&
+        x.state === "queued" &&
+        !dismissedJobs.has(x.meetingId) &&
+        (x.scheduledUnixMs == null || x.scheduledUnixMs <= now),
+    );
+    if (next) enqueue(next.meetingId);
   }
 
   /** Advance the job that is being worked on by one step, or start the next queued one. */
@@ -909,14 +931,19 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     meetingIdOverride?: string,
     continuing = false,
     initialShots = 0,
+    cycleIdOverride?: string | null,
   ) {
+    const meetingId = meetingIdOverride ?? `m${meetings.length + 1}`;
+    const cid = cycleIdOverride !== undefined ? cycleIdOverride : cycleOf(meetingId);
     state = {
       status: "recording",
-      meetingId: meetingIdOverride ?? `m${meetings.length + 1}`,
+      meetingId,
       elapsedMs: elapsed,
       sources: sourceIds.map((id) => active(id, elapsed)),
       screenshotCount: initialShots,
       continuing,
+      cycleId: cid ?? null,
+      projectName: projectNameForCycle(cid),
     };
     timer = setInterval(() => {
       const elapsedMs = state.elapsedMs + rate;
@@ -1080,7 +1107,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       const report = cycles.resolveChoice(req.report, req.useLastReport ?? false);
       if (state.status === "recording") fail("already_recording", "Already recording");
       continuingMode = null;
-      begin(req.sourceIds);
+      begin(req.sourceIds, 0, undefined, false, 0, report.cycleId ?? null);
       if (state.meetingId !== null) reports.set(state.meetingId, report);
       cycles.setLastReport({
         cycleId: report.cycleId!,
@@ -1124,7 +1151,14 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       continuingMode = mode;
       const baseOffset = target.durationMs ?? 0;
       meetings = meetings.map((m) => (m.id === req.meetingId ? { ...m, state: "recording" } : m));
-      begin(req.sourceIds, baseOffset, req.meetingId, true, target.screenshotCount);
+      begin(
+        req.sourceIds,
+        baseOffset,
+        req.meetingId,
+        true,
+        target.screenshotCount,
+        target.cycleId ?? cycleOf(req.meetingId),
+      );
       emitMeetings();
     },
     stopRecording: async () => {
@@ -1326,16 +1360,78 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     cancelJob: async (id) => {
       const j = jobs.find((x) => x.meetingId === id);
       if (!j) fail("internal", "Job not found");
-      if (j.state === "running") fail("job_running", "A running job cannot be cancelled");
+      const wasRunning = currentJob === id || j.state === "running";
+      if (currentJob === id) currentJob = null;
       preSchedule.delete(id);
       dismissedJobs.delete(id);
       jobs = jobs.filter((x) => x.meetingId !== id);
       const at = driven.indexOf(id);
       if (at >= 0) driven.splice(at, 1);
+      if (wasRunning) startNextDueJob(id);
       if (!jobs.some((x) => x.state === "running" || x.state === "queued" || x.state === "waiting"))
         gpuOverride = null;
       emitQueue();
       emitMeetings();
+    },
+    pauseJob: async (id) => {
+      const j = jobs.find((x) => x.meetingId === id);
+      if (!j) fail("not_found", "Job not found");
+      if (j.state === "done" || j.state === "failed") {
+        fail("invalid_state", "Only an active job can be paused");
+      }
+      const wasRunning = currentJob === id || j.state === "running";
+      if (currentJob === id) currentJob = null;
+      const at = driven.indexOf(id);
+      if (at >= 0) driven.splice(at, 1);
+      preSchedule.delete(id);
+      patchJob(id, (x) => {
+        const stages = x.stages.map((s) =>
+          s.status === "running"
+            ? {
+                ...s,
+                status: "pending" as const,
+                attempts: Math.max(0, s.attempts - 1),
+                fraction: null,
+                message: null,
+              }
+            : s,
+        );
+        return {
+          ...x,
+          state: "paused",
+          waitingReason: null,
+          queuePosition: null,
+          etaSeconds: null,
+          progress: stagesProgress(stages),
+          stages,
+        };
+      });
+      // The next due queued job proceeds only when the paused job was the one running.
+      if (wasRunning) startNextDueJob(id);
+      if (!jobs.some((x) => x.state === "running" || x.state === "queued" || x.state === "waiting"))
+        gpuOverride = null;
+      emitQueue();
+      emitMeetings();
+      const paused = queueSnapshot().jobs.find((x) => x.meetingId === id);
+      if (!paused) fail("not_found", "Job not found");
+      return structuredClone(paused);
+    },
+    resumeJob: async (id) => {
+      const j = jobs.find((x) => x.meetingId === id);
+      if (!j) fail("not_found", "Job not found");
+      if (j.state !== "paused") fail("invalid_state", "Only a paused job can be resumed");
+      patchJob(id, (x) => ({
+        ...x,
+        state: "queued",
+        scheduledUnixMs: null,
+        waitingReason: null,
+      }));
+      enqueue(id);
+      emitQueue();
+      emitMeetings();
+      const resumed = queueSnapshot().jobs.find((x) => x.meetingId === id);
+      if (!resumed) fail("not_found", "Job not found");
+      return structuredClone(resumed);
     },
     dismissJob: async (id) => {
       const j = jobs.find((x) => x.meetingId === id);

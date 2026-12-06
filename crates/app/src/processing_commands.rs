@@ -198,8 +198,33 @@ pub async fn retry_job(app: AppHandle, id: String) -> IpcResult<()> {
 }
 
 #[tauri::command]
-pub fn cancel_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
-    state.processing().cancel(&id)
+pub async fn cancel_job(app: AppHandle, id: String) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.processing().cancel(&id)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+#[tauri::command]
+pub async fn pause_job(app: AppHandle, id: String) -> IpcResult<JobView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.processing().pause(&id)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+#[tauri::command]
+pub async fn resume_job(app: AppHandle, id: String) -> IpcResult<JobView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.processing().resume(&id)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]

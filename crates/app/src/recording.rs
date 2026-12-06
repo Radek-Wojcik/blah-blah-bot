@@ -165,6 +165,8 @@ pub enum ContinuationAction {
 struct Active {
     session: Session,
     meeting_id: String,
+    cycle_id: Option<String>,
+    project_name: Option<String>,
     screenshots: u32,
     continuing: Option<ContinuationAction>,
     last: RecordingState,
@@ -195,6 +197,8 @@ impl Drop for RemovalInflightGuard<'_> {
 
 fn to_dto(
     meeting_id: &str,
+    cycle_id: Option<&str>,
+    project_name: Option<&str>,
     screenshots: u32,
     continuing: bool,
     snap: SessionSnapshot,
@@ -205,6 +209,8 @@ fn to_dto(
         elapsed_ms: snap.elapsed_ms,
         screenshot_count: screenshots,
         continuing,
+        cycle_id: cycle_id.map(ToOwned::to_owned),
+        project_name: project_name.map(ToOwned::to_owned),
         sources: snap
             .sources
             .into_iter()
@@ -358,11 +364,23 @@ impl Recorder {
 
     /// Starts a recording. `report` is the validated cycle and report mode; it is written to
     /// the meeting right after the meeting is created.
+    #[cfg(test)]
     pub fn start(
         &self,
         root: &Path,
         req: StartRecordingRequest,
         report: ReportSettings,
+    ) -> IpcResult<()> {
+        self.start_with_project_name(root, req, report, None)
+    }
+
+    /// Starts a recording with a pre-resolved display project name.
+    pub fn start_with_project_name(
+        &self,
+        root: &Path,
+        req: StartRecordingRequest,
+        report: ReportSettings,
+        project_name: Option<String>,
     ) -> IpcResult<()> {
         let mut guard = self.lock_active()?;
         if guard.is_some() {
@@ -420,10 +438,18 @@ impl Recorder {
             let label = label_of(&spec.id());
             session.add_source(spec, &label).map_err(session_error)?;
         }
+        let cycle_id = report
+            .cycle_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(ToOwned::to_owned);
         tracing::info!(meeting = %id, sources = req.source_ids.len(), "recording started");
         *guard = Some(Active {
             session,
             meeting_id: id,
+            cycle_id,
+            project_name,
             screenshots: 0,
             continuing: None,
             last: RecordingState::idle(),
@@ -501,12 +527,25 @@ impl Recorder {
     }
 
     /// Continue recording into an existing meeting (the newest meeting of its project).
+    #[cfg(test)]
     pub fn continue_meeting(
         &self,
         root: &Path,
         meeting_id: &str,
         source_ids: Vec<String>,
         action: ContinuationAction,
+    ) -> IpcResult<()> {
+        self.continue_meeting_with_project_name(root, meeting_id, source_ids, action, None)
+    }
+
+    /// Continue recording into an existing meeting with a pre-resolved display project name.
+    pub fn continue_meeting_with_project_name(
+        &self,
+        root: &Path,
+        meeting_id: &str,
+        source_ids: Vec<String>,
+        action: ContinuationAction,
+        project_name: Option<String>,
     ) -> IpcResult<()> {
         let mut guard = self.lock_active()?;
         if guard.is_some() {
@@ -607,9 +646,36 @@ impl Recorder {
             sources = source_ids.len(),
             "continuation recording started"
         );
+        let cycle_id = self
+            .with_store(|s| {
+                let from_report = match s.get_report_settings(meeting_id) {
+                    Ok(r) => r.and_then(|r| r.cycle_id),
+                    Err(e) => {
+                        tracing::warn!(
+                            meeting = %meeting_id,
+                            error = %e,
+                            "could not read report settings for continuation"
+                        );
+                        None
+                    }
+                }
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+                Ok(from_report.or_else(|| {
+                    s.get_publication(meeting_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.cycle_id.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                }))
+            })
+            .ok()
+            .flatten();
         *guard = Some(Active {
             session,
             meeting_id: meeting_id.to_string(),
+            cycle_id,
+            project_name,
             screenshots: existing_shots,
             continuing: Some(action),
             last: RecordingState::idle(),
@@ -732,12 +798,28 @@ impl Recorder {
         Some(a.session.levels().into())
     }
 
+    /// Set the display project name for the currently active recording, only if `meeting_id`
+    /// still matches the active session.
+    #[cfg(test)]
+    pub fn set_project_name(&self, meeting_id: &str, project_name: Option<String>) {
+        if let Ok(mut guard) = self.active.lock() {
+            if let Some(a) = guard.as_mut() {
+                if a.meeting_id == meeting_id {
+                    a.project_name = project_name.clone();
+                    a.last.project_name = project_name;
+                }
+            }
+        }
+    }
+
     /// State for the widget. Reads and resets the level meters, so call it from one place.
     pub fn tick(&self) -> Option<RecordingState> {
         let mut guard = self.active.lock().ok()?;
         let a = guard.as_mut()?;
         let state = to_dto(
             &a.meeting_id,
+            a.cycle_id.as_deref(),
+            a.project_name.as_deref(),
             a.screenshots,
             a.continuing.is_some(),
             a.session.snapshot(),
@@ -1524,5 +1606,43 @@ mod tests {
         };
         assert!(next.starts_with("img/0004-"), "{next}");
         recorder.stop_with_continuation().unwrap();
+    }
+
+    #[test]
+    fn recording_project_name_never_falls_back_to_raw_cycle_id_and_guards_meeting_id() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store, Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-project-name");
+        let report = ReportSettings {
+            cycle_id: Some("  RAW-CYCLE-ID  ".into()),
+            ..Default::default()
+        };
+        let req = StartRecordingRequest {
+            title: None,
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+        };
+        recorder
+            .start_with_project_name(root.path(), req, report, None)
+            .unwrap();
+        let active_id = recorder.meeting_id().unwrap();
+        let ticked = recorder.tick().unwrap();
+        assert_eq!(ticked.cycle_id.as_deref(), Some("RAW-CYCLE-ID"));
+        assert_eq!(ticked.project_name, None);
+
+        // Wrong meeting id must be ignored.
+        recorder.set_project_name("other-meeting", Some("Wrong".into()));
+        assert_eq!(recorder.current().project_name, None);
+
+        // Matching meeting id updates both active and cached `last.project_name`.
+        recorder.set_project_name(&active_id, Some("Nomad".into()));
+        assert_eq!(recorder.current().project_name.as_deref(), Some("Nomad"));
+        assert_eq!(
+            recorder.tick().unwrap().project_name.as_deref(),
+            Some("Nomad")
+        );
+        recorder.stop().unwrap();
     }
 }

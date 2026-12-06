@@ -32,6 +32,7 @@ const JOB_STATE_LABELS: Record<JobState, string> = {
   queued: "Queued",
   waiting: "Waiting",
   running: "Processing",
+  paused: "Paused",
   failed: "Failed",
   done: "Processed",
 };

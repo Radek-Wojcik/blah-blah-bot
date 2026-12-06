@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { HelpPopover } from "../components/HelpPopover";
 import { parseFormNumber, RangeNumberField } from "../components/RangeNumberField";
@@ -25,13 +26,6 @@ export function startOfLocalDayMs(nowMs = Date.now()): number {
   const d = new Date(nowMs);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
-}
-
-/** True when a job finished before today's local midnight and should be hidden by default. */
-export function isFinishedBeforeToday(job: JobView, nowMs = Date.now()): boolean {
-  if (job.state !== "done") return false;
-  if (job.finishedUnixMs == null) return false;
-  return job.finishedUnixMs < startOfLocalDayMs(nowMs);
 }
 
 /** True when a finished or failed job is older than 7 days and expired from the queue. */
@@ -187,10 +181,8 @@ export function QueueView(props: { onOpenDraft?: (meetingId: string) => void }) 
 
   const now = today;
   const allJobs = (queue?.jobs ?? []).filter((j) => !isExpiredQueueJob(j, now));
-  const hiddenFinishedCount = allJobs.filter((j) => isFinishedBeforeToday(j, now)).length;
-  const visibleJobs = showFinished
-    ? allJobs
-    : allJobs.filter((j) => !isFinishedBeforeToday(j, now));
+  const hiddenFinishedCount = allJobs.filter((j) => j.state === "done").length;
+  const visibleJobs = showFinished ? allJobs : allJobs.filter((j) => j.state !== "done");
   const clearableJobs = visibleJobs.filter((j) => j.state === "done" || j.state === "failed");
   const showPositionBadge = allJobs.filter((j) => j.queuePosition != null).length >= 2;
 
@@ -251,7 +243,7 @@ export function QueueView(props: { onOpenDraft?: (meetingId: string) => void }) 
           {queue && visibleJobs.length === 0 ? (
             <p className="empty">
               {hiddenFinishedCount > 0
-                ? 'No active jobs today. Turn on "Show finished" to view older completed jobs.'
+                ? 'No active jobs. Turn on "Show finished" to view completed jobs.'
                 : "Nothing is queued. Process a meeting from a project or start a recording on the Record page."}
             </p>
           ) : (
@@ -263,7 +255,9 @@ export function QueueView(props: { onOpenDraft?: (meetingId: string) => void }) 
                     showPositionBadge={showPositionBadge}
                     onOpenDraft={props.onOpenDraft && (() => props.onOpenDraft?.(job.meetingId))}
                     onRetry={() => void act(backend.retryJob(job.meetingId))}
-                    onCancel={() => void act(backend.cancelJob(job.meetingId))}
+                    onCancel={() => act(backend.cancelJob(job.meetingId))}
+                    onPause={() => act(backend.pauseJob(job.meetingId))}
+                    onResume={() => act(backend.resumeJob(job.meetingId))}
                     onDismiss={() => void act(backend.dismissJob(job.meetingId))}
                     onForceProcess={() => void act(backend.forceProcess(job.meetingId))}
                     onSchedule={(unixMs) => act(backend.scheduleJob(job.meetingId, unixMs))}
@@ -488,7 +482,9 @@ function JobCard(props: {
   job: JobView;
   showPositionBadge: boolean;
   onRetry: () => void;
-  onCancel: () => void;
+  onCancel: () => Promise<boolean>;
+  onPause: () => Promise<boolean>;
+  onResume: () => Promise<boolean>;
   onDismiss: () => void;
   onForceProcess: () => void;
   onSchedule: (unixMs: number | null) => Promise<boolean>;
@@ -500,7 +496,14 @@ function JobCard(props: {
   const failed = job.stages.some((s) => s.status === "failed");
   const canForce = job.state === "queued" || job.state === "waiting";
   const canSchedule = job.state === "queued" || job.state === "waiting";
-  const canCancel = job.state === "queued" || job.state === "waiting";
+  const canPause = job.state === "running";
+  const canResume = job.state === "paused";
+  const canCancel =
+    job.state === "queued" ||
+    job.state === "waiting" ||
+    job.state === "running" ||
+    job.state === "paused";
+  const cancelNeedsConfirm = job.state === "running" || job.state === "paused";
   const canDismiss = job.state === "done" || job.state === "failed";
   const showPos = props.showPositionBadge && job.state !== "running" && job.queuePosition != null;
   // `reduce` ran (it was not skipped): there is a draft to open.
@@ -508,6 +511,18 @@ function JobCard(props: {
 
   const [scheduleDraft, setScheduleDraft] = useState<{ date: string; time: string } | null>(null);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const [actionBusy, setActionBusy] = useState<"pause" | "resume" | "cancel" | null>(null);
+  const busy = actionBusy !== null;
+  const showCancelModal = confirmCancel && canCancel && cancelNeedsConfirm;
+
+  // The modal must not outlive the cancellable state (e.g. the job finished while it was open):
+  // `showCancelModal` is derived during render, so no reset effect is needed.
+
+  const runAction = (kind: "pause" | "resume" | "cancel", p: () => Promise<boolean>) => {
+    setActionBusy(kind);
+    return p().finally(() => setActionBusy(null));
+  };
 
   // Recomputed on every render so the default never goes stale (e.g. after Clear schedule).
   const effectiveMs = job.scheduledUnixMs ?? roundUpToFiveMinutesMs();
@@ -555,6 +570,13 @@ function JobCard(props: {
         <div className="job-card-head">
           <h3 className="card-title">
             {job.title}{" "}
+            {job.projectName && (
+              <>
+                <span className="badge badge-project" title={`Project: ${job.projectName}`}>
+                  {job.projectName}
+                </span>{" "}
+              </>
+            )}
             <span className={`badge badge-job-${job.state}`}>{jobStateLabel(job.state)}</span>
             {showPos && (
               <>
@@ -606,6 +628,11 @@ function JobCard(props: {
         </div>
         {job.state === "waiting" && job.waitingReason && (
           <p className="waiting">Waiting: {job.waitingReason}</p>
+        )}
+        {job.state === "paused" && (
+          <p className="person-meta" style={{ marginBottom: 10 }}>
+            Paused. Completed stages are kept; resuming continues from the next unfinished stage.
+          </p>
         )}
         {job.state === "queued" && job.queuePosition != null && job.queuePosition >= 2 && (
           <p className="person-meta" style={{ marginBottom: 10 }}>
@@ -727,6 +754,7 @@ function JobCard(props: {
             <button
               type="button"
               className="btn btn-small"
+              disabled={busy}
               aria-label={`Open the draft of ${job.title}`}
               onClick={props.onOpenDraft}
             >
@@ -738,6 +766,7 @@ function JobCard(props: {
               <button
                 type="button"
                 className="btn btn-small btn-stop"
+                disabled={busy}
                 onClick={props.onForceProcess}
               >
                 Force process
@@ -748,18 +777,92 @@ function JobCard(props: {
               />
             </span>
           )}
+          {canPause && (
+            <button
+              type="button"
+              className="btn btn-small"
+              disabled={busy}
+              onClick={() => void runAction("pause", props.onPause)}
+            >
+              {actionBusy === "pause" ? "Pausing..." : "Pause"}
+            </button>
+          )}
+          {canResume && (
+            <button
+              type="button"
+              className="btn btn-small"
+              disabled={busy}
+              onClick={() => void runAction("resume", props.onResume)}
+            >
+              {actionBusy === "resume" ? "Resuming..." : "Resume"}
+            </button>
+          )}
           {failed && (
-            <button type="button" className="btn btn-small btn-stop" onClick={props.onRetry}>
+            <button
+              type="button"
+              className="btn btn-small btn-stop"
+              disabled={busy}
+              onClick={props.onRetry}
+            >
               Retry
             </button>
           )}
           {canCancel && (
-            <button type="button" className="btn btn-small btn-ghost" onClick={props.onCancel}>
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              disabled={busy}
+              onClick={() => {
+                if (cancelNeedsConfirm) {
+                  setConfirmCancel(true);
+                } else {
+                  void runAction("cancel", props.onCancel);
+                }
+              }}
+            >
               Cancel
             </button>
           )}
         </div>
       </div>
+      {/* Portalled: the neon panel clips (clip-path/overflow) fixed descendants to its own box. */}
+      {showCancelModal &&
+        createPortal(
+          <Modal
+            title="Cancel processing"
+            onClose={() => {
+              if (!busy) setConfirmCancel(false);
+            }}
+            footer={
+              <div className="actions">
+                <button
+                  type="button"
+                  className="btn btn-small btn-ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmCancel(false)}
+                >
+                  Keep
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small btn-stop"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction("cancel", props.onCancel).finally(() => setConfirmCancel(false))
+                  }
+                >
+                  {actionBusy === "cancel" ? "Cancelling..." : "Cancel processing"}
+                </button>
+              </div>
+            }
+          >
+            <p className="modal-text">
+              Stop processing <strong>{job.title}</strong> and remove it from the queue? The
+              recording is not deleted and can be processed again later.
+            </p>
+          </Modal>,
+          document.body,
+        )}
     </article>
   );
 }
