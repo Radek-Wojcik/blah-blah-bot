@@ -344,6 +344,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     lastSourceKeys: [],
     speakerRecognitionThreshold: 0.75,
     voiceSamplesPerPerson: 5,
+    projectOrder: [],
   };
   /** Projects whose hidden memory was reset (the mock holds no memory content). */
   const memoryForgotten = new Set<string>();
@@ -2480,7 +2481,37 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     },
 
     // ----- cycles -----
-    listCycles: async () => cycles.listCycles(),
+    listCycles: async () => {
+      const items = cycles.listCycles();
+      const order = settings.projectOrder ?? [];
+      if (order.length === 0) return items;
+      const rank = new Map<string, number>();
+      order.forEach((id, idx) => {
+        if (!rank.has(id)) rank.set(id, idx);
+      });
+      return [...items].sort((a, b) => {
+        const ra = rank.get(a.id);
+        const rb = rank.get(b.id);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return a.id.localeCompare(b.id);
+      });
+    },
+    setProjectOrder: async (order: string[]) => {
+      const seen = new Set<string>();
+      const normalized: string[] = [];
+      for (const raw of order) {
+        const id = raw.trim();
+        if (id !== "" && !seen.has(id)) {
+          seen.add(id);
+          normalized.push(id);
+        }
+      }
+      settings.projectOrder = normalized;
+      emitCycles();
+      return [...normalized];
+    },
     listCycleRepos: async () => cycles.listRepos(),
     getCycle: async (cycleId) => cycles.getCycle(cycleId),
     createCycle: async (id, name, repoId) => {

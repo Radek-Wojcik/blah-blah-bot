@@ -24,7 +24,26 @@ fn changed(app: &AppHandle) {
 
 #[tauri::command]
 pub fn list_cycles(state: State<'_, AppState>) -> Vec<CycleListItem> {
-    cycles::list_cycles(&state.cycle_repos())
+    let mut out = cycles::list_cycles(&state.cycle_repos());
+    if let Ok(settings) = state.settings() {
+        cycles::sort_cycles_by_order(&mut out, &settings.project_order);
+    }
+    out
+}
+
+#[tauri::command]
+pub fn set_project_order(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    order: Vec<String>,
+) -> IpcResult<Vec<String>> {
+    let normalized = cycles::normalize_project_order(order);
+    let saved = state.update_settings(|s| {
+        s.project_order = normalized.clone();
+        Ok(s.project_order.clone())
+    })?;
+    changed(&app);
+    Ok(saved)
 }
 
 #[tauri::command]

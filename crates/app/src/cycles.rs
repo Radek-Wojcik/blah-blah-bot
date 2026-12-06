@@ -778,6 +778,41 @@ fn load_valid(located: &Located) -> IpcResult<Cycle> {
     }
 }
 
+/// Trims, drops empty entries, and deduplicates a saved project order while keeping first
+/// occurrence.
+pub fn normalize_project_order(order: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(order.len());
+    for raw in order {
+        let id = raw.trim();
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Orders `items` according to `order` (by `id`), placing any unlisted projects afterwards in
+/// their default alphabetical-by-id order. An empty `order` keeps the default order unchanged.
+pub fn sort_cycles_by_order(items: &mut [CycleListItem], order: &[String]) {
+    if order.is_empty() {
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        return;
+    }
+    let mut rank = std::collections::HashMap::with_capacity(order.len());
+    for (idx, id) in order.iter().enumerate() {
+        rank.entry(id.as_str()).or_insert(idx);
+    }
+    items.sort_by(
+        |a, b| match (rank.get(a.id.as_str()), rank.get(b.id.as_str())) {
+            (Some(ra), Some(rb)) => ra.cmp(rb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
+        },
+    );
+}
+
 /// Every cycle of every registered repository.
 pub fn list_cycles(repos: &[CycleRepoSetting]) -> Vec<CycleListItem> {
     let mut out = Vec::new();
@@ -4851,5 +4886,48 @@ targets:
         // A form of an older UI without the key reads as Standard.
         let old: ReportDto = serde_json::from_str(r#"{"defaultMode":"fixed"}"#).unwrap();
         assert_eq!(old.detail_level, cycle_store::DetailLevel::Standard);
+    }
+
+    #[test]
+    fn project_order_normalizes_and_sorts_cycles_preserving_default_for_unlisted() {
+        assert_eq!(
+            normalize_project_order(vec![
+                " BETA ".into(),
+                "".into(),
+                "ALPHA".into(),
+                "BETA".into(),
+                "   ".into(),
+            ]),
+            vec!["BETA", "ALPHA"]
+        );
+
+        let make_item = |id: &str| CycleListItem {
+            id: id.into(),
+            name: id.into(),
+            repo_id: "r1".into(),
+            participants_count: 0,
+            default_mode: None,
+            valid: true,
+            issues: vec![],
+            state_as_of: None,
+            offline: false,
+        };
+        let mut items = vec![
+            make_item("GAMMA"),
+            make_item("ALPHA"),
+            make_item("DELTA"),
+            make_item("BETA"),
+        ];
+
+        // Empty order keeps default alphabetical-by-id order.
+        sort_cycles_by_order(&mut items, &[]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["ALPHA", "BETA", "DELTA", "GAMMA"]);
+
+        // Custom order puts listed projects first, ignores unknown IDs, and keeps unlisted sorted.
+        let order = vec!["GAMMA".into(), "UNKNOWN".into(), "BETA".into()];
+        sort_cycles_by_order(&mut items, &order);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["GAMMA", "BETA", "ALPHA", "DELTA"]);
     }
 }
