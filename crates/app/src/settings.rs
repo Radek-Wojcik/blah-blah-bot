@@ -275,6 +275,9 @@ pub struct Settings {
     /// Whether legacy `Ctrl+Alt+R` / `Ctrl+Alt+S` defaults have been migrated.
     #[serde(default = "default_false")]
     pub hotkeys_migrated: bool,
+    /// Whether the legacy `"Inbox"` display name of the default project has been migrated once.
+    #[serde(default = "default_false")]
+    pub inbox_name_migrated: bool,
     /// Automatically export Markdown reports and transcripts to a local directory.
     #[serde(default)]
     pub local_save_enabled: bool,
@@ -319,6 +322,7 @@ impl Default for Settings {
             screenshot_hotkey: DEFAULT_SCREENSHOT_HOTKEY.into(),
             mouse_buttons: MouseButtonsMode::default(),
             hotkeys_migrated: true,
+            inbox_name_migrated: false,
             local_save_enabled: false,
             local_save_dir: String::new(),
             last_source_keys: Vec::new(),
@@ -421,6 +425,7 @@ impl Settings {
         self.voice_samples_per_person = current.voice_samples_per_person;
         self.project_order = current.project_order.clone();
         self.hotkeys_migrated = true;
+        self.inbox_name_migrated = current.inbox_name_migrated;
         if self.last_source_keys.is_empty() {
             self.last_source_keys = current.last_source_keys.clone();
         }
@@ -497,6 +502,7 @@ mod tests {
             screenshot_hotkey: "Ctrl+F10".into(),
             mouse_buttons: MouseButtonsMode::Swapped,
             hotkeys_migrated: true,
+            inbox_name_migrated: true,
             local_save_enabled: true,
             local_save_dir: "D:\\Notes".into(),
             last_source_keys: vec!["mic:default".into()],

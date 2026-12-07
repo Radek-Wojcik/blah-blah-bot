@@ -307,7 +307,7 @@ export function TemplateEditor(props: {
 
       {edited && (
         <div className="template-edit" role="group" aria-label={`Template ${edited.name}`}>
-          <div className="field-label-row">
+          <div className="field-label-row template-heading-row">
             <h4 className="field-head">
               {edited.name}
               {saved === null && <span className="badge badge-job-queued">Not saved yet</span>}
@@ -326,7 +326,7 @@ export function TemplateEditor(props: {
               </p>
             </HelpPopover>
           </div>
-          <div className="field-label-row">
+          <div className="field-label-row template-heading-row">
             <h5 className="field-head">Sections (front matter)</h5>
             <HelpPopover
               title="Template sections"
@@ -401,18 +401,20 @@ export function TemplateEditor(props: {
               </li>
             ))}
           </ul>
-          <button
-            className="btn btn-small"
-            type="button"
-            onClick={() =>
-              setEdited({
-                ...edited,
-                sections: [...edited.sections, { id: "", title: "", description: "" }],
-              })
-            }
-          >
-            Add section
-          </button>
+          <div className="template-actions-row">
+            <button
+              className="btn btn-small"
+              type="button"
+              onClick={() =>
+                setEdited({
+                  ...edited,
+                  sections: [...edited.sections, { id: "", title: "", description: "" }],
+                })
+              }
+            >
+              Add section
+            </button>
+          </div>
           <div className="body-field">
             <div className="field-label-row">
               <label htmlFor={bodyInputId}>Body</label>

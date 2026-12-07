@@ -1845,7 +1845,7 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     expect(warnBtn!.title).toContain("Automatic publishing");
   });
 
-  it("F-8: reorders projects via keyboard Move up/down buttons and drag-and-drop and persists the order", async () => {
+  it("F-8 / BUG-14: reorders projects via handle Alt+Arrow keys and pointer drag-and-drop without arrow buttons", async () => {
     expect(reorderProjectIds(["A", "B", "C"], "C", "A")).toEqual(["C", "A", "B"]);
     expect(reorderProjectIds(["A", "B"], "A", "A")).toBeNull();
     expect(moveProjectId(["A", "B", "C"], "A", -1)).toBeNull();
@@ -1874,39 +1874,215 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     const firstName = initial[0]!.replace(/^Project /, "");
     const secondName = initial[1]!.replace(/^Project /, "");
 
-    // First project's Move up button is disabled; Move down swaps it with the second.
-    const moveFirstUp = host.querySelector<HTMLButtonElement>(
-      `button[aria-label="Move ${firstName} up"]`,
+    // Arrow buttons are removed; reordering uses the focusable drag handle.
+    expect(host.querySelector('button[aria-label^="Move "]')).toBeNull();
+    expect(host.querySelector(".project-card-reorder")).toBeNull();
+
+    const firstHandle = host.querySelector<HTMLButtonElement>(
+      `button.project-drag-handle[aria-label="Reorder ${firstName}"]`,
     )!;
-    const moveFirstDown = host.querySelector<HTMLButtonElement>(
-      `button[aria-label="Move ${firstName} down"]`,
-    )!;
-    expect(moveFirstUp.disabled).toBe(true);
-    expect(moveFirstDown.disabled).toBe(false);
+    expect(firstHandle).not.toBeNull();
+    // Handle must not sit inside the <h3> (heading accessible name stays the project name).
+    expect(firstHandle.closest("h3")).toBeNull();
+    expect(firstHandle.getAttribute("aria-keyshortcuts")).toContain("Alt+ArrowUp");
+    expect(firstHandle.getAttribute("aria-keyshortcuts")).toContain("Alt+ArrowDown");
+
+    const liveRegion = host.querySelector<HTMLElement>('[role="status"][aria-live="polite"]')!;
+    expect(liveRegion).not.toBeNull();
+
+    // Alt+ArrowUp on the first card is a no-op; Alt+ArrowDown swaps it with the second,
+    // keeps focus on the moved handle, and announces the new position.
+    firstHandle.focus();
+    await act(async () => {
+      firstHandle.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true }),
+      );
+    });
+    await flush();
+    expect(setOrderSpy).not.toHaveBeenCalled();
 
     await act(async () => {
-      moveFirstDown.click();
+      firstHandle.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true }),
+      );
     });
     await flush();
 
     expect(setOrderSpy).toHaveBeenCalledTimes(1);
     expect(cardNames().slice(0, 2)).toEqual([`Project ${secondName}`, `Project ${firstName}`]);
-
-    // Dragging the third card onto the first card reorders and persists.
-    const items = Array.from(
-      host.querySelectorAll<HTMLLIElement>('ul[aria-label="Projects"] > li'),
+    expect(document.activeElement).toBe(
+      host.querySelector<HTMLButtonElement>(
+        `button.project-drag-handle[aria-label="Reorder ${firstName}"]`,
+      ),
     );
-    const thirdLabel = items[2].querySelector("article")!.getAttribute("aria-label")!;
+    expect(liveRegion.textContent).toContain(`Moved ${firstName} to position 2`);
+
+    // Helper to mock horizontal 3-card layout geometry for pointer hit-testing.
+    const mockHorizontalRects = () => {
+      const list = host.querySelector<HTMLUListElement>('ul[aria-label="Projects"]')!;
+      const lis = Array.from(list.querySelectorAll<HTMLLIElement>(":scope > li"));
+      vi.spyOn(list, "getBoundingClientRect").mockReturnValue({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: lis.length * 360,
+        bottom: 200,
+        width: lis.length * 360,
+        height: 200,
+        toJSON: () => ({}),
+      });
+      lis.forEach((li, idx) => {
+        vi.spyOn(li, "getBoundingClientRect").mockReturnValue({
+          x: idx * 360,
+          y: 0,
+          left: idx * 360,
+          top: 0,
+          right: idx * 360 + 340,
+          bottom: 200,
+          width: 340,
+          height: 200,
+          toJSON: () => ({}),
+        });
+      });
+      return lis;
+    };
+
+    const pointerEvt = (
+      type: string,
+      clientX: number,
+      clientY: number,
+      opts: { button?: number; pointerId?: number } = {},
+    ) => {
+      const Ctor = typeof PointerEvent !== "undefined" ? PointerEvent : MouseEvent;
+      const evt = new Ctor(type, {
+        bubbles: true,
+        cancelable: true,
+        button: opts.button ?? 0,
+        clientX,
+        clientY,
+      });
+      Object.defineProperty(evt, "pointerId", { value: opts.pointerId ?? 1 });
+      return evt;
+    };
+
+    const assertNoDragClasses = () => {
+      expect(document.body.classList.contains("projects-dragging-active")).toBe(false);
+      expect(host.querySelector(".cards-dragging")).toBeNull();
+      expect(host.querySelector(".project-card-dragging")).toBeNull();
+      expect(host.querySelector(".project-card-dragover-before")).toBeNull();
+      expect(host.querySelector(".project-card-dragover-after")).toBeNull();
+    };
+
+    // Right click (button 2) is ignored.
+    let items = mockHorizontalRects();
+    let thirdHandle = items[2].querySelector<HTMLButtonElement>("button.project-drag-handle")!;
     await act(async () => {
-      items[2].dispatchEvent(new Event("dragstart", { bubbles: true }));
-      items[0].dispatchEvent(new Event("dragover", { bubbles: true, cancelable: true }));
-      items[0].dispatchEvent(new Event("drop", { bubbles: true, cancelable: true }));
-      items[2].dispatchEvent(new Event("dragend", { bubbles: true }));
+      thirdHandle.dispatchEvent(pointerEvt("pointerdown", 740, 20, { button: 2 }));
+      window.dispatchEvent(pointerEvt("pointermove", 100, 100, { button: 2 }));
+      window.dispatchEvent(pointerEvt("pointerup", 100, 100, { button: 2 }));
+    });
+    await flush();
+    expect(setOrderSpy).toHaveBeenCalledTimes(1);
+    assertNoDragClasses();
+
+    // Plain click (movement < 5px) does not start drag or persist order.
+    await act(async () => {
+      thirdHandle.dispatchEvent(pointerEvt("pointerdown", 740, 20));
+      window.dispatchEvent(pointerEvt("pointermove", 742, 21));
+      window.dispatchEvent(pointerEvt("pointerup", 742, 21));
+    });
+    await flush();
+    expect(setOrderSpy).toHaveBeenCalledTimes(1);
+    assertNoDragClasses();
+
+    // Drop on itself is a no-op.
+    await act(async () => {
+      thirdHandle.dispatchEvent(pointerEvt("pointerdown", 740, 20));
+      window.dispatchEvent(pointerEvt("pointermove", 800, 100));
+      window.dispatchEvent(pointerEvt("pointerup", 800, 100));
+    });
+    await flush();
+    expect(setOrderSpy).toHaveBeenCalledTimes(1);
+    assertNoDragClasses();
+
+    // Cancel via pointercancel, Escape, and window blur all restore order and clear classes without persisting.
+    for (const cancelKind of ["pointercancel", "Escape", "blur"] as const) {
+      items = mockHorizontalRects();
+      thirdHandle = items[2].querySelector<HTMLButtonElement>("button.project-drag-handle")!;
+      await act(async () => {
+        thirdHandle.dispatchEvent(pointerEvt("pointerdown", 740, 20));
+        window.dispatchEvent(pointerEvt("pointermove", 100, 100));
+      });
+      expect(items[2].classList.contains("project-card-dragging")).toBe(true);
+      expect(items[0].classList.contains("project-card-dragover-before")).toBe(true);
+      expect(document.body.classList.contains("projects-dragging-active")).toBe(true);
+
+      // Secondary pointerId during active drag is ignored.
+      const firstCardHandle = items[0].querySelector<HTMLButtonElement>(
+        "button.project-drag-handle",
+      )!;
+      await act(async () => {
+        firstCardHandle.dispatchEvent(pointerEvt("pointerdown", 10, 10, { pointerId: 2 }));
+        window.dispatchEvent(pointerEvt("pointermove", 450, 100, { pointerId: 2 }));
+        window.dispatchEvent(pointerEvt("pointerup", 450, 100, { pointerId: 2 }));
+      });
+      expect(items[2].classList.contains("project-card-dragging")).toBe(true);
+
+      await act(async () => {
+        if (cancelKind === "pointercancel") {
+          window.dispatchEvent(pointerEvt("pointercancel", 100, 100));
+        } else if (cancelKind === "Escape") {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        } else {
+          window.dispatchEvent(new Event("blur"));
+        }
+      });
+      await flush();
+      expect(setOrderSpy).toHaveBeenCalledTimes(1);
+      assertNoDragClasses();
+    }
+
+    // Drop BEFORE: drag third card onto first card.
+    items = mockHorizontalRects();
+    const thirdLabel = items[2].querySelector("article")!.getAttribute("aria-label")!;
+    thirdHandle = items[2].querySelector<HTMLButtonElement>("button.project-drag-handle")!;
+
+    await act(async () => {
+      thirdHandle.dispatchEvent(pointerEvt("pointerdown", 740, 20));
+      window.dispatchEvent(pointerEvt("pointermove", 100, 100));
+    });
+    expect(items[2].classList.contains("project-card-dragging")).toBe(true);
+    expect(items[0].classList.contains("project-card-dragover-before")).toBe(true);
+
+    await act(async () => {
+      window.dispatchEvent(pointerEvt("pointerup", 100, 100));
     });
     await flush();
 
     expect(setOrderSpy).toHaveBeenCalledTimes(2);
     expect(cardNames()[0]).toBe(thirdLabel);
+    assertNoDragClasses();
+
+    // Drop AFTER: drag first card onto third card.
+    items = mockHorizontalRects();
+    const movedFirstLabel = items[0].querySelector("article")!.getAttribute("aria-label")!;
+    const movedFirstHandle = items[0].querySelector<HTMLButtonElement>(
+      "button.project-drag-handle",
+    )!;
+    await act(async () => {
+      movedFirstHandle.dispatchEvent(pointerEvt("pointerdown", 20, 20));
+      window.dispatchEvent(pointerEvt("pointermove", 800, 100));
+    });
+    expect(items[2].classList.contains("project-card-dragover-after")).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(pointerEvt("pointerup", 800, 100));
+    });
+    await flush();
+
+    expect(setOrderSpy).toHaveBeenCalledTimes(3);
+    expect(cardNames()[2]).toBe(movedFirstLabel);
+    assertNoDragClasses();
 
     // Persisted order survives remounting ProjectsView.
     await act(async () => {
@@ -1919,6 +2095,48 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
       );
     });
     await flush();
-    expect(cardNames()[0]).toBe(thirdLabel);
+    expect(cardNames()[2]).toBe(movedFirstLabel);
+  });
+
+  it("hides drag handles when only the default project plus one movable project exist", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const backend: Backend = {
+      ...base,
+      listCycles: async () => [
+        {
+          id: "inbox",
+          name: "Default (no context)",
+          participantsCount: 0,
+          defaultMode: "fixed",
+          valid: true,
+          issues: [],
+          repoId: "local",
+          stateAsOf: null,
+          offline: false,
+        },
+        {
+          id: "SOLO",
+          name: "Solo project",
+          participantsCount: 1,
+          defaultMode: "fixed",
+          valid: true,
+          issues: [],
+          repoId: "local",
+          stateAsOf: null,
+          offline: false,
+        },
+      ],
+      listMeetings: async () => [],
+    };
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(host.querySelector("button.project-drag-handle")).toBeNull();
+    expect(host.querySelectorAll('li[data-movable="true"]').length).toBe(0);
   });
 });

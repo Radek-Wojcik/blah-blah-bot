@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { plural, summaryLine } from "../briefing";
 import { isInboxCycle } from "../cycles";
@@ -33,9 +33,136 @@ export function moveProjectId(ids: string[], id: string, delta: -1 | 1): string[
   return next;
 }
 
-/** One line under the Inbox card: what makes it different from a regular project. */
+const DRAG_THRESHOLD_PX = 5;
+const AUTO_SCROLL_EDGE_PX = 64;
+const AUTO_SCROLL_STEP_PX = 14;
+const BODY_DRAGGING_CLASS = "projects-dragging-active";
+
+/** Finds the nearest vertically scrollable ancestor once at drag start. */
+function findScrollContainer(listEl: HTMLElement | null): HTMLElement | null {
+  let scroller: HTMLElement | null = listEl?.parentElement ?? null;
+  while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+    const overflowY = window.getComputedStyle(scroller).overflowY;
+    if (
+      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+      scroller.scrollHeight > scroller.clientHeight
+    ) {
+      return scroller;
+    }
+    scroller = scroller.parentElement;
+  }
+  return null;
+}
+
+/** Returns the vertical scroll delta when `clientY` sits inside the edge zone, or 0. */
+function edgeScrollDelta(scroller: HTMLElement | null, clientY: number): number {
+  if (scroller) {
+    const rect = scroller.getBoundingClientRect();
+    if (clientY < rect.top + AUTO_SCROLL_EDGE_PX) return -AUTO_SCROLL_STEP_PX;
+    if (clientY > rect.bottom - AUTO_SCROLL_EDGE_PX) return AUTO_SCROLL_STEP_PX;
+    return 0;
+  }
+  if (clientY < AUTO_SCROLL_EDGE_PX) return -AUTO_SCROLL_STEP_PX;
+  if (clientY > window.innerHeight - AUTO_SCROLL_EDGE_PX) return AUTO_SCROLL_STEP_PX;
+  return 0;
+}
+
+/** Finds a drag handle button by its `data-drag-handle` value without CSS selector escaping hazards. */
+function findDragHandle(listEl: HTMLElement | null, id: string): HTMLButtonElement | null {
+  if (!listEl) return null;
+  for (const btn of listEl.querySelectorAll<HTMLButtonElement>("button[data-drag-handle]")) {
+    if (btn.dataset.dragHandle === id) return btn;
+  }
+  return null;
+}
+
+/**
+ * Finds the movable project card under or nearest to the pointer.
+ * Uses `document.elementFromPoint` and card rects so pointer capture does not confuse hit-testing.
+ * Returns `null` when pointing directly at an immovable card (e.g. the default project).
+ */
+function findDropTargetId(
+  listEl: HTMLElement | null,
+  clientX: number,
+  clientY: number,
+): string | null {
+  if (!listEl) return null;
+
+  if (typeof document.elementFromPoint === "function") {
+    const hit = document.elementFromPoint(clientX, clientY);
+    const li = hit?.closest<HTMLLIElement>("li[data-project-id]");
+    if (li && listEl.contains(li)) {
+      return li.getAttribute("data-movable") === "true" ? li.getAttribute("data-project-id") : null;
+    }
+  }
+
+  const allItems = Array.from(listEl.querySelectorAll<HTMLLIElement>("li[data-project-id]"));
+  if (allItems.length === 0) return null;
+
+  let hasLayout = false;
+  let closestId: string | null = null;
+  let closestDist = Infinity;
+
+  for (const item of allItems) {
+    const rect = item.getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0) {
+      hasLayout = true;
+      const movable = item.getAttribute("data-movable") === "true";
+      if (
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        return movable ? item.getAttribute("data-project-id") : null;
+      }
+      if (movable) {
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const dist = Math.hypot(clientX - cx, clientY - cy);
+        if (dist < closestDist) {
+          closestDist = dist;
+          closestId = item.getAttribute("data-project-id");
+        }
+      }
+    }
+  }
+
+  if (hasLayout) {
+    const listRect = listEl.getBoundingClientRect();
+    const margin = 48;
+    if (
+      clientX >= listRect.left - margin &&
+      clientX <= listRect.right + margin &&
+      clientY >= listRect.top - margin &&
+      clientY <= listRect.bottom + margin
+    ) {
+      return closestId;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+interface DragSession {
+  sourceId: string;
+  pointerId: number;
+  handleEl: HTMLButtonElement;
+  startX: number;
+  startY: number;
+  clientX: number;
+  clientY: number;
+  activated: boolean;
+  overId: string | null;
+  scroller: HTMLElement | null;
+  rafId: number | null;
+  cancel: () => void;
+}
+
+/** One line under the Default (no context) card: what makes it different from a regular project. */
 export const INBOX_HINT =
-  "For one-off meetings. Stays on this computer, remembers nothing between meetings and shows only your tasks.";
+  "For one-off meetings. Notes do not link to each other, stay on this computer, remember nothing between meetings and show only your tasks.";
 
 export interface ProjectsViewProps {
   onOpenProject: (cycleId: string) => void;
@@ -61,8 +188,11 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
   const [error, setError] = useState<string | null>(null);
   const [optimisticOrder, setOptimisticOrder] = useState<string[] | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
-  const draggedIdRef = useRef<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [reorderAnnouncement, setReorderAnnouncement] = useState("");
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const dragSessionRef = useRef<DragSession | null>(null);
+  const pendingFocusIdRef = useRef<string | null>(null);
 
   const orderedCycles = useMemo<CycleListItem[] | null>(() => {
     if (cycles === null) return null;
@@ -86,20 +216,223 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
     );
   }, [cycles, optimisticOrder]);
 
-  const applyOrder = (nextIds: string[] | null) => {
-    if (!nextIds) return;
-    setError(null);
-    setOptimisticOrder(nextIds);
-    void backend
-      .setProjectOrder(nextIds)
-      .then(() => {
-        setOptimisticOrder(null);
-      })
-      .catch((e) => {
-        setOptimisticOrder(null);
-        setError(errorMessage(e));
-      });
-  };
+  const applyOrder = useCallback(
+    (nextIds: string[] | null) => {
+      if (!nextIds) return;
+      setError(null);
+      setOptimisticOrder(nextIds);
+      void backend
+        .setProjectOrder(nextIds)
+        .then(() => {
+          setOptimisticOrder(null);
+        })
+        .catch((e) => {
+          setOptimisticOrder(null);
+          setError(errorMessage(e));
+        });
+    },
+    [backend],
+  );
+
+  const orderedIds = useMemo(() => orderedCycles?.map((item) => item.id) ?? [], [orderedCycles]);
+  const orderedCyclesRef = useRef<CycleListItem[]>(orderedCycles ?? []);
+  const orderedIdsRef = useRef<string[]>(orderedIds);
+  const applyOrderRef = useRef(applyOrder);
+
+  useEffect(() => {
+    orderedCyclesRef.current = orderedCycles ?? [];
+    orderedIdsRef.current = orderedIds;
+    applyOrderRef.current = applyOrder;
+  }, [orderedCycles, orderedIds, applyOrder]);
+
+  const announceMove = useCallback((movedId: string, nextIds: string[]) => {
+    const moved = orderedCyclesRef.current.find((item) => item.id === movedId);
+    const newIndex = nextIds.indexOf(movedId);
+    if (!moved || newIndex === -1) return;
+    setReorderAnnouncement(`Moved ${moved.name} to position ${newIndex + 1} of ${nextIds.length}.`);
+  }, []);
+
+  useEffect(() => {
+    const id = pendingFocusIdRef.current;
+    if (!id) return;
+    pendingFocusIdRef.current = null;
+    findDragHandle(listRef.current, id)?.focus();
+  }, [orderedIds]);
+
+  useEffect(() => {
+    return () => {
+      dragSessionRef.current?.cancel();
+    };
+  }, []);
+
+  const startPointerDrag = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, sourceId: string) => {
+      if (e.button !== 0) return;
+      // Ignore secondary pointers / multi-touch while a drag session is already active.
+      if (dragSessionRef.current !== null) return;
+
+      const handleEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      const scroller = findScrollContainer(listRef.current);
+
+      const stopAutoScroll = () => {
+        if (session.rafId !== null) {
+          window.cancelAnimationFrame(session.rafId);
+          session.rafId = null;
+        }
+      };
+
+      const stepAutoScroll = () => {
+        if (dragSessionRef.current !== session || !session.activated) {
+          session.rafId = null;
+          return;
+        }
+        const dy = edgeScrollDelta(session.scroller, session.clientY);
+        if (dy === 0) {
+          session.rafId = null;
+          return;
+        }
+        if (session.scroller) {
+          session.scroller.scrollTop += dy;
+        } else if (typeof window.scrollBy === "function") {
+          window.scrollBy(0, dy);
+        }
+        const over = findDropTargetId(listRef.current, session.clientX, session.clientY);
+        if (over !== session.overId) {
+          session.overId = over;
+          setDragOverId(over);
+        }
+        session.rafId = window.requestAnimationFrame(stepAutoScroll);
+      };
+
+      const finishDrag = (commit: boolean) => {
+        if (dragSessionRef.current !== session) return;
+        dragSessionRef.current = null;
+        stopAutoScroll();
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerUp);
+        window.removeEventListener("pointercancel", onPointerCancel);
+        window.removeEventListener("blur", onWindowBlur);
+        window.removeEventListener("keydown", onKeyDown);
+        handleEl.removeEventListener("lostpointercapture", onLostPointerCapture);
+        if (typeof handleEl.releasePointerCapture === "function") {
+          try {
+            if (
+              typeof handleEl.hasPointerCapture !== "function" ||
+              handleEl.hasPointerCapture(pointerId)
+            ) {
+              handleEl.releasePointerCapture(pointerId);
+            }
+          } catch {
+            // Pointer capture may not be active for synthetic events.
+          }
+        }
+        document.body.classList.remove(BODY_DRAGGING_CLASS);
+        setDraggedId(null);
+        setDragOverId(null);
+
+        if (
+          commit &&
+          session.activated &&
+          session.overId &&
+          session.overId !== session.sourceId &&
+          !isInboxCycle(session.overId)
+        ) {
+          const next = reorderProjectIds(orderedIdsRef.current, session.sourceId, session.overId);
+          if (next) {
+            applyOrderRef.current(next);
+            announceMove(session.sourceId, next);
+          }
+        }
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        if (dragSessionRef.current !== session || ev.pointerId !== session.pointerId) return;
+        session.clientX = ev.clientX;
+        session.clientY = ev.clientY;
+        if (!session.activated) {
+          if (
+            Math.hypot(ev.clientX - session.startX, ev.clientY - session.startY) < DRAG_THRESHOLD_PX
+          ) {
+            return;
+          }
+          session.activated = true;
+          document.body.classList.add(BODY_DRAGGING_CLASS);
+          setDraggedId(session.sourceId);
+        }
+        const over = findDropTargetId(listRef.current, ev.clientX, ev.clientY);
+        session.overId = over;
+        setDragOverId(over);
+
+        if (edgeScrollDelta(session.scroller, ev.clientY) !== 0) {
+          if (session.rafId === null) {
+            session.rafId = window.requestAnimationFrame(stepAutoScroll);
+          }
+        } else {
+          stopAutoScroll();
+        }
+      };
+
+      const onPointerUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== session.pointerId) return;
+        finishDrag(true);
+      };
+
+      const onPointerCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== session.pointerId) return;
+        finishDrag(false);
+      };
+
+      const onLostPointerCapture = (ev: Event) => {
+        const pe = ev as PointerEvent;
+        if (typeof pe.pointerId === "number" && pe.pointerId !== session.pointerId) return;
+        finishDrag(false);
+      };
+
+      const onWindowBlur = () => {
+        finishDrag(false);
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          finishDrag(false);
+        }
+      };
+
+      const session: DragSession = {
+        sourceId,
+        pointerId,
+        handleEl,
+        startX: e.clientX,
+        startY: e.clientY,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        activated: false,
+        overId: null,
+        scroller,
+        rafId: null,
+        cancel: () => finishDrag(false),
+      };
+
+      dragSessionRef.current = session;
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+      window.addEventListener("blur", onWindowBlur);
+      window.addEventListener("keydown", onKeyDown);
+      handleEl.addEventListener("lostpointercapture", onLostPointerCapture);
+
+      if (typeof handleEl.setPointerCapture === "function") {
+        try {
+          handleEl.setPointerCapture(pointerId);
+        } catch {
+          // Synthetic events in tests may not have an active pointer id.
+        }
+      }
+    },
+    [announceMove],
+  );
 
   const { cycleMap, resolved } = useMeetingCycles(meetings);
 
@@ -236,6 +569,10 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
         </p>
       )}
 
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {reorderAnnouncement}
+      </div>
+
       {orderedCycles === null ? (
         <p className="empty">Loading projects…</p>
       ) : orderedCycles.length === 0 ? (
@@ -243,7 +580,11 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
           No projects yet. Click &ldquo;New Project&rdquo; to set up your first meeting workspace.
         </p>
       ) : (
-        <ul className="cards" aria-label="Projects">
+        <ul
+          ref={listRef}
+          className={draggedId ? "cards cards-dragging" : "cards"}
+          aria-label="Projects"
+        >
           {orderedCycles.map((c, index) => {
             const b = briefings[c.id];
             const summaryText = b
@@ -253,14 +594,23 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                 : "Project configuration needs attention";
             const updatedText = c.stateAsOf ? `Updated ${c.stateAsOf}` : "Local project";
             const isInbox = isInboxCycle(c.id);
-            // The Inbox stays first and cannot be moved; the others move among themselves.
-            const canReorder = orderedCycles.length > 1 && !isInbox;
+            const movableCount = orderedCycles.filter((item) => !isInboxCycle(item.id)).length;
+            // The default project stays first and cannot be moved; the others move among themselves.
+            const canReorder = movableCount > 1 && !isInbox;
             const firstMovable = isInboxCycle(orderedCycles[0]?.id) ? 1 : 0;
             const currentIds = orderedCycles.map((item) => item.id);
+            const draggedIndex = draggedId ? currentIds.indexOf(draggedId) : -1;
+            const isDropTarget = dragOverId === c.id && draggedId !== null && draggedId !== c.id;
+            const dropDirection =
+              isDropTarget && draggedIndex !== -1
+                ? draggedIndex > index
+                  ? "project-card-dragover-before"
+                  : "project-card-dragover-after"
+                : "";
             const itemClass = [
               canReorder ? "project-card-item" : "",
               draggedId === c.id ? "project-card-dragging" : "",
-              dragOverId === c.id && draggedId !== c.id ? "project-card-dragover" : "",
+              dropDirection,
             ]
               .filter(Boolean)
               .join(" ");
@@ -268,60 +618,52 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
               <li
                 key={c.id}
                 className={itemClass || undefined}
-                draggable={canReorder}
-                onDragStart={(e) => {
-                  if (!canReorder) return;
-                  draggedIdRef.current = c.id;
-                  setDraggedId(c.id);
-                  setDragOverId(null);
-                  e.dataTransfer?.setData("text/plain", c.id);
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-                }}
-                onDragOver={(e) => {
-                  if (!canReorder) return;
-                  e.preventDefault();
-                  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-                  if (dragOverId !== c.id) setDragOverId(c.id);
-                }}
-                onDragLeave={() => {
-                  if (dragOverId === c.id) setDragOverId(null);
-                }}
-                onDrop={(e) => {
-                  if (!canReorder) return;
-                  e.preventDefault();
-                  const sourceId =
-                    draggedIdRef.current ??
-                    draggedId ??
-                    e.dataTransfer?.getData("text/plain") ??
-                    "";
-                  draggedIdRef.current = null;
-                  setDraggedId(null);
-                  setDragOverId(null);
-                  if (sourceId) applyOrder(reorderProjectIds(currentIds, sourceId, c.id));
-                }}
-                onDragEnd={() => {
-                  draggedIdRef.current = null;
-                  setDraggedId(null);
-                  setDragOverId(null);
-                }}
+                data-project-id={c.id}
+                data-movable={canReorder ? "true" : "false"}
               >
                 <article className="panel" aria-label={`Project ${c.name}`}>
                   <div className="panel-body">
-                    <h3 className="card-title" title={`Project ID: ${c.id}`}>
+                    <div className="project-card-head">
                       {canReorder && (
-                        <span
-                          className="project-drag-handle"
-                          aria-hidden="true"
-                          title="Drag to reorder"
-                        >
-                          ⋮⋮
+                        <span className="project-drag-handle-wrap">
+                          <button
+                            type="button"
+                            className="project-drag-handle"
+                            data-drag-handle={c.id}
+                            aria-label={`Reorder ${c.name}`}
+                            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
+                            title="Drag to reorder, or press Alt+Arrow keys"
+                            onPointerDown={(e) => startPointerDrag(e, c.id)}
+                            onKeyDown={(e) => {
+                              if (!e.altKey) return;
+                              let delta: -1 | 1 | null = null;
+                              if (e.key === "ArrowUp" || e.key === "ArrowLeft") delta = -1;
+                              else if (e.key === "ArrowDown" || e.key === "ArrowRight") delta = 1;
+                              if (delta === null) return;
+                              e.preventDefault();
+                              if (delta === -1 && index <= firstMovable) return;
+                              if (delta === 1 && index >= orderedCycles.length - 1) return;
+                              const next = moveProjectId(currentIds, c.id, delta);
+                              if (!next) return;
+                              pendingFocusIdRef.current = c.id;
+                              applyOrder(next);
+                              announceMove(c.id, next);
+                            }}
+                          >
+                            ⋮⋮
+                          </button>
+                          <span className="project-drag-hint" aria-hidden="true">
+                            Alt+Arrows to reorder
+                          </span>
                         </span>
                       )}
-                      {c.name}
+                      <h3 className="card-title" title={`Project ID: ${c.id}`}>
+                        {c.name}
+                      </h3>
                       {isInbox && <span className="badge">Default</span>}
                       {c.offline && <span className="badge badge-job-failed">Offline</span>}
                       {!c.valid && <span className="badge badge-job-failed">Needs fixing</span>}
-                    </h3>
+                    </div>
                     <p className="card-when">
                       {plural(c.participantsCount, "participant", "participants")} · {updatedText}
                     </p>
@@ -344,34 +686,6 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                       >
                         Open project
                       </button>
-                      {canReorder && (
-                        <span
-                          className="project-card-reorder"
-                          role="group"
-                          aria-label={`Reorder ${c.name}`}
-                        >
-                          <button
-                            type="button"
-                            className="btn btn-small btn-ghost"
-                            aria-label={`Move ${c.name} up`}
-                            title="Move earlier"
-                            disabled={index <= firstMovable}
-                            onClick={() => applyOrder(moveProjectId(currentIds, c.id, -1))}
-                          >
-                            ↑
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-small btn-ghost"
-                            aria-label={`Move ${c.name} down`}
-                            title="Move later"
-                            disabled={index === orderedCycles.length - 1}
-                            onClick={() => applyOrder(moveProjectId(currentIds, c.id, 1))}
-                          >
-                            ↓
-                          </button>
-                        </span>
-                      )}
                     </div>
                   </div>
                 </article>

@@ -406,8 +406,10 @@ pub struct Cycle {
 
 /// Id of the default local project for one-off meetings.
 pub const INBOX_ID: &str = "inbox";
-/// Display name the Inbox project is created with (the user may rename it).
-pub const INBOX_NAME: &str = "Inbox";
+/// Legacy display name used before the default local project was renamed to [`INBOX_NAME`].
+pub const LEGACY_INBOX_NAME: &str = "Inbox";
+/// Display name the default local project is created with (the user may rename it).
+pub const INBOX_NAME: &str = "Default (no context)";
 
 /// Whether `id` is the Inbox project: no integrations, no style or memory carried between
 /// meetings, only tasks of the owner. It cannot be deleted.

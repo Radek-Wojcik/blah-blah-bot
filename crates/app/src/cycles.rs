@@ -971,12 +971,44 @@ pub fn create_cycle(
     get_cycle(std::slice::from_ref(target), id)
 }
 
-/// Creates the Inbox project (the default local project for one-off meetings) in the default
-/// local repository when no project with its id exists, whatever other projects there are.
-/// Returns whether it was created. It never duplicates: an existing `inbox` project makes this
-/// a no-op. The Inbox cannot be deleted (see [`plan_project_deletion`]); the user may rename it.
+/// Creates the default local project (`inbox`, named [`cycle_store::INBOX_NAME`]) for one-off
+/// meetings in the default local repository when no project with its id exists, whatever other
+/// projects there are. Returns whether it was created. It never duplicates: an existing `inbox`
+/// project is migrated once (tracked via `settings.inbox_name_migrated`) from the legacy `"Inbox"`
+/// name to [`cycle_store::INBOX_NAME`] (keeping any user rename, including renaming back to
+/// `"Inbox"` later) and returns `Ok(false)`. A migration save error is logged as a warning and
+/// does not abort startup. It cannot be deleted (see [`plan_project_deletion`]).
 pub fn ensure_inbox(settings: &mut Settings, data_dir: &Path) -> IpcResult<bool> {
-    if locate(&settings.cycle_repos, cycle_store::INBOX_ID)?.is_some() {
+    if let Some(located) = locate(&settings.cycle_repos, cycle_store::INBOX_ID)? {
+        if !settings.inbox_name_migrated {
+            match located.entry.cycle.clone() {
+                Some(mut cycle) => {
+                    if cycle.name == cycle_store::LEGACY_INBOX_NAME {
+                        cycle.name = cycle_store::INBOX_NAME.into();
+                        cycle.enforce_inbox_rules();
+                        match located.repo.save_cycle(&cycle) {
+                            Ok(()) => {
+                                settings.inbox_name_migrated = true;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "could not migrate legacy default project name; continuing startup"
+                                );
+                            }
+                        }
+                    } else {
+                        settings.inbox_name_migrated = true;
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        issues = located.entry.issues.len(),
+                        "default project cycle.yaml could not be loaded during name migration check"
+                    );
+                }
+            }
+        }
         return Ok(false);
     }
     let target = resolve_target_repo(settings, None, data_dir)?;
@@ -986,6 +1018,7 @@ pub fn ensure_inbox(settings: &mut Settings, data_dir: &Path) -> IpcResult<bool>
         cycle_store::INBOX_ID,
         cycle_store::INBOX_NAME,
     )?;
+    settings.inbox_name_migrated = true;
     Ok(true)
 }
 
@@ -993,7 +1026,7 @@ fn inbox_refuses(cycle_id: &str, what: &str) -> IpcResult<()> {
     if cycle_store::is_inbox(cycle_id) {
         return Err(IpcError::new(
             "inbox",
-            format!("the Inbox project has no {what}"),
+            format!("the {} project has no {what}", cycle_store::INBOX_NAME),
         ));
     }
     Ok(())
@@ -2741,7 +2774,10 @@ pub fn plan_project_deletion(
     if cycle_store::is_inbox(cycle_id) {
         return Err(IpcError::new(
             "inbox",
-            "the Inbox project cannot be deleted; you can rename it",
+            format!(
+                "the {} project cannot be deleted; you can rename it",
+                cycle_store::INBOX_NAME
+            ),
         ));
     }
     let mut folder: Option<PathBuf> = None;
@@ -5003,6 +5039,7 @@ mod inbox_tests {
         let dir = test_tmp::TestDir::new("inbox-ensure");
         let mut settings = Settings::default();
         assert!(ensure_inbox(&mut settings, dir.path()).unwrap());
+        assert!(settings.inbox_name_migrated);
         let listed = list_cycles(&settings.cycle_repos);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, cycle_store::INBOX_ID);
@@ -5085,12 +5122,93 @@ mod inbox_tests {
     fn the_inbox_has_no_history_and_is_listed_first() {
         let lab = Lab::new();
         lab.make_cycle("ALPHA");
-        create_cycle(lab.repos(), &lab.repos()[0], "inbox", "Inbox").unwrap();
+        create_cycle(
+            lab.repos(),
+            &lab.repos()[0],
+            cycle_store::INBOX_ID,
+            cycle_store::INBOX_NAME,
+        )
+        .unwrap();
         assert!(previous_meeting_dirs(lab.repos(), "inbox").is_empty());
 
         let mut items = list_cycles(lab.repos());
         sort_cycles_by_order(&mut items, &["ALPHA".into(), "inbox".into()]);
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["inbox", "ALPHA"]);
+    }
+
+    #[test]
+    fn ensure_inbox_migrates_legacy_inbox_name_once_and_respects_user_renames() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        assert!(!settings.inbox_name_migrated);
+        create_cycle(
+            &settings.cycle_repos,
+            &settings.cycle_repos[0],
+            cycle_store::INBOX_ID,
+            cycle_store::LEGACY_INBOX_NAME,
+        )
+        .unwrap();
+        assert_eq!(
+            list_cycles(&settings.cycle_repos)[0].name,
+            cycle_store::LEGACY_INBOX_NAME
+        );
+
+        // Existing install with exact name "Inbox" is migrated to INBOX_NAME once.
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert!(settings.inbox_name_migrated);
+        assert_eq!(
+            list_cycles(&settings.cycle_repos)[0].name,
+            cycle_store::INBOX_NAME
+        );
+
+        // Second call is a no-op.
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert_eq!(
+            list_cycles(&settings.cycle_repos)[0].name,
+            cycle_store::INBOX_NAME
+        );
+
+        // A user rename (including renaming deliberately back to "Inbox") is preserved.
+        for custom in ["My scratchpad", cycle_store::LEGACY_INBOX_NAME] {
+            let mut renamed = get_cycle(&settings.cycle_repos, cycle_store::INBOX_ID)
+                .unwrap()
+                .cycle;
+            renamed.name = custom.into();
+            let saved = save_cycle(&settings.cycle_repos, &lab.store, renamed).unwrap();
+            assert!(saved.saved, "{:?}", saved.issues);
+
+            assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+            assert_eq!(list_cycles(&settings.cycle_repos)[0].name, custom);
+        }
+    }
+
+    #[test]
+    fn ensure_inbox_leaves_non_exact_legacy_names_untouched() {
+        for name in ["inbox", "Inbox ", "My Inbox"] {
+            let lab = Lab::new();
+            let mut settings = lab.settings.clone();
+            let repo = Repo::open(&settings.cycle_repos[0].path).unwrap();
+            let mut cycle = Cycle::new(cycle_store::INBOX_ID, name);
+            cycle.enforce_inbox_rules();
+            repo.create_cycle(&cycle).unwrap();
+            assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+            assert!(settings.inbox_name_migrated);
+            assert_eq!(list_cycles(&settings.cycle_repos)[0].name, name);
+        }
+    }
+
+    #[test]
+    fn ensure_inbox_does_not_fail_when_cycle_entry_is_unreadable() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        let inbox_dir = Path::new(&settings.cycle_repos[0].path)
+            .join("cycles")
+            .join(cycle_store::INBOX_ID);
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        std::fs::write(inbox_dir.join("cycle.yaml"), ":::not valid yaml[[[").unwrap();
+
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert!(!settings.inbox_name_migrated);
     }
 }

@@ -2039,6 +2039,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   color: var(--muted);
   font-size: 0.75em;
   letter-spacing: 0.15em;
@@ -2065,6 +2066,7 @@ textarea {
   text-transform: none;
   letter-spacing: normal;
   min-width: 0;
+  width: 100%;
 }
 .inline-field select:hover,
 .item-fields select:hover,
@@ -4055,18 +4057,17 @@ a.task-issue-num:hover {
 }
 
 @media (min-width: 1500px) {
-  /* Recorder: the timer spans the top, setup and sources sit side by side. */
+  /* Recorder: the timer spans the top, setup and sources sit side by side (BUG-16). */
   .recorder-panel-full {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
+    align-items: stretch;
+    align-content: start;
   }
-  .recorder-panel-full > :first-child,
-  .recorder-panel-full > :last-child,
-  .recorder-panel-full > .error {
+  .recorder-panel-full > :not(.recorder-config-panel):not(.recorder-sources) {
     grid-column: 1 / -1;
   }
-  .recorder-panel-full:not(:has(> .panel.quiet:not(.grow))) > .grow {
+  .recorder-panel-full:not(:has(> .recorder-config-panel)) > .recorder-sources {
     grid-column: 1 / -1;
   }
 
@@ -4588,8 +4589,12 @@ a.task-issue-num:hover {
   flex: 1 1 auto;
 }
 
-.record-tab-left .record-current-panel {
+.record-tab-left .record-current-panel,
+.record-tab-left .recorder-continue-panel,
+.record-tab-left .recorder-config-panel,
+.record-tab-left .recorder-sources {
   width: 100%;
+  min-width: 0;
 }
 
 .record-tab-left .recorder-sources {
@@ -4663,18 +4668,15 @@ a.task-issue-num:hover {
   .record-tab-left .recorder-panel-full {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
+    align-items: stretch;
     align-content: start;
   }
 
-  .record-tab-left .recorder-panel-full > .record-current-panel,
-  .record-tab-left .recorder-panel-full > .error,
-  .record-tab-left .recorder-panel-full > .pick-hint,
-  .record-tab-left .recorder-panel-full > .pick-warning {
+  .record-tab-left .recorder-panel-full > :not(.recorder-config-panel):not(.recorder-sources) {
     grid-column: 1 / -1;
   }
 
-  .record-tab-left .recorder-panel-full:not(:has(> .panel.quiet:not(.grow))) > .recorder-sources {
+  .record-tab-left .recorder-panel-full:not(:has(> .recorder-config-panel)) > .recorder-sources {
     grid-column: 1 / -1;
   }
 }
@@ -4704,7 +4706,32 @@ a.task-issue-num:hover {
   flex: 0 0 auto;
 }
 
-/* ---------- Template editor placeholders & live preview (BUG-9) ---------- */
+/* ---------- Template editor placeholders & live preview (BUG-9, BUG-15) ---------- */
+.template-edit {
+  display: flex;
+  flex-direction: column;
+}
+
+.template-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.template-heading-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 6px;
+}
+
+.template-heading-row .field-head {
+  margin: 0;
+  flex-wrap: wrap;
+}
+
 .template-placeholders-box {
   display: flex;
   flex-direction: column;
@@ -4749,36 +4776,126 @@ a.task-issue-num:hover {
   overflow-y: auto;
 }
 
-/* ---------- Project card drag-and-drop & keyboard reorder (F-8) ---------- */
-.project-card-item {
-  cursor: grab;
+/* ---------- Project card pointer drag-and-drop & keyboard reorder (F-8, BUG-14) ---------- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-.project-card-item:active {
+.project-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 4px;
+}
+
+.project-card-head .card-title {
+  margin: 0;
+}
+
+.project-drag-handle-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.project-drag-hint {
+  display: none;
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  z-index: 10;
+  padding: 2px 6px;
+  border: 1px solid var(--cyan);
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.project-drag-handle:focus + .project-drag-hint,
+.project-drag-handle:focus-visible + .project-drag-hint {
+  display: inline-block;
+}
+
+body.projects-dragging-active,
+.cards-dragging {
   cursor: grabbing;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .project-card-dragging {
   opacity: 0.45;
 }
 
-.project-card-dragover > .panel {
+.project-card-dragover-before > .panel {
   outline: 2px dashed var(--cyan);
   outline-offset: 2px;
+  box-shadow: -4px 0 0 0 var(--cyan);
+}
+
+.project-card-dragover-after > .panel {
+  outline: 2px dashed var(--cyan);
+  outline-offset: 2px;
+  box-shadow: 4px 0 0 0 var(--cyan);
+}
+
+@media (max-width: 760px) {
+  .project-card-dragover-before > .panel {
+    box-shadow: 0 -4px 0 0 var(--cyan);
+  }
+
+  .project-card-dragover-after > .panel {
+    box-shadow: 0 4px 0 0 var(--cyan);
+  }
 }
 
 .project-drag-handle {
-  color: var(--muted);
-  margin-right: 6px;
-  letter-spacing: -1px;
-  user-select: none;
-}
-
-.project-card-reorder {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  margin-left: auto;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1;
+  letter-spacing: -1px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.project-drag-handle:hover {
+  color: var(--cyan);
+  border-color: var(--cyan);
+}
+
+.project-drag-handle:focus-visible {
+  color: var(--cyan);
+  border-color: var(--cyan);
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+.project-drag-handle:active,
+body.projects-dragging-active .project-drag-handle,
+.cards-dragging .project-drag-handle {
+  cursor: grabbing;
 }
 
 .page-head h2 .glitch {

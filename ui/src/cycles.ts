@@ -10,13 +10,16 @@ import type {
 export const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 /**
- * Id of the Inbox: the default local project for one-off meetings. It has no integrations, no
- * style or memory carried between meetings, no "What to discuss next" and lists only the
- * owner's tasks. It can be renamed but not deleted.
+ * Id of the default local project ("Default (no context)") for one-off meetings. It has no
+ * integrations, no style or memory carried between meetings, no "What to discuss next" and lists
+ * only the owner's tasks. It can be renamed but not deleted.
  */
 export const INBOX_CYCLE_ID = "inbox";
 
-/** Whether `id` is the Inbox project. */
+/** Default display name for the `inbox` project (the user may rename it). */
+export const INBOX_CYCLE_NAME = "Default (no context)";
+
+/** Whether `id` is the default local project (`inbox`). */
 export function isInboxCycle(id: string | null | undefined): boolean {
   return id === INBOX_CYCLE_ID;
 }
