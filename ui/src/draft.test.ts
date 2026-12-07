@@ -1,21 +1,30 @@
 import { describe, expect, it } from "vitest";
 import {
+  EXPORT_COLUMNS,
   SECTION_ITEM_LIMIT,
-  filterAndSortSectionItems,
-  paginateItems,
+  SHOW_ALL_PERSON_EVERYONE,
+  SHOW_ALL_PERSON_UNASSIGNED,
   addSection,
   buildColumns,
+  buildDraftExportRows,
+  buildDraftExportXlsx,
   certaintyMark,
+  collectPersonOptions,
   describeLayout,
+  doneItemIdsFromBriefing,
   dropBefore,
+  exportFileName,
+  filterAndSortSectionItems,
   formatClock,
   formatDue,
+  formatItemPeople,
   isIsoDate,
   isUnverified,
   matchPercent,
   moveSection,
   moveTargets,
   orphanedItems,
+  paginateItems,
   removeSection,
   renameSection,
   reorderTarget,
@@ -24,7 +33,7 @@ import {
   usesSections,
 } from "./draft";
 import { demoDraft } from "./ipc/mock-draft";
-import type { Draft, DraftItem } from "./ipc/types";
+import type { Briefing, Draft, DraftItem } from "./ipc/types";
 
 const draft = (patch: Partial<Draft> = {}): Draft => ({ ...demoDraft("m5"), ...patch });
 const item = (d: Draft, id: string): DraftItem => d.items.find((i) => i.id === id)!;
@@ -274,5 +283,314 @@ describe("Show all filtering, sorting and pagination", () => {
     expect([p3.start, p3.end, p3.totalPages]).toEqual([101, 120, 3]);
     expect(paginateItems(items, 99).page).toBe(3);
     expect(paginateItems([], 1)).toMatchObject({ start: 0, end: 0, totalPages: 1 });
+  });
+
+  it("filters by multiple tags, person, and open/done status simultaneously", () => {
+    const people = [
+      { id: "alice", name: "Alice" },
+      { id: "bob", name: "Bob" },
+    ];
+    const base: DraftItem = {
+      id: "i1",
+      type: "task",
+      text: "Ship feature",
+      assignee: "alice",
+      assignees: ["alice"],
+      assigneeName: null,
+      due: "2026-12-01",
+      certainty: { assignee: "stated", due: "stated" },
+      section: "s1",
+      relatesTo: null,
+      source: null,
+      edited: false,
+    };
+    const items: DraftItem[] = [
+      base,
+      { ...base, id: "i2", text: "Review PR", assignee: "bob", assignees: ["bob"] },
+      {
+        ...base,
+        id: "i3",
+        type: "decision",
+        text: "Use OOXML",
+        assignee: null,
+        assignees: [],
+      },
+      {
+        ...base,
+        id: "i4",
+        type: "idea",
+        text: "All-hands demo",
+        assignee: null,
+        assignees: [],
+        assignEveryone: true,
+      },
+      {
+        ...base,
+        id: "i5",
+        text: "Call vendor",
+        assignee: null,
+        assignees: [],
+        assigneeName: "External Sam",
+      },
+    ];
+    const doneItemIds = new Set(["i2"]);
+
+    // Multi-select tags
+    const multiTag = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      tags: ["decision", "idea"],
+    });
+    expect(multiTag.map((x) => x.item.id)).toEqual(["i3", "i4"]);
+
+    // Person filter includes direct assignment + assignEveryone
+    const forAlice = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      person: "alice",
+    });
+    expect(forAlice.map((x) => x.item.id)).toEqual(["i1", "i4"]);
+
+    // Everyone / Unassigned / spoken-only
+    const everyone = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      person: SHOW_ALL_PERSON_EVERYONE,
+    });
+    expect(everyone.map((x) => x.item.id)).toEqual(["i4"]);
+
+    const unassigned = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      person: SHOW_ALL_PERSON_UNASSIGNED,
+    });
+    expect(unassigned.map((x) => x.item.id)).toEqual(["i3"]);
+
+    const personOpts = collectPersonOptions(items, people);
+    expect(personOpts).toEqual([
+      { value: "alice", label: "Alice" },
+      { value: "bob", label: "Bob" },
+      { value: "name:external sam", label: "External Sam" },
+    ]);
+    const spoken = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      person: "name:external sam",
+    });
+    expect(spoken.map((x) => x.item.id)).toEqual(["i5"]);
+
+    // Open vs Done task status filter
+    const openTasks = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      status: "open",
+      doneItemIds,
+    });
+    expect(openTasks.map((x) => x.item.id)).toEqual(["i1", "i5"]);
+
+    const doneTasks = filterAndSortSectionItems(items, {
+      query: "",
+      sortBy: "default",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      status: "done",
+      doneItemIds,
+    });
+    expect(doneTasks.map((x) => x.item.id)).toEqual(["i2"]);
+  });
+
+  it("extracts done draft item ids from briefing", () => {
+    const briefing: Pick<Briefing, "done"> = {
+      done: [
+        {
+          id: "draft:m5/i2",
+          text: "Task 2",
+          due: null,
+          overdue: false,
+          source: "draft",
+          issue: null,
+          url: null,
+          meeting: null,
+        },
+        {
+          id: "2026-11-13/i9",
+          text: "Task 9",
+          due: null,
+          overdue: false,
+          source: "meeting",
+          issue: null,
+          url: null,
+          meeting: "2026-11-13",
+        },
+      ],
+    };
+    const done = doneItemIdsFromBriefing(briefing, "m5", "2026-11-13");
+    expect([...done].sort()).toEqual(["i2", "i9"]);
+  });
+});
+
+function readZipEntries(bytes: Uint8Array): Map<string, string> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+  const entries = new Map<string, string>();
+  let offset = 0;
+  while (offset + 4 <= bytes.length && view.getUint32(offset, true) === 0x04034b50) {
+    const size = view.getUint32(offset + 18, true);
+    const nameLen = view.getUint16(offset + 26, true);
+    const extraLen = view.getUint16(offset + 28, true);
+    const name = decoder.decode(bytes.subarray(offset + 30, offset + 30 + nameLen));
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const content = decoder.decode(bytes.subarray(dataStart, dataStart + size));
+    entries.set(name, content);
+    offset = dataStart + size;
+  }
+  return entries;
+}
+
+describe("Excel (.xlsx) export builder", () => {
+  it("builds rows with exact required columns and respects active filters", () => {
+    const people = [{ id: "alice", name: "Alice" }];
+    const taskItem: DraftItem = {
+      id: "i1",
+      type: "task",
+      text: "Check <valves> & pumps",
+      assignee: "alice",
+      assignees: ["alice"],
+      assigneeName: null,
+      due: "2026-12-05",
+      certainty: { assignee: "stated", due: "stated" },
+      section: "s1",
+      relatesTo: null,
+      source: null,
+      edited: false,
+    };
+    const decisionItem: DraftItem = {
+      ...taskItem,
+      id: "i2",
+      type: "decision",
+      text: "Freeze spec",
+      assignee: null,
+      assignees: [],
+      due: null,
+    };
+    const cols = [
+      { id: "s1", key: "section:s1", title: "Engineering", description: "", items: [taskItem] },
+      { id: "s2", key: "section:s2", title: "Decisions", description: "", items: [decisionItem] },
+    ];
+
+    expect(EXPORT_COLUMNS).toEqual([
+      "Section",
+      "Text",
+      "Tags",
+      "Person(s)",
+      "Status",
+      "Meeting",
+      "Date",
+    ]);
+
+    const allRows = buildDraftExportRows({
+      columns: cols,
+      meetingTitle: "Weekly Sync",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      doneItemIds: new Set(["i1"]),
+    });
+    expect(allRows).toEqual([
+      [
+        "Engineering",
+        "Check <valves> & pumps",
+        "Task",
+        "Alice",
+        "Done",
+        "Weekly Sync",
+        "2026-12-05",
+      ],
+      ["Decisions", "Freeze spec", "Decision", "", "", "Weekly Sync", "2026-11-13"],
+    ]);
+
+    const filteredRows = buildDraftExportRows({
+      columns: cols,
+      meetingTitle: "Weekly Sync",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people,
+      doneItemIds: new Set(["i1"]),
+      filter: { tags: ["decision"] },
+    });
+    expect(filteredRows).toHaveLength(1);
+    expect(filteredRows[0][0]).toBe("Decisions");
+    expect(formatItemPeople(taskItem, people)).toBe("Alice");
+    expect(exportFileName("Weekly Sync", "2026-11-13")).toBe("weekly-sync-2026-11-13.xlsx");
+  });
+
+  it("generates a valid OOXML .xlsx archive with escaped cell text", () => {
+    const bytes = buildDraftExportXlsx({
+      columns: [
+        {
+          id: "s1",
+          key: "section:s1",
+          title: "Ops: Q4/2026",
+          description: "",
+          items: [
+            {
+              id: "i1",
+              type: "task",
+              text: 'Verify "A & B" < 5',
+              assignee: "alice",
+              assignees: ["alice"],
+              assigneeName: null,
+              due: "2026-12-01",
+              certainty: { assignee: "stated", due: "stated" },
+              section: "s1",
+              relatesTo: null,
+              source: null,
+              edited: false,
+            },
+          ],
+        },
+      ],
+      meetingTitle: "Ops Review",
+      draftDate: "2026-11-13",
+      meetingId: "m5",
+      people: [{ id: "alice", name: "Alice" }],
+    });
+
+    // ZIP local header signature PK\x03\x04
+    expect(Array.from(bytes.slice(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
+    const entries = readZipEntries(bytes);
+    expect([...entries.keys()].sort()).toEqual([
+      "[Content_Types].xml",
+      "_rels/.rels",
+      "xl/_rels/workbook.xml.rels",
+      "xl/styles.xml",
+      "xl/workbook.xml",
+      "xl/worksheets/sheet1.xml",
+    ]);
+    const sheet = entries.get("xl/worksheets/sheet1.xml")!;
+    expect(sheet).toContain("Section");
+    expect(sheet).toContain("Person(s)");
+    expect(sheet).toContain("Verify &quot;A &amp; B&quot; &lt; 5");
+    expect(sheet).toContain("Open");
+    expect(sheet).toContain("Ops Review");
   });
 });

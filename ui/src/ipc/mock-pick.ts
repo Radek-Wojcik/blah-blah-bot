@@ -26,7 +26,10 @@ export const MOCK_PICK_DEFAULTS = {
   saveDir: "Documents\\BlahBlahBot\\notes",
 } as const;
 
-type PickMethods = Pick<Backend, "pickFile" | "pickFolder" | "saveFileAs" | "saveMeetingNoteAs">;
+type PickMethods = Pick<
+  Backend,
+  "pickFile" | "pickFolder" | "saveFileAs" | "saveMeetingNoteAs" | "saveExportFile"
+>;
 
 /** The file dialogs and the note writer of the mock backend. */
 export function createMockPicker(preset: MockPickResults | undefined): PickMethods {
@@ -53,6 +56,16 @@ export function createMockPicker(preset: MockPickResults | undefined): PickMetho
       const dest = destPath.trim();
       if (!/\.md$/i.test(dest) || /[\\/]\.md$/i.test(dest)) {
         fail("invalid", "choose a full path to a Markdown file that ends in .md");
+      }
+      return dest;
+    },
+    saveExportFile: async (destPath, bytes) => {
+      const dest = destPath.trim();
+      if (!/\.xlsx$/i.test(dest) || /[\\/]\.xlsx$/i.test(dest)) {
+        fail("invalid", "choose a full path to an Excel file that ends in .xlsx");
+      }
+      if (!Array.isArray(bytes) || bytes.length === 0) {
+        fail("invalid", "export content is empty");
       }
       return dest;
     },

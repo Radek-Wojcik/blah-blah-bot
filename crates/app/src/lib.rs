@@ -305,6 +305,7 @@ pub fn run() {
             project_commands::cancel_import_meeting,
             project_commands::export_meeting_markdown,
             project_commands::save_meeting_note_as,
+            project_commands::save_export_file,
             project_commands::auto_detect_models,
             speaker_commands::get_meeting_voices,
             speaker_commands::assign_voice,

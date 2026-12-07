@@ -1,4 +1,5 @@
 import type {
+  Briefing,
   CertaintyLevel,
   Draft,
   DraftItem,
@@ -6,6 +7,7 @@ import type {
   ItemType,
   ReportMode,
 } from "./ipc/types";
+import { buildXlsx } from "./xlsx";
 
 export const ITEM_TYPE_LABELS: Record<ItemType, string> = {
   task: "Task",
@@ -240,6 +242,17 @@ export const SHOW_ALL_PAGE_SIZE = 50;
 
 export type ShowAllSort = "default" | "tag" | "date" | "meeting";
 
+export type ShowAllStatusFilter = "all" | "open" | "done";
+
+export const SHOW_ALL_PERSON_ALL = "";
+export const SHOW_ALL_PERSON_EVERYONE = "__everyone__";
+export const SHOW_ALL_PERSON_UNASSIGNED = "__unassigned__";
+
+export interface ShowAllPersonOption {
+  value: string;
+  label: string;
+}
+
 export interface IndexedDraftItem {
   item: DraftItem;
   /** Position in the section's original `items` array (used for reordering). */
@@ -255,12 +268,98 @@ const ITEM_TYPE_PLURALS: Record<ItemType, string> = {
   budget: "budgets",
 };
 
+/** The briefing task key for a draft task item. */
+export function draftTaskKey(meetingId: string, itemId: string): string {
+  return `draft:${meetingId}/${itemId}`;
+}
+
+/**
+ * Extracts the set of draft item ids that are marked done in the cycle briefing
+ * (matching either `draft:<meetingId>/<itemId>` or a published report task `<date>.../<itemId>`).
+ */
+export function doneItemIdsFromBriefing(
+  briefing: Pick<Briefing, "done"> | null,
+  meetingId: string,
+  draftDate: string,
+): Set<string> {
+  const done = new Set<string>();
+  if (!briefing) return done;
+  const draftPrefix = `draft:${meetingId}/`;
+  for (const task of briefing.done) {
+    if (task.id.startsWith(draftPrefix)) {
+      done.add(task.id.slice(draftPrefix.length));
+      continue;
+    }
+    if (task.source === "meeting" && draftDate && task.id.startsWith(draftDate)) {
+      const slash = task.id.lastIndexOf("/");
+      if (slash >= 0 && slash + 1 < task.id.length) {
+        done.add(task.id.slice(slash + 1));
+      }
+    }
+  }
+  return done;
+}
+
+function assignedIdsOf(item: DraftItem): string[] {
+  if (item.assignees && item.assignees.length > 0) return item.assignees;
+  return item.assignee ? [item.assignee] : [];
+}
+
+/** Human-readable person list for an item (used in filters and Excel export). */
+export function formatItemPeople(item: DraftItem, people: { id: string; name: string }[]): string {
+  if (item.assignEveryone) return "Everyone";
+  const peopleById = new Map(people.map((p) => [p.id, p.name]));
+  const ids = assignedIdsOf(item);
+  if (ids.length > 0) {
+    return ids.map((id) => peopleById.get(id) ?? id).join(", ");
+  }
+  if (item.assigneeName && item.assigneeName.trim() !== "") {
+    return item.assigneeName.trim();
+  }
+  return "";
+}
+
+/** Builds the person filter options from known participants plus any spoken-only names in `items`. */
+export function collectPersonOptions(
+  items: DraftItem[],
+  people: { id: string; name: string }[],
+): ShowAllPersonOption[] {
+  const opts: ShowAllPersonOption[] = people.map((p) => ({ value: p.id, label: p.name }));
+  const knownNames = new Set(people.map((p) => p.name.trim().toLowerCase()));
+  const spokenAdded = new Set<string>();
+  for (const item of items) {
+    const raw = item.assigneeName?.trim() ?? "";
+    if (!raw) continue;
+    const key = raw.toLowerCase();
+    if (knownNames.has(key) || spokenAdded.has(key)) continue;
+    spokenAdded.add(key);
+    opts.push({ value: `name:${key}`, label: raw });
+  }
+  return opts;
+}
+
 function meetingKeyOf(item: DraftItem, draftDate: string): string {
   if (item.relatesTo) {
     const match = /^\d{4}-\d{2}-\d{2}/.exec(item.relatesTo.trim());
     if (match) return match[0];
   }
   return draftDate;
+}
+
+export interface ShowAllFilterOptions {
+  query: string;
+  sortBy: ShowAllSort;
+  draftDate: string;
+  meetingId: string;
+  people: { id: string; name: string }[];
+  /** Multi-select tag filter; empty or omitted means all tags. */
+  tags?: readonly ItemType[];
+  /** Person filter: `""` (all), participant id, `"__everyone__"`, `"__unassigned__"`, or `"name:<lower>"`. */
+  person?: string;
+  /** Task status filter: `"all"`, `"open"`, or `"done"`. */
+  status?: ShowAllStatusFilter;
+  /** Draft item ids currently marked done. */
+  doneItemIds?: ReadonlySet<string>;
 }
 
 /**
@@ -270,30 +369,57 @@ function meetingKeyOf(item: DraftItem, draftDate: string): string {
  */
 export function filterAndSortSectionItems(
   items: DraftItem[],
-  opts: {
-    query: string;
-    sortBy: ShowAllSort;
-    draftDate: string;
-    meetingId: string;
-    people: { id: string; name: string }[];
-  },
+  opts: ShowAllFilterOptions,
 ): IndexedDraftItem[] {
   const peopleById = new Map(opts.people.map((p) => [p.id, p.name]));
   const needle = opts.query.trim().toLowerCase();
+  const tagSet = opts.tags && opts.tags.length > 0 ? new Set(opts.tags) : null;
+  const personFilter = opts.person ?? SHOW_ALL_PERSON_ALL;
+  const statusFilter = opts.status ?? "all";
+  const doneSet = opts.doneItemIds;
 
   let indexed: IndexedDraftItem[] = items.map((item, originalIndex) => ({
     item,
     originalIndex,
   }));
 
+  if (tagSet) {
+    indexed = indexed.filter(({ item }) => tagSet.has(item.type));
+  }
+
+  if (personFilter !== SHOW_ALL_PERSON_ALL) {
+    const personName = peopleById.get(personFilter)?.trim().toLowerCase();
+    indexed = indexed.filter(({ item }) => {
+      const assignedIds = assignedIdsOf(item);
+      const spoken = item.assigneeName?.trim().toLowerCase() ?? "";
+      if (personFilter === SHOW_ALL_PERSON_EVERYONE) {
+        return Boolean(item.assignEveryone);
+      }
+      if (personFilter === SHOW_ALL_PERSON_UNASSIGNED) {
+        return !item.assignEveryone && assignedIds.length === 0 && spoken === "";
+      }
+      if (personFilter.startsWith("name:")) {
+        return spoken === personFilter.slice("name:".length);
+      }
+      return (
+        Boolean(item.assignEveryone) ||
+        assignedIds.includes(personFilter) ||
+        (personName !== undefined && spoken === personName)
+      );
+    });
+  }
+
+  if (statusFilter !== "all") {
+    indexed = indexed.filter(({ item }) => {
+      if (item.type !== "task") return false;
+      const isDone = Boolean(doneSet?.has(item.id));
+      return statusFilter === "done" ? isDone : !isDone;
+    });
+  }
+
   if (needle.length > 0) {
     indexed = indexed.filter(({ item }) => {
-      const assignedIds =
-        item.assignees && item.assignees.length > 0
-          ? item.assignees
-          : item.assignee
-            ? [item.assignee]
-            : [];
+      const assignedIds = assignedIdsOf(item);
       const assigneeNames = assignedIds.map((id) => peopleById.get(id) ?? id).join(" ");
       const haystack = [
         item.text,
@@ -349,6 +475,93 @@ export function filterAndSortSectionItems(
     if (ta !== tb) return ta - tb;
     return a.originalIndex - b.originalIndex;
   });
+}
+
+// ----- Excel (.xlsx) export of Show all sections -----------------------------------------
+
+export const EXPORT_COLUMNS = [
+  "Section",
+  "Text",
+  "Tags",
+  "Person(s)",
+  "Status",
+  "Meeting",
+  "Date",
+] as const;
+
+export interface DraftExportOptions {
+  columns: readonly DraftColumn[];
+  meetingTitle: string;
+  draftDate: string;
+  meetingId: string;
+  people: { id: string; name: string }[];
+  doneItemIds?: ReadonlySet<string>;
+  filter?: {
+    query?: string;
+    tags?: readonly ItemType[];
+    person?: string;
+    status?: ShowAllStatusFilter;
+    sortBy?: ShowAllSort;
+  };
+}
+
+/** Builds tabular export rows with columns: Section, Text, Tags, Person(s), Status, Meeting, Date. */
+export function buildDraftExportRows(opts: DraftExportOptions): string[][] {
+  const meetingLabel = opts.meetingTitle.trim() || opts.meetingId;
+  const rows: string[][] = [];
+  for (const col of opts.columns) {
+    const entries = opts.filter
+      ? filterAndSortSectionItems(col.items, {
+          query: opts.filter.query ?? "",
+          sortBy: opts.filter.sortBy ?? "default",
+          draftDate: opts.draftDate,
+          meetingId: opts.meetingId,
+          people: opts.people,
+          tags: opts.filter.tags,
+          person: opts.filter.person,
+          status: opts.filter.status,
+          doneItemIds: opts.doneItemIds,
+        })
+      : col.items.map((item, originalIndex) => ({ item, originalIndex }));
+
+    for (const { item } of entries) {
+      const status = item.type === "task" ? (opts.doneItemIds?.has(item.id) ? "Done" : "Open") : "";
+      const date = item.due ?? opts.draftDate;
+      rows.push([
+        col.title,
+        item.text,
+        ITEM_TYPE_LABELS[item.type],
+        formatItemPeople(item, opts.people),
+        status,
+        meetingLabel,
+        date,
+      ]);
+    }
+  }
+  return rows;
+}
+
+/** Builds a real `.xlsx` workbook for the selected sections and optional active filters. */
+export function buildDraftExportXlsx(opts: DraftExportOptions): Uint8Array {
+  const rows = buildDraftExportRows(opts);
+  const sheetName = opts.columns.length === 1 ? opts.columns[0].title : "Meeting items";
+  return buildXlsx({
+    sheetName,
+    headers: EXPORT_COLUMNS,
+    rows,
+  });
+}
+
+/** Default `.xlsx` filename offered in the Save as dialog. */
+export function exportFileName(title: string | null | undefined, date: string): string {
+  const slug = (title ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/, "");
+  return `${[slug === "" ? "meeting-items" : slug, date].filter((p) => p !== "").join("-")}.xlsx`;
 }
 
 export interface PageSlice<T> {

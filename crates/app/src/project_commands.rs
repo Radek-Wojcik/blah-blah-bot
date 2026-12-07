@@ -1391,6 +1391,12 @@ pub fn save_meeting_note_as(
     })
 }
 
+/// Write an exported Excel (`.xlsx`) workbook to a file chosen in the "Save as" dialog.
+#[tauri::command]
+pub fn save_export_file(dest_path: String, bytes: Vec<u8>) -> IpcResult<String> {
+    local_export::save_export_file(&dest_path, &bytes)
+}
+
 #[tauri::command]
 pub fn auto_detect_models(state: State<'_, AppState>) -> IpcResult<DetectedModelsDto> {
     let proc_settings = state.processing().settings()?;
