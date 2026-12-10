@@ -463,17 +463,18 @@ pub fn export_meeting_markdown_with(
     Ok(report_path.to_string_lossy().into_owned())
 }
 
-/// Validate the target of "Save as": an absolute path to a `.md` file in an existing folder.
-fn validate_note_target(dest: &str) -> IpcResult<PathBuf> {
+/// Validate the target of "Save as" for a given extension: an absolute path to a file in an
+/// existing folder.
+fn validate_save_target(dest: &str, ext: &str, label: &str) -> IpcResult<PathBuf> {
     let path = PathBuf::from(dest.trim());
-    let is_md = path
+    let has_ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    if !path.is_absolute() || path.file_stem().is_none() || !is_md {
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if !path.is_absolute() || path.file_stem().is_none() || !has_ext {
         return Err(IpcError::new(
             "invalid",
-            "choose a full path to a Markdown file that ends in .md",
+            format!("choose a full path to a {label} file that ends in .{ext}"),
         ));
     }
     if !path.parent().is_some_and(Path::is_dir) {
@@ -494,9 +495,16 @@ pub fn save_meeting_note_as(
     meeting_dir: &Path,
     dest: &str,
 ) -> IpcResult<String> {
-    let path = validate_note_target(dest)?;
+    let path = validate_save_target(dest, "md", "Markdown")?;
     let (_, _, report_md) = render_report_markdown(repos, store, meeting_id, meeting_dir)?;
     fs::write(&path, report_md)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Write an exported Excel (`.xlsx`) workbook to the file chosen in the "Save as" dialog.
+pub fn save_export_file(dest: &str, bytes: &[u8]) -> IpcResult<String> {
+    let path = validate_save_target(dest, "xlsx", "Excel")?;
+    fs::write(&path, bytes)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -804,5 +812,22 @@ mod tests {
             !md.contains("pmarek"),
             "exported markdown must not leak raw store participant id: {md}"
         );
+    }
+
+    #[test]
+    fn save_export_file_writes_xlsx_and_rejects_bad_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("items.xlsx");
+        let payload = b"PK\x03\x04mock-xlsx";
+
+        let written = save_export_file(target.to_str().unwrap(), payload).unwrap();
+        assert_eq!(PathBuf::from(&written), target);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        let wrong_ext = tmp.path().join("items.txt");
+        assert!(save_export_file(wrong_ext.to_str().unwrap(), payload).is_err());
+
+        let missing_dir = tmp.path().join("no-such-dir").join("items.xlsx");
+        assert!(save_export_file(missing_dir.to_str().unwrap(), payload).is_err());
     }
 }

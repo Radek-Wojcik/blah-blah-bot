@@ -8,11 +8,20 @@ import {
   ITEM_TYPE_LABELS,
   MODE_LABELS,
   SECTION_ITEM_LIMIT,
+  SHOW_ALL_PERSON_ALL,
+  SHOW_ALL_PERSON_EVERYONE,
+  SHOW_ALL_PERSON_UNASSIGNED,
   type ShowAllSort,
+  type ShowAllStatusFilter,
   addSection,
   buildColumns,
+  buildDraftExportXlsx,
   certaintyMark,
+  collectPersonOptions,
+  doneItemIdsFromBriefing,
+  draftTaskKey,
   dropBefore,
+  exportFileName,
   filterAndSortSectionItems,
   formatClock,
   isIsoDate,
@@ -126,6 +135,16 @@ export function DraftEditor(props: {
   const [showAllQuery, setShowAllQuery] = useState("");
   const [showAllSort, setShowAllSort] = useState<ShowAllSort>("default");
   const [showAllPage, setShowAllPage] = useState(1);
+  const [showAllTags, setShowAllTags] = useState<ItemType[]>([]);
+  const [showAllPerson, setShowAllPerson] = useState<string>(SHOW_ALL_PERSON_ALL);
+  const [showAllStatus, setShowAllStatus] = useState<ShowAllStatusFilter>("all");
+  const [doneItemIds, setDoneItemIds] = useState<Set<string>>(() => new Set());
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportKeys, setExportKeys] = useState<string[]>([]);
+  const [exportApplyFilters, setExportApplyFilters] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportSavedPath, setExportSavedPath] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const latestColumnsRef = useRef<DraftColumn[]>([]);
   const latestDraftRef = useRef<DraftView["draft"] | null>(null);
@@ -224,8 +243,52 @@ export function DraftEditor(props: {
     () => columns.find((c) => c.key === expandedColumnKey) ?? null,
     [columns, expandedColumnKey],
   );
-  // Search and sort run over all items of the section; only then is the result paged.
+  // Load done-task state from the cycle briefing while the Show all modal is open.
+  const draftDate = view?.draft.date ?? "";
+  useEffect(() => {
+    if (!expandedColumnKey || !cycleId) return;
+    let cancelled = false;
+    backend
+      .getBriefing(cycleId, false)
+      .then((b) => {
+        if (!cancelled) setDoneItemIds(doneItemIdsFromBriefing(b, meetingId, draftDate));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, expandedColumnKey, cycleId, meetingId, draftDate]);
+
+  const toggleTaskDone = useCallback(
+    async (itemId: string, nextDone: boolean) => {
+      setDoneItemIds((prev) => {
+        const next = new Set(prev);
+        if (nextDone) next.add(itemId);
+        else next.delete(itemId);
+        return next;
+      });
+      if (!cycleId) return;
+      try {
+        await backend.setTaskDone(cycleId, draftTaskKey(meetingId, itemId), nextDone);
+      } catch (e) {
+        setDoneItemIds((prev) => {
+          const reverted = new Set(prev);
+          if (nextDone) reverted.delete(itemId);
+          else reverted.add(itemId);
+          return reverted;
+        });
+        setError(errorMessage(e));
+      }
+    },
+    [backend, cycleId, meetingId],
+  );
+
+  // Filters, search, and sort run over all items of the section; only then is the result paged.
   const showAllPeople = view?.participants;
+  const showAllPersonOptions = useMemo(
+    () => collectPersonOptions(expandedColumn?.items ?? [], showAllPeople ?? []),
+    [expandedColumn, showAllPeople],
+  );
   const showAllSlice = useMemo(() => {
     if (!expandedColumn || !view) return null;
     const matched = filterAndSortSectionItems(expandedColumn.items, {
@@ -234,17 +297,111 @@ export function DraftEditor(props: {
       draftDate: view.draft.date,
       meetingId: view.draft.meetingId,
       people: showAllPeople ?? [],
+      tags: showAllTags,
+      person: showAllPerson,
+      status: showAllStatus,
+      doneItemIds,
     });
     return paginateItems(matched, showAllPage);
-  }, [expandedColumn, view, showAllQuery, showAllSort, showAllPage, showAllPeople]);
-  const canReorder = showAllQuery.trim() === "" && showAllSort === "default";
+  }, [
+    expandedColumn,
+    view,
+    showAllQuery,
+    showAllSort,
+    showAllPage,
+    showAllPeople,
+    showAllTags,
+    showAllPerson,
+    showAllStatus,
+    doneItemIds,
+  ]);
+  const hasActiveFilters =
+    showAllQuery.trim() !== "" ||
+    showAllTags.length > 0 ||
+    showAllPerson !== SHOW_ALL_PERSON_ALL ||
+    showAllStatus !== "all";
+  const canReorder = !hasActiveFilters && showAllSort === "default";
   const closeShowAll = useCallback(() => {
     setSourceOf(null);
     setExpandedColumnKey(null);
     setShowAllQuery("");
     setShowAllSort("default");
     setShowAllPage(1);
+    setShowAllTags([]);
+    setShowAllPerson(SHOW_ALL_PERSON_ALL);
+    setShowAllStatus("all");
+    setExportOpen(false);
+    setExportKeys([]);
+    setExportApplyFilters(true);
+    setExportSavedPath(null);
+    setExportError(null);
   }, []);
+
+  const toggleShowAllTag = useCallback((tag: ItemType) => {
+    setShowAllTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
+    setShowAllPage(1);
+  }, []);
+
+  const runExcelExport = useCallback(async () => {
+    if (!view || !expandedColumn) return;
+    const selectedColumns = columns.filter((c) => exportKeys.includes(c.key));
+    if (selectedColumns.length === 0) {
+      setExportError("Select at least one section to export.");
+      return;
+    }
+    setExportError(null);
+    setExportSavedPath(null);
+    setExporting(true);
+    try {
+      const bytes = buildDraftExportXlsx({
+        columns: selectedColumns,
+        meetingTitle: title,
+        draftDate: view.draft.date,
+        meetingId: view.draft.meetingId,
+        people: view.participants,
+        doneItemIds,
+        filter: exportApplyFilters
+          ? {
+              query: showAllQuery,
+              tags: showAllTags,
+              person: showAllPerson,
+              status: showAllStatus,
+              sortBy: showAllSort,
+            }
+          : undefined,
+      });
+      const defaultName = exportFileName(
+        title || (selectedColumns.length === 1 ? selectedColumns[0].title : "meeting-items"),
+        view.draft.date,
+      );
+      const dest = await backend.saveFileAs({
+        defaultName,
+        extension: "xlsx",
+        title: "Export items to Excel",
+      });
+      if (dest === null) return;
+      const saved = await backend.saveExportFile(dest, Array.from(bytes));
+      setExportSavedPath(saved);
+    } catch (e) {
+      setExportError(errorMessage(e));
+    } finally {
+      setExporting(false);
+    }
+  }, [
+    backend,
+    columns,
+    doneItemIds,
+    expandedColumn,
+    exportApplyFilters,
+    exportKeys,
+    showAllPerson,
+    showAllQuery,
+    showAllSort,
+    showAllStatus,
+    showAllTags,
+    title,
+    view,
+  ]);
 
   const hitTestDrop = useCallback((itemId: string, clientX: number, clientY: number) => {
     const curDraft = latestDraftRef.current;
@@ -728,6 +885,10 @@ export function DraftEditor(props: {
                 onShowAll={() => {
                   setSourceOf(null);
                   setExpandedColumnKey(col.key);
+                  setExportKeys([col.key]);
+                  setExportOpen(false);
+                  setExportSavedPath(null);
+                  setExportError(null);
                 }}
                 onError={setError}
               />
@@ -801,37 +962,211 @@ export function DraftEditor(props: {
                     compact
                   />
                 )}
-                <div className="actions show-all-tools">
-                  <input
-                    type="search"
-                    className="input"
-                    aria-label="Search items"
-                    placeholder="Search items (e.g. decisions)"
-                    value={showAllQuery}
-                    onChange={(e) => {
-                      setShowAllQuery(e.target.value);
-                      setShowAllPage(1);
-                    }}
-                  />
-                  <label className="field-inline">
-                    Sort by{" "}
-                    <select
-                      aria-label="Sort items"
-                      value={showAllSort}
+                <div className="show-all-controls">
+                  <div className="actions show-all-tools">
+                    <input
+                      type="search"
+                      className="input show-all-search"
+                      aria-label="Search items"
+                      placeholder="Search items..."
+                      value={showAllQuery}
                       onChange={(e) => {
-                        setShowAllSort(e.target.value as ShowAllSort);
+                        setShowAllQuery(e.target.value);
                         setShowAllPage(1);
                       }}
+                    />
+                    <label className="field-inline">
+                      Person{" "}
+                      <select
+                        aria-label="Filter by person"
+                        value={showAllPerson}
+                        onChange={(e) => {
+                          setShowAllPerson(e.target.value);
+                          setShowAllPage(1);
+                        }}
+                      >
+                        <option value={SHOW_ALL_PERSON_ALL}>All people</option>
+                        {showAllPersonOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        <option value={SHOW_ALL_PERSON_EVERYONE}>Everyone</option>
+                        <option value={SHOW_ALL_PERSON_UNASSIGNED}>Unassigned</option>
+                      </select>
+                    </label>
+                    <label className="field-inline">
+                      Sort by{" "}
+                      <select
+                        aria-label="Sort items"
+                        value={showAllSort}
+                        onChange={(e) => {
+                          setShowAllSort(e.target.value as ShowAllSort);
+                          setShowAllPage(1);
+                        }}
+                      >
+                        <option value="default">Section order</option>
+                        <option value="tag">Tag</option>
+                        <option value="date">Date</option>
+                        <option value="meeting">Meeting</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      aria-expanded={exportOpen}
+                      onClick={() => {
+                        setExportOpen((v) => !v);
+                        setExportError(null);
+                      }}
                     >
-                      <option value="default">Section order</option>
-                      <option value="tag">Tag</option>
-                      <option value="date">Date</option>
-                      <option value="meeting">Meeting</option>
-                    </select>
-                  </label>
+                      Export (.xlsx)
+                    </button>
+                  </div>
+
+                  <div className="show-all-filter-row">
+                    <div className="show-all-chip-group" role="group" aria-label="Filter by tag">
+                      <span className="show-all-filter-label">Tags</span>
+                      {ITEM_TYPES.map((tag) => {
+                        const active = showAllTags.includes(tag);
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            className={
+                              active
+                                ? `filter-chip filter-chip-active badge-type-${tag}`
+                                : `filter-chip badge-type-${tag}`
+                            }
+                            aria-pressed={active}
+                            onClick={() => toggleShowAllTag(tag)}
+                          >
+                            {ITEM_TYPE_LABELS[tag]}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div
+                      className="show-all-chip-group"
+                      role="group"
+                      aria-label="Filter by task status"
+                    >
+                      <span className="show-all-filter-label">Tasks</span>
+                      {(
+                        [
+                          { value: "all", label: "All" },
+                          { value: "open", label: "Open" },
+                          { value: "done", label: "Done" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = showAllStatus === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={active ? "filter-chip filter-chip-active" : "filter-chip"}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setShowAllStatus(opt.value);
+                              setShowAllPage(1);
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {hasActiveFilters && (
+                      <button
+                        type="button"
+                        className="btn btn-small btn-ghost"
+                        onClick={() => {
+                          setShowAllQuery("");
+                          setShowAllTags([]);
+                          setShowAllPerson(SHOW_ALL_PERSON_ALL);
+                          setShowAllStatus("all");
+                          setShowAllPage(1);
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
+
+                  {exportOpen && (
+                    <div className="show-all-export" role="region" aria-label="Export to Excel">
+                      <div className="show-all-export-sections">
+                        <span className="show-all-filter-label">Sections</span>
+                        {columns.map((col) => {
+                          const checked = exportKeys.includes(col.key);
+                          return (
+                            <label key={col.key} className="check show-all-export-check">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const next = e.target.checked
+                                    ? [...exportKeys, col.key]
+                                    : exportKeys.filter((k) => k !== col.key);
+                                  setExportKeys(next);
+                                  setExportError(null);
+                                }}
+                              />
+                              <span>
+                                {col.title} ({col.items.length})
+                              </span>
+                            </label>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          className="btn btn-small btn-ghost"
+                          onClick={() => {
+                            const allKeys = columns.map((c) => c.key);
+                            setExportKeys(
+                              exportKeys.length === allKeys.length ? [expandedColumn.key] : allKeys,
+                            );
+                            setExportError(null);
+                          }}
+                        >
+                          {exportKeys.length === columns.length ? "Current only" : "All sections"}
+                        </button>
+                      </div>
+                      <div className="show-all-export-actions">
+                        <label className="check show-all-export-check">
+                          <input
+                            type="checkbox"
+                            checked={exportApplyFilters}
+                            onChange={(e) => setExportApplyFilters(e.target.checked)}
+                          />
+                          <span>Apply current filters</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          disabled={exporting || exportKeys.length === 0}
+                          onClick={() => void runExcelExport()}
+                        >
+                          {exporting ? "Exporting..." : "Save Excel (.xlsx)"}
+                        </button>
+                      </div>
+                      {exportSavedPath && (
+                        <p className="show-all-export-status" role="status">
+                          Saved to {exportSavedPath}
+                        </p>
+                      )}
+                      {exportError && (
+                        <p className="show-all-export-error" role="alert">
+                          {exportError}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
                 {showAllSlice && showAllSlice.total === 0 && (
-                  <p className="empty">No items match the search.</p>
+                  <p className="empty">No items match the current filters.</p>
                 )}
                 <ul
                   className="items"
@@ -860,6 +1195,12 @@ export function DraftEditor(props: {
                       sectionId={movable && !locked ? expandedColumn.id : null}
                       sourceOpen={sourceOf === `modal:${item.id}`}
                       transcriptPresent={view.transcriptPresent}
+                      taskDone={item.type === "task" ? doneItemIds.has(item.id) : undefined}
+                      onToggleTaskDone={
+                        item.type === "task"
+                          ? (nextDone) => void toggleTaskDone(item.id, nextDone)
+                          : undefined
+                      }
                       onUpdate={(patch) =>
                         apply(backend.updateDraftItem(meetingId, item.id, patch))
                       }
@@ -987,7 +1328,12 @@ function SectionColumn(props: {
     >
       <header className="column-head">
         <h3>{column.title}</h3>
-        <span className="chip">{total}</span>
+        <div className="column-head-actions">
+          <span className="chip">{total}</span>
+          <button type="button" className="btn btn-small btn-ghost" onClick={props.onShowAll}>
+            Show all ({total})
+          </button>
+        </div>
       </header>
       {column.description && <p className="column-desc">{column.description}</p>}
       <ul className="items" aria-label={`Items of ${column.title}`}>
@@ -1025,9 +1371,6 @@ function SectionColumn(props: {
           <span>
             Showing {SECTION_ITEM_LIMIT} of {total}
           </span>
-          <button type="button" className="btn btn-small btn-ghost" onClick={props.onShowAll}>
-            Show all ({total})
-          </button>
         </div>
       )}
       {!locked && (
@@ -1066,6 +1409,8 @@ function ItemCard(props: {
   sectionId: string | null;
   sourceOpen: boolean;
   transcriptPresent: boolean;
+  taskDone?: boolean;
+  onToggleTaskDone?: (nextDone: boolean) => void;
   onUpdate: (patch: {
     text?: string;
     assignee?: string | null;
@@ -1208,6 +1553,7 @@ function ItemCard(props: {
 
   const itemClass = [
     "item",
+    props.taskDone ? "item-done" : "",
     props.dragging ? "item-dragging" : "",
     props.dropPlacement === "before" ? "item-drop-before" : "",
     props.dropPlacement === "after" ? "item-drop-after" : "",
@@ -1253,6 +1599,23 @@ function ItemCard(props: {
         <span className={`badge badge-type badge-type-${item.type}`}>
           {ITEM_TYPE_LABELS[item.type]}
         </span>
+        {item.type === "task" && props.onToggleTaskDone && (
+          <button
+            type="button"
+            className={
+              props.taskDone
+                ? "badge badge-job-done task-status-toggle"
+                : "badge badge-job-running task-status-toggle"
+            }
+            aria-pressed={Boolean(props.taskDone)}
+            aria-label={
+              props.taskDone ? `Mark "${item.text}" as open` : `Mark "${item.text}" as done`
+            }
+            onClick={() => props.onToggleTaskDone?.(!props.taskDone)}
+          >
+            {props.taskDone ? "Done" : "Open"}
+          </button>
+        )}
         {item.edited && (
           <span
             className="edited-dot"
