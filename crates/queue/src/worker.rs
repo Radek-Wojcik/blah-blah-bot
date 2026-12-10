@@ -375,6 +375,8 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        // pyannote sends usage telemetry by default; nothing leaves the machine.
+        .env("PYANNOTE_METRICS_ENABLED", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -404,16 +406,134 @@ fn run_process(
     run_process_cancellable(cmd, timeout, None, on_event).map(|_| None)
 }
 
+/// A stage process that prints nothing (stdout or stderr) for this long is considered hung:
+/// it is killed and the stage is retried once (see [`run_step_cancellable`]). Cold starts of
+/// torch/pyannote have been seen to take close to five minutes, so the value is conservative.
+pub const STEP_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Idle limit for the language-model stages, which can be silent while the model generates.
+pub const LLM_STEP_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Prefix of the error message of a stage killed by the idle watchdog twice in a row.
+const IDLE_ERROR_PREFIX: &str = "the worker stopped responding";
+
+/// Idle limit for a worker step (`None` disables the watchdog).
+fn idle_timeout_for_step(step: &str) -> Option<Duration> {
+    match step {
+        "extract" | "reduce" => Some(LLM_STEP_IDLE_TIMEOUT),
+        _ => Some(STEP_IDLE_TIMEOUT),
+    }
+}
+
+/// How a watched process ended, other than by an error.
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessOutcome {
+    Done,
+    Cancelled,
+    /// Killed because nothing was printed for the idle limit.
+    Idle,
+}
+
+/// A gap between two rounds of the watch loop longer than this means the machine was
+/// suspended (or the process starved): the silence in that gap proves nothing.
+const SUSPEND_GAP: Duration = Duration::from_secs(30);
+
+/// The time of the last output to measure silence from: `now` when the loop itself was not
+/// running for longer than `max_gap` (laptop sleep), otherwise unchanged.
+fn after_suspend_gap(
+    last_output: Instant,
+    last_tick: Instant,
+    now: Instant,
+    max_gap: Duration,
+) -> Instant {
+    if now.saturating_duration_since(last_tick) > max_gap {
+        now
+    } else {
+        last_output
+    }
+}
+
+/// Lines of a stream, decoded lossily: a line that is not valid UTF-8 (a legacy code page in
+/// a library message) does not end the reader. Ends at end of stream or a read error.
+fn read_lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(stream);
+    std::iter::from_fn(move || {
+        let mut buf = Vec::new();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                Some(text.trim_end_matches(['\n', '\r']).to_string())
+            }
+        }
+    })
+}
+
+/// Technical summary of the last stderr lines that is safe to log: no line content, only the
+/// number of lines and the names of exceptions (`ImportError`, `RuntimeError`, ...).
+fn summarize_stderr_tail(lines: &[String]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let first = line.trim_start().split([':', ' ']).next().unwrap_or("");
+        let is_exception = !first.is_empty()
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && ["Error", "Exception", "Interrupt", "Exit"]
+                .iter()
+                .any(|suffix| first.ends_with(suffix));
+        if is_exception && !names.iter().any(|n| n == first) {
+            names.push(first.to_string());
+        }
+    }
+    format!("stderr_lines={} exceptions={:?}", lines.len(), names)
+}
+
+fn log_stopped_worker(reason: &str, tail: &std::sync::Mutex<std::collections::VecDeque<String>>) {
+    let lines: Vec<String> = tail
+        .lock()
+        .map(|t| t.iter().cloned().collect())
+        .unwrap_or_default();
+    tracing::warn!(
+        reason,
+        tail = %summarize_stderr_tail(&lines),
+        "the worker process was stopped"
+    );
+}
+
 /// Run a command, forwarding worker events, enforcing `timeout`, and stopping early when
 /// `cancel` is set. Returns `Ok(true)` on normal completion and `Ok(false)` when cancelled.
 fn run_process_cancellable(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    mut on_event: impl FnMut(&WorkerEvent),
+    on_event: impl FnMut(&WorkerEvent),
 ) -> Result<bool, RunError> {
-    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-        return Ok(false);
+    match run_process_watched(cmd, timeout, None, cancel, on_event)? {
+        ProcessOutcome::Done => Ok(true),
+        ProcessOutcome::Cancelled => Ok(false),
+        ProcessOutcome::Idle => unreachable!("the idle watchdog is off"),
+    }
+}
+
+/// Like [`run_process_cancellable`] with an idle watchdog: when `idle` is set and neither
+/// stdout nor stderr produced a line for that long, the process tree is killed and
+/// [`ProcessOutcome::Idle`] is returned. The cancel flag (which pause uses as well) is checked
+/// first in every round, so a paused or cancelled stage is never reported as idle. In all
+/// stop cases the stderr tail is logged (without its content, see [`summarize_stderr_tail`]).
+fn run_process_watched(
+    mut cmd: Command,
+    timeout: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    mut on_event: impl FnMut(&WorkerEvent),
+) -> Result<ProcessOutcome, RunError> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Ok(ProcessOutcome::Cancelled);
     }
     let mut child = cmd
         .spawn()
@@ -421,34 +541,70 @@ fn run_process_cancellable(
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
+    let started = Instant::now();
+    // Time of the last output line of either stream.
+    let last_output = Arc::new(Mutex::new(started));
+
     let (tx, rx) = mpsc::channel::<String>();
+    let last_for_stdout = Arc::clone(&last_output);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in read_lossy_lines(stdout) {
+            if let Ok(mut t) = last_for_stdout.lock() {
+                *t = Instant::now();
+            }
             if tx.send(line).is_err() {
                 break;
             }
         }
     });
-    // Keep the tail of stderr for the error message.
-    let err_tail = std::thread::spawn(move || {
-        let mut tail = std::collections::VecDeque::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if tail.len() == 12 {
-                tail.pop_front();
+    // Keep the tail of stderr for the error message. It is shared (not joined) so that it can
+    // be read when the process is killed.
+    let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let tail_for_thread = Arc::clone(&tail);
+    let last_for_stderr = Arc::clone(&last_output);
+    let err_thread = std::thread::spawn(move || {
+        for line in read_lossy_lines(stderr) {
+            if let Ok(mut t) = last_for_stderr.lock() {
+                *t = Instant::now();
             }
-            tail.push_back(line);
+            if let Ok(mut t) = tail_for_thread.lock() {
+                if t.len() == 12 {
+                    t.pop_front();
+                }
+                t.push_back(line);
+            }
         }
-        tail.into_iter().collect::<Vec<_>>().join("\n")
     });
+    let tail_text = |tail: &Mutex<VecDeque<String>>| {
+        tail.lock()
+            .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    };
 
-    let started = Instant::now();
     let mut reported_error: Option<String> = None;
+    let mut stdout_closed = false;
+    let mut last_tick = Instant::now();
     let status = loop {
-        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        if is_cancelled() {
             kill_tree(&mut child);
-            return Ok(false);
+            log_stopped_worker("cancelled or paused", &tail);
+            return Ok(ProcessOutcome::Cancelled);
         }
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        // After stdout closed `recv_timeout` would return at once: poll the process instead,
+        // so that cancel, timeout and the watchdog keep working while it winds down.
+        let received = if stdout_closed {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| RunError::new(format!("worker wait failed: {e}")))?
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            Err(mpsc::RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(Duration::from_millis(200))
+        };
+        match received {
             Ok(line) => {
                 if let Some(ev) = parse_event(&line) {
                     if let WorkerEvent::Error { message, .. } = &ev {
@@ -458,26 +614,41 @@ fn run_process_cancellable(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break child
-                    .wait()
-                    .map_err(|e| RunError::new(format!("worker wait failed: {e}")))?;
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => stdout_closed = true,
         }
         if started.elapsed() > timeout {
             kill_tree(&mut child);
+            log_stopped_worker("timeout", &tail);
             return Err(RunError::new(format!(
                 "the worker was stopped after {} minutes without finishing",
                 timeout.as_secs() / 60
             )));
         }
+        if let Some(idle) = idle {
+            let now = Instant::now();
+            let quiet = last_output
+                .lock()
+                .map(|mut t| {
+                    *t = after_suspend_gap(*t, last_tick, now, SUSPEND_GAP);
+                    t.elapsed()
+                })
+                .unwrap_or(Duration::ZERO);
+            // A pause or cancel that arrived meanwhile wins over the watchdog.
+            if quiet > idle && !is_cancelled() {
+                kill_tree(&mut child);
+                log_stopped_worker("idle", &tail);
+                return Ok(ProcessOutcome::Idle);
+            }
+        }
+        last_tick = Instant::now();
     };
-    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-        return Ok(false);
+    if is_cancelled() {
+        return Ok(ProcessOutcome::Cancelled);
     }
-    let tail = err_tail.join().unwrap_or_default();
+    let _ = err_thread.join();
+    let tail = tail_text(&tail);
     if status.success() {
-        Ok(true)
+        Ok(ProcessOutcome::Done)
     } else {
         Err(RunError::new(match reported_error {
             Some(m) => m,
@@ -485,6 +656,45 @@ fn run_process_cancellable(
             None => tail,
         }))
     }
+}
+
+/// Runs a step process under the idle watchdog. When the watchdog kills it, the step is run
+/// once more (`make_cmd` builds a fresh command) after a visible status message; a second
+/// idle kill is an error. Returns `Ok(true)` on completion and `Ok(false)` when cancelled.
+fn run_step_with_idle_retry(
+    mut make_cmd: impl FnMut() -> Command,
+    step: &str,
+    timeout: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    mut on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    for attempt in 0..2 {
+        match run_process_watched(make_cmd(), timeout, idle, cancel, &mut on_event)? {
+            ProcessOutcome::Done => return Ok(true),
+            ProcessOutcome::Cancelled => return Ok(false),
+            ProcessOutcome::Idle if attempt == 0 => {
+                tracing::warn!(
+                    step,
+                    "no output from the worker for too long; retrying once"
+                );
+                // A pause or cancel that arrived meanwhile: no status message for the UI.
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Ok(false);
+                }
+                on_event(&WorkerEvent::Progress {
+                    step: step.to_string(),
+                    fraction: 0.0,
+                    message: "The worker stopped responding; retrying this step".to_string(),
+                });
+            }
+            ProcessOutcome::Idle => {}
+        }
+    }
+    Err(RunError::new(format!(
+        "{IDLE_ERROR_PREFIX} (no output for {} minutes, retried once); retry the stage",
+        idle.map_or(0, |d| d.as_secs() / 60)
+    )))
 }
 
 fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
@@ -819,8 +1029,14 @@ pub fn run_step_cancellable(
     )
     .map_err(|e| RunError::new(e.to_string()))?;
 
-    let cmd = step_command(launcher, cfg, &manifest_path, &meeting_dir, options, step);
-    run_process_cancellable(cmd, cfg.step_timeout, cancel, on_event)
+    run_step_with_idle_retry(
+        || step_command(launcher, cfg, &manifest_path, &meeting_dir, options, step),
+        step,
+        cfg.step_timeout,
+        idle_timeout_for_step(step),
+        cancel,
+        on_event,
+    )
 }
 
 /// The worker step that implements a stage, if the stage is not done in Rust.
@@ -1482,6 +1698,262 @@ mod tests {
         };
         assert!(has_no_bytecode(&command_with(&cfg, None, &["run"])));
         assert!(has_no_bytecode(&ensure_environment_command(&cfg)));
+    }
+
+    #[test]
+    fn worker_commands_disable_pyannote_telemetry() {
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: "worker".into(),
+            env_dir: "env".into(),
+            uv_cache_dir: None,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            llm_api_key: None,
+            step_timeout: Duration::from_secs(10),
+        };
+        let cmd = command_with(&cfg, None, &["run"]);
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("PYANNOTE_METRICS_ENABLED")
+                && v == Some(std::ffi::OsStr::new("0"))
+        }));
+        let step = step_command(
+            None,
+            &cfg,
+            Path::new("m.json"),
+            Path::new("dir"),
+            &JobOptions::default(),
+            "diarize",
+        );
+        assert!(step.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("PYANNOTE_METRICS_ENABLED")
+                && v == Some(std::ffi::OsStr::new("0"))
+        }));
+    }
+
+    #[test]
+    fn stderr_tail_summary_keeps_no_line_content() {
+        let lines = vec![
+            "transcript text that must not be logged".to_string(),
+            "Traceback (most recent call last):".to_string(),
+            "RuntimeError: secret words here".to_string(),
+        ];
+        let s = summarize_stderr_tail(&lines);
+        assert!(s.contains("stderr_lines=3"), "{s}");
+        assert!(s.contains("RuntimeError"), "{s}");
+        assert!(!s.contains("transcript"), "{s}");
+        assert!(!s.contains("secret"), "{s}");
+    }
+
+    /// A Python interpreter for the fake-worker tests. Without one the test is skipped
+    /// locally but fails when `CI` is set.
+    fn find_python() -> Option<&'static str> {
+        let found = find_python_inner();
+        assert!(
+            found.is_some() || std::env::var_os("CI").is_none(),
+            "no Python interpreter found, but CI is set"
+        );
+        found
+    }
+
+    fn find_python_inner() -> Option<&'static str> {
+        ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    fn piped_python(python: &str, script: &Path, arg: Option<&Path>) -> Command {
+        let mut c = Command::new(python);
+        c.arg(script);
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    #[test]
+    fn a_suspend_gap_resets_the_silence_clock() {
+        let t0 = Instant::now();
+        let gap = Duration::from_secs(30);
+        // Normal rounds keep the old time.
+        let near = t0 + Duration::from_millis(300);
+        assert_eq!(after_suspend_gap(t0, t0, near, gap), t0);
+        // A long gap between rounds (sleep) moves it to now.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(after_suspend_gap(t0, t0, later, gap), later);
+    }
+
+    #[test]
+    fn lines_that_are_not_utf8_do_not_end_the_reader() {
+        let data: &[u8] = b"first\r\nbad \xb1\xea line\nlast";
+        let lines: Vec<String> = read_lossy_lines(data).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first");
+        assert!(lines[1].starts_with("bad ") && lines[1].ends_with(" line"));
+        assert_eq!(lines[2], "last");
+    }
+
+    #[test]
+    fn output_in_a_legacy_code_page_does_not_hide_later_events() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-cp1250");
+        let script = dir.join("legacy.py");
+        std::fs::write(
+            &script,
+            "import json, sys\nsys.stderr.buffer.write(b'bad \\xb1\\xea\\n'); sys.stderr.flush()\nsys.stdout.buffer.write(b'junk \\xb1\\xea\\n')\nsys.stdout.flush()\nprint(json.dumps({'event': 'progress', 'step': 'diarize', 'fraction': 0.5, 'message': 'x'}), flush=True)\n",
+        )
+        .unwrap();
+        let mut seen = 0;
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(10)),
+            None,
+            |_| seen += 1,
+        )
+        .unwrap();
+        assert_eq!(out, ProcessOutcome::Done);
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn idle_watchdog_kills_a_silent_process() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-kill");
+        let script = dir.join("silent.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let started = Instant::now();
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(120),
+            Some(Duration::from_secs(1)),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(out, ProcessOutcome::Idle);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn idle_watchdog_does_not_fire_while_output_keeps_coming() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-chatty");
+        let script = dir.join("chatty.py");
+        std::fs::write(
+            &script,
+            "import sys, time\nfor i in range(8):\n    sys.stderr.write('tick\\n'); sys.stderr.flush()\n    time.sleep(0.4)\n",
+        )
+        .unwrap();
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(8)),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(out, ProcessOutcome::Done);
+    }
+
+    #[test]
+    fn idle_watchdog_does_not_fire_when_cancelled_or_paused() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-cancel");
+        let script = dir.join("silent.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(120),
+            Some(Duration::from_secs(10)),
+            Some(&cancel),
+            |_| {},
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(out, ProcessOutcome::Cancelled);
+    }
+
+    #[test]
+    fn a_hung_step_is_retried_once_with_a_status_message() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-retry");
+        let script = dir.join("flaky.py");
+        // The first run hangs; the second one (marker exists) finishes.
+        std::fs::write(
+            &script,
+            "import json, os, sys, time\nm = sys.argv[1]\nif not os.path.exists(m):\n    open(m, 'w').close()\n    time.sleep(60)\nprint(json.dumps({'event': 'done', 'step': 'diarize'}), flush=True)\n",
+        )
+        .unwrap();
+        let marker = dir.join("marker");
+        let mut messages = Vec::new();
+        let done = run_step_with_idle_retry(
+            || piped_python(python, &script, Some(&marker)),
+            "diarize",
+            Duration::from_secs(120),
+            Some(Duration::from_secs(3)),
+            None,
+            |ev| {
+                if let WorkerEvent::Progress { message, .. } = ev {
+                    messages.push(message.clone());
+                }
+            },
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("retrying"), "{messages:?}");
+    }
+
+    #[test]
+    fn a_step_that_hangs_twice_fails() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-twice");
+        let script = dir.join("silent.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let err = run_step_with_idle_retry(
+            || piped_python(python, &script, None),
+            "diarize",
+            Duration::from_secs(120),
+            Some(Duration::from_secs(1)),
+            None,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.message.starts_with(IDLE_ERROR_PREFIX), "{err}");
     }
 
     #[test]

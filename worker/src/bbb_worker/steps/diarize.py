@@ -100,9 +100,6 @@ def finite_embeddings(embeddings: Any) -> list[list[float]]:
 
 
 def run(manifest: Manifest) -> None:
-    import torch
-    from pyannote.audio import Pipeline
-
     tracks = [t for t in manifest.tracks if not t.is_microphone]
     out_dir = manifest.work_dir / "diarize"
     if not tracks:
@@ -110,6 +107,11 @@ def run(manifest: Manifest) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         protocol.progress("diarize", 1.0, "done")
         return
+
+    # Heavy imports only when there is something to diarize: they cost seconds (or much more
+    # on a cold start) and are pointless for an empty stage.
+    import torch
+    from pyannote.audio import Pipeline
 
     protocol.progress("diarize", 0.05, "loading model")
     path = models.local_path("diarization")
