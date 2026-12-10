@@ -677,10 +677,22 @@ impl Publishing {
         let details = self
             .with_store(|s| s.get_meeting(meeting_id))?
             .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
-        let dir = self.env.snapshot_root().join(&details.meeting.dir);
+        let root = self.env.snapshot_root();
+        let dir = root.join(&details.meeting.dir);
         let files = DraftFiles::new(&dir);
         let mut draft = files.load().map_err(draft_error)?;
-        if self.with_store(|s| s.meeting_skip_tasks(meeting_id))? {
+        let (skip_tasks, voices, participants, sync_bundle) = self.with_store(|s| {
+            let skip_tasks = s.meeting_skip_tasks(meeting_id)?;
+            let voices = s.list_meeting_voices(meeting_id)?;
+            let participants = s.list_participants()?;
+            let sync_bundle =
+                crate::speaker_commands::collect_meeting_sync_bundle(s, meeting_id, &root);
+            Ok((skip_tasks, voices, participants, sync_bundle))
+        })?;
+        if let Some(bundle) = sync_bundle.as_ref() {
+            crate::speaker_commands::refresh_draft_from_bundle(bundle, &mut draft);
+        }
+        if skip_tasks {
             queue::draft::filter_tasks_from_draft(&mut draft);
         }
         let repos = self.env.repos();
@@ -697,7 +709,11 @@ impl Publishing {
             .env
             .context(&draft.cycle)
             .map_err(|m| IpcError::new("not_found", m))?;
-        let view = TranscriptFiles::new(&dir).view().ok();
+        let mut view = TranscriptFiles::new(&dir).view().ok();
+        if let Some(v) = view.as_mut() {
+            let names = queue::voices::speaker_names(&voices, &participants);
+            queue::voices::apply_names(v, &voices, &names);
+        }
         Ok(Loaded {
             meeting_rel: details.meeting.dir.clone(),
             screenshots: details.screenshots,
@@ -1175,8 +1191,27 @@ impl Publishing {
             )
         })?;
         let mut dto = tasks_of(&located, cycle_id)?;
-        let completions = self.with_store(|s| s.list_task_completions(cycle_id))?;
-        apply_local_completions(&mut dto, &completions);
+        let cache = located
+            .repo
+            .issue_cache_path(cycle_id)
+            .map(|p| IssueCache::load(&p))
+            .unwrap_or_default();
+        let meetings_dir = match located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.targets.github.as_ref())
+        {
+            Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id).ok(),
+            None => located.repo.meetings_dir(cycle_id).ok(),
+        };
+        let folders = meetings_dir
+            .as_deref()
+            .filter(|_| !cache.links.is_empty())
+            .map(folders_by_meeting_id)
+            .unwrap_or_default();
+        let completions = self.with_store(|s| s.list_task_completion_rows(cycle_id))?;
+        apply_local_completions(&mut dto, &completions, &cache.links, &folders);
         Ok(dto)
     }
 
@@ -1333,12 +1368,53 @@ impl Publishing {
     }
 }
 
+fn folders_by_meeting_id(dir: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return std::collections::HashMap::new();
+    };
+    let mut found = std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("meeting.json")) else {
+            continue;
+        };
+        if let Ok(draft) = Draft::from_json_str(&text) {
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            found.entry(draft.meeting_id).or_insert(folder);
+        }
+    }
+    found
+}
+
 /// Moves the open issues the user ticked off in the application (kept in
-/// `task_completions` under the key `#<number>`) to the done list.
-fn apply_local_completions(dto: &mut CycleTasksDto, completions: &[store::TaskCompletion]) {
+/// `task_completions` under `#<number>`, `draft:<meeting>/<item>`, or `<folder>/<item>`) to
+/// the done list, using the newest completion row when multiple keys exist.
+fn apply_local_completions(
+    dto: &mut CycleTasksDto,
+    completions: &[store::TaskCompletion],
+    links: &[cycle_store::issues::IssueLink],
+    folders: &std::collections::HashMap<String, String>,
+) {
+    if completions.is_empty() {
+        return;
+    }
+    let by_key: std::collections::HashMap<&str, &store::TaskCompletion> = completions
+        .iter()
+        .map(|c| (c.task_key.as_str(), c))
+        .collect();
     let ticked = |number: u64| {
-        let key = format!("#{number}");
-        completions.iter().any(|c| c.done && c.task_key == key)
+        let primary = format!("#{number}");
+        let mut aliases: Vec<String> = Vec::new();
+        for link in links.iter().filter(|l| l.number == number) {
+            aliases.push(cycle_store::draft_key(&link.meeting, &link.item));
+            if let Some(folder) = folders.get(&link.meeting) {
+                aliases.push(format!("{folder}/{}", link.item));
+            }
+        }
+        std::iter::once(primary.as_str())
+            .chain(aliases.iter().map(String::as_str))
+            .filter_map(|k| by_key.get(k).copied())
+            .max_by_key(|c| (c.updated_unix_ms, c.task_key == primary))
+            .is_some_and(|c| c.done)
     };
     let (done_now, open): (Vec<_>, Vec<_>) = std::mem::take(&mut dto.open)
         .into_iter()

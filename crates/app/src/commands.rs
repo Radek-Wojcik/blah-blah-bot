@@ -109,7 +109,7 @@ pub fn get_meeting(state: State<'_, AppState>, id: String) -> IpcResult<MeetingD
                 return Ok(None);
             };
             let dir = details.meeting.dir.clone();
-            let mut dto = MeetingDetails::from(details);
+            let mut dto = MeetingDetails::from_store(s, details);
             dto.summary.job = jobs.get(&dto.summary.id).copied();
             ipc::enrich_meeting_summary(s, &root, &dir, &mut dto.summary);
             ipc::populate_speakers_confirmation_needed(s, &mut dto.summary, threshold, |cid| {
@@ -793,6 +793,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         let report = store::ReportSettings {
             cycle_id: Some("NOMAD".into()),
@@ -857,6 +858,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         let report = store::ReportSettings {
             cycle_id: Some("NOMAD".into()),
@@ -921,6 +923,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         let report = store::ReportSettings {
             cycle_id: Some("NOMAD".into()),

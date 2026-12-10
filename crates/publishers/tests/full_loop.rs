@@ -373,3 +373,48 @@ fn key_screenshots_decide_what_github_and_discord_receive() {
     // Key screenshots that name another file leave this one out, on both targets.
     assert_eq!(publish_with_key(&["0002-other.png"]), (false, 0));
 }
+
+#[test]
+fn a_republish_does_not_reopen_an_issue_closed_in_the_cache() {
+    let lab = Lab::new(LabOptions::default());
+    let (draft, _, _) = demo_draft(&lab);
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .expect("publish");
+    lab.run_until_settled(5);
+    let number = lab
+        .github
+        .issues(REPO)
+        .iter()
+        .find(|i| i.title == "Design the mount")
+        .unwrap()
+        .number;
+    lab.github.close_issue(REPO, number);
+
+    let repo = lab.repo();
+    let cache_path = repo.issue_cache_path("NOMAD").unwrap();
+    let api = Github::with_client(lab.env.client(), &lab.github.api_base(), TOKEN).unwrap();
+    let fetched = api
+        .list_cycle_issues(&RepoRef::parse(REPO).unwrap(), "NOMAD", MAX_PAGES)
+        .map_err(|e| e.message);
+    let list = apply_fetch(fetched, REPO, "cycle:NOMAD", "NOMAD", &cache_path);
+    assert!(list.closed.contains(&number), "{list:?}");
+
+    // The meeting is published again (an edited report): the issue stays closed in the cache.
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .expect("republish");
+    lab.run_until_settled(5);
+    let cache = cycle_store::IssueCache::load(&cache_path);
+    assert!(cache.closed.contains(&number), "{cache:?}");
+    assert!(
+        !cache.issues.iter().any(|i| i.number == number),
+        "a closed issue must not come back as open: {cache:?}"
+    );
+    assert!(
+        cache
+            .links
+            .iter()
+            .filter(|l| l.number == number)
+            .all(|l| !l.open),
+        "{cache:?}"
+    );
+}

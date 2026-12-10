@@ -1120,3 +1120,17 @@ def test_normalize_item_assignees_collects_all_placeholders_and_track_prefixes()
     assert it_mixed["assignee"] == "marek"
     assert it_mixed["assignee_name"] == "Speaker_00"
     assert it_mixed["certainty"]["assignee"] == "unknown"
+
+
+def test_normalize_item_assignees_preserves_conjunction_joined_placeholders() -> None:
+    it_pl = _task_item("Do work.", assignee_name="Speaker_01 i Marek Nowak")
+    assignment.normalize_item_assignees(it_pl, PARTICIPANTS)
+    assert it_pl["assignee"] == "marek"
+    assert it_pl["assignee_name"] == "Speaker_01"
+    assert it_pl["certainty"]["assignee"] == "unknown"
+
+    it_both = _task_item("Do work.", assignee_name="Speaker_01 and Speaker 4")
+    assignment.normalize_item_assignees(it_both, PARTICIPANTS)
+    assert it_both["assignee"] is None
+    assert it_both["assignee_name"] == "Speaker_01, Speaker 4"
+    assert it_both["certainty"]["assignee"] == "unknown"

@@ -145,11 +145,12 @@ impl From<recorder::AudioLevels> for RecordingLevelsDto {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartRecordingRequest {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub source_ids: Vec<String>,
     /// The cycle and report mode of the recording. Required: without it (and without
     /// `use_last_report`) the recording does not start (`report_mode_required`).
@@ -159,6 +160,9 @@ pub struct StartRecordingRequest {
     /// recording used (still checked against the cycle).
     #[serde(default)]
     pub use_last_report: bool,
+    /// When true, tasks are not created/processed for this recording.
+    #[serde(default)]
+    pub skip_tasks: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

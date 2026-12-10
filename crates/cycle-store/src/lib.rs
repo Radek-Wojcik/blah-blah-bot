@@ -33,8 +33,8 @@ pub mod topics;
 
 pub use briefing::{
     covered_topic_ids, draft_key, draft_tasks, draft_topics, group_tasks, issue_number,
-    meeting_ids_in, meeting_tasks, merge_tasks, open_topics, same_task_key, topic_key, GroupKind,
-    MergedTasks, TaskEntry, TaskGroup, TaskItem, TaskOrigin,
+    meeting_ids_in, meeting_tasks, merge_tasks, merge_tasks_with_closed, open_topics,
+    same_task_key, topic_key, GroupKind, MergedTasks, TaskEntry, TaskGroup, TaskItem, TaskOrigin,
 };
 pub use context::{
     build_context, Context, ContextRequest, TaskCompletionRecord, DEFAULT_MAX_PREVIOUS_ITEMS,

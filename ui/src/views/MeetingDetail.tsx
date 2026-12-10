@@ -158,6 +158,17 @@ export function MeetingDetailView({
                     </button>
                   </>
                 )}
+                {summary.skipTasks && (
+                  <>
+                    {" "}
+                    <span
+                      className="badge"
+                      title="Tasks are not created or published for this recording."
+                    >
+                      No tasks
+                    </span>
+                  </>
+                )}
               </p>
             )}
           </div>

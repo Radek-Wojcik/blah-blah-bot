@@ -23,8 +23,8 @@ use cycle_store::schema::is_identifier;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::{
     covered_topic_ids, draft_tasks, draft_topics, group_tasks, meeting_ids_in, meeting_tasks,
-    merge_tasks, open_topics, same_task_key, topic_key, Draft, GroupKind, IssueCache, PullOutcome,
-    TaskEntry, TaskGroup, TaskItem, TaskOrigin, Topic, TopicStatus,
+    merge_tasks, merge_tasks_with_closed, open_topics, same_task_key, topic_key, Draft, GroupKind,
+    IssueCache, PullOutcome, TaskEntry, TaskGroup, TaskItem, TaskOrigin, Topic, TopicStatus,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -132,7 +132,7 @@ impl BriefingSource for CycleStoreSource {
             Some(g) => repo.meetings_dir_at(&g.path, cycle_id)?,
             None => repo.meetings_dir(cycle_id)?,
         };
-        let (meeting, skipped) = meeting_tasks(&meetings);
+        let (mut meeting, skipped) = meeting_tasks(&meetings);
         warnings.extend(skipped);
         let topics = repo.load_topics(cycle_id).unwrap_or_else(|e| {
             warnings.push(format!("topics.yaml could not be read: {e}"));
@@ -141,7 +141,45 @@ impl BriefingSource for CycleStoreSource {
         let cache = IssueCache::load(&repo.issue_cache_path(cycle_id)?);
         // A cache that was never filled says nothing about which issues are closed.
         let issues_known = cache.fetched_unix_ms.is_some();
-        let merged = merge_tasks(&cache.issues, issues_known, meeting, &topics);
+        let closed_set: HashSet<u64> = cache.closed.iter().copied().collect();
+        // A cache without a read of closed issues (an old file) keeps the older rule: whatever is
+        // not open is done, until the next refresh.
+        let closed_known = cache.closed_is_known();
+        if issues_known && closed_known {
+            let open_set: HashSet<u64> = cache.issues.iter().map(|i| i.number).collect();
+            for task in &mut meeting {
+                // The task's own marker link wins over a `relates_to` reference.
+                let own = cache.links.iter().find(|l| {
+                    task.aliases
+                        .contains(&cycle_store::draft_key(&l.meeting, &l.item))
+                });
+                if let Some(l) = own {
+                    task.issue =
+                        (!l.open || open_set.contains(&l.number) || closed_set.contains(&l.number))
+                            .then_some(l.number);
+                    continue;
+                }
+                // Without a link of its own, a reference to an issue another meeting made (open
+                // or closed) is only a relation, and one to an issue not known to be closed
+                // proves nothing: the task stays open.
+                if let Some(n) = task.issue {
+                    let owned_by_other = cache.links.iter().any(|l| l.number == n);
+                    if owned_by_other || (!open_set.contains(&n) && !closed_set.contains(&n)) {
+                        task.issue = None;
+                    }
+                }
+            }
+        }
+        let merged = if closed_known {
+            merge_tasks_with_closed(
+                &cache.issues,
+                issues_known.then_some(&closed_set),
+                meeting,
+                &topics,
+            )
+        } else {
+            merge_tasks(&cache.issues, issues_known, meeting, &topics)
+        };
 
         let dto = cycles::repo_dto(&located.setting);
         Ok(TaskFeed {
@@ -355,7 +393,14 @@ fn drafts_to_show(
                         "skipped the local draft of {}: it belongs to the meeting {}",
                         f.dir, d.meeting_id
                     )),
-                    Ok(d) if d.cycle == cycle_id => drafts.push(d),
+                    Ok(mut d) if d.cycle == cycle_id => {
+                        if f.skip_tasks {
+                            // "Don't create tasks": same non-destructive filter as the draft
+                            // view, so the tasks never reach the briefing.
+                            queue::draft::filter_tasks_from_draft(&mut d);
+                        }
+                        drafts.push(d);
+                    }
                     Ok(_) => {}
                     Err(why) => {
                         warnings.push(format!("skipped the local draft of {}: {why}", f.dir))
@@ -821,6 +866,15 @@ pub struct LocalDraftFile {
     /// The meeting folder.
     pub dir: String,
     pub file: PathBuf,
+    /// The meeting has "Don't create tasks" on: its draft tasks are not listed.
+    pub skip_tasks: bool,
+}
+
+/// Fills `skip_tasks` of `files` from the store.
+pub fn mark_skip_tasks(store: &store::Store, files: &mut [LocalDraftFile]) {
+    for f in files {
+        f.skip_tasks = store.meeting_skip_tasks(&f.meeting_id).unwrap_or(false);
+    }
 }
 
 /// The draft files of the meetings of a project. A meeting that is still being recorded has no
@@ -841,6 +895,7 @@ pub fn local_draft_files(
                 .join(&m.dir)
                 .join("work")
                 .join(queue::draft::DRAFT_FILE),
+            skip_tasks: false,
         })
         .collect()
 }
@@ -882,9 +937,13 @@ pub async fn get_briefing(
         .ok()
         .and_then(|root| {
             state
-                .with_store(|s| s.list_meetings_by_cycle(&cycle_id))
+                .with_store(|s| {
+                    let meetings = s.list_meetings_by_cycle(&cycle_id)?;
+                    let mut files = local_draft_files(&root, &meetings);
+                    mark_skip_tasks(s, &mut files);
+                    Ok::<_, store::StoreError>(files)
+                })
                 .ok()
-                .map(|meetings| local_draft_files(&root, &meetings))
         })
         .unwrap_or_default();
     // The Inbox lists only the tasks of the owner ("me").
@@ -1061,6 +1120,7 @@ mod tests {
             label: "cycle:NOMAD".into(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
+            closed_known: true,
             links: Vec::new(),
             issues: vec![
                 cycle_store::OpenIssue {
@@ -1647,6 +1707,7 @@ mod tests {
             label: "cycle:NOMAD".into(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
+            closed_known: true,
             links: Vec::new(),
             issues: vec![cycle_store::OpenIssue {
                 number: 12,
@@ -1712,6 +1773,7 @@ mod tests {
             label: "cycle:NOMAD".into(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
+            closed_known: true,
             links: Vec::new(),
             issues: vec![cycle_store::OpenIssue {
                 number: 12,
@@ -1722,6 +1784,100 @@ mod tests {
         }
         .save(&repo.issue_cache_path("NOMAD").unwrap())
         .unwrap();
+    }
+
+    fn save_cache_for_relations(
+        repo: &Repo,
+        issues: Vec<cycle_store::OpenIssue>,
+        closed: Vec<u64>,
+        closed_known: bool,
+        links: Vec<cycle_store::IssueLink>,
+    ) {
+        cycle_store::IssueCache {
+            repo: "owner/rover".into(),
+            label: "cycle:NOMAD".into(),
+            fetched_unix_ms: Some(1_794_000_000_000),
+            issues,
+            closed,
+            closed_known,
+            links,
+        }
+        .save(&repo.issue_cache_path("NOMAD").unwrap())
+        .unwrap();
+    }
+
+    fn open_issue(number: u64, title: &str) -> cycle_store::OpenIssue {
+        cycle_store::OpenIssue {
+            number,
+            title: title.into(),
+            assignee: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn an_old_cache_without_closed_issues_keeps_the_older_done_rule() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, Some("#12"))],
+        );
+        // Written before `closed` existed: no closed numbers, and #12 is not among the open ones.
+        save_cache_for_relations(&repo, Vec::new(), Vec::new(), false, Vec::new());
+        let old = briefing(lab.repos(), false);
+        assert_eq!((old.open_count, old.done.len()), (0, 1), "{:?}", old.done);
+        // The same cache after a fetch of all states that found no closed issues: #12 is unknown.
+        save_cache_for_relations(&repo, Vec::new(), Vec::new(), true, Vec::new());
+        let fresh = briefing(lab.repos(), false);
+        assert_eq!((fresh.open_count, fresh.done.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_fresh_task_with_its_own_issue_is_not_closed_by_a_relation_to_a_closed_issue() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, None)],
+        );
+        write_meeting(
+            &repo,
+            "2026-11-13",
+            &[("i1", "Mount follow-up", Some("alex"), None, Some("#1"))],
+        );
+        let links = vec![
+            cycle_store::IssueLink {
+                number: 1,
+                meeting: "m-2026-11-06".into(),
+                item: "i1".into(),
+                open: false,
+            },
+            cycle_store::IssueLink {
+                number: 2,
+                meeting: "m-2026-11-13".into(),
+                item: "i1".into(),
+                open: true,
+            },
+        ];
+        save_cache_for_relations(
+            &repo,
+            vec![open_issue(2, "Mount follow-up")],
+            vec![1],
+            true,
+            links,
+        );
+        let b = briefing(lab.repos(), false);
+        let open: Vec<&str> = all_tasks(&b).iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(open, ["#2"], "{open:?}");
+        assert_eq!(b.done.len(), 1);
+        assert_eq!(b.done[0].id, "2026-11-06/i1");
     }
 
     #[test]
@@ -1932,6 +2088,58 @@ mod tests {
         assert_eq!(skipped.len(), 2, "{:?}", b.warnings);
         assert!(skipped.iter().any(|w| w.contains("broken")));
         assert!(skipped.iter().any(|w| w.contains("swapped")));
+    }
+
+    #[test]
+    fn skip_tasks_meetings_do_not_leak_tasks_into_the_briefing() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let dir = test_tmp::TestDir::new("briefing-skip-tasks");
+        let root = dir.path();
+        let json = serde_json::to_string(
+            &local_draft(
+                "quiet",
+                "2026-11-13",
+                vec![fx::task("i1", "Hidden task", None, None)],
+                vec![],
+            )
+            .to_value(),
+        )
+        .unwrap();
+        let work = root.join("quiet").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("draft.json"), json).unwrap();
+        let store = store::Store::open_in_memory().unwrap();
+        let m = store::Meeting {
+            id: "quiet".into(),
+            title: "quiet".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: store::MeetingState::Stopped,
+            dir: "quiet".into(),
+        };
+        store.create_meeting(&m).unwrap();
+        let repos = lab.repos();
+        let tasks_for = |files: &[LocalDraftFile]| {
+            let b = build_briefing_with(
+                &source_of(repos.to_vec()),
+                repos,
+                "NOMAD",
+                false,
+                NOW_MS,
+                LocalDrafts::Files(files),
+            )
+            .unwrap();
+            b.open_count
+        };
+        let mut files = local_draft_files(root, &[m]);
+        mark_skip_tasks(&store, &mut files);
+        assert_eq!(tasks_for(&files), 1, "tasks are listed without the flag");
+        store.set_meeting_skip_tasks("quiet", true).unwrap();
+        mark_skip_tasks(&store, &mut files);
+        assert!(files[0].skip_tasks);
+        assert_eq!(tasks_for(&files), 0, "NO TASKS meeting leaks no task");
     }
 
     fn topic_fixture(id: &str, text: &str) -> Topic {

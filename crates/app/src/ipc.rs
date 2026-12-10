@@ -350,6 +350,19 @@ pub struct MeetingDetails {
     pub screenshots: Vec<ScreenshotInfo>,
 }
 
+impl MeetingDetails {
+    /// Builds the DTO and reads the per-meeting `skip_tasks` flag from the store
+    /// (`store::MeetingDetails` does not carry it).
+    pub fn from_store(store: &store::Store, details: store::MeetingDetails) -> Self {
+        let skip_tasks = store
+            .meeting_skip_tasks(&details.meeting.id)
+            .unwrap_or(false);
+        let mut dto = Self::from(details);
+        dto.summary.skip_tasks = skip_tasks;
+        dto
+    }
+}
+
 impl From<store::MeetingDetails> for MeetingDetails {
     fn from(d: store::MeetingDetails) -> Self {
         let summary = store::MeetingSummary {
@@ -693,5 +706,25 @@ mod background_error_tests {
         enrich_meeting_summary_with_speech(&store, dir.path(), "m-skip", Some(&[]), &mut summary);
         assert!(summary.skip_tasks);
         assert!(summary.has_draft);
+    }
+
+    #[test]
+    fn get_meeting_dto_reports_real_skip_tasks_flag() {
+        let store = store::Store::open_in_memory().unwrap();
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-d".into(),
+                title: "Standup".into(),
+                started_unix_ms: 1_700_000_000_000,
+                duration_ms: Some(60_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-d".into(),
+            })
+            .unwrap();
+        let off = MeetingDetails::from_store(&store, store.get_meeting("m-d").unwrap().unwrap());
+        assert!(!off.summary.skip_tasks);
+        store.set_meeting_skip_tasks("m-d", true).unwrap();
+        let on = MeetingDetails::from_store(&store, store.get_meeting("m-d").unwrap().unwrap());
+        assert!(on.summary.skip_tasks);
     }
 }

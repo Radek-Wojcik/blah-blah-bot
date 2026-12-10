@@ -33,14 +33,20 @@ export function TranscriptView(props: {
   const [hideExcluded, setHideExcluded] = useState(false);
   const transcriptExport = useSaveTranscript(meetingId);
 
+  // Only the newest request may update the view (fast meeting switches, overlapping events).
+  const loadSeq = useRef(0);
   const load = useCallback(() => {
+    loadSeq.current += 1;
+    const seq = loadSeq.current;
     backend
       .getTranscript(meetingId)
       .then((t) => {
+        if (seq !== loadSeq.current) return;
         setNotReady(false);
         setData(t);
       })
       .catch((e) => {
+        if (seq !== loadSeq.current) return;
         if (isIpcError(e) && e.code === "not_ready") setNotReady(true);
         else setError(errorMessage(e));
       });
@@ -48,16 +54,32 @@ export function TranscriptView(props: {
 
   useEffect(() => {
     let cancelled = false;
-    load();
+    const refresh = () => {
+      load();
+      void backend
+        .getMeeting(meetingId)
+        .then((m) => {
+          if (cancelled) return;
+          setMeta({
+            meetingId,
+            title: m.summary.shortTitle?.trim() || m.summary.title,
+          });
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    let offDraft: (() => void) | undefined;
     void backend
-      .getMeeting(meetingId)
-      .then((m) => {
-        if (cancelled) return;
-        setMeta({ meetingId, title: m.summary.shortTitle?.trim() || m.summary.title });
+      .onDraftChanged((id) => {
+        if (id === meetingId) refresh();
       })
-      .catch(() => undefined);
+      .then((u) => {
+        if (cancelled) u();
+        else offDraft = u;
+      });
     return () => {
       cancelled = true;
+      offDraft?.();
     };
   }, [backend, meetingId, load]);
 

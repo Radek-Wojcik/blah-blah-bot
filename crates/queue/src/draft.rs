@@ -117,6 +117,11 @@ impl DraftFiles {
         write_draft(&self.path(), draft)
     }
 
+    /// Validates and writes `draft.new.json` (same atomic write as [`Self::save`]).
+    pub fn save_new(&self, draft: &Draft) -> Result<(), DraftError> {
+        write_draft(&self.new_path(), draft)
+    }
+
     /// Whether the user changed anything in the draft: an item is marked `edited`, or the
     /// bytes of `draft.json` differ from the hash `reduce` recorded in `draft.base.sha256`.
     /// Without that file only the marks count. `false` when there is no draft.

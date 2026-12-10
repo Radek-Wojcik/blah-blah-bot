@@ -244,7 +244,7 @@ describe("Widget", () => {
     expect(checkboxes.filter((c) => c.checked)).toHaveLength(2);
 
     // Toggling Teams saves updated stable source keys.
-    const teamsBox = checkboxes.find((c) => !c.checked)!;
+    const teamsBox = checkboxes.find((c) => !c.checked && !c.closest(".recorder-skip-tasks"))!;
     await act(async () => {
       teamsBox.click();
     });

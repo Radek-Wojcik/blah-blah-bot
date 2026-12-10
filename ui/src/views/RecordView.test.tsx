@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import { createMockBackend } from "../ipc/mock";
+import { MeetingDetailView } from "./MeetingDetail";
 import { RecordView } from "./RecordView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -218,5 +219,75 @@ describe("RecordView layout, Sources checklist, and per-meeting detail level", (
     expect(css).toMatch(
       /\.recorder-panel-full:not\(:has\(>\s*\.recorder-config-panel\)\)\s*>\s*\.recorder-sources\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
     );
+  });
+
+  it("BUG-27: toggles Don't create tasks before recording, passes skipTasks to startRecording, and tags the meeting NO TASKS", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const startSpy = vi.spyOn(backend, "startRecording");
+    await mount(backend);
+
+    const skipLabel = Array.from(host.querySelectorAll<HTMLLabelElement>("label.check")).find((l) =>
+      l.textContent?.includes("Don't create tasks"),
+    );
+    expect(skipLabel).toBeDefined();
+    const skipBox = skipLabel!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(skipBox.checked).toBe(false);
+
+    await act(async () => skipBox.click());
+    await flush();
+    expect(skipBox.checked).toBe(true);
+
+    const recordBtn = host.querySelector<HTMLButtonElement>("button.btn-record")!;
+    await act(async () => recordBtn.click());
+    await flush();
+
+    expect(startSpy).toHaveBeenCalledWith(expect.objectContaining({ skipTasks: true }));
+
+    const stopBtn = host.querySelector<HTMLButtonElement>("button.btn-stop")!;
+    await act(async () => stopBtn.click());
+    await flush();
+
+    // Resets to unchecked for the next recording.
+    const skipBoxAfter = Array.from(host.querySelectorAll<HTMLLabelElement>("label.check"))
+      .find((l) => l.textContent?.includes("Don't create tasks"))!
+      .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(skipBoxAfter.checked).toBe(false);
+
+    // Created meeting carries skipTasks: true and MeetingDetailView displays the "No tasks" badge.
+    const meetings = await backend.listMeetings();
+    const created = meetings[0];
+    expect(created.skipTasks).toBe(true);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <MeetingDetailView meetingId={created.id} onBack={vi.fn()} onOpenQueue={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const badges = Array.from(host.querySelectorAll(".badge")).map((b) =>
+      b.textContent?.trim().toUpperCase(),
+    );
+    expect(badges).toContain("NO TASKS");
+  });
+
+  it("N-1: renders 'Choose a project…' as a disabled hidden placeholder option", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await mount(backend);
+
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="Project"]')!;
+    expect(select).not.toBeNull();
+    const placeholder = Array.from(select.options).find((o) => o.value === "");
+    expect(placeholder).toBeDefined();
+    expect(placeholder!.textContent?.trim()).toBe("Choose a project…");
+    expect(placeholder!.disabled).toBe(true);
+    expect(placeholder!.hidden).toBe(true);
+  });
+
+  it("BUG-32: vertically centers the Report mode '?' help icon in .draft-bar", () => {
+    const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
+    expect(css).toMatch(/\.draft-bar\s+\.help-popover\s*\{[^}]*align-self:\s*center/);
   });
 });
