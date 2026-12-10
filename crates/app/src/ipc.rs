@@ -131,6 +131,12 @@ pub struct MeetingSummary {
     /// True when this meeting is the newest meeting in its project (eligible for continuation).
     #[serde(default)]
     pub is_latest_in_project: bool,
+    /// True when `work/draft.json` exists for this meeting.
+    #[serde(default)]
+    pub has_draft: bool,
+    /// True when "Don't create tasks" is enabled for this recording.
+    #[serde(default)]
+    pub skip_tasks: bool,
 }
 
 impl From<store::MeetingSummary> for MeetingSummary {
@@ -152,6 +158,8 @@ impl From<store::MeetingSummary> for MeetingSummary {
             audio_warning: None,
             needs_reprocess: false,
             is_latest_in_project: false,
+            has_draft: false,
+            skip_tasks: s.skip_tasks,
         }
     }
 }
@@ -265,7 +273,9 @@ pub fn enrich_meeting_summary_with_speech(
                 .map(|p| p.cycle_id.clone())
                 .filter(|s| !s.trim().is_empty())
         });
-    summary.short_title = read_draft_short_title(&recordings_root.join(dir));
+    let meeting_dir = recordings_root.join(dir);
+    summary.has_draft = meeting_dir.join("work").join("draft.json").is_file();
+    summary.short_title = read_draft_short_title(&meeting_dir);
     summary.report_url = publication.and_then(|p| p.report_url);
     summary.publish_locked = publishers::flow::is_locked(store, &summary.id).unwrap_or(false);
     summary.needs_reprocess = store.meeting_needs_reprocess(&summary.id).unwrap_or(false);
@@ -346,6 +356,7 @@ impl From<store::MeetingDetails> for MeetingDetails {
             track_count: d.tracks.len() as u32,
             screenshot_count: d.screenshots.len() as u32,
             meeting: d.meeting,
+            skip_tasks: false,
         };
         Self {
             summary: summary.into(),
@@ -653,5 +664,34 @@ mod background_error_tests {
             402_000
         );
         assert!(compute_audio_warning(Some(600_000), zero_batch).is_none());
+    }
+
+    #[test]
+    fn meeting_summary_maps_skip_tasks_from_store_and_enriches_has_draft() {
+        let dir = test_tmp::TestDir::new("ipc-summary-skip-tasks");
+        let store = store::Store::open_in_memory().unwrap();
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-skip".into(),
+                title: "Standup".into(),
+                started_unix_ms: 1_700_000_000_000,
+                duration_ms: Some(60_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-skip".into(),
+            })
+            .unwrap();
+        store.set_meeting_skip_tasks("m-skip", true).unwrap();
+
+        let raw_summary = store.list_summaries().unwrap().remove(0);
+        let mut summary: MeetingSummary = raw_summary.into();
+        // Exposed directly from store::MeetingSummary without needing an extra N+1 query.
+        assert!(summary.skip_tasks);
+        assert!(!summary.has_draft);
+
+        std::fs::create_dir_all(dir.join("m-skip").join("work")).unwrap();
+        std::fs::write(dir.join("m-skip").join("work").join("draft.json"), "{}").unwrap();
+        enrich_meeting_summary_with_speech(&store, dir.path(), "m-skip", Some(&[]), &mut summary);
+        assert!(summary.skip_tasks);
+        assert!(summary.has_draft);
     }
 }

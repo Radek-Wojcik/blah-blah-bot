@@ -1379,16 +1379,52 @@ pub fn export_meeting_markdown(
 
 /// Write the report note of a meeting to a `.md` file chosen in the "Save as" dialog.
 #[tauri::command]
-pub fn save_meeting_note_as(
+pub async fn save_meeting_note_as(
     state: State<'_, AppState>,
     meeting_id: String,
     dest_path: String,
 ) -> IpcResult<String> {
     let dir = meeting_dir(&state, &meeting_id)?;
     let repos = state.cycle_repos();
-    state.with_store_ipc(|s| {
-        local_export::save_meeting_note_as(&repos, s, &meeting_id, &dir, &dest_path)
+    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_export::save_meeting_note_as_from_snapshot(&repos, &snap, &dir, &dest_path)
     })
+    .await
+    .map_err(|e| IpcError::new("io", format!("export task failed: {e}")))?
+}
+
+/// Write a meeting's full transcript to a `.md` file chosen in the "Save as" dialog.
+#[tauri::command]
+pub async fn save_transcript_as(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    dest_path: String,
+) -> IpcResult<String> {
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_export::save_transcript_as_from_snapshot(&snap, &dir, &dest_path)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("export task failed: {e}")))?
+}
+
+/// Write a neutral meeting summary (without speaker attributions) to a `.md` file chosen in
+/// the "Save as" dialog.
+#[tauri::command]
+pub async fn save_neutral_summary_as(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    dest_path: String,
+) -> IpcResult<String> {
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_export::save_neutral_summary_as_from_snapshot(&snap, &dir, &dest_path)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("export task failed: {e}")))?
 }
 
 #[tauri::command]

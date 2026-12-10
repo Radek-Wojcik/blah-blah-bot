@@ -1,6 +1,6 @@
 //! Local Markdown export of meeting reports, transcripts and key screenshots.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -485,8 +485,601 @@ fn validate_note_target(dest: &str) -> IpcResult<PathBuf> {
     Ok(path)
 }
 
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent")
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.md");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn transcript_error(e: queue::transcript::TranscriptError) -> IpcError {
+    match e {
+        queue::transcript::TranscriptError::NotReady => IpcError::new(
+            "not_ready",
+            "transcript is not available for this meeting yet",
+        ),
+        queue::transcript::TranscriptError::NoSegment(n) => {
+            IpcError::new("not_found", format!("no such segment: {n}"))
+        }
+        queue::transcript::TranscriptError::Json(err) => {
+            IpcError::new("invalid", format!("invalid transcript file: {err}"))
+        }
+        queue::transcript::TranscriptError::Io(err) => IpcError::new("io", err.to_string()),
+    }
+}
+
+/// Database snapshot needed to render and write standalone exports without holding the `Store`
+/// lock during disk I/O.
+pub struct ExportSnapshot {
+    pub title: String,
+    pub started_unix_ms: i64,
+    pub voices: Vec<store::VoiceRow>,
+    pub participants: Vec<store::ParticipantInfo>,
+    pub skip_tasks: bool,
+    pub fallback_cycle: String,
+}
+
+/// Collects all database state needed for exporting a meeting so callers can release the `Store`
+/// mutex before reading/writing files on disk.
+pub fn collect_export_snapshot(store: &Store, meeting_id: &str) -> IpcResult<ExportSnapshot> {
+    let details = store
+        .get_meeting(meeting_id)?
+        .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
+    let voices = store.list_meeting_voices(meeting_id)?;
+    let participants = store.list_participants()?;
+    let skip_tasks = store.meeting_skip_tasks(meeting_id)?;
+    let report_settings = store.get_report_settings(meeting_id)?.unwrap_or_default();
+    let fallback_cycle = report_settings
+        .cycle_id
+        .unwrap_or_else(|| "general".to_string());
+    Ok(ExportSnapshot {
+        title: details.meeting.title,
+        started_unix_ms: details.meeting.started_unix_ms,
+        voices,
+        participants,
+        skip_tasks,
+        fallback_cycle,
+    })
+}
+
+fn flatten_inline(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Render a meeting's transcript from a pre-fetched [`ExportSnapshot`] (no `Store` lock held).
+pub fn render_transcript_download_markdown_from_snapshot(
+    snap: &ExportSnapshot,
+    meeting_dir: &Path,
+) -> IpcResult<String> {
+    let files = TranscriptFiles::new(meeting_dir);
+    let mut view = files.view().map_err(transcript_error)?;
+    let names = queue::voices::speaker_names(&snap.voices, &snap.participants);
+    queue::voices::apply_names(&mut view, &snap.voices, &names);
+    let speaker_labels: std::collections::HashMap<String, String> = view
+        .speakers
+        .iter()
+        .map(|s| (s.id.clone(), s.label.clone()))
+        .collect();
+
+    let title = {
+        let t = flatten_inline(&snap.title);
+        if t.is_empty() {
+            "Meeting".to_string()
+        } else {
+            t
+        }
+    };
+    let date = format_iso_date(snap.started_unix_ms);
+    let mut out = format!("# {title}\n\n- **Date:** {date}\n\n");
+    let active_segments: Vec<_> = view.segments.iter().filter(|s| !s.excluded).collect();
+    if active_segments.is_empty() {
+        out.push_str("_No transcript segments._\n");
+        return Ok(out);
+    }
+    for seg in active_segments {
+        let speaker = speaker_labels
+            .get(&seg.speaker)
+            .map(String::as_str)
+            .unwrap_or(&seg.speaker);
+        let ts = format_timestamp(seg.start_ms);
+        let line_text = flatten_inline(&seg.text);
+        out.push_str(&format!("[{ts}] {speaker}: {line_text}\n"));
+    }
+    Ok(out)
+}
+
+/// Render a meeting's transcript for standalone `.md` download: header with title and date,
+/// followed by `[mm:ss] Speaker name: text` lines using current speaker names.
+#[cfg(test)]
+pub fn render_transcript_download_markdown(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> IpcResult<String> {
+    let snap = collect_export_snapshot(store, meeting_id)?;
+    render_transcript_download_markdown_from_snapshot(&snap, meeting_dir)
+}
+
+/// Write a meeting's transcript to a `.md` file from a pre-fetched [`ExportSnapshot`].
+pub fn save_transcript_as_from_snapshot(
+    snap: &ExportSnapshot,
+    meeting_dir: &Path,
+    dest: &str,
+) -> IpcResult<String> {
+    let path = validate_note_target(dest)?;
+    let md = render_transcript_download_markdown_from_snapshot(snap, meeting_dir)?;
+    write_atomic(&path, &md)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Write a meeting's transcript to a `.md` file chosen in the "Save as" dialog.
+#[cfg(test)]
+pub fn save_transcript_as(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+    dest: &str,
+) -> IpcResult<String> {
+    let snap = collect_export_snapshot(store, meeting_id)?;
+    save_transcript_as_from_snapshot(&snap, meeting_dir, dest)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn strip_raw_voice_ids(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (byte_idx, _) = chars[i];
+        let rest = &text[byte_idx..];
+        let boundary_before = i == 0 || !is_word_char(chars[i - 1].1);
+        if boundary_before {
+            // Match `<track>:SPEAKER_<digits>` or generic `Speaker[_ -]<digits>` / `Mówca[_ -]<digits>`.
+            if let Some(len) = match_generic_speaker_token(rest) {
+                let after_byte = byte_idx + len;
+                let boundary_after = text[after_byte..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_word_char(c));
+                if boundary_after {
+                    out.push_str("the team");
+                    while i < chars.len() && chars[i].0 < after_byte {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i].1);
+        i += 1;
+    }
+    out
+}
+
+fn match_generic_speaker_token(s: &str) -> Option<usize> {
+    // 1. `<track>:SPEAKER_<digits>` (e.g. `mic-2:SPEAKER_00`)
+    if let Some(colon) = s.find(':') {
+        let prefix = &s[..colon];
+        if !prefix.is_empty()
+            && prefix.len() <= 32
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            if let Some(after_len) = match_speaker_word_and_digits(&s[colon + 1..]) {
+                return Some(colon + 1 + after_len);
+            }
+        }
+    }
+    // 2. `Speaker 1`, `Speaker_01`, `SPEAKER_00`, `Mówca 1`, `Mowca_02`
+    match_speaker_word_and_digits(s)
+}
+
+fn match_prefix_word_ci(s: &str, expected: &str) -> Option<usize> {
+    let mut s_chars = s.chars();
+    let mut byte_len = 0usize;
+    for exp in expected.chars() {
+        let ch = s_chars.next()?;
+        if !ch.to_lowercase().eq(exp.to_lowercase()) {
+            return None;
+        }
+        byte_len += ch.len_utf8();
+    }
+    Some(byte_len)
+}
+
+fn match_speaker_word_and_digits(s: &str) -> Option<usize> {
+    let prefix_len = match_prefix_word_ci(s, "speaker")
+        .or_else(|| match_prefix_word_ci(s, "mówca"))
+        .or_else(|| match_prefix_word_ci(s, "mowca"))?;
+    let rest = &s[prefix_len..];
+    let sep = rest.chars().next()?;
+    if !matches!(sep, ' ' | '_' | '-') {
+        return None;
+    }
+    let after_sep = &rest[sep.len_utf8()..];
+    let digits: usize = after_sep.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    Some(prefix_len + sep.len_utf8() + digits)
+}
+
+/// Common English/Polish short words that also appear as given names; avoid replacing them in
+/// arbitrary prose unless capitalized in an explicit speaker-label context (e.g. "May:" or
+/// "Will said ...").
+const AMBIGUOUS_COMMON_FIRST_NAMES: &[&str] = &[
+    "art", "bill", "bob", "cat", "dan", "don", "dot", "eve", "fay", "gil", "guy", "hal", "ian",
+    "jan", "jay", "jin", "joe", "joy", "jun", "kai", "kay", "ken", "kim", "kit", "lee", "leo",
+    "lin", "lou", "mae", "mark", "mat", "max", "may", "meg", "mel", "mia", "moe", "nat", "ned",
+    "pam", "pat", "ray", "rob", "rod", "ron", "roy", "sam", "sue", "ted", "tim", "tom", "val",
+    "van", "vic", "wes", "will", "zak",
+];
+
+fn is_ambiguous_common_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    AMBIGUOUS_COMMON_FIRST_NAMES.contains(&lower.as_str())
+}
+
+const SPEAKER_CONTEXT_SUFFIXES: &[&str] = &[
+    ":",
+    " said ",
+    " mentioned ",
+    " noted ",
+    " proposed ",
+    " suggested ",
+    " decided ",
+    " asked ",
+    " added ",
+    " confirmed ",
+    " agreed ",
+];
+
+fn has_speaker_label_context(text: &str, orig_start: usize, orig_end: usize) -> bool {
+    let matched = &text[orig_start..orig_end];
+    let starts_upper = matched.chars().next().is_some_and(char::is_uppercase);
+    if !starts_upper {
+        return false;
+    }
+    let after = &text[orig_end..];
+    SPEAKER_CONTEXT_SUFFIXES
+        .iter()
+        .any(|sfx| match_prefix_word_ci(after, sfx).is_some())
+}
+
+/// UTF-8 safe case-insensitive whole-token replacement. Maps every lowercased char back to its
+/// original byte range in `text`, so Unicode case-folding length changes (e.g. `İ`, `K`, `ß`)
+/// never panic or slice mid-character.
+fn replace_whole_token_case_insensitive(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    speaker_context_only: bool,
+) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return text.to_string();
+    }
+
+    // Build folded stream with original (start_byte, end_byte) of each source char.
+    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        let end_byte = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            folded.push((lc, byte_idx, end_byte));
+        }
+    }
+
+    let nlen = needle_chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i + nlen <= folded.len() {
+        let orig_start = folded[i].1;
+        let orig_end = folded[i + nlen - 1].2;
+        let at_char_start = i == 0 || folded[i].1 != folded[i - 1].1;
+        let at_char_end = i + nlen == folded.len() || folded[i + nlen].1 != folded[i + nlen - 1].1;
+        if at_char_start && at_char_end && orig_start >= cursor {
+            let matches = (0..nlen).all(|k| folded[i + k].0 == needle_chars[k]);
+            if matches {
+                let before_ok = text[..orig_start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_word_char(c));
+                let after_ok = text[orig_end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_word_char(c));
+                let context_ok =
+                    !speaker_context_only || has_speaker_label_context(text, orig_start, orig_end);
+                if before_ok && after_ok && context_ok {
+                    out.push_str(&text[cursor..orig_start]);
+                    out.push_str(replacement);
+                    cursor = orig_end;
+                    i += nlen;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn capitalize_first(s: &str) -> String {
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn strip_leading_attribution_prefix(line: &str) -> String {
+    let trimmed = line.trim();
+    for prefix in [
+        "the team: ",
+        "the team said that ",
+        "the team said ",
+        "the team mentioned that ",
+        "the team noted that ",
+        "the team proposed to ",
+        "the team proposed that ",
+        "the team suggested that ",
+        "the team suggested ",
+        "the team decided to ",
+        "the team decided that ",
+    ] {
+        if let Some(len) = match_prefix_word_ci(trimmed, prefix) {
+            return capitalize_first(&trimmed[len..]);
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Remove speaker/person attributions from text so the exported summary stays neutral.
+fn neutralize_attribution(text: &str, person_names: &[String]) -> String {
+    let mut out = strip_raw_voice_ids(text.trim());
+    for name in person_names {
+        let speaker_context_only = is_ambiguous_common_name(name);
+        out = replace_whole_token_case_insensitive(&out, name, "the team", speaker_context_only);
+    }
+    // Clean up leading attribution prefixes per line and collapse internal whitespace.
+    out.lines()
+        .map(|line| {
+            let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            strip_leading_attribution_prefix(&collapsed)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Collects participant and voice display names belonging to this meeting only (never unrelated
+/// global participants), ordered deterministically longest-first.
+fn meeting_person_names(
+    snap: &ExportSnapshot,
+    draft: &cycle_store::Draft,
+    meeting_dir: &Path,
+) -> Vec<String> {
+    let mut name_set: HashSet<String> = HashSet::new();
+    let by_id: HashMap<&str, &store::ParticipantInfo> = snap
+        .participants
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let by_slug: HashMap<String, &store::ParticipantInfo> = snap
+        .participants
+        .iter()
+        .filter_map(|p| {
+            let slug = p.name.trim().to_lowercase();
+            (!slug.is_empty()).then_some((slug, p))
+        })
+        .collect();
+
+    let mut insert_person_name = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        name_set.insert(trimmed.to_string());
+        if let Some(first) = trimmed.split_whitespace().next() {
+            if first.chars().count() >= 3 && first != trimmed {
+                name_set.insert(first.to_string());
+            }
+        }
+    };
+
+    // 1. Voices belonging to this meeting (including merged_into resolution).
+    for display in
+        queue::voices::voice_display_names(&snap.voices, &snap.participants, Some(meeting_dir))
+            .into_values()
+    {
+        insert_person_name(&display);
+    }
+    for v in &snap.voices {
+        if let Some(pid) = v.assigned_participant.as_deref() {
+            if let Some(p) = by_id.get(pid) {
+                insert_person_name(&p.name);
+            }
+        }
+    }
+
+    // 2. Participants referenced in this meeting's draft items.
+    for item in &draft.items {
+        for assignee_id in item.effective_assignees() {
+            if let Some(p) = by_id
+                .get(assignee_id)
+                .or_else(|| by_slug.get(&assignee_id.to_lowercase()))
+            {
+                insert_person_name(&p.name);
+            }
+        }
+        if let Some(name) = item.assignee_name.as_deref() {
+            for part in cycle_store::draft::split_person_names(name) {
+                insert_person_name(&part);
+            }
+        }
+    }
+
+    let mut person_names: Vec<String> = name_set.into_iter().collect();
+    person_names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    person_names
+}
+
+/// Render a neutral meeting summary `.md` from a pre-fetched [`ExportSnapshot`] (no `Store` lock).
+pub fn render_neutral_summary_markdown_from_snapshot(
+    snap: &ExportSnapshot,
+    meeting_dir: &Path,
+) -> IpcResult<String> {
+    let files = DraftFiles::new(meeting_dir);
+    let draft = files.load().map_err(draft_commands::draft_error)?;
+    let person_names = meeting_person_names(snap, &draft, meeting_dir);
+
+    let raw_title = draft
+        .short_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&snap.title);
+    let title = {
+        let neutralized = flatten_inline(&neutralize_attribution(raw_title, &person_names));
+        if neutralized.is_empty() {
+            "Meeting Summary".to_string()
+        } else {
+            neutralized
+        }
+    };
+    let date = if draft.date.trim().is_empty() {
+        format_iso_date(snap.started_unix_ms)
+    } else {
+        draft.date.clone()
+    };
+
+    let mut out = format!("# {title}\n\n- **Date:** {date}\n");
+
+    let summary = neutralize_attribution(&draft.summary, &person_names);
+    if !summary.is_empty() {
+        out.push_str(&format!("\n## Summary\n\n{summary}\n"));
+    }
+
+    let decisions: Vec<String> = draft
+        .items
+        .iter()
+        .filter(|item| item.item_type == cycle_store::ItemType::Decision)
+        .map(|item| flatten_inline(&neutralize_attribution(&item.text, &person_names)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !decisions.is_empty() {
+        out.push_str("\n## Decisions\n\n");
+        for d in decisions {
+            out.push_str(&format!("- {d}\n"));
+        }
+    }
+
+    let mut topics: Vec<String> = draft
+        .items
+        .iter()
+        .filter(|item| item.item_type == cycle_store::ItemType::Topic)
+        .map(|item| flatten_inline(&neutralize_attribution(&item.text, &person_names)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if topics.is_empty() {
+        topics = draft
+            .sections
+            .iter()
+            .map(|sec| {
+                let title = flatten_inline(&neutralize_attribution(&sec.title, &person_names));
+                let desc = flatten_inline(&neutralize_attribution(&sec.description, &person_names));
+                if desc.is_empty() {
+                    title
+                } else if title.is_empty() {
+                    desc
+                } else {
+                    format!("{title}: {desc}")
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if !topics.is_empty() {
+        out.push_str("\n## Topics\n\n");
+        for t in topics {
+            out.push_str(&format!("- {t}\n"));
+        }
+    }
+
+    Ok(out)
+}
+
+/// Render a neutral meeting summary `.md` (what the meeting was about, decisions, topics)
+/// without attributing statements to people or `Speaker_NN` labels.
+#[cfg(test)]
+pub fn render_neutral_summary_markdown(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> IpcResult<String> {
+    let snap = collect_export_snapshot(store, meeting_id)?;
+    render_neutral_summary_markdown_from_snapshot(&snap, meeting_dir)
+}
+
+/// Write a neutral meeting summary `.md` from a pre-fetched [`ExportSnapshot`].
+pub fn save_neutral_summary_as_from_snapshot(
+    snap: &ExportSnapshot,
+    meeting_dir: &Path,
+    dest: &str,
+) -> IpcResult<String> {
+    let path = validate_note_target(dest)?;
+    let md = render_neutral_summary_markdown_from_snapshot(snap, meeting_dir)?;
+    write_atomic(&path, &md)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Write a neutral meeting summary `.md` to the file chosen in the "Save as" dialog.
+#[cfg(test)]
+pub fn save_neutral_summary_as(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+    dest: &str,
+) -> IpcResult<String> {
+    let snap = collect_export_snapshot(store, meeting_id)?;
+    save_neutral_summary_as_from_snapshot(&snap, meeting_dir, dest)
+}
+
 /// Write the report note of a meeting to the file chosen in the "Save as" dialog. The operating
 /// system dialog has already asked about replacing an existing file; the folder is never created.
+#[cfg(test)]
 pub fn save_meeting_note_as(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -496,7 +1089,59 @@ pub fn save_meeting_note_as(
 ) -> IpcResult<String> {
     let path = validate_note_target(dest)?;
     let (_, _, report_md) = render_report_markdown(repos, store, meeting_id, meeting_dir)?;
-    fs::write(&path, report_md)?;
+    write_atomic(&path, &report_md)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Write the report note of a meeting without holding the `Store` lock during file I/O.
+pub fn save_meeting_note_as_from_snapshot(
+    repos: &[CycleRepoSetting],
+    snap: &ExportSnapshot,
+    meeting_dir: &Path,
+    dest: &str,
+) -> IpcResult<String> {
+    let path = validate_note_target(dest)?;
+    let files = DraftFiles::new(meeting_dir);
+    let report_md = if files.exists() {
+        let mut draft = files.load().map_err(draft_commands::draft_error)?;
+        if snap.skip_tasks {
+            queue::draft::filter_tasks_from_draft(&mut draft);
+        }
+        let located = crate::cycles::locate(repos, &draft.cycle)?;
+        let mut render_people = located
+            .as_ref()
+            .and_then(|l| l.entry.cycle.as_ref().map(|c| c.participants.clone()))
+            .unwrap_or_default();
+        for p in &snap.participants {
+            if !render_people
+                .iter()
+                .any(|existing| existing.id == p.id || existing.name == p.name)
+            {
+                render_people.push(cycle_store::Participant {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    github: None,
+                    discord: None,
+                });
+            }
+        }
+        let body = cycle_store::Template::builtin_default().body;
+        let opts = cycle_store::RenderOptions::default();
+        queue::draft::render_report_with(&draft, &render_people, &body, draft.language, &opts)
+            .map_err(draft_commands::draft_error)?
+    } else {
+        let date = format_iso_date(snap.started_unix_ms);
+        let title = if snap.title.trim().is_empty() {
+            "Meeting"
+        } else {
+            snap.title.trim()
+        };
+        format!(
+            "# {title}\n\n- **Date:** {date}\n- **Project:** {}\n",
+            snap.fallback_cycle
+        )
+    };
+    write_atomic(&path, &report_md)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -804,5 +1449,371 @@ mod tests {
             !md.contains("pmarek"),
             "exported markdown must not leak raw store participant id: {md}"
         );
+    }
+
+    #[test]
+    fn save_transcript_as_writes_md_with_current_speaker_names() {
+        let dir = test_tmp::TestDir::new("save-transcript-as");
+        let store = Store::open_in_memory().unwrap();
+        seed_meeting(&store, "m1", None);
+        store
+            .create_participant("p-alice", "Alice", 1_700_000_000_000)
+            .unwrap();
+        store
+            .put_meeting_voices(
+                "m1",
+                &[store::VoiceRow {
+                    voice_id: "mic:SPEAKER_00".into(),
+                    track: "mic".into(),
+                    label: "SPEAKER_00".into(),
+                    speech_ms: 5_000,
+                    decision: store::VoiceDecision::Auto,
+                    score: None,
+                    matched_participant: None,
+                    assigned_participant: Some("p-alice".into()),
+                    confirmed: true,
+                    auto_confirmed: false,
+                    merged_into: None,
+                    embedding: Vec::new(),
+                }],
+            )
+            .unwrap();
+
+        let meeting_dir = dir.path().join("m1");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+        fs::write(
+            meeting_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m1",
+                "language": "en",
+                "speakers": [
+                    { "id": "mic:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "mic" },
+                    { "id": "sys:SPEAKER_01", "label": "Speaker 2", "kind": "voice", "track": "sys" }
+                ],
+                "segments": [
+                    { "id": 1, "track": "mic", "start_ms": 0, "end_ms": 3000, "speaker": "mic:SPEAKER_00", "text": "Hello team.", "words": [] },
+                    { "id": 2, "track": "sys", "start_ms": 65000, "end_ms": 70000, "speaker": "sys:SPEAKER_01", "text": "Ready to start.", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let target = dir.path().join("transcript.md");
+        let saved =
+            save_transcript_as(&store, "m1", &meeting_dir, &target.to_string_lossy()).unwrap();
+        assert_eq!(PathBuf::from(&saved), target);
+        let content = fs::read_to_string(&target).unwrap();
+        assert!(content.contains("# Test Meeting"));
+        assert!(content.contains("- **Date:** "));
+        assert!(content.contains("[00:00] Alice: Hello team."));
+        assert!(content.contains("[01:05] Speaker 2: Ready to start."));
+
+        // Rejects non-.md targets.
+        let bad = dir.path().join("transcript.txt");
+        let err =
+            save_transcript_as(&store, "m1", &meeting_dir, &bad.to_string_lossy()).unwrap_err();
+        assert_eq!(err.code, "invalid");
+    }
+
+    #[test]
+    fn save_neutral_summary_as_strips_people_and_speaker_labels_and_requires_draft() {
+        let dir = test_tmp::TestDir::new("save-neutral-summary");
+        let store = Store::open_in_memory().unwrap();
+        seed_meeting(&store, "m1", Some("ALPHA"));
+        store
+            .create_participant("p-alice", "Alice Example", 1_700_000_000_000)
+            .unwrap();
+        let meeting_dir = dir.path().join("m1");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+
+        // Missing draft returns no_draft.
+        let target = dir.path().join("summary.md");
+        let err = save_neutral_summary_as(&store, "m1", &meeting_dir, &target.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(err.code, "no_draft");
+
+        let draft = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m1",
+            "meeting_type": null,
+            "template": null,
+            "cycle": "ALPHA",
+            "date": "2026-11-16",
+            "language": "en",
+            "mode": "fixed",
+            "short_title": "Release readiness",
+            "summary": "Alice Example said that release 2.0 is ready and Speaker_01 agreed.",
+            "sections": [{ "id": "sec1", "title": "Release plan", "description": "" }],
+            "items": [
+                {
+                    "id": "i001",
+                    "type": "decision",
+                    "text": "Alice proposed to ship on Friday.",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                },
+                {
+                    "id": "i002",
+                    "type": "topic",
+                    "text": "mic-2:SPEAKER_00: Deployment checklist",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                },
+                {
+                    "id": "i003",
+                    "type": "task",
+                    "text": "Alice will tag the release",
+                    "assignee": "p-alice",
+                    "due": null,
+                    "certainty": { "assignee": "stated", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                }
+            ],
+            "status_proposals": [],
+            "warnings": []
+        });
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::to_string_pretty(&draft).unwrap(),
+        )
+        .unwrap();
+
+        let saved =
+            save_neutral_summary_as(&store, "m1", &meeting_dir, &target.to_string_lossy()).unwrap();
+        assert_eq!(PathBuf::from(&saved), target);
+        let content = fs::read_to_string(&target).unwrap();
+        assert!(content.contains("# Release readiness"));
+        assert!(content.contains("## Summary"));
+        assert!(content.contains("## Decisions"));
+        assert!(content.contains("## Topics"));
+        assert!(content.contains("Ship on Friday."));
+        assert!(content.contains("Deployment checklist"));
+        assert!(
+            !content.contains("Alice"),
+            "must not attribute to Alice: {content}"
+        );
+        assert!(
+            !content.contains("Speaker_01") && !content.contains("SPEAKER_00"),
+            "must not contain speaker labels: {content}"
+        );
+        assert!(
+            !content.contains("tag the release"),
+            "neutral summary should focus on summary/decisions/topics, not individual tasks: {content}"
+        );
+    }
+
+    #[test]
+    fn neutral_summary_handles_unicode_common_words_sections_fallback_and_validation() {
+        let dir = test_tmp::TestDir::new("neutral-edge-cases");
+        let meeting_dir = dir.join("m-edge");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-edge".into(),
+                title: "   ".into(),
+                started_unix_ms: 1_763_251_200_000,
+                duration_ms: Some(120_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-edge".into(),
+            })
+            .unwrap();
+        // Global participant NOT in this meeting (should not corrupt prose).
+        store
+            .create_participant("p-may", "May Unrelated", 1_763_251_200_000)
+            .unwrap();
+        // Meeting participants including ambiguous short first names and Unicode Turkish İ.
+        store
+            .create_participant("p-will", "Will Smith", 1_763_251_200_000)
+            .unwrap();
+        store
+            .create_participant("p-ismail", "İsmail Kaya", 1_763_251_200_000)
+            .unwrap();
+        store
+            .put_meeting_voices(
+                "m-edge",
+                &[
+                    store::VoiceRow {
+                        voice_id: "mic:SPEAKER_00".into(),
+                        track: "mic".into(),
+                        label: "SPEAKER_00".into(),
+                        speech_ms: 5_000,
+                        decision: store::VoiceDecision::Auto,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: Some("p-will".into()),
+                        confirmed: true,
+                        auto_confirmed: false,
+                        merged_into: None,
+                        embedding: Vec::new(),
+                    },
+                    store::VoiceRow {
+                        voice_id: "sys:SPEAKER_01".into(),
+                        track: "sys".into(),
+                        label: "SPEAKER_01".into(),
+                        speech_ms: 5_000,
+                        decision: store::VoiceDecision::Auto,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: Some("p-ismail".into()),
+                        confirmed: true,
+                        auto_confirmed: false,
+                        merged_into: None,
+                        embedding: Vec::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let draft = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m-edge",
+            "cycle": "NOMAD",
+            "date": "2026-11-16",
+            "language": "en",
+            "mode": "by-type",
+            "template": null,
+            "meeting_type": null,
+            "short_title": "",
+            "summary": "Release in May will ship in Jan 2026. Will Smith and İsmail Kaya reviewed MÓWCA_02.\nWill said that we are ready.",
+            "sections": [
+                { "id": "sec1", "title": "Scope", "description": "Line one\nLine two" }
+            ],
+            "items": [
+                {
+                    "id": "i001",
+                    "type": "decision",
+                    "text": "Keep\nmultiline decision intact",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                }
+            ],
+            "status_proposals": [],
+            "warnings": []
+        });
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::to_string_pretty(&draft).unwrap(),
+        )
+        .unwrap();
+
+        // Extension validation rejects non-.md targets.
+        let bad_target = dir.join("summary.txt");
+        let err = save_neutral_summary_as(
+            &store,
+            "m-edge",
+            &meeting_dir,
+            &bad_target.to_string_lossy(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+
+        let md = render_neutral_summary_markdown(&store, "m-edge", &meeting_dir).unwrap();
+        // Fallback title when both short_title and meeting.title are blank.
+        assert!(md.starts_with("# Meeting Summary\n"));
+        // Common words "May", "will", "Jan" are NOT corrupted into "the team".
+        assert!(md.contains("Release in May will ship in Jan 2026."), "{md}");
+        // Full names & Unicode İ and MÓWCA_02 ARE redacted.
+        assert!(!md.contains("Will Smith"), "{md}");
+        assert!(!md.contains("İsmail"), "{md}");
+        assert!(!md.contains("MÓWCA_02"), "{md}");
+        // Speaker-label context "Will said that we are ready." is cleaned up.
+        assert!(md.contains("We are ready."), "{md}");
+        // Multiline decision and sections fallback are flattened into single-line bullets.
+        assert!(md.contains("- Keep multiline decision intact\n"), "{md}");
+        assert!(md.contains("- Scope: Line one Line two\n"), "{md}");
+    }
+
+    #[test]
+    fn transcript_download_handles_excluded_segments_empty_list_and_errors() {
+        let dir = test_tmp::TestDir::new("transcript-edge-cases");
+        let meeting_dir = dir.join("m-tr");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        // Missing meeting -> not_found.
+        let err = render_transcript_download_markdown(&store, "missing", &meeting_dir).unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        store
+            .create_meeting(&store::Meeting {
+                id: "m-tr".into(),
+                title: "  ".into(),
+                started_unix_ms: 1_763_251_200_000,
+                duration_ms: Some(10_000),
+                state: store::MeetingState::Stopped,
+                dir: "m-tr".into(),
+            })
+            .unwrap();
+
+        // Missing transcript file -> not_ready.
+        let err = render_transcript_download_markdown(&store, "m-tr", &meeting_dir).unwrap_err();
+        assert_eq!(err.code, "not_ready");
+
+        // Corrupt JSON -> invalid (NOT not_ready).
+        fs::write(meeting_dir.join("work").join("transcript.json"), "{bad").unwrap();
+        let err = render_transcript_download_markdown(&store, "m-tr", &meeting_dir).unwrap_err();
+        assert_eq!(err.code, "invalid");
+
+        // All segments excluded -> _No transcript segments._ + fallback title "# Meeting".
+        let raw = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m-tr",
+            "duration_ms": 10000,
+            "language": "en",
+            "speakers": [{ "id": "mic:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "mic" }],
+            "segments": [{
+                "id": 1,
+                "track": "mic",
+                "speaker": "mic:SPEAKER_00",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "text": "hello\nworld",
+                "words": []
+            }]
+        });
+        fs::write(
+            meeting_dir.join("work").join("transcript.json"),
+            serde_json::to_string_pretty(&raw).unwrap(),
+        )
+        .unwrap();
+        let md_active = render_transcript_download_markdown(&store, "m-tr", &meeting_dir).unwrap();
+        assert!(md_active.starts_with("# Meeting\n"), "{md_active}");
+        assert!(
+            md_active.contains("[00:00] Speaker 1: hello world\n"),
+            "{md_active}"
+        );
+
+        TranscriptFiles::new(&meeting_dir)
+            .set_edit(
+                1,
+                queue::transcript::SegmentEdit {
+                    text: None,
+                    excluded: true,
+                },
+            )
+            .unwrap();
+        let md_empty = render_transcript_download_markdown(&store, "m-tr", &meeting_dir).unwrap();
+        assert!(md_empty.contains("_No transcript segments._"), "{md_empty}");
     }
 }

@@ -172,20 +172,41 @@ def _warning(code: str, message: str, item: dict[str, Any] | None = None) -> dic
 
 
 _GENERIC_ASSIGNEE_RE = re.compile(
-    r"^(?:speaker|mówca|participant|uczestnik)(?:[\s_-]*\d+)?$", re.IGNORECASE
+    r"^(?:[A-Za-z0-9_-]+:\s*)?(?:speaker|mówca|mowca|participant|uczestnik)(?:[\s_-]*\d+)?$",
+    re.IGNORECASE,
 )
 _GENERIC_ASSIGNEE_LABELS = frozenset({"you", "unknown", "ty", "ja", "none", "null", "n/a"})
+
+
+def _clean_assignee_token(token: str) -> str | None:
+    cleaned = " ".join(token.split())
+    if not cleaned:
+        return None
+    placeholder = assignment.speaker_placeholder(cleaned)
+    if placeholder is not None:
+        return placeholder
+    if cleaned.casefold() in _GENERIC_ASSIGNEE_LABELS or _GENERIC_ASSIGNEE_RE.fullmatch(cleaned):
+        return None
+    return cleaned
 
 
 def _clean_assignee_name(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
-    cleaned = " ".join(value.split())
-    if not cleaned:
-        return None
-    if cleaned.casefold() in _GENERIC_ASSIGNEE_LABELS or _GENERIC_ASSIGNEE_RE.fullmatch(cleaned):
-        return None
-    return cleaned
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw_token in value.split(","):
+        cleaned = _clean_assignee_token(raw_token)
+        if cleaned is not None and cleaned.casefold() not in seen:
+            seen.add(cleaned.casefold())
+            parts.append(cleaned)
+    return ", ".join(parts) if parts else None
+
+
+def _has_speaker_placeholder(value: str | None) -> bool:
+    if not value:
+        return False
+    return any(assignment.speaker_placeholder(tok) is not None for tok in value.split(","))
 
 
 def resolve_assignee(value: str | None, participants: list[dict[str, str]]) -> str | None:
@@ -243,12 +264,16 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
                 and resolve_assignee(asked_name, context["participants"]) is None
             ):
                 it["assignee_name"] = asked_name
+                if _has_speaker_placeholder(asked_name):
+                    it["certainty"]["assignee"] = "unknown"
             else:
                 it["assignee_name"] = None
         else:
             it["assignee_name"] = asked_name
             if it["assignee_name"] is not None:
-                if it["certainty"]["assignee"] not in ("stated", "inferred"):
+                if _has_speaker_placeholder(it["assignee_name"]):
+                    it["certainty"]["assignee"] = "unknown"
+                elif it["certainty"]["assignee"] not in ("stated", "inferred"):
                     it["certainty"]["assignee"] = "inferred"
             else:
                 it["certainty"]["assignee"] = "unknown"

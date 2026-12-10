@@ -1100,6 +1100,11 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       meetings = meetings.map((x) => (x.id === id ? { ...x, state: "recovered" } : x));
       emitMeetings();
     },
+    setMeetingSkipTasks: async (id, skipTasks) => {
+      if (!meetings.some((x) => x.id === id)) fail("not_found", "meeting not found");
+      meetings = meetings.map((x) => (x.id === id ? { ...x, skipTasks } : x));
+      emitMeetings();
+    },
     listSources: async () => sourceList(),
     recordingState: async () => structuredClone(state),
     startRecording: async (req) => {

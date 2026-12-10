@@ -876,6 +876,21 @@ pub fn render_report_with(
     cycle_store::render(&localized, participants, template_body, opts).map_err(schema_error)
 }
 
+/// Non-destructively removes `ItemType::Task` items (and stale `AssigneeUnknown` warnings
+/// belonging only to tasks) from an in-memory `Draft` when the recording has "Don't create tasks"
+/// enabled. The underlying `draft.json` on disk is never modified so toggling the setting off
+/// restores tasks without re-extracting.
+pub fn filter_tasks_from_draft(draft: &mut Draft) {
+    let had_tasks = draft.items.iter().any(|i| i.item_type == ItemType::Task);
+    if !had_tasks {
+        return;
+    }
+    draft.items.retain(|i| i.item_type != ItemType::Task);
+    draft
+        .warnings
+        .retain(|w| w.code != cycle_store::WarningCode::AssigneeUnknown);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1814,6 +1829,28 @@ mod tests {
         assert!(ev.assignees.is_empty());
 
         // Validate resulting document against schemas/meeting.schema.json.
+        assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+    }
+
+    #[test]
+    fn filter_tasks_from_draft_removes_tasks_and_task_warnings_validating_schema() {
+        let mut d = Draft::from_json_str(FIXTURE).unwrap();
+        d.warnings.push(cycle_store::Warning {
+            code: cycle_store::WarningCode::AssigneeUnknown,
+            message: "Speaker 1 unknown".into(),
+            t_start_ms: Some(1000),
+            t_end_ms: Some(2000),
+        });
+        assert!(d.items.iter().any(|i| i.item_type == ItemType::Task));
+        assert!(d.items.iter().any(|i| i.item_type != ItemType::Task));
+
+        filter_tasks_from_draft(&mut d);
+        assert!(d.items.iter().all(|i| i.item_type != ItemType::Task));
+        assert!(!d.items.is_empty());
+        assert!(d
+            .warnings
+            .iter()
+            .all(|w| w.code != cycle_store::WarningCode::AssigneeUnknown));
         assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
     }
 }

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { formatDuration } from "../format";
 import { errorMessage } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type { ScreenshotDescription, TranscriptData, TranscriptSegment } from "../ipc/types";
+import { isoDateUtc, transcriptFileName, useSaveTranscript } from "../note-export";
 import { buildTimeline, segmentAt, speakerColors } from "../processing";
 
 /** Transcript of one meeting: speakers, segments with screenshots in between, and the editor. */
@@ -16,10 +18,17 @@ export function TranscriptView(props: {
   const { meetingId, onOpenSpeakers, highlightMs } = props;
   const backend = useBackend();
   const [data, setData] = useState<TranscriptData | null>(null);
-  const [title, setTitle] = useState<string>("");
+  const [meta, setMeta] = useState<{
+    meetingId: string;
+    title: string;
+    startedUnixMs: number | null;
+  }>({ meetingId, title: "", startedUnixMs: null });
+  const title = meta.meetingId === meetingId ? meta.title : "";
+  const startedUnixMs = meta.meetingId === meetingId ? meta.startedUnixMs : null;
   const [notReady, setNotReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hideExcluded, setHideExcluded] = useState(false);
+  const transcriptExport = useSaveTranscript(meetingId);
 
   const load = useCallback(() => {
     backend
@@ -35,11 +44,22 @@ export function TranscriptView(props: {
   }, [backend, meetingId]);
 
   useEffect(() => {
+    let cancelled = false;
     load();
     void backend
       .getMeeting(meetingId)
-      .then((m) => setTitle(m.summary.title))
+      .then((m) => {
+        if (cancelled) return;
+        setMeta({
+          meetingId,
+          title: m.summary.shortTitle?.trim() || m.summary.title,
+          startedUnixMs: m.summary.startedUnixMs,
+        });
+      })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [backend, meetingId, load]);
 
   const colors = useMemo(() => speakerColors(data?.speakers ?? []), [data]);
@@ -78,6 +98,10 @@ export function TranscriptView(props: {
   }, [target, data]);
 
   const excludedCount = data?.segments.filter((s) => s.excluded).length ?? 0;
+  const defaultTranscriptName = transcriptFileName(
+    title,
+    startedUnixMs !== null ? isoDateUtc(startedUnixMs) : "",
+  );
 
   return (
     <>
@@ -88,12 +112,30 @@ export function TranscriptView(props: {
           </span>
         </h2>
         <span className="head-actions">
+          <button
+            type="button"
+            className="btn btn-small"
+            disabled={!data || transcriptExport.saving}
+            onClick={() => void transcriptExport.save(defaultTranscriptName)}
+          >
+            {transcriptExport.saving ? "Saving…" : "Download transcript (.md)"}
+          </button>
           <button className="btn btn-small" onClick={onOpenSpeakers}>
             Name speakers
           </button>
         </span>
       </div>
       {title && <p className="card-when">{title}</p>}
+      {transcriptExport.savedPath && (
+        <p className="valid-note" role="status">
+          Saved transcript to {transcriptExport.savedPath}
+        </p>
+      )}
+      {transcriptExport.error && (
+        <p className="error" role="alert">
+          {transcriptExport.error}
+        </p>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -277,12 +319,18 @@ function SegmentRow(props: {
   );
 }
 
-/** A screenshot at its time position with its (read-only) description. */
+/** A screenshot at its time position with its (read-only) description and click-to-enlarge lightbox. */
 function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
   const { meetingId, shot } = props;
   const backend = useBackend();
   const [src, setSrc] = useState<string | null>(null);
+  const shotKey = `${meetingId}:${shot.file}`;
+  const [lightboxKey, setLightboxKey] = useState<string | null>(null);
+  const lightboxOpen = lightboxKey === shotKey;
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const time = formatDuration(shot.offsetMs);
+  const alt = `Screenshot taken at ${time}`;
 
   useEffect(() => {
     let cancelled = false;
@@ -304,18 +352,82 @@ function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
     };
   }, [backend, meetingId, shot.file]);
 
+  const closeLightbox = useCallback(() => {
+    setLightboxKey(null);
+    triggerRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxOpen || !src) return;
+    closeBtnRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeLightbox();
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        closeBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxOpen, src, closeLightbox]);
+
   return (
     <>
       <span className="seg-time">{time}</span>
       <span className="seg-speaker shot-label">Screenshot</span>
       <figure className="shot-fig">
         {src ? (
-          <img className="shot-thumb" src={src} alt={`Screenshot taken at ${time}`} />
+          <button
+            ref={triggerRef}
+            type="button"
+            className="shot-thumb-btn"
+            aria-label={`Enlarge ${alt.toLowerCase()}`}
+            onClick={() => setLightboxKey(shotKey)}
+          >
+            <img className="shot-thumb" src={src} alt={alt} />
+          </button>
         ) : (
           <span className="shot-thumb shot-missing" aria-hidden="true" />
         )}
         <figcaption className="shot-desc">{shot.description}</figcaption>
       </figure>
+      {lightboxOpen &&
+        src &&
+        createPortal(
+          <div
+            className="modal-backdrop lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={alt}
+            onClick={closeLightbox}
+          >
+            <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
+              <div className="lightbox-head">
+                <span className="lightbox-title">{alt}</span>
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  className="btn btn-small btn-ghost"
+                  onClick={closeLightbox}
+                >
+                  Close
+                </button>
+              </div>
+              <img
+                className="lightbox-img"
+                src={src}
+                alt={alt}
+                onClick={closeLightbox}
+                title="Click or press Esc to close"
+              />
+              {shot.description && <p className="lightbox-caption">{shot.description}</p>}
+            </div>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

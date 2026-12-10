@@ -421,13 +421,33 @@ def test_validate_items_resolves_a_name_to_a_participant_and_raises_certainty():
     assert it["certainty"]["assignee"] == "inferred"
 
 
-@pytest.mark.parametrize(
-    "label", ["SPEAKER_00", "Speaker_1", "speaker 2", "Speaker", "Mówca 3", "unknown", "  "]
-)
-def test_validate_items_drops_generic_speaker_labels(label):
+@pytest.mark.parametrize("label", ["Speaker", "unknown", "  "])
+def test_validate_items_drops_non_numbered_generic_speaker_labels(label):
     it = _raw_task(assignee_name=label)
     reduce.validate_items([it], context_doc())
     assert it["assignee_name"] is None
+    assert it["certainty"]["assignee"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("SPEAKER_00", "Speaker_00"),
+        ("Speaker_1", "Speaker_01"),
+        ("SPEAKER_11", "Speaker_11"),
+        ("mic:SPEAKER_00", "mic:Speaker_00"),
+        ("sys:SPEAKER_00", "sys:Speaker_00"),
+        ("speaker 2", "Speaker 2"),
+        ("Mówca 3", "Speaker 3"),
+        ("SPEAKER_01, SPEAKER_02", "Speaker_01, Speaker_02"),
+        ("Speaker_01, Jan", "Speaker_01, Jan"),
+    ],
+)
+def test_validate_items_keeps_numbered_speaker_placeholders(label, expected):
+    it = _raw_task(assignee_name=label)
+    it["certainty"]["assignee"] = "stated"
+    reduce.validate_items([it], context_doc())
+    assert it["assignee_name"] == expected
     assert it["certainty"]["assignee"] == "unknown"
 
 

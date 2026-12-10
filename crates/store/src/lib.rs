@@ -133,6 +133,7 @@ pub struct MeetingSummary {
     pub meeting: Meeting,
     pub track_count: u32,
     pub screenshot_count: u32,
+    pub skip_tasks: bool,
 }
 
 /// A meeting with everything attached to it.
@@ -268,6 +269,28 @@ impl Store {
         Ok(row.is_some_and(|v| v != 0))
     }
 
+    /// Persist the per-recording "Don't create tasks" flag. Returns `false` when the meeting
+    /// does not exist.
+    pub fn set_meeting_skip_tasks(&self, id: &str, skip_tasks: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE meetings SET skip_tasks = ?2 WHERE id = ?1",
+            params![id, i32::from(skip_tasks)],
+        )? > 0)
+    }
+
+    /// Whether task creation and task publishing are skipped for this meeting.
+    pub fn meeting_skip_tasks(&self, id: &str) -> Result<bool> {
+        let row: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT skip_tasks FROM meetings WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some_and(|v| v != 0))
+    }
+
     /// Record a continuation start offset on a meeting's timeline.
     pub fn add_continuation(
         &self,
@@ -375,20 +398,28 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.title, m.started_unix_ms, m.duration_ms, m.state, m.dir,
                     (SELECT COUNT(*) FROM tracks t WHERE t.meeting_id = m.id),
-                    (SELECT COUNT(*) FROM screenshots s WHERE s.meeting_id = m.id)
+                    (SELECT COUNT(*) FROM screenshots s WHERE s.meeting_id = m.id),
+                    m.skip_tasks
              FROM meetings m ORDER BY m.started_unix_ms DESC, m.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             let meeting = meeting_row(r)?;
-            Ok((meeting, r.get::<_, u32>(6)?, r.get::<_, u32>(7)?))
+            let skip_tasks = r.get::<_, i64>(8)? != 0;
+            Ok((
+                meeting,
+                r.get::<_, u32>(6)?,
+                r.get::<_, u32>(7)?,
+                skip_tasks,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (meeting, track_count, screenshot_count) = r?;
+            let (meeting, track_count, screenshot_count, skip_tasks) = r?;
             out.push(MeetingSummary {
                 meeting: meeting?,
                 track_count,
                 screenshot_count,
+                skip_tasks,
             });
         }
         Ok(out)
@@ -759,5 +790,17 @@ mod tests {
             "Custom Roadmap"
         );
         assert_eq!(s.meeting_title_flags("m").unwrap(), (true, false));
+    }
+
+    #[test]
+    fn meeting_skip_tasks_persists_and_toggles() {
+        let s = Store::open_in_memory().unwrap();
+        s.create_meeting(&meeting("m", 1)).unwrap();
+        assert!(!s.meeting_skip_tasks("m").unwrap());
+        assert!(s.set_meeting_skip_tasks("m", true).unwrap());
+        assert!(s.meeting_skip_tasks("m").unwrap());
+        assert!(s.set_meeting_skip_tasks("m", false).unwrap());
+        assert!(!s.meeting_skip_tasks("m").unwrap());
+        assert!(!s.set_meeting_skip_tasks("missing", true).unwrap());
     }
 }

@@ -674,7 +674,10 @@ impl Publishing {
             .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
         let dir = self.env.snapshot_root().join(&details.meeting.dir);
         let files = DraftFiles::new(&dir);
-        let draft = files.load().map_err(draft_error)?;
+        let mut draft = files.load().map_err(draft_error)?;
+        if self.with_store(|s| s.meeting_skip_tasks(meeting_id))? {
+            queue::draft::filter_tasks_from_draft(&mut draft);
+        }
         let repos = self.env.repos();
         let located = cycles::locate(&repos, &draft.cycle)?.ok_or_else(|| {
             IpcError::new(

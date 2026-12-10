@@ -312,7 +312,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     ensure_people_schema(conn)?;
     ensure_integrations_schema(conn)?;
     ensure_continuation_schema(conn)?;
-    ensure_detail_level_schema(conn)
+    ensure_detail_level_schema(conn)?;
+    ensure_skip_tasks_schema(conn)
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -512,6 +513,17 @@ fn ensure_continuation_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (meeting_id, offset_ms)
         );",
     )?;
+    Ok(())
+}
+
+/// Idempotently ensures `meetings.skip_tasks` exists ("Don't create tasks" per-recording toggle).
+fn ensure_skip_tasks_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "meetings", "skip_tasks")? {
+        conn.execute(
+            "ALTER TABLE meetings ADD COLUMN skip_tasks INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -1334,5 +1346,44 @@ mod tests {
 
         let reopened = Store::open(&path).unwrap();
         assert!(reopened.get_job("m1").unwrap().unwrap().paused);
+    }
+
+    #[test]
+    fn existing_database_without_skip_tasks_column_upgrades_cleanly_and_double_migrate_is_idempotent(
+    ) {
+        let dir = crate::test_tmp::TestDir::new("store-skip-tasks-upgrade");
+        let path = dir.join("legacy-no-skip-tasks.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for sql in MIGRATIONS {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", LATEST).unwrap();
+            conn.execute(
+                "INSERT INTO meetings (id, title, started_unix_ms, state, dir)
+                 VALUES ('m1', 'Legacy Standup', 100, 'stopped', 'm1')",
+                [],
+            )
+            .unwrap();
+            assert!(!has_column(&conn, "meetings", "skip_tasks").unwrap());
+        }
+
+        let s = Store::open(&path).unwrap();
+        assert!(has_column(&s.conn, "meetings", "skip_tasks").unwrap());
+        // Running migrate() a second time on the already-upgraded database is idempotent.
+        migrate(&s.conn).unwrap();
+        assert!(!s.meeting_skip_tasks("m1").unwrap());
+        let summaries = s.list_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(!summaries[0].skip_tasks);
+
+        assert!(s.set_meeting_skip_tasks("m1", true).unwrap());
+        assert!(s.list_summaries().unwrap()[0].skip_tasks);
+        drop(s);
+
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.meeting_skip_tasks("m1").unwrap());
+        assert!(reopened.list_summaries().unwrap()[0].skip_tasks);
     }
 }

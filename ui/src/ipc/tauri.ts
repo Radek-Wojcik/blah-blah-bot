@@ -12,6 +12,7 @@ export function createTauriBackend(): Backend {
     getMeeting: (id) => invoke("get_meeting", { id }),
     deleteMeeting: (id) => invoke("delete_meeting", { id }),
     recoverMeeting: (id) => invoke("recover_meeting", { id }),
+    setMeetingSkipTasks: (id, skipTasks) => invoke("set_meeting_skip_tasks", { id, skipTasks }),
     listSources: () => invoke("list_sources"),
     recordingState: () => invoke("recording_state"),
     startRecording: (req) => invoke("start_recording", { req }),
@@ -181,6 +182,10 @@ export function createTauriBackend(): Backend {
       invoke("export_meeting_markdown", { meetingId, destPath: destPath ?? null }),
     saveMeetingNoteAs: (meetingId, destPath) =>
       invoke("save_meeting_note_as", { meetingId, destPath }),
+    saveTranscriptAs: (meetingId, destPath) =>
+      invoke("save_transcript_as", { meetingId, destPath }),
+    saveNeutralSummaryAs: (meetingId, destPath) =>
+      invoke("save_neutral_summary_as", { meetingId, destPath }),
     // The dialog plugin is called directly: the page never reads or writes the files itself, it
     // only receives the chosen path.
     pickFile: async (req) =>

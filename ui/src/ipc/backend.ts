@@ -107,6 +107,8 @@ export interface Backend {
   getMeeting(id: string): Promise<MeetingDetails>;
   deleteMeeting(id: string): Promise<void>;
   recoverMeeting(id: string): Promise<void>;
+  /** Toggle the per-recording "Don't create tasks" flag. */
+  setMeetingSkipTasks(id: string, skipTasks: boolean): Promise<void>;
 
   listSources(): Promise<SourceInfo[]>;
   recordingState(): Promise<RecordingState>;
@@ -541,6 +543,10 @@ export interface Backend {
   exportMeetingMarkdown(meetingId: string, destPath?: string | null): Promise<string>;
   /** Write the note of a meeting to a `.md` file chosen in the Save as dialog; returns the path. */
   saveMeetingNoteAs(meetingId: string, destPath: string): Promise<string>;
+  /** Write the full transcript of a meeting to a `.md` file chosen in the Save as dialog. */
+  saveTranscriptAs(meetingId: string, destPath: string): Promise<string>;
+  /** Write a neutral meeting summary (without speaker attribution) to a `.md` file. */
+  saveNeutralSummaryAs(meetingId: string, destPath: string): Promise<string>;
   /** Native open dialog for one file; the full path, or null when the user cancelled. */
   pickFile(req: PickFileRequest): Promise<string | null>;
   /** Native folder dialog; the full path, or null when the user cancelled. */

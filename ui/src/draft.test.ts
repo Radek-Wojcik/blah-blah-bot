@@ -10,6 +10,7 @@ import {
   dropBefore,
   formatClock,
   formatDue,
+  formatSourceSpeaker,
   isIsoDate,
   isUnverified,
   matchPercent,
@@ -274,5 +275,30 @@ describe("Show all filtering, sorting and pagination", () => {
     expect([p3.start, p3.end, p3.totalPages]).toEqual([101, 120, 3]);
     expect(paginateItems(items, 99).page).toBe(3);
     expect(paginateItems([], 1)).toMatchObject({ start: 0, end: 0, totalPages: 1 });
+  });
+
+  it("formats raw source speaker ids as friendly labels and resolves speakerMap", () => {
+    // 0-based diarization IDs for 0, 1, 11 keep zero-padding.
+    expect(formatSourceSpeaker("SPEAKER_0")).toBe("Speaker_00");
+    expect(formatSourceSpeaker("SPEAKER_00")).toBe("Speaker_00");
+    expect(formatSourceSpeaker("SPEAKER_1")).toBe("Speaker_01");
+    expect(formatSourceSpeaker("SPEAKER_01")).toBe("Speaker_01");
+    expect(formatSourceSpeaker("SPEAKER_11")).toBe("Speaker_11");
+    expect(formatSourceSpeaker("SPEAKER_03")).toBe("Speaker_03");
+    // Track prefixes stay distinct (do not collapse mic:SPEAKER_00 and sys:SPEAKER_00).
+    expect(formatSourceSpeaker("mic:SPEAKER_00")).toBe("mic:Speaker_00");
+    expect(formatSourceSpeaker("sys:SPEAKER_00")).toBe("sys:Speaker_00");
+    expect(formatSourceSpeaker("mic: SPEAKER_00")).toBe("mic:Speaker_00");
+    expect(formatSourceSpeaker("sys:speaker_12")).toBe("sys:Speaker_12");
+    // Real names and 1-based localized labels are preserved verbatim.
+    expect(formatSourceSpeaker("Alice Example")).toBe("Alice Example");
+    expect(formatSourceSpeaker("Speaker 1")).toBe("Speaker 1");
+    // Speaker map resolution (exact and track-qualified).
+    const speakerMap = {
+      "mic:SPEAKER_00": "Alice Example",
+      "sys:SPEAKER_00": "Bob Example",
+    };
+    expect(formatSourceSpeaker("mic:SPEAKER_00", { speakerMap })).toBe("Alice Example");
+    expect(formatSourceSpeaker("SPEAKER_00", { speakerMap, track: "sys" })).toBe("Bob Example");
   });
 });

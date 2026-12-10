@@ -21,6 +21,7 @@ import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycleFacts, useMeetings, useRecordingState } from "../hooks";
 import type { Briefing, CycleDetails, MeetingSummary } from "../ipc/types";
 import type { ContinueTarget } from "../navigation";
+import { isoDateUtc, neutralSummaryFileName, useSaveNeutralSummary } from "../note-export";
 import {
   canProcess,
   canShowContinueButton,
@@ -145,6 +146,14 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
           Low app audio
         </span>
       )}
+      {meeting.skipTasks && (
+        <span
+          className="badge"
+          title="Tasks are not created or published for this recording. Uncheck 'Don't create tasks' to undo."
+        >
+          No tasks
+        </span>
+      )}
     </>
   );
 }
@@ -172,15 +181,41 @@ export function MeetingRowCard(props: {
     onRecover,
     onDelete,
   } = props;
+  const backend = useBackend();
   const [confirmReprocess, setConfirmReprocess] = useState(false);
+  const [skipBusy, setSkipBusy] = useState(false);
+  const [skipError, setSkipError] = useState<string | null>(null);
+  const neutralSummary = useSaveNeutralSummary(m.id);
   const headline = m.shortTitle?.trim() || m.title;
   const showSubtitle = Boolean(m.shortTitle?.trim() && m.shortTitle.trim() !== m.title);
   const safeUrl = isSafeHttpUrl(m.reportUrl) ? m.reportUrl : null;
   const isReprocess = m.job === "done";
+  const isProcessing =
+    m.state === "recording" || m.job === "queued" || m.job === "waiting" || m.job === "running";
+  const hasDraft = m.hasDraft ?? isReprocess;
   const publishedLock =
     !m.needsReprocess && isReprocess && (Boolean(m.reportUrl) || m.publishLocked === true);
+  const skipDisabled = skipBusy || publishedLock || isProcessing;
+  const skipTooltip = publishedLock
+    ? "Cannot change task creation after the meeting has been published."
+    : isProcessing
+      ? "Cannot change task creation while the meeting is recording or processing."
+      : undefined;
   const showContinue = Boolean(onContinue) && canShowContinueButton(m, isLatestInProject);
   const anotherRecordingRuns = recordingMeetingId !== null;
+  const defaultNeutralName = neutralSummaryFileName(headline, isoDateUtc(m.startedUnixMs));
+
+  const toggleSkipTasks = async (next: boolean) => {
+    setSkipError(null);
+    setSkipBusy(true);
+    try {
+      await backend.setMeetingSkipTasks(m.id, next);
+    } catch (e) {
+      setSkipError(errorMessage(e));
+    } finally {
+      setSkipBusy(false);
+    }
+  };
 
   return (
     <li className="cycle-row">
@@ -203,6 +238,31 @@ export function MeetingRowCard(props: {
           {m.screenshotCount > 0 && ` · ${plural(m.screenshotCount, "slide/shot", "slides/shots")}`}
           {showSubtitle && ` · ${m.title}`}
         </span>
+        <label className="check" style={{ marginTop: 4 }} title={skipTooltip}>
+          <input
+            type="checkbox"
+            checked={Boolean(m.skipTasks)}
+            disabled={skipDisabled}
+            title={skipTooltip}
+            onChange={(e) => void toggleSkipTasks(e.target.checked)}
+          />
+          Don&apos;t create tasks
+        </label>
+        {neutralSummary.savedPath && (
+          <p className="valid-note" role="status" style={{ margin: "4px 0 0" }}>
+            Saved neutral summary to {neutralSummary.savedPath}
+          </p>
+        )}
+        {neutralSummary.error && (
+          <p className="error" role="alert" style={{ margin: "4px 0 0" }}>
+            {neutralSummary.error}
+          </p>
+        )}
+        {skipError && (
+          <p className="error" role="alert" style={{ margin: "4px 0 0" }}>
+            {skipError}
+          </p>
+        )}
       </div>
 
       <div className="card-actions" style={{ marginTop: 0 }}>
@@ -217,6 +277,19 @@ export function MeetingRowCard(props: {
         )}
         <button className="btn btn-small" type="button" onClick={() => onOpen(m.id)}>
           Open
+        </button>
+        <button
+          className="btn btn-small"
+          type="button"
+          disabled={!hasDraft || neutralSummary.saving}
+          title={
+            hasDraft
+              ? "Export a neutral summary (.md) without speaker attribution"
+              : "Process this meeting to generate a draft before exporting a neutral summary."
+          }
+          onClick={() => void neutralSummary.save(defaultNeutralName)}
+        >
+          {neutralSummary.saving ? "Saving…" : "Neutral summary (.md)"}
         </button>
         {showContinue && (
           <button

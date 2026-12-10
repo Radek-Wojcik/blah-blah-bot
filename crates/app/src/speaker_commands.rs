@@ -432,18 +432,29 @@ fn collect_meeting_sync_bundle(
     })
 }
 
-fn parse_generic_speaker_label(label: &str) -> Option<(char, &str)> {
-    let sep_idx = label.find([' ', '_', '-'])?;
+fn parse_generic_speaker_label(label: &str) -> Option<(Option<&str>, char, &str)> {
+    let trimmed = label.trim();
+    let (track, suffix) = match trimmed.rsplit_once(':') {
+        Some((t, s))
+            if !t.is_empty()
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            (Some(t), s.trim())
+        }
+        _ => (None, trimmed),
+    };
+    let sep_idx = suffix.find([' ', '_', '-'])?;
     if !matches!(
-        label[..sep_idx].to_lowercase().as_str(),
-        "speaker" | "mówca" | "mowca"
+        suffix[..sep_idx].to_lowercase().as_str(),
+        "speaker" | "mówca" | "mowca" | "participant" | "uczestnik"
     ) {
         return None;
     }
-    let sep = label[sep_idx..].chars().next()?;
-    let num = &label[sep_idx + sep.len_utf8()..];
+    let sep = suffix[sep_idx..].chars().next()?;
+    let num = &suffix[sep_idx + sep.len_utf8()..];
     if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-        Some((sep, num))
+        Some((track, sep, num))
     } else {
         None
     }
@@ -451,6 +462,27 @@ fn parse_generic_speaker_label(label: &str) -> Option<(char, &str)> {
 
 fn is_generic_speaker_label(label: &str) -> bool {
     parse_generic_speaker_label(label).is_some()
+}
+
+fn diarization_number(label: &str) -> Option<u32> {
+    let (_, sep, num) = parse_generic_speaker_label(label)?;
+    if sep == ' ' && !num.starts_with('0') {
+        return None;
+    }
+    num.parse::<u32>().ok()
+}
+
+fn colliding_diarization_numbers(voices: &[store::VoiceRow]) -> std::collections::HashSet<u32> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for v in voices {
+        if let Some(n) = diarization_number(&v.voice_id).or_else(|| diarization_number(&v.label)) {
+            *counts.entry(n).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(n, c)| (c > 1).then_some(n))
+        .collect()
 }
 
 fn push_unique_replacement(replacements: &mut Vec<(String, String)>, from: String, to: &str) {
@@ -464,51 +496,96 @@ fn push_localized_speaker_replacements(
     from: &str,
     to: &str,
 ) {
-    push_unique_replacement(replacements, from.to_string(), to);
-    if let Some((sep, num)) = parse_generic_speaker_label(from) {
-        if sep == ' ' {
-            for candidate in [
-                format!("Speaker {num}"),
-                format!("SPEAKER {num}"),
-                format!("Mówca {num}"),
-                format!("MÓWCA {num}"),
-                format!("Mowca {num}"),
-                format!("MOWCA {num}"),
-            ] {
-                push_unique_replacement(replacements, candidate, to);
-            }
-        } else {
-            for candidate in [
-                format!("SPEAKER_{num}"),
-                format!("Speaker_{num}"),
-                format!("speaker_{num}"),
-                format!("SPEAKER-{num}"),
-                format!("Speaker-{num}"),
-                format!("MÓWCA_{num}"),
-                format!("Mówca_{num}"),
-                format!("MOWCA_{num}"),
-                format!("Mowca_{num}"),
-                format!("mówca_{num}"),
-                format!("mowca_{num}"),
-                format!("MÓWCA-{num}"),
-                format!("Mówca-{num}"),
-                format!("MOWCA-{num}"),
-                format!("Mowca-{num}"),
-            ] {
-                push_unique_replacement(replacements, candidate, to);
-            }
-            if num.starts_with('0') {
-                for candidate in [
-                    format!("SPEAKER {num}"),
-                    format!("Speaker {num}"),
-                    format!("MÓWCA {num}"),
-                    format!("Mówca {num}"),
-                    format!("MOWCA {num}"),
-                    format!("Mowca {num}"),
-                ] {
-                    push_unique_replacement(replacements, candidate, to);
-                }
-            }
+    push_localized_speaker_replacements_with_collision(replacements, from, to, false);
+}
+
+fn push_localized_speaker_replacements_with_collision(
+    replacements: &mut Vec<(String, String)>,
+    from: &str,
+    to: &str,
+    bare_diarization_collides: bool,
+) {
+    let parsed = parse_generic_speaker_label(from);
+    let is_bare_diarization = parsed
+        .as_ref()
+        .is_some_and(|(track, sep, num)| track.is_none() && (*sep != ' ' || num.starts_with('0')));
+    if !(bare_diarization_collides && is_bare_diarization) {
+        push_unique_replacement(replacements, from.to_string(), to);
+    }
+
+    let Some((track, sep, num)) = parsed else {
+        return;
+    };
+
+    if sep == ' ' && !num.starts_with('0') {
+        // 1-based localized transcript labels ("Speaker 1", "Mówca 1"): keep separate from
+        // 0-based diarization IDs ("Speaker_01", "SPEAKER_01") so Speaker 1 (SPEAKER_00) never
+        // collides with SPEAKER_01.
+        for candidate in [
+            format!("Speaker {num}"),
+            format!("SPEAKER {num}"),
+            format!("Mówca {num}"),
+            format!("MÓWCA {num}"),
+            format!("Mowca {num}"),
+            format!("MOWCA {num}"),
+            format!("Participant {num}"),
+            format!("Uczestnik {num}"),
+        ] {
+            push_unique_replacement(replacements, candidate, to);
+        }
+        return;
+    }
+
+    // 0-based diarization IDs: normalize to zero-padded 2-digit form (0 -> 00, 1 -> 01, 11 -> 11).
+    let padded = match num.parse::<u32>() {
+        Ok(n) => format!("{n:02}"),
+        Err(_) => num.to_string(),
+    };
+    if let Some(t) = track {
+        for candidate in [
+            format!("{t}:SPEAKER_{padded}"),
+            format!("{t}:Speaker_{padded}"),
+            format!("{t}:speaker_{padded}"),
+            format!("{t}:SPEAKER-{padded}"),
+            format!("{t}:Speaker-{padded}"),
+        ] {
+            push_unique_replacement(replacements, candidate, to);
+        }
+    }
+    if bare_diarization_collides {
+        return;
+    }
+    for candidate in [
+        format!("SPEAKER_{padded}"),
+        format!("Speaker_{padded}"),
+        format!("speaker_{padded}"),
+        format!("SPEAKER-{padded}"),
+        format!("Speaker-{padded}"),
+        format!("MÓWCA_{padded}"),
+        format!("Mówca_{padded}"),
+        format!("MOWCA_{padded}"),
+        format!("Mowca_{padded}"),
+        format!("mówca_{padded}"),
+        format!("mowca_{padded}"),
+        format!("MÓWCA-{padded}"),
+        format!("Mówca-{padded}"),
+        format!("MOWCA-{padded}"),
+        format!("Mowca-{padded}"),
+        format!("Participant_{padded}"),
+        format!("Uczestnik_{padded}"),
+    ] {
+        push_unique_replacement(replacements, candidate, to);
+    }
+    if padded.starts_with('0') {
+        for candidate in [
+            format!("SPEAKER {padded}"),
+            format!("Speaker {padded}"),
+            format!("MÓWCA {padded}"),
+            format!("Mówca {padded}"),
+            format!("MOWCA {padded}"),
+            format!("Mowca {padded}"),
+        ] {
+            push_unique_replacement(replacements, candidate, to);
         }
     }
 }
@@ -545,10 +622,28 @@ fn apply_meeting_speaker_sync(
             );
         }
     }
+    let colliding_nums = colliding_diarization_numbers(&snap.voices);
     for v in &snap.voices {
         if let Some(name) = names.get(&v.voice_id) {
+            let voice_collides =
+                diarization_number(&v.voice_id).is_some_and(|n| colliding_nums.contains(&n));
+            if v.voice_id != *name {
+                push_localized_speaker_replacements_with_collision(
+                    &mut replacements,
+                    &v.voice_id,
+                    name,
+                    voice_collides,
+                );
+            }
             if v.label != *name {
-                push_localized_speaker_replacements(&mut replacements, &v.label, name);
+                let label_collides =
+                    diarization_number(&v.label).is_some_and(|n| colliding_nums.contains(&n));
+                push_localized_speaker_replacements_with_collision(
+                    &mut replacements,
+                    &v.label,
+                    name,
+                    label_collides,
+                );
             }
         }
     }
@@ -556,7 +651,13 @@ fn apply_meeting_speaker_sync(
     // "Aleks" to "Paulina") could also be a different person called Aleks in the summary.
     for (old, new) in extra_replacements {
         if is_generic_speaker_label(old) {
-            push_localized_speaker_replacements(&mut replacements, old, new);
+            let collides = diarization_number(old).is_some_and(|n| colliding_nums.contains(&n));
+            push_localized_speaker_replacements_with_collision(
+                &mut replacements,
+                old,
+                new,
+                collides,
+            );
         }
     }
 
@@ -3697,11 +3798,26 @@ mod tests {
 
     #[test]
     fn parse_generic_speaker_label_handles_unicode_without_panicking() {
-        assert_eq!(parse_generic_speaker_label("Speaker 1"), Some((' ', "1")));
-        assert_eq!(parse_generic_speaker_label("SPEAKER_01"), Some(('_', "01")));
-        assert_eq!(parse_generic_speaker_label("Mówca 2"), Some((' ', "2")));
-        assert_eq!(parse_generic_speaker_label("MÓWCA 12"), Some((' ', "12")));
-        assert_eq!(parse_generic_speaker_label("Mowca-03"), Some(('-', "03")));
+        assert_eq!(
+            parse_generic_speaker_label("Speaker 1"),
+            Some((None, ' ', "1"))
+        );
+        assert_eq!(
+            parse_generic_speaker_label("SPEAKER_01"),
+            Some((None, '_', "01"))
+        );
+        assert_eq!(
+            parse_generic_speaker_label("Mówca 2"),
+            Some((None, ' ', "2"))
+        );
+        assert_eq!(
+            parse_generic_speaker_label("MÓWCA 12"),
+            Some((None, ' ', "12"))
+        );
+        assert_eq!(
+            parse_generic_speaker_label("Mowca-03"),
+            Some((None, '-', "03"))
+        );
         // Case-changing multi-byte Unicode (Turkish İ, German ẞ, Kelvin K) must never panic.
         assert_eq!(parse_generic_speaker_label("Mówca İİİİİ"), None);
         assert_eq!(parse_generic_speaker_label("Speaker ẞ1"), None);
@@ -3863,5 +3979,49 @@ mod tests {
         let (changed2, title2) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
         assert!(!changed2);
         assert_eq!(title2, None);
+    }
+
+    #[test]
+    fn speaker_replacements_keep_zero_padding_and_separate_localized_variants() {
+        // 1-based localized "Speaker 1" must NOT emit 0-based "Speaker_1"/"SPEAKER_1"
+        // which would collide with diarization SPEAKER_01.
+        let mut localized = Vec::new();
+        push_localized_speaker_replacements(&mut localized, "Speaker 1", "Ola");
+        let keys: Vec<&str> = localized.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"Speaker 1"));
+        assert!(keys.contains(&"Mówca 1"));
+        assert!(keys.contains(&"Participant 1"));
+        assert!(!keys.contains(&"Speaker_1"));
+        assert!(!keys.contains(&"SPEAKER_1"));
+
+        // 0-based diarization IDs for indices 0, 1, 11 keep zero-padding.
+        for (raw, expected_padded) in [
+            ("SPEAKER_0", "Speaker_00"),
+            ("SPEAKER_00", "Speaker_00"),
+            ("SPEAKER_01", "Speaker_01"),
+            ("SPEAKER_11", "Speaker_11"),
+        ] {
+            let mut reps = Vec::new();
+            push_localized_speaker_replacements(&mut reps, raw, "Alex");
+            let rkeys: Vec<&str> = reps.iter().map(|(k, _)| k.as_str()).collect();
+            assert!(
+                rkeys.contains(&expected_padded),
+                "expected {expected_padded} for {raw}, got {rkeys:?}"
+            );
+        }
+
+        // Track-prefixed diarization IDs do not collapse into bare Speaker_00 when colliding.
+        let mut colliding = Vec::new();
+        push_localized_speaker_replacements_with_collision(
+            &mut colliding,
+            "mic:SPEAKER_00",
+            "Alice",
+            true,
+        );
+        let ckeys: Vec<&str> = colliding.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(ckeys.contains(&"mic:SPEAKER_00"));
+        assert!(ckeys.contains(&"mic:Speaker_00"));
+        assert!(!ckeys.contains(&"Speaker_00"));
+        assert!(!ckeys.contains(&"SPEAKER_00"));
     }
 }

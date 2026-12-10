@@ -264,14 +264,11 @@ impl PipelineRunner {
                     )?;
                 }
                 if stage == Stage::Reduce {
+                    let meeting_dir = settings.meeting_root.join(&details.meeting.dir);
                     // A draft that `reduce` wrote anew (no `draft.new.json` beside the edited
                     // one) numbers its items from `i1` again: the local ticks of the old items
                     // would land on different tasks.
-                    forget_draft_ticks(
-                        &self.store,
-                        self.cycles.as_deref(),
-                        &settings.meeting_root.join(&details.meeting.dir),
-                    );
+                    forget_draft_ticks(&self.store, self.cycles.as_deref(), &meeting_dir);
                     let snapshot = match self.store.lock() {
                         Ok(store) => match voices::collect_speaker_sync_snapshot(
                             &store,

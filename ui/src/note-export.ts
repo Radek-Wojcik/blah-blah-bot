@@ -4,11 +4,7 @@ import { errorMessage } from "./hooks";
 
 const MAX_TITLE_CHARS = 60;
 
-/**
- * The file name offered in the Save as dialog: the title as a lowercase slug, then the date
- * (`YYYY-MM-DD`, left out when empty), then `.md`. Without a usable title the name starts with `meeting-note`.
- */
-export function noteFileName(title: string | null | undefined, date: string): string {
+function slugifyTitle(title: string | null | undefined, fallback: string): string {
   const slug = (title ?? "")
     .normalize("NFKC")
     .toLowerCase()
@@ -16,7 +12,25 @@ export function noteFileName(title: string | null | undefined, date: string): st
     .replace(/^-+|-+$/g, "")
     .slice(0, MAX_TITLE_CHARS)
     .replace(/-+$/, "");
-  return `${[slug === "" ? "meeting-note" : slug, date].filter((p) => p !== "").join("-")}.md`;
+  return slug === "" ? fallback : slug;
+}
+
+/**
+ * The file name offered in the Save as dialog: the title as a lowercase slug, then the date
+ * (`YYYY-MM-DD`, left out when empty), then `.md`. Without a usable title the name starts with `meeting-note`.
+ */
+export function noteFileName(title: string | null | undefined, date: string): string {
+  return `${[slugifyTitle(title, "meeting-note"), date].filter((p) => p !== "").join("-")}.md`;
+}
+
+/** Default file name for downloading a meeting transcript as `.md`. */
+export function transcriptFileName(title: string | null | undefined, date: string): string {
+  return `${[slugifyTitle(title, "meeting"), date, "transcript"].filter((p) => p !== "").join("-")}.md`;
+}
+
+/** Default file name for downloading a neutral meeting summary as `.md`. */
+export function neutralSummaryFileName(title: string | null | undefined, date: string): string {
+  return `${[slugifyTitle(title, "meeting"), date, "summary"].filter((p) => p !== "").join("-")}.md`;
 }
 
 /** The UTC date of a timestamp as `YYYY-MM-DD`. */
@@ -33,34 +47,72 @@ export interface SaveNoteState {
   save: (defaultName: string) => Promise<void>;
 }
 
-/** The "Download note (.md)" flow of one meeting: Save as dialog, then the note is written. */
-export function useSaveNote(meetingId: string): SaveNoteState {
+function useSaveMarkdown(
+  dialogTitle: string,
+  write: (dest: string) => Promise<string>,
+): SaveNoteState {
   const backend = useBackend();
   const [saving, setSaving] = useState(false);
-  const [savedPath, setSavedPath] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{
+    key: (dest: string) => Promise<string>;
+    savedPath: string | null;
+    error: string | null;
+  }>({ key: write, savedPath: null, error: null });
+
+  const savedPath = result.key === write ? result.savedPath : null;
+  const error = result.key === write ? result.error : null;
 
   const save = useCallback(
     async (defaultName: string) => {
-      setError(null);
-      setSavedPath(null);
+      setResult({ key: write, savedPath: null, error: null });
       setSaving(true);
       try {
         const dest = await backend.saveFileAs({
           defaultName,
           extension: "md",
-          title: "Save meeting note",
+          title: dialogTitle,
         });
         if (dest === null) return;
-        setSavedPath(await backend.saveMeetingNoteAs(meetingId, dest));
+        const written = await write(dest);
+        setResult({ key: write, savedPath: written, error: null });
       } catch (e) {
-        setError(errorMessage(e));
+        setResult({ key: write, savedPath: null, error: errorMessage(e) });
       } finally {
         setSaving(false);
       }
     },
-    [backend, meetingId],
+    [backend, dialogTitle, write],
   );
 
   return { saving, savedPath, error, save };
+}
+
+/** The "Download note (.md)" flow of one meeting: Save as dialog, then the note is written. */
+export function useSaveNote(meetingId: string): SaveNoteState {
+  const backend = useBackend();
+  const write = useCallback(
+    (dest: string) => backend.saveMeetingNoteAs(meetingId, dest),
+    [backend, meetingId],
+  );
+  return useSaveMarkdown("Save meeting note", write);
+}
+
+/** The "Download transcript (.md)" flow of one meeting: Save as dialog, then transcript is written. */
+export function useSaveTranscript(meetingId: string): SaveNoteState {
+  const backend = useBackend();
+  const write = useCallback(
+    (dest: string) => backend.saveTranscriptAs(meetingId, dest),
+    [backend, meetingId],
+  );
+  return useSaveMarkdown("Save transcript", write);
+}
+
+/** The neutral summary (.md) export flow of one meeting: Save as dialog, then neutral summary is written. */
+export function useSaveNeutralSummary(meetingId: string): SaveNoteState {
+  const backend = useBackend();
+  const write = useCallback(
+    (dest: string) => backend.saveNeutralSummaryAs(meetingId, dest),
+    [backend, meetingId],
+  );
+  return useSaveMarkdown("Save neutral summary", write);
 }

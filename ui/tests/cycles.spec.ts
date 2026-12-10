@@ -564,7 +564,9 @@ test.describe("draft editor on the mock backend", () => {
     await expect(
       pop.getByText("I will update the ground station schedule for Thursday."),
     ).toBeVisible();
-    await expect(pop.getByText("jan", { exact: true })).toBeVisible();
+    // The raw speaker id ("jan") is resolved to the participant's name.
+    await expect(pop.getByText("Jan Demo", { exact: true })).toBeVisible();
+    await expect(pop.getByText("jan", { exact: true })).toHaveCount(0);
     await expect(pop.getByText("00:00:41")).toBeVisible();
     await expect(pop.getByText("99% · found")).toBeVisible();
     // Escape closes the popover.

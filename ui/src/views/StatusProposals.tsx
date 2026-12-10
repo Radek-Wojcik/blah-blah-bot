@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ExternalLink } from "./ExternalLink";
-import { formatClock, matchPercent } from "../draft";
+import { formatClock, formatSourceSpeaker, matchPercent } from "../draft";
 import type {
   CycleTasks,
   ProposedStatus,
@@ -31,6 +31,7 @@ export function StatusProposals(props: {
   locked: boolean;
   tasks: CycleTasks | null;
   topics: Topic[];
+  speakerMap?: Record<string, string>;
   transcriptPresent: boolean;
   /** Runs a change that answers with the new draft view. */
   onDecide: (proposalId: string, decision: StatusDecision, comment?: string) => Promise<boolean>;
@@ -92,6 +93,7 @@ function ProposalCard(props: {
   proposal: StatusProposal;
   locked: boolean;
   tasks: CycleTasks | null;
+  speakerMap?: Record<string, string>;
   transcriptPresent: boolean;
   onDecide: (proposalId: string, decision: StatusDecision, comment?: string) => Promise<boolean>;
   onJump: (ms: number) => void;
@@ -140,8 +142,11 @@ function ProposalCard(props: {
         <>
           <blockquote className="proposal-quote">{p.source.quote}</blockquote>
           <p className="proposal-meta">
-            {p.source.speaker} · {formatClock(p.source.tStartMs)} · match{" "}
-            {matchPercent(p.source.match)}
+            {formatSourceSpeaker(p.source.speaker, {
+              speakerMap: props.speakerMap,
+              track: p.source.track,
+            })}{" "}
+            · {formatClock(p.source.tStartMs)} · match {matchPercent(p.source.match)}
             {unverified && (
               <span
                 className="mark mark-unverified"

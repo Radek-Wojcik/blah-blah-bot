@@ -161,10 +161,10 @@ def test_first_person_unrecognized_speaker_falls_back_to_owner() -> None:
     assert item["certainty"]["assignee"] == "stated"
 
 
-def test_first_person_unrecognized_speaker_without_owner_does_not_guess() -> None:
+def test_first_person_unrecognized_speaker_without_owner_keeps_speaker_placeholder() -> None:
     item = _task_item(
         "Ja zrobię raport po spotkaniu.",
-        speaker="Speaker 1",
+        speaker="Speaker 12",
         track="mic",
         text="Zrobić raport po spotkaniu",
     )
@@ -172,6 +172,7 @@ def test_first_person_unrecognized_speaker_without_owner_does_not_guess() -> Non
     assert item["assignee"] is None
     assert item["assignees"] == []
     assert item["assign_everyone"] is False
+    assert item["assignee_name"] == "Speaker 12"
     assert item["certainty"]["assignee"] == "unknown"
     assert len(warnings) == 1
     assert warnings[0]["code"] == "assignee_unknown"
@@ -511,19 +512,20 @@ def test_recorder_voice_first_person_goes_to_owner() -> None:
 
 
 @pytest.mark.parametrize(
-    ("speaker", "track", "kind"),
+    ("speaker", "track", "kind", "expected_placeholder"),
     [
-        ("Unknown", "discord", "unknown"),
-        ("Discord", "discord", "source"),
-        ("Speaker 2", "discord", "voice"),
+        ("Unknown", "discord", "unknown", None),
+        ("Discord", "discord", "source", None),
+        ("Speaker 2", "discord", "voice", "Speaker 2"),
     ],
 )
 def test_remote_unrecognized_speaker_never_falls_to_owner(
-    speaker: str, track: str, kind: str
+    speaker: str, track: str, kind: str, expected_placeholder: str | None
 ) -> None:
     item = _task_item("Ja zrobię raport.", speaker=speaker, track=track)
     warnings = assignment.resolve_item_assignment(item, _ctx(owner_id="radek"), speaker_kind=kind)
     assert item["assignee"] is None
+    assert item["assignee_name"] == expected_placeholder
     assert item["certainty"]["assignee"] == "unknown"
     assert [w["code"] for w in warnings] == ["assignee_unknown"]
 
@@ -1038,3 +1040,83 @@ def test_aleks_does_not_cross_ola_and_olek() -> None:
     item2 = _task_item("Olek zrobi raport.", speaker="Speaker 1", track="discord")
     assignment.resolve_item_assignment(item2, _ctx(participants=people2, owner_id="radek"))
     assert item2["assignee"] == "olek"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("SPEAKER_00", "Speaker_00"),
+        ("SPEAKER_0", "Speaker_00"),
+        ("SPEAKER_01", "Speaker_01"),
+        ("Speaker_1", "Speaker_01"),
+        ("SPEAKER_11", "Speaker_11"),
+        ("mic:SPEAKER_00", "mic:Speaker_00"),
+        ("sys:SPEAKER_00", "sys:Speaker_00"),
+        ("discord:SPEAKER_11", "discord:Speaker_11"),
+        ("Speaker 1", "Speaker 1"),
+        ("Mówca 3", "Speaker 3"),
+        ("MÓWCA_01", "Speaker_01"),
+        ("Speaker", None),
+        ("Alice", None),
+    ],
+)
+def test_speaker_placeholder_normalizes_padding_tracks_and_localized_labels(
+    raw: str, expected: str | None
+) -> None:
+    assert assignment.speaker_placeholder(raw) == expected
+
+
+def test_joint_task_with_placeholder_speaker_keeps_matched_and_unmatched_targets() -> None:
+    # Matched participant + unnamed speaker -> keeps both participant and placeholder.
+    it_matched = _task_item(
+        "Spotkam się z Markiem jutro.",
+        speaker="sys:SPEAKER_01",
+        track="sys",
+    )
+    warnings = assignment.resolve_item_assignment(
+        it_matched, _ctx(owner_id=None), speaker_kind="voice"
+    )
+    assert it_matched["assignee"] == "marek"
+    assert it_matched["assignee_name"] == "sys:Speaker_01"
+    assert it_matched["certainty"]["assignee"] == "unknown"
+    assert len(warnings) == 1
+
+    # Unmatched outsider + unnamed speaker -> keeps BOTH placeholder and unmatched name.
+    it_unmatched = _task_item(
+        "Spotkam się z Tomkiem jutro.",
+        speaker="sys:SPEAKER_01",
+        track="sys",
+    )
+    warnings2 = assignment.resolve_item_assignment(
+        it_unmatched, _ctx(owner_id=None), speaker_kind="voice"
+    )
+    assert it_unmatched["assignee"] is None
+    assert it_unmatched["assignee_name"] == "sys:Speaker_01, Tomkiem"
+    assert it_unmatched["certainty"]["assignee"] == "unknown"
+    assert len(warnings2) == 1
+
+
+def test_normalize_item_assignees_collects_all_placeholders_and_track_prefixes() -> None:
+    # Track-prefixed generic speaker id is recognized as placeholder (not ordinary name).
+    it_track = _task_item("Do work.", assignee="discord:SPEAKER_00")
+    assignment.normalize_item_assignees(it_track, PARTICIPANTS)
+    assert it_track["assignee"] is None
+    assert it_track["assignee_name"] == "discord:Speaker_00"
+    assert it_track["certainty"]["assignee"] == "unknown"
+
+    # Multiple placeholders in assignees are all preserved.
+    it_multi = _task_item("Do work.")
+    it_multi["assignees"] = ["SPEAKER_00", "SPEAKER_01"]
+    assignment.normalize_item_assignees(it_multi, PARTICIPANTS)
+    assert it_multi["assignee"] is None
+    assert it_multi["assignees"] == []
+    assert it_multi["assignee_name"] == "Speaker_00, Speaker_01"
+    assert it_multi["certainty"]["assignee"] == "unknown"
+
+    # Mixed real participant + placeholder preserves both.
+    it_mixed = _task_item("Do work.")
+    it_mixed["assignees"] = ["Marek Nowak", "SPEAKER_00"]
+    assignment.normalize_item_assignees(it_mixed, PARTICIPANTS)
+    assert it_mixed["assignee"] == "marek"
+    assert it_mixed["assignee_name"] == "Speaker_00"
+    assert it_mixed["certainty"]["assignee"] == "unknown"
