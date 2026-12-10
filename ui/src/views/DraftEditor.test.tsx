@@ -1312,3 +1312,134 @@ describe("PublishPanel Automatic mode visibility", () => {
     expect(host.textContent).toContain("What will happen");
   });
 });
+
+describe("DraftEditor speaker refresh", () => {
+  it("reloads draft tasks, summary and meeting voices when draft-changed fires after naming speakers", async () => {
+    const backend = createMockBackend();
+    let draftListener: ((meetingId: string) => void) | undefined;
+    vi.spyOn(backend, "onDraftChanged").mockImplementation(async (cb) => {
+      draftListener = cb;
+      return () => {
+        draftListener = undefined;
+      };
+    });
+    const beforeTask = makeTask({
+      text: "Speaker_01 prepares the release",
+      assignee: null,
+      assigneeName: "Speaker_01",
+      source: {
+        track: "system",
+        speaker: "system:SPEAKER_01",
+        tStartMs: 1000,
+        tEndMs: 4000,
+        quote: "I will prepare the release.",
+        verified: true,
+        match: 1.0,
+      },
+    });
+    const afterTask = makeTask({
+      text: "Alice Example prepares the release",
+      assignee: "alice",
+      assigneeName: null,
+      source: {
+        track: "system",
+        speaker: "Alice Example",
+        tStartMs: 1000,
+        tEndMs: 4000,
+        quote: "I will prepare the release.",
+        verified: true,
+        match: 1.0,
+      },
+    });
+    vi.spyOn(backend, "getDraft")
+      .mockResolvedValueOnce(
+        makeView(beforeTask, {
+          draft: {
+            ...makeView(beforeTask).draft,
+            summary: "Speaker_01 reviewed the plan.",
+          },
+          reportMarkdown: "# Report\n\nSpeaker_01 reviewed the plan.",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeView(afterTask, {
+          draft: {
+            ...makeView(afterTask).draft,
+            summary: "Alice Example reviewed the plan.",
+          },
+          participants: [
+            { id: "alex", name: "Alex" },
+            { id: "alice", name: "Alice Example" },
+          ],
+          reportMarkdown: "# Report\n\nAlice Example reviewed the plan.",
+        }),
+      );
+    const getVoices = vi
+      .spyOn(backend, "getMeetingVoices")
+      .mockResolvedValueOnce({
+        meetingId: "m1",
+        cycleId: "NOMAD",
+        voices: [
+          {
+            voiceId: "system:SPEAKER_01",
+            track: "system",
+            label: "SPEAKER_01",
+            speechMs: 5000,
+            decision: "unknown",
+            score: null,
+            matchedParticipantId: null,
+            suggestedParticipantId: null,
+            suggestedParticipantName: null,
+            suggestedFromProjects: [],
+            assignedParticipantId: null,
+            assignedParticipantName: null,
+            confirmed: false,
+            mergedInto: null,
+            clips: [],
+          },
+        ],
+        participants: [],
+        allConfirmed: false,
+      })
+      .mockResolvedValueOnce({
+        meetingId: "m1",
+        cycleId: "NOMAD",
+        voices: [
+          {
+            voiceId: "system:SPEAKER_01",
+            track: "system",
+            label: "SPEAKER_01",
+            speechMs: 5000,
+            decision: "auto",
+            score: 0.95,
+            matchedParticipantId: "NOMAD:alice",
+            suggestedParticipantId: null,
+            suggestedParticipantName: null,
+            suggestedFromProjects: [],
+            assignedParticipantId: "NOMAD:alice",
+            assignedParticipantName: "Alice Example",
+            confirmed: true,
+            mergedInto: null,
+            clips: [],
+          },
+        ],
+        participants: [],
+        allConfirmed: true,
+      });
+
+    mountEditor(backend);
+    await flush();
+
+    expect(host.textContent).toContain("Speaker_01");
+    expect(getVoices).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      draftListener?.("m1");
+    });
+    await flush();
+
+    expect(getVoices).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("Alice Example prepares the release");
+    expect(host.textContent).not.toContain("Speaker_01");
+  });
+});

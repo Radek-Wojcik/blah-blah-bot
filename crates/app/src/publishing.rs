@@ -672,10 +672,22 @@ impl Publishing {
         let details = self
             .with_store(|s| s.get_meeting(meeting_id))?
             .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
-        let dir = self.env.snapshot_root().join(&details.meeting.dir);
+        let root = self.env.snapshot_root();
+        let dir = root.join(&details.meeting.dir);
         let files = DraftFiles::new(&dir);
         let mut draft = files.load().map_err(draft_error)?;
-        if self.with_store(|s| s.meeting_skip_tasks(meeting_id))? {
+        let (skip_tasks, voices, participants, sync_bundle) = self.with_store(|s| {
+            let skip_tasks = s.meeting_skip_tasks(meeting_id)?;
+            let voices = s.list_meeting_voices(meeting_id)?;
+            let participants = s.list_participants()?;
+            let sync_bundle =
+                crate::speaker_commands::collect_meeting_sync_bundle(s, meeting_id, &root);
+            Ok((skip_tasks, voices, participants, sync_bundle))
+        })?;
+        if let Some(bundle) = sync_bundle.as_ref() {
+            crate::speaker_commands::refresh_draft_from_bundle(bundle, &mut draft);
+        }
+        if skip_tasks {
             queue::draft::filter_tasks_from_draft(&mut draft);
         }
         let repos = self.env.repos();
@@ -692,7 +704,11 @@ impl Publishing {
             .env
             .context(&draft.cycle)
             .map_err(|m| IpcError::new("not_found", m))?;
-        let view = TranscriptFiles::new(&dir).view().ok();
+        let mut view = TranscriptFiles::new(&dir).view().ok();
+        if let Some(v) = view.as_mut() {
+            let names = queue::voices::speaker_names(&voices, &participants);
+            queue::voices::apply_names(v, &voices, &names);
+        }
         Ok(Loaded {
             meeting_rel: details.meeting.dir.clone(),
             screenshots: details.screenshots,

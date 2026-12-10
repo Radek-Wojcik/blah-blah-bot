@@ -1012,7 +1012,7 @@ def _collect_placeholders(item: dict[str, Any]) -> list[str]:
     placeholders: list[str] = []
     seen: set[str] = set()
     for field in raw_fields:
-        for token in re.split(r"[,;&]+", field):
+        for token in re.split(r"(?:[,;&]+|\s+(?:and|oraz|i)\s+)", field, flags=re.IGNORECASE):
             p = speaker_placeholder(token)
             if p is not None and p.casefold() not in seen:
                 seen.add(p.casefold())

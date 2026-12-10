@@ -2326,6 +2326,184 @@ fn skip_tasks_ignores_draft_tasks_for_publishing_and_undo_restores_them() {
 }
 
 #[test]
+fn publish_to_github_applies_named_speakers_to_transcript_report_and_issues() {
+    let (rig, _lab) = gated(Visibility::Private);
+    {
+        let s = rig.store.lock().unwrap();
+        s.sync_cycle_participants("NOMAD", &[("alex", "Alex Example"), ("sam", "Sam Sample")])
+            .unwrap();
+        s.set_report_settings(
+            MEETING,
+            &store::ReportSettings {
+                cycle_id: Some("NOMAD".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let people = s.participants_for_cycle("NOMAD").unwrap();
+        let alex_id = people
+            .iter()
+            .find(|p| p.cycle_participant_id.as_deref() == Some("alex"))
+            .unwrap()
+            .id
+            .clone();
+        let sam_id = people
+            .iter()
+            .find(|p| p.cycle_participant_id.as_deref() == Some("sam"))
+            .unwrap()
+            .id
+            .clone();
+        s.put_meeting_voices(
+            MEETING,
+            &[
+                store::VoiceRow {
+                    voice_id: "system:SPEAKER_01".into(),
+                    track: "system".into(),
+                    label: "SPEAKER_01".into(),
+                    embedding: vec![1.0],
+                    speech_ms: 5_000,
+                    decision: store::VoiceDecision::Auto,
+                    score: Some(0.92),
+                    matched_participant: Some(alex_id.clone()),
+                    assigned_participant: Some(alex_id),
+                    confirmed: true,
+                    auto_confirmed: false,
+                    merged_into: None,
+                },
+                store::VoiceRow {
+                    voice_id: "system:SPEAKER_03".into(),
+                    track: "system".into(),
+                    label: "SPEAKER_03".into(),
+                    embedding: vec![0.5],
+                    speech_ms: 4_000,
+                    decision: store::VoiceDecision::Auto,
+                    score: Some(0.91),
+                    matched_participant: Some(sam_id.clone()),
+                    assigned_participant: Some(sam_id),
+                    confirmed: true,
+                    auto_confirmed: false,
+                    merged_into: None,
+                },
+                store::VoiceRow {
+                    voice_id: "system:SPEAKER_02".into(),
+                    track: "system".into(),
+                    label: "SPEAKER_02".into(),
+                    embedding: vec![0.2],
+                    speech_ms: 3_000,
+                    decision: store::VoiceDecision::Unknown,
+                    score: None,
+                    matched_participant: None,
+                    assigned_participant: None,
+                    confirmed: false,
+                    auto_confirmed: false,
+                    merged_into: None,
+                },
+            ],
+        )
+        .unwrap();
+    }
+
+    // Write raw transcript.json with generic "Speaker 1" / "Speaker 4" labels.
+    std::fs::write(
+        rig.meeting_dir().join("work").join("transcript.json"),
+        serde_json::json!({
+            "version": 1,
+            "meeting_id": MEETING,
+            "language": "en",
+            "speakers": [
+                { "id": "system:SPEAKER_01", "label": "Speaker 1", "kind": "voice", "track": "system" },
+                { "id": "system:SPEAKER_03", "label": "Speaker 4", "kind": "voice", "track": "system" },
+                { "id": "system:SPEAKER_02", "label": "Speaker 3", "kind": "voice", "track": "system" }
+            ],
+            "segments": [
+                { "id": 1, "start_ms": 0, "end_ms": 3000, "track": "system", "speaker": "system:SPEAKER_01", "text": "I will publish the release.", "words": [] },
+                { "id": 2, "start_ms": 3000, "end_ms": 6000, "track": "system", "speaker": "system:SPEAKER_03", "text": "I will check the logs.", "words": [] },
+                { "id": 3, "start_ms": 6000, "end_ms": 9000, "track": "system", "speaker": "system:SPEAKER_02", "text": "I will verify staging.", "words": [] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Save a draft that still has Speaker_01 / Speaker 4 placeholders (as written before sync).
+    let mut t1 = task("i1", "Speaker_01 publishes the release", None, None);
+    t1.assignee_name = Some("Speaker_01".into());
+    t1.source = Some(cycle_store::Source {
+        track: "system".into(),
+        speaker: "system:SPEAKER_01".into(),
+        t_start_ms: 0,
+        t_end_ms: 3000,
+        quote: "I will publish the release.".into(),
+        verified: true,
+        match_score: 1.0,
+    });
+    let mut t2 = task("i2", "Speaker 4 checks the logs", None, None);
+    t2.assignee_name = Some("Speaker 4".into());
+    t2.source = Some(cycle_store::Source {
+        track: "system".into(),
+        speaker: "system:SPEAKER_03".into(),
+        t_start_ms: 3000,
+        t_end_ms: 6000,
+        quote: "I will check the logs.".into(),
+        verified: true,
+        match_score: 1.0,
+    });
+    let mut t3 = task("i3", "Speaker_02 verifies staging", None, None);
+    t3.assignee_name = Some("Speaker_02".into());
+    let mut d = fixture_draft(MEETING, vec![t1, t2, t3], vec![]);
+    d.summary = "Speaker_01 and Speaker 4 planned the rollout with Speaker_02.".into();
+    rig.save_draft(&d);
+
+    let published = rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert!(published.queued >= 1);
+
+    let snapshot = rig.meeting_dir().join("work/publish/1");
+    let report_md = std::fs::read_to_string(snapshot.join("report.md")).unwrap();
+    let transcript_md = std::fs::read_to_string(snapshot.join("transcript.md")).unwrap();
+
+    // Published report uses real names for named speakers and preserves unnamed Speaker_02.
+    assert!(
+        report_md.contains("Alex Example") && report_md.contains("Sam Sample"),
+        "published report missing real speaker names:\n{report_md}"
+    );
+    assert!(
+        !report_md.contains("Speaker_01") && !report_md.contains("Speaker 4"),
+        "published report still contains replaced placeholders:\n{report_md}"
+    );
+    assert!(
+        report_md.contains("Speaker_02"),
+        "unnamed speaker placeholder should remain as label:\n{report_md}"
+    );
+
+    // Published transcript uses real speaker names instead of raw Speaker 1 / Speaker 4.
+    assert!(
+        transcript_md.contains("**Alex Example:** I will publish the release."),
+        "published transcript missing Alex Example:\n{transcript_md}"
+    );
+    assert!(
+        transcript_md.contains("**Sam Sample:** I will check the logs."),
+        "published transcript missing Sam Sample:\n{transcript_md}"
+    );
+    assert!(
+        !transcript_md.contains("**Speaker 1:**") && !transcript_md.contains("**Speaker 4:**"),
+        "published transcript still has raw speaker labels:\n{transcript_md}"
+    );
+
+    // Queued GitHub issue payloads carry the resolved assignees and real names.
+    let issue_ops: Vec<_> = rig
+        .ops()
+        .into_iter()
+        .filter(|op| op.kind == store::OutboxKind::CreateIssue)
+        .collect();
+    assert!(
+        issue_ops
+            .iter()
+            .any(|op| op.payload.contains("Alex Example") && !op.payload.contains("Speaker_01")),
+        "expected CreateIssue payload with Alex Example and no Speaker_01: {issue_ops:?}"
+    );
+}
+
+#[test]
 fn apply_local_completions_matches_draft_and_folder_aliases() {
     let mut dto = CycleTasksDto {
         cycle_id: "NOMAD".into(),

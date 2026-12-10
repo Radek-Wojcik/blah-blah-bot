@@ -332,7 +332,7 @@ fn snapshot_display_names(store: &Store, meeting_id: &str) -> VoiceDisplaySnapsh
     }
 }
 
-struct MeetingSyncBundle {
+pub(crate) struct MeetingSyncBundle {
     snap: voices::SpeakerSyncSnapshot,
     locked: bool,
     cycle_participants: Vec<(String, String)>,
@@ -378,7 +378,7 @@ fn confirmed_voice_map(
     map
 }
 
-fn collect_meeting_sync_bundle(
+pub(crate) fn collect_meeting_sync_bundle(
     store: &Store,
     meeting_id: &str,
     root: &Path,
@@ -390,17 +390,7 @@ fn collect_meeting_sync_bundle(
         .ok()
         .flatten()?;
     let locked = publishers::flow::is_locked(store, meeting_id).unwrap_or(true);
-    let cycle = store
-        .get_report_settings(meeting_id)
-        .ok()
-        .flatten()
-        .and_then(|s| s.cycle_id);
-    let scoped_participants = match cycle.as_deref() {
-        Some(cid) => store
-            .participants_for_cycle(cid)
-            .unwrap_or_else(|_| snap.participants.clone()),
-        None => snap.participants.clone(),
-    };
+    let scoped_participants = snap.cycle_participants.clone();
     let id_to_cycle_slug: HashMap<String, String> = scoped_participants
         .iter()
         .map(|p| {
@@ -472,16 +462,39 @@ fn diarization_number(label: &str) -> Option<u32> {
     num.parse::<u32>().ok()
 }
 
-fn colliding_diarization_numbers(voices: &[store::VoiceRow]) -> std::collections::HashSet<u32> {
-    let mut counts: HashMap<u32, usize> = HashMap::new();
+fn colliding_diarization_numbers(
+    voices: &[store::VoiceRow],
+    names: &HashMap<String, String>,
+) -> std::collections::HashSet<u32> {
+    let by_id: HashMap<&str, &store::VoiceRow> =
+        voices.iter().map(|v| (v.voice_id.as_str(), v)).collect();
+    let mut identities: HashMap<u32, std::collections::HashSet<String>> = HashMap::new();
     for v in voices {
-        if let Some(n) = diarization_number(&v.voice_id).or_else(|| diarization_number(&v.label)) {
-            *counts.entry(n).or_insert(0) += 1;
-        }
+        let Some(n) = diarization_number(&v.voice_id).or_else(|| diarization_number(&v.label))
+        else {
+            continue;
+        };
+        let identity = if let Some(name) = names.get(&v.voice_id) {
+            format!("name:{}", name.trim().to_lowercase())
+        } else {
+            let mut root = v;
+            for _ in 0..voices.len() {
+                match root
+                    .merged_into
+                    .as_deref()
+                    .and_then(|id| by_id.get(id).copied())
+                {
+                    Some(next) => root = next,
+                    None => break,
+                }
+            }
+            format!("voice:{}", root.voice_id)
+        };
+        identities.entry(n).or_default().insert(identity);
     }
-    counts
+    identities
         .into_iter()
-        .filter_map(|(n, c)| (c > 1).then_some(n))
+        .filter_map(|(n, ids)| (ids.len() > 1).then_some(n))
         .collect()
 }
 
@@ -491,6 +504,7 @@ fn push_unique_replacement(replacements: &mut Vec<(String, String)>, from: Strin
     }
 }
 
+#[cfg(test)]
 fn push_localized_speaker_replacements(
     replacements: &mut Vec<(String, String)>,
     from: &str,
@@ -536,45 +550,59 @@ fn push_localized_speaker_replacements_with_collision(
         return;
     }
 
-    // 0-based diarization IDs: normalize to zero-padded 2-digit form (0 -> 00, 1 -> 01, 11 -> 11).
-    let padded = match num.parse::<u32>() {
-        Ok(n) => format!("{n:02}"),
-        Err(_) => num.to_string(),
+    // 0-based diarization IDs: emit zero-padded 2-digit form (0 -> 00, 1 -> 01, 11 -> 11) and,
+    // for single-digit underscore/hyphen forms, also the unpadded form (Speaker_1 / SPEAKER_1)
+    // while keeping space-separated 1-based labels ("Speaker 1") completely separate.
+    let parsed_num = num.parse::<u32>().ok();
+    let padded = match parsed_num {
+        Some(n) => format!("{n:02}"),
+        None => num.to_string(),
     };
+    let mut digit_forms = vec![padded.clone()];
+    if let Some(n) = parsed_num {
+        let unpadded = n.to_string();
+        if unpadded != padded {
+            digit_forms.push(unpadded);
+        }
+    }
     if let Some(t) = track {
-        for candidate in [
-            format!("{t}:SPEAKER_{padded}"),
-            format!("{t}:Speaker_{padded}"),
-            format!("{t}:speaker_{padded}"),
-            format!("{t}:SPEAKER-{padded}"),
-            format!("{t}:Speaker-{padded}"),
-        ] {
-            push_unique_replacement(replacements, candidate, to);
+        for digits in &digit_forms {
+            for candidate in [
+                format!("{t}:SPEAKER_{digits}"),
+                format!("{t}:Speaker_{digits}"),
+                format!("{t}:speaker_{digits}"),
+                format!("{t}:SPEAKER-{digits}"),
+                format!("{t}:Speaker-{digits}"),
+            ] {
+                push_unique_replacement(replacements, candidate, to);
+            }
         }
     }
     if bare_diarization_collides {
         return;
     }
-    for candidate in [
-        format!("SPEAKER_{padded}"),
-        format!("Speaker_{padded}"),
-        format!("speaker_{padded}"),
-        format!("SPEAKER-{padded}"),
-        format!("Speaker-{padded}"),
-        format!("MÓWCA_{padded}"),
-        format!("Mówca_{padded}"),
-        format!("MOWCA_{padded}"),
-        format!("Mowca_{padded}"),
-        format!("mówca_{padded}"),
-        format!("mowca_{padded}"),
-        format!("MÓWCA-{padded}"),
-        format!("Mówca-{padded}"),
-        format!("MOWCA-{padded}"),
-        format!("Mowca-{padded}"),
-        format!("Participant_{padded}"),
-        format!("Uczestnik_{padded}"),
-    ] {
-        push_unique_replacement(replacements, candidate, to);
+    for digits in &digit_forms {
+        for candidate in [
+            format!("SPEAKER_{digits}"),
+            format!("Speaker_{digits}"),
+            format!("speaker_{digits}"),
+            format!("SPEAKER-{digits}"),
+            format!("Speaker-{digits}"),
+            format!("MÓWCA_{digits}"),
+            format!("Mówca_{digits}"),
+            format!("MOWCA_{digits}"),
+            format!("Mowca_{digits}"),
+            format!("mówca_{digits}"),
+            format!("mowca_{digits}"),
+            format!("MÓWCA-{digits}"),
+            format!("Mówca-{digits}"),
+            format!("MOWCA-{digits}"),
+            format!("Mowca-{digits}"),
+            format!("Participant_{digits}"),
+            format!("Uczestnik_{digits}"),
+        ] {
+            push_unique_replacement(replacements, candidate, to);
+        }
     }
     if padded.starts_with('0') {
         for candidate in [
@@ -590,39 +618,44 @@ fn push_localized_speaker_replacements_with_collision(
     }
 }
 
-/// Refreshes `work/transcript.named.json` and, unless the meeting is locked (approved/published),
-/// updates `work/draft.json` (summary, auto short_title, non-edited item text, speaker-assigned
-/// tasks, spoken `assignee_name`s, and resolved warnings) and computes any updated auto-generated
-/// meeting title for SQLite.
-fn apply_meeting_speaker_sync(
-    bundle: &MeetingSyncBundle,
+fn build_speaker_replacements(
+    snap: &voices::SpeakerSyncSnapshot,
+    names: &HashMap<String, String>,
     extra_replacements: &[(String, String)],
-) -> Result<(bool, Option<String>), String> {
-    let snap = &bundle.snap;
-    let names = voices::speaker_names(&snap.voices, &snap.participants);
+    write_named_transcript: bool,
+) -> Vec<(String, String)> {
     let mut replacements: Vec<(String, String)> = Vec::new();
+    let colliding_nums = colliding_diarization_numbers(&snap.voices, names);
 
     if let Ok(raw) = queue::transcript::TranscriptFiles::new(&snap.meeting_dir).load_raw() {
         let mut view = queue::transcript::compose(&raw, &queue::transcript::Edits::default());
-        voices::apply_names(&mut view, &snap.voices, &names);
+        voices::apply_names(&mut view, &snap.voices, names);
         for (orig, updated) in raw.speakers.iter().zip(view.speakers.iter()) {
             if orig.label != updated.label {
-                push_localized_speaker_replacements(&mut replacements, &orig.label, &updated.label);
+                let collides =
+                    diarization_number(&orig.label).is_some_and(|n| colliding_nums.contains(&n));
+                push_localized_speaker_replacements_with_collision(
+                    &mut replacements,
+                    &orig.label,
+                    &updated.label,
+                    collides,
+                );
             }
         }
-        if let Err(e) = queue::context::write_named_transcript_from(
-            &snap.meeting_dir,
-            &snap.voices,
-            &snap.participants,
-        ) {
-            tracing::warn!(
-                meeting = %snap.meeting_id,
-                error = %e,
-                "failed to write named transcript"
-            );
+        if write_named_transcript {
+            if let Err(e) = queue::context::write_named_transcript_from(
+                &snap.meeting_dir,
+                &snap.voices,
+                &snap.participants,
+            ) {
+                tracing::warn!(
+                    meeting = %snap.meeting_id,
+                    error = %e,
+                    "failed to write named transcript"
+                );
+            }
         }
     }
-    let colliding_nums = colliding_diarization_numbers(&snap.voices);
     for v in &snap.voices {
         if let Some(name) = names.get(&v.voice_id) {
             let voice_collides =
@@ -661,6 +694,47 @@ fn apply_meeting_speaker_sync(
         }
     }
 
+    replacements
+}
+
+/// Non-destructively applies the current speaker names from a pre-fetched [`MeetingSyncBundle`]
+/// onto an in-memory `Draft` (without writing `draft.json` or `transcript.named.json`). Used
+/// before publishing so any remaining generic speaker labels or `Speaker_NN` placeholders are
+/// resolved to real names without holding the store mutex across disk I/O.
+pub(crate) fn refresh_draft_from_bundle(
+    bundle: &MeetingSyncBundle,
+    draft: &mut cycle_store::Draft,
+) -> bool {
+    let names = voices::speaker_names(&bundle.snap.voices, &bundle.snap.participants);
+    if names.is_empty() {
+        return false;
+    }
+    let replacements = build_speaker_replacements(&bundle.snap, &names, &[], false);
+    let colliding = colliding_diarization_numbers(&bundle.snap.voices, &names);
+    let ctx = SpeakerRefreshContext {
+        replacements: &replacements,
+        voice_to_participant: &bundle.voice_to_participant,
+        previous_voice_to_participant: &bundle.previous_voice_to_participant,
+        participants: &bundle.cycle_participants,
+        update_short_title: !bundle.snap.title_edited,
+        colliding_numbers: &colliding,
+    };
+    draft.refresh_after_speaker_change(&ctx)
+}
+
+/// Refreshes `work/transcript.named.json` and, unless the meeting is locked (approved/published),
+/// updates `work/draft.json` (summary, auto short_title, non-edited item text, speaker-assigned
+/// tasks, spoken `assignee_name`s, and resolved warnings) and computes any updated auto-generated
+/// meeting title for SQLite.
+fn apply_meeting_speaker_sync(
+    bundle: &MeetingSyncBundle,
+    extra_replacements: &[(String, String)],
+) -> Result<(bool, Option<String>), String> {
+    let snap = &bundle.snap;
+    let names = voices::speaker_names(&snap.voices, &snap.participants);
+    let replacements = build_speaker_replacements(snap, &names, extra_replacements, true);
+    let colliding = colliding_diarization_numbers(&snap.voices, &names);
+
     // Approved / published drafts are locked and must never be overwritten on speaker rename.
     if bundle.locked {
         return Ok((false, None));
@@ -682,6 +756,7 @@ fn apply_meeting_speaker_sync(
             previous_voice_to_participant: &bundle.previous_voice_to_participant,
             participants: &bundle.cycle_participants,
             update_short_title: !snap.title_edited,
+            colliding_numbers: &colliding,
         };
         if draft.refresh_after_speaker_change(&ctx) {
             draft_files.save(&draft).map_err(|e| e.to_string())?;
@@ -4023,5 +4098,341 @@ mod tests {
         assert!(ckeys.contains(&"mic:Speaker_00"));
         assert!(!ckeys.contains(&"Speaker_00"));
         assert!(!ckeys.contains(&"SPEAKER_00"));
+    }
+
+    #[test]
+    fn merged_tracks_and_unpadded_variants_propagate_names_to_transcript_draft_tasks_and_export() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m_w7");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+
+        lab.store
+            .create_meeting(&store::Meeting {
+                id: "m_w7".into(),
+                title: "Speaker_01 and Speaker 4 sync".into(),
+                started_unix_ms: 1_763_043_900_000,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m_w7".into(),
+            })
+            .unwrap();
+        // Deliberately omit meeting_report_settings so collect_meeting_sync_bundle falls back to
+        // draft.cycle ("NOMAD").
+        let mut v1_a = voice("trackA:SPEAKER_01");
+        v1_a.track = "trackA".into();
+        v1_a.label = "SPEAKER_01".into();
+        let mut v1_b = voice("trackB:SPEAKER_01");
+        v1_b.track = "trackB".into();
+        v1_b.label = "SPEAKER_01".into();
+        v1_b.merged_into = Some("trackA:SPEAKER_01".into());
+        let mut v2 = voice("trackA:SPEAKER_02");
+        v2.track = "trackA".into();
+        v2.label = "SPEAKER_02".into();
+        let mut v3 = voice("trackA:SPEAKER_03");
+        v3.track = "trackA".into();
+        v3.label = "SPEAKER_03".into();
+        lab.store
+            .put_meeting_voices("m_w7", &[v1_a, v1_b, v2, v3])
+            .unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m_w7",
+                "language": "en",
+                "speakers": [
+                    { "id": "trackA:SPEAKER_01", "label": "Speaker 1", "kind": "voice", "track": "trackA" },
+                    { "id": "trackA:SPEAKER_02", "label": "Speaker 2", "kind": "voice", "track": "trackA" },
+                    { "id": "trackA:SPEAKER_03", "label": "Speaker 4", "kind": "voice", "track": "trackA" }
+                ],
+                "segments": [
+                    { "id": 1, "start_ms": 0, "end_ms": 3000, "track": "trackA", "speaker": "trackA:SPEAKER_01", "text": "I will deploy.", "words": [] },
+                    { "id": 2, "start_ms": 3000, "end_ms": 6000, "track": "trackA", "speaker": "trackA:SPEAKER_03", "text": "I will update the docs.", "words": [] },
+                    { "id": 3, "start_ms": 6000, "end_ms": 9000, "track": "trackA", "speaker": "trackA:SPEAKER_02", "text": "I will test.", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            m_dir.join("work").join("draft.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m_w7",
+                "cycle": "NOMAD",
+                "date": "2026-11-13",
+                "language": "en",
+                "mode": "fixed",
+                "template": null,
+                "meeting_type": null,
+                "sections": [],
+                "summary": "Speaker_01 (also Speaker_1) and Speaker 4 reviewed the plan with Speaker_02.",
+                "short_title": "Speaker_01 and Speaker 4 review",
+                "items": [
+                    {
+                        "id": "i1",
+                        "type": "task",
+                        "text": "Speaker_01 will deploy the release",
+                        "assignee": null,
+                        "assignee_name": "Speaker_01",
+                        "due": null,
+                        "certainty": { "assignee": "unknown", "due": "unknown" },
+                        "section": null,
+                        "relates_to": null,
+                        "source": {
+                            "track": "trackA",
+                            "speaker": "trackA:SPEAKER_01",
+                            "t_start_ms": 0,
+                            "t_end_ms": 3000,
+                            "quote": "I will deploy.",
+                            "verified": true,
+                            "match": 1.0
+                        },
+                        "edited": false
+                    },
+                    {
+                        "id": "i2",
+                        "type": "task",
+                        "text": "Speaker 4 updates the documentation",
+                        "assignee": null,
+                        "assignee_name": "Speaker 4",
+                        "due": null,
+                        "certainty": { "assignee": "unknown", "due": "unknown" },
+                        "section": null,
+                        "relates_to": null,
+                        "source": {
+                            "track": "trackA",
+                            "speaker": "trackA:SPEAKER_03",
+                            "t_start_ms": 3000,
+                            "t_end_ms": 6000,
+                            "quote": "I will update the docs.",
+                            "verified": true,
+                            "match": 1.0
+                        },
+                        "edited": false
+                    },
+                    {
+                        "id": "i3",
+                        "type": "task",
+                        "text": "Speaker_02 runs smoke tests",
+                        "assignee": null,
+                        "assignee_name": "Speaker_02",
+                        "due": null,
+                        "certainty": { "assignee": "unknown", "due": "unknown" },
+                        "section": null,
+                        "relates_to": null,
+                        "source": {
+                            "track": "trackA",
+                            "speaker": "trackA:SPEAKER_02",
+                            "t_start_ms": 6000,
+                            "t_end_ms": 9000,
+                            "quote": "I will test.",
+                            "verified": true,
+                            "match": 1.0
+                        },
+                        "edited": false
+                    }
+                ],
+                "warnings": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let p_alice =
+            create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Alice Example").unwrap();
+        let p_bob =
+            create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Bob Example").unwrap();
+        let before = snapshot_display_names(&lab.store, "m_w7");
+        assert!(assign_voice_in(
+            lab.repos(),
+            &lab.store,
+            "m_w7",
+            "trackA:SPEAKER_01",
+            Some(&p_alice.id)
+        )
+        .unwrap());
+        assert!(assign_voice_in(
+            lab.repos(),
+            &lab.store,
+            "m_w7",
+            "trackA:SPEAKER_03",
+            Some(&p_bob.id)
+        )
+        .unwrap());
+
+        let bundle = collect_meeting_sync_bundle(&lab.store, "m_w7", rec_root.path()).unwrap();
+        let before_names = voices::voice_display_names(
+            &before.voices,
+            &before.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let after_names = voices::voice_display_names(
+            &bundle.snap.voices,
+            &bundle.snap.participants,
+            Some(&bundle.snap.meeting_dir),
+        );
+        let extra = voices::diff_voice_display_names(&before_names, &after_names);
+        let (changed, new_title) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
+        assert!(changed);
+        assert_eq!(
+            new_title.as_deref(),
+            Some("Alice Example and Bob Example sync")
+        );
+
+        let draft = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(
+            draft.summary,
+            "Alice Example (also Alice Example) and Bob Example reviewed the plan with Speaker_02."
+        );
+        assert_eq!(
+            draft.short_title.as_deref(),
+            Some("Alice Example and Bob Example review")
+        );
+        // Named placeholders resolved to cycle participant slugs.
+        assert_eq!(draft.items[0].assignee.as_deref(), Some("alice-example"));
+        assert_eq!(draft.items[0].assignee_name, None);
+        assert_eq!(draft.items[0].text, "Alice Example will deploy the release");
+        assert_eq!(draft.items[1].assignee.as_deref(), Some("bob-example"));
+        assert_eq!(draft.items[1].assignee_name, None);
+        assert_eq!(draft.items[1].text, "Bob Example updates the documentation");
+        // Unnamed speaker keeps its Speaker_02 placeholder label.
+        assert_eq!(draft.items[2].assignee, None);
+        assert_eq!(draft.items[2].assignee_name.as_deref(), Some("Speaker_02"));
+
+        // Transcript display, draft view, and exported transcript/report all use real names.
+        let mut t_view = queue::transcript::TranscriptFiles::new(&m_dir)
+            .view()
+            .unwrap();
+        let t_voices = lab.store.list_meeting_voices("m_w7").unwrap();
+        let t_people = lab.store.list_participants().unwrap();
+        let t_names = voices::speaker_names(&t_voices, &t_people);
+        voices::apply_names(&mut t_view, &t_voices, &t_names);
+        assert_eq!(t_view.speakers[0].label, "Alice Example");
+        assert_eq!(t_view.speakers[2].label, "Bob Example");
+
+        let d_view =
+            crate::draft_commands::load_view_with_store(lab.repos(), &lab.store, &m_dir).unwrap();
+        assert_eq!(
+            d_view.draft.items[0].source.as_ref().unwrap().speaker,
+            "Alice Example"
+        );
+        assert_eq!(
+            d_view.draft.items[1].source.as_ref().unwrap().speaker,
+            "Bob Example"
+        );
+        assert!(d_view.report_markdown.contains("Alice Example"));
+        assert!(d_view.report_markdown.contains("Bob Example"));
+        assert!(!d_view.report_markdown.contains("Speaker_01"));
+        assert!(!d_view.report_markdown.contains("Speaker 4"));
+        assert!(d_view.report_markdown.contains("Speaker_02"));
+
+        let transcript_export =
+            crate::local_export::render_transcript_download_markdown(&lab.store, "m_w7", &m_dir)
+                .unwrap();
+        assert!(transcript_export.contains("Alice Example: I will deploy."));
+        assert!(transcript_export.contains("Bob Example: I will update the docs."));
+    }
+
+    #[test]
+    fn locked_draft_shows_speaker_names_in_view_and_report_without_rewriting_the_file() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let rec_root = tempfile::tempdir().unwrap();
+        let m_dir = rec_root.path().join("m_lock");
+        std::fs::create_dir_all(m_dir.join("work")).unwrap();
+        lab.store
+            .create_meeting(&store::Meeting {
+                id: "m_lock".into(),
+                title: "Weekly".into(),
+                started_unix_ms: 1_763_043_900_000,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m_lock".into(),
+            })
+            .unwrap();
+        let mut v1 = voice("trackA:SPEAKER_01");
+        v1.track = "trackA".into();
+        v1.label = "SPEAKER_01".into();
+        lab.store.put_meeting_voices("m_lock", &[v1]).unwrap();
+        let draft_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m_lock",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "en",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Speaker_01 reviewed the plan.",
+            "short_title": "Weekly review",
+            "items": [{
+                "id": "i1",
+                "type": "task",
+                "text": "Speaker_01 will deploy the release",
+                "assignee": null,
+                "assignee_name": "Speaker_01",
+                "due": null,
+                "certainty": { "assignee": "unknown", "due": "unknown" },
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            }],
+            "warnings": []
+        })
+        .to_string();
+        std::fs::write(m_dir.join("work").join("draft.json"), &draft_json).unwrap();
+
+        // The meeting is published first, the speaker is named afterwards.
+        lab.store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: "m_lock".into(),
+                    target: store::OutboxTarget::Discord,
+                    kind: store::OutboxKind::PostDiscord,
+                    op_key: "discord".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                1,
+            )
+            .unwrap();
+        lab.store.claim_next_op(10, &[]).unwrap().unwrap();
+        let p_alice =
+            create_participant_in(lab.repos(), &lab.store, Some("NOMAD"), "Alice Example").unwrap();
+        assert!(assign_voice_in(
+            lab.repos(),
+            &lab.store,
+            "m_lock",
+            "trackA:SPEAKER_01",
+            Some(&p_alice.id)
+        )
+        .unwrap());
+
+        let bundle = collect_meeting_sync_bundle(&lab.store, "m_lock", rec_root.path()).unwrap();
+        assert!(bundle.locked);
+        assert!(!apply_meeting_speaker_sync(&bundle, &[]).unwrap().0);
+        assert_eq!(
+            std::fs::read_to_string(m_dir.join("work").join("draft.json")).unwrap(),
+            draft_json,
+            "the published draft is not rewritten"
+        );
+
+        let view =
+            crate::draft_commands::load_view_with_store(lab.repos(), &lab.store, &m_dir).unwrap();
+        assert_eq!(view.draft.summary, "Alice Example reviewed the plan.");
+        assert!(view.report_markdown.contains("Alice Example"));
+        assert!(!view.report_markdown.contains("Speaker_01"));
+        let (_, _, report) =
+            crate::local_export::render_report_markdown(lab.repos(), &lab.store, "m_lock", &m_dir)
+                .unwrap();
+        assert!(report.contains("Alice Example"));
+        assert!(!report.contains("Speaker_01"));
     }
 }
