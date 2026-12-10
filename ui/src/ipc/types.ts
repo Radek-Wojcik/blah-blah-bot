@@ -603,6 +603,8 @@ export interface ModelScanProgress {
   currentDir: string;
   foundCount: number;
   scannedCount: number;
+  /** Set when the scan stopped early due to a time, entry, or result limit. */
+  limitReached?: string | null;
 }
 
 export type SetupPathKind = "uv" | "llamaServer" | "llmModel" | "workerDir" | "modelsDir";

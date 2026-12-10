@@ -12,7 +12,7 @@ const NON_NETWORK_ERROR_RE =
   /no space left|disk full|not enough space on the disk|os error 112|permission denied|access is denied|failed to download and build|took longer than two hours|certificate|verify failed|unknown issuer|self-signed|401 unauthorized|403 forbidden|404 not found|client error \(40[134]|status(?: code)?:?\s*40[134]\b/i;
 
 const NETWORK_ERROR_RE =
-  /offline|no internet|no network|network error|connection refused|connection reset|connection aborted|connection closed|broken pipe|unexpected eof|early eof|incomplete message|\bdns\b|\btimed out\b|\b(?:operation|request|read|connect|connection|gateway)\s+timeout\b|network is unreachable|host is unreachable|failed to connect|could not resolve|could not reach|bad gateway|service unavailable|connection to .+ was interrupted|download from .+ was interrupted|secure connection to .+ failed/i;
+  /offline|no internet|no network|network error|connection refused|connection reset|connection aborted|connection closed|broken pipe|unexpected eof|early eof|incomplete message|\bdns\b|\btimed out\b|\b(?:operation|request|read|connect|connection|gateway)\s+timeout\b|network is unreachable|host is unreachable|failed to connect|could not resolve|could not reach|bad gateway|service unavailable|connection to .+ was interrupted|download from .+ was interrupted|secure connection to .+ failed|os error 1005[34]|os error 10060|os error 10051|os error 11001|os error 10061|forcibly closed|reset by peer|http2 error|h2 protocol error|error sending request|body write aborted|channel closed|unexpected end of file|incomplete chunked|stream error|error decoding response body|error reading a body|failed to lookup address|temporary failure in name resolution|no such host|request failed after|client error \(connect\)|too many requests|http status server error|\b50[0234] (?:internal server error|bad gateway|service unavailable|gateway timeout)/i;
 
 /** Whether a setup task is currently running and can be cancelled. */
 export function isTaskActive(phase: SetupPhase | null | undefined): boolean {
@@ -185,6 +185,9 @@ function parseUvStage(message: string): { stage: string; detail: string | null }
       detail: extractPackageDetail(building[1]) ?? forPkg ?? trailingPkg,
     };
   }
+  if (/^Prepar(?:ing|ed)\s+the\s+processing\s+environment\b/i.test(trimmed)) {
+    return { stage: "Preparing environment", detail: null };
+  }
   if (/^Prepar(?:ing|ed)\b/i.test(trimmed)) {
     return { stage: "Preparing packages", detail: trailingPkg ?? forPkg };
   }
@@ -193,7 +196,7 @@ function parseUvStage(message: string): { stage: string; detail: string | null }
     const candidate = installing[1] ? extractPackageDetail(installing[1]) : null;
     return { stage: "Installing packages", detail: candidate ?? forPkg ?? trailingPkg };
   }
-  if (/^Audited\b/i.test(trimmed)) {
+  if (/^(?:Audited|Verifying\s+environment)\b/i.test(trimmed)) {
     return { stage: "Verifying environment", detail: null };
   }
   return { stage: trimmed, detail: null };
@@ -278,4 +281,13 @@ export function formatScanProgress(p: ModelScanProgress | null): string {
   const found = p.foundCount === 1 ? "1 model found" : `${p.foundCount} models found`;
   const dir = p.currentDir.trim();
   return dir !== "" ? `Scanning ${dir} · ${found}` : `Scanning for model files · ${found}`;
+}
+
+/** Formats a clear notice when a model-file scan stopped early due to a budget limit. */
+export function formatScanLimitNotice(limitReached: string, foundCount: number): string {
+  const reason = limitReached.trim() || "budget limit";
+  if (foundCount > 0) {
+    return `Scan stopped by limit (${reason}). Showing partial results — choose a more specific folder to search deeper.`;
+  }
+  return `No .gguf model files found before the scan stopped by limit (${reason}). Choose a more specific folder to scan.`;
 }
