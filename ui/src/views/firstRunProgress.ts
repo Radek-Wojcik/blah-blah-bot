@@ -83,10 +83,157 @@ export function formatFailureMessage(message: string): string {
   return trimmed !== "" ? trimmed : "The setup task failed.";
 }
 
+export interface SetupProgressDisplay {
+  stage: string;
+  detail: string | null;
+  percent: number | null;
+}
+
+const RETRY_MESSAGE_RE = /\b(?:retrying|retry|attempt|try)\b/i;
+const EXPLICIT_PERCENT_RE = /(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)%/;
+const COUNT_RATIO_RE = /(?:^|[\s(])(\d+)\s*\/\s*(\d+)(?:[\s):]|$)/;
+const UV_RATIO_CONTEXT_RE =
+  /^(?:Download(?:ing|ed)|Build(?:ing|t)|Prepar(?:ing|ed)|Install(?:ing|ed)|Resolv(?:ing|ed)|Audit(?:ing|ed)|Unpack(?:ing|ed))\b/i;
+const GENERIC_UV_WORDS = new Set([
+  "packages",
+  "package",
+  "wheel",
+  "wheels",
+  "distribution",
+  "distributions",
+  "source",
+  "from",
+  "in",
+  "to",
+  "at",
+  "for",
+  "of",
+]);
+
+function extractPackageDetail(raw: string): string | null {
+  const token = raw.trim().replace(/^['"`]+|['"`,:;()]+$/g, "");
+  if (token === "" || /^\d/.test(token)) return null;
+  const name = token.split(/[=<>!~]/)[0]?.trim() ?? "";
+  if (name === "" || GENERIC_UV_WORDS.has(name.toLowerCase())) return null;
+  return name;
+}
+
+function parsePercentFromMessage(message: string, allowRatio: boolean): number | null {
+  if (RETRY_MESSAGE_RE.test(message)) return null;
+  const pctMatch = EXPLICIT_PERCENT_RE.exec(message);
+  if (pctMatch) {
+    const val = Number(pctMatch[1]);
+    if (Number.isFinite(val) && val >= 0 && val <= 100) {
+      return Math.round(val);
+    }
+  }
+  if (allowRatio && UV_RATIO_CONTEXT_RE.test(message)) {
+    const ratioMatch = COUNT_RATIO_RE.exec(message);
+    if (ratioMatch) {
+      const done = Number(ratioMatch[1]);
+      const total = Number(ratioMatch[2]);
+      if (
+        Number.isFinite(done) &&
+        Number.isFinite(total) &&
+        total > 0 &&
+        done >= 0 &&
+        done <= total
+      ) {
+        return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+      }
+    }
+  }
+  return null;
+}
+
+function parseUvStage(message: string): { stage: string; detail: string | null } {
+  const trimmed = message.trim();
+  if (trimmed === "") return { stage: "Preparing environment", detail: null };
+  if (RETRY_MESSAGE_RE.test(trimmed)) return { stage: trimmed, detail: null };
+  if (/^Using\s+C?Python\b/i.test(trimmed)) {
+    return { stage: "Preparing Python environment", detail: null };
+  }
+  if (/^Creating\s+virtual\s+environment\b/i.test(trimmed)) {
+    return { stage: "Creating virtual environment", detail: null };
+  }
+  if (/^Resolv(?:ing|ed)\b/i.test(trimmed)) {
+    return { stage: "Resolving packages", detail: null };
+  }
+  const plusPkg = /^\+\s+(\S+)/.exec(trimmed);
+  if (plusPkg) {
+    return { stage: "Installing packages", detail: extractPackageDetail(plusPkg[1]) };
+  }
+  const colonDetail = /:\s*([^\s(]+)\s*$/.exec(trimmed);
+  const trailingPkg = colonDetail ? extractPackageDetail(colonDetail[1]) : null;
+  const forDetail = /\bfor\s+([^\s(:]+)/i.exec(trimmed);
+  const forPkg = forDetail ? extractPackageDetail(forDetail[1]) : null;
+
+  const downloading = /^Downloading\s+(\S+)/i.exec(trimmed);
+  if (downloading) {
+    return {
+      stage: "Downloading packages",
+      detail: extractPackageDetail(downloading[1]) ?? forPkg ?? trailingPkg,
+    };
+  }
+  if (/^Downloaded\b/i.test(trimmed)) {
+    return { stage: "Downloading packages", detail: trailingPkg ?? forPkg };
+  }
+  const building = /^Build(?:ing|t)\s+(\S+)/i.exec(trimmed);
+  if (building) {
+    return {
+      stage: "Building packages",
+      detail: extractPackageDetail(building[1]) ?? forPkg ?? trailingPkg,
+    };
+  }
+  if (/^Prepar(?:ing|ed)\b/i.test(trimmed)) {
+    return { stage: "Preparing packages", detail: trailingPkg ?? forPkg };
+  }
+  const installing = /^Install(?:ing|ed)(?:\s+(\S+))?/i.exec(trimmed);
+  if (installing) {
+    const candidate = installing[1] ? extractPackageDetail(installing[1]) : null;
+    return { stage: "Installing packages", detail: candidate ?? forPkg ?? trailingPkg };
+  }
+  if (/^Audited\b/i.test(trimmed)) {
+    return { stage: "Verifying environment", detail: null };
+  }
+  return { stage: trimmed, detail: null };
+}
+
+function defaultStageForTask(task: SetupProgress["task"]): string {
+  switch (task) {
+    case "uv-sync":
+      return "Preparing environment";
+    case "llama-server":
+      return "Downloading llama-server";
+    case "language-model":
+      return "Downloading language model";
+    case "speech-models":
+      return "Downloading models";
+  }
+}
+
+/**
+ * Extracts the current stage label, optional package/item detail, and real completion percentage
+ * (or `null` when only indeterminate progress is known — never invents a fake percentage).
+ */
+export function describeSetupProgress(p: SetupProgress): SetupProgressDisplay {
+  const bytePct = progressPercent(p.downloadedBytes, p.totalBytes);
+  const msg = p.message.trim();
+  if (p.task === "uv-sync") {
+    const { stage, detail } = parseUvStage(msg);
+    const percent = bytePct ?? parsePercentFromMessage(msg, true);
+    return { stage, detail, percent };
+  }
+  const stage = msg !== "" ? msg : defaultStageForTask(p.task);
+  const percent = bytePct ?? parsePercentFromMessage(msg, false);
+  return { stage, detail: null, percent };
+}
+
 /**
  * Formats a `setup-progress` event for display:
- * - known totalBytes: percent and MB (`40% (80 MB / 200 MB)`)
- * - unknown totalBytes with downloadedBytes: MB downloaded and elapsed time (`120 MB downloaded · 4s`)
+ * - known percentage (from byte counts or uv package counts): stage, percentage, optional detail/MB
+ * - unknown percentage with downloadedBytes: stage, MB downloaded and elapsed time
+ * - unknown percentage without bytes: stage label and elapsed time (for use with an indeterminate bar)
  * - verifying/done/cancelled/failed: phase-appropriate status text
  */
 export function formatSetupProgress(p: SetupProgress): string {
@@ -95,15 +242,34 @@ export function formatSetupProgress(p: SetupProgress): string {
   if (p.phase === "cancelled") return p.message.trim() || "Cancelled.";
   if (p.phase === "failed") return formatFailureMessage(p.message);
 
-  const pct = progressPercent(p.downloadedBytes, p.totalBytes);
-  if (pct !== null && p.downloadedBytes !== null && p.totalBytes !== null) {
-    return `${pct}% (${formatMb(p.downloadedBytes)} / ${formatMb(p.totalBytes)})`;
+  const { stage, detail, percent } = describeSetupProgress(p);
+  if (percent !== null) {
+    const stageWithPct = EXPLICIT_PERCENT_RE.test(stage) ? stage : `${stage} ${percent}%`;
+    const head = detail ? `${stageWithPct}: ${detail}` : stageWithPct;
+    if (p.downloadedBytes !== null && p.totalBytes !== null && p.totalBytes > 0) {
+      return `${head} (${formatMb(p.downloadedBytes)} / ${formatMb(p.totalBytes)})`;
+    }
+    return p.elapsedSecs > 0 ? `${head} · ${formatElapsed(p.elapsedSecs)}` : head;
   }
+  const label = detail ? `${stage}: ${detail}` : stage;
   if (p.downloadedBytes !== null) {
-    return `${formatMb(p.downloadedBytes)} downloaded · ${formatElapsed(p.elapsedSecs)}`;
+    return `${label} · ${formatMb(p.downloadedBytes)} downloaded · ${formatElapsed(p.elapsedSecs)}`;
   }
-  const base = p.message.trim() || "Starting...";
-  return p.elapsedSecs > 0 ? `${base} · ${formatElapsed(p.elapsedSecs)}` : base;
+  return p.elapsedSecs > 0 ? `${label} · ${formatElapsed(p.elapsedSecs)}` : label;
+}
+
+/** Formats worker model-download progress, keeping indeterminate state when fraction <= 0. */
+export function formatModelProgress(
+  fraction: number | null | undefined,
+  message: string | null | undefined,
+): { percent: number | null; text: string } {
+  const stage = (message ?? "").trim() || "Downloading...";
+  if (typeof fraction === "number" && Number.isFinite(fraction) && fraction > 0) {
+    const pct = Math.max(1, Math.min(100, Math.round(fraction * 100)));
+    const text = EXPLICIT_PERCENT_RE.test(stage) ? stage : `${stage} ${pct}%`;
+    return { percent: pct, text };
+  }
+  return { percent: null, text: stage };
 }
 
 /** Formats live progress from a model-file scan across local drives or a chosen folder. */

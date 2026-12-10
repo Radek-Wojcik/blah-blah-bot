@@ -425,6 +425,7 @@ function GpuOverridePanel(props: {
             label="Wait for idle (seconds)"
             unit="s"
             min={0}
+            sliderMax={60}
             max={3600}
             step={1}
             value={idleSecValue}

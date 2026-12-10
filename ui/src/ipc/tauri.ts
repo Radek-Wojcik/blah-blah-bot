@@ -186,6 +186,7 @@ export function createTauriBackend(): Backend {
       invoke("save_transcript_as", { meetingId, destPath }),
     saveNeutralSummaryAs: (meetingId, destPath) =>
       invoke("save_neutral_summary_as", { meetingId, destPath }),
+    saveExportFile: (destPath, bytes) => invoke("save_export_file", { destPath, bytes }),
     // The dialog plugin is called directly: the page never reads or writes the files itself, it
     // only receives the chosen path.
     pickFile: async (req) =>

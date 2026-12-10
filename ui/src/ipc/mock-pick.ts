@@ -34,6 +34,7 @@ type PickMethods = Pick<
   | "saveMeetingNoteAs"
   | "saveTranscriptAs"
   | "saveNeutralSummaryAs"
+  | "saveExportFile"
 >;
 
 function validateMockMdPath(destPath: string): string {
@@ -69,5 +70,15 @@ export function createMockPicker(preset: MockPickResults | undefined): PickMetho
     saveMeetingNoteAs: async (_meetingId, destPath) => validateMockMdPath(destPath),
     saveTranscriptAs: async (_meetingId, destPath) => validateMockMdPath(destPath),
     saveNeutralSummaryAs: async (_meetingId, destPath) => validateMockMdPath(destPath),
+    saveExportFile: async (destPath, bytes) => {
+      const dest = destPath.trim();
+      if (!/\.xlsx$/i.test(dest) || /[\\/]\.xlsx$/i.test(dest)) {
+        fail("invalid", "choose a full path to an Excel file that ends in .xlsx");
+      }
+      if (!Array.isArray(bytes) || bytes.length === 0) {
+        fail("invalid", "export content is empty");
+      }
+      return dest;
+    },
   };
 }

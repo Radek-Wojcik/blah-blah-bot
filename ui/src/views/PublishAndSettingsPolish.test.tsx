@@ -273,11 +273,56 @@ describe("P8 publishing and settings polish", () => {
     expect(rendered).toContain("Launch blockers");
   });
 
+  it("BUG-15: separates template title/badge and Sections headings into flex-wrap rows so help icons do not overlap", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <TemplateEditor cycleId="NOMAD" templates={[]} onChanged={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const newName = host.querySelector<HTMLInputElement>('input[placeholder="weekly"]')!;
+    await setInputValue(newName, "weekly");
+    await act(async () => {
+      findButton("New template", host).click();
+    });
+    await flush();
+
+    const headingRows = Array.from(
+      host.querySelectorAll<HTMLElement>(".template-edit > .template-heading-row"),
+    );
+    expect(headingRows).toHaveLength(2);
+    expect(headingRows[0].textContent).toContain("Not saved yet");
+    expect(headingRows[0].querySelector(".help-popover-btn")).not.toBeNull();
+    expect(headingRows[1].textContent).toContain("Sections (front matter)");
+    expect(headingRows[1].querySelector(".help-popover-btn")).not.toBeNull();
+
+    const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
+    const templateEditBlock = css.match(/\.template-edit\s*\{([^}]*)\}/i);
+    expect(templateEditBlock).not.toBeNull();
+    expect(templateEditBlock![1]).toMatch(/display:\s*flex/i);
+    expect(templateEditBlock![1]).toMatch(/flex-direction:\s*column/i);
+
+    const headingRowBlock = css.match(/\.template-heading-row\s*\{([^}]*)\}/i);
+    expect(headingRowBlock).not.toBeNull();
+    expect(headingRowBlock![1]).toMatch(/display:\s*flex/i);
+    expect(headingRowBlock![1]).toMatch(/flex-wrap:\s*wrap/i);
+    expect(headingRowBlock![1]).toMatch(/gap:\s*8px/i);
+  });
+
   it("B-23 & B-16: styles.css prevents 240px vertical flex stretch in PublishPanel and aligns page-head h2 glitch text on baseline", () => {
     const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
-    expect(css).toMatch(
-      /\.target-row\s+\.rule-choice\s+\.rule-inherit[\s\S]*?flex:\s*0\s+0\s+auto/i,
+    const inheritBlock = css.match(
+      /\.target-row\s+\.rule-choice\s+\.rule-inherit[^{]*\{([^}]*)\}/i,
     );
-    expect(css).toMatch(/\.page-head\s+h2\s+\.glitch[\s\S]*?overflow:\s*clip/i);
+    expect(inheritBlock).not.toBeNull();
+    expect(inheritBlock![1]).toMatch(/flex:\s*0\s+0\s+auto/i);
+
+    const glitchBlock = css.match(/\.page-head\s+h2\s+\.glitch\s*\{([^}]*)\}/i);
+    expect(glitchBlock).not.toBeNull();
+    expect(glitchBlock![1]).toMatch(/overflow:\s*clip/i);
   });
 });

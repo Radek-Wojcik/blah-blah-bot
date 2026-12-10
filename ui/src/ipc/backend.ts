@@ -547,6 +547,8 @@ export interface Backend {
   saveTranscriptAs(meetingId: string, destPath: string): Promise<string>;
   /** Write a neutral meeting summary (without speaker attribution) to a `.md` file. */
   saveNeutralSummaryAs(meetingId: string, destPath: string): Promise<string>;
+  /** Write an exported `.xlsx` workbook to a file chosen in the Save as dialog; returns the path. */
+  saveExportFile(destPath: string, bytes: number[]): Promise<string>;
   /** Native open dialog for one file; the full path, or null when the user cancelled. */
   pickFile(req: PickFileRequest): Promise<string | null>;
   /** Native folder dialog; the full path, or null when the user cancelled. */

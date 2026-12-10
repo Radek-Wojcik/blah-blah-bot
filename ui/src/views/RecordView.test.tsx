@@ -180,17 +180,43 @@ describe("RecordView layout, Sources checklist, and per-meeting detail level", (
     const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
     // Base (1280px): left recorder column gets more space and stretches to 100% width.
     expect(css).toMatch(
-      /\.record-tab-grid\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1\.25fr\)\s+minmax\(300px,\s*0\.95fr\)/,
+      /\.record-tab-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1\.25fr\)\s+minmax\(300px,\s*0\.95fr\)/,
     );
-    expect(css).toMatch(/\.record-tab-left\s+\.record-current-panel\s*\{[\s\S]*?width:\s*100%/);
-    expect(css).toMatch(/\.record-primary-actions\s*\{[\s\S]*?width:\s*100%/);
-    // 1920px (>= 1600px): Record current panel spans full width of the expanded left column.
+    const panelWidthRule = css.match(/\.record-tab-left\s+\.record-current-panel[^{]*\{([^}]*)\}/);
+    expect(panelWidthRule).not.toBeNull();
+    expect(panelWidthRule![0]).toContain(".record-tab-left .recorder-continue-panel");
+    expect(panelWidthRule![1]).toMatch(/width:\s*100%/);
+    expect(panelWidthRule![1]).toMatch(/min-width:\s*0/);
+    expect(css).toMatch(/\.record-primary-actions\s*\{[^}]*width:\s*100%/);
+    // 1920px (>= 1600px): Record panel children (except config/sources) span full width of the expanded left column.
     expect(css).toMatch(
-      /@media\s*\(min-width:\s*1600px\)\s*\{[\s\S]*?\.record-tab-grid\s*\{[\s\S]*?1\.45fr[\s\S]*?\.record-tab-left\s+\.recorder-panel-full\s*>\s*\.record-current-panel[\s\S]*?grid-column:\s*1\s*\/\s*-1/,
+      /\.record-tab-left\s+\.recorder-panel-full\s*>\s*:not\(\.recorder-config-panel\):not\(\.recorder-sources\)\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
     );
     // 2560px (>= 2200px): left recorder column stretches further on ultrawide displays.
     expect(css).toMatch(
-      /@media\s*\(min-width:\s*2200px\)\s*\{[\s\S]*?\.record-tab-grid\s*\{[\s\S]*?1\.6fr/,
+      /@media\s*\(min-width:\s*2200px\)\s*\{\s*\.record-tab-grid\s*\{[^}]*1\.6fr/,
+    );
+  });
+
+  it("BUG-16: places the settings card and Sources side by side on wide screens without stranding settings", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await mount(backend);
+
+    const panel = host.querySelector(".record-tab-left .recorder-panel-full");
+    expect(panel).not.toBeNull();
+    expect(panel!.querySelector(":scope > .record-current-panel")).not.toBeNull();
+    expect(panel!.querySelector(":scope > .recorder-config-panel")).not.toBeNull();
+    expect(panel!.querySelector(":scope > .recorder-sources")).not.toBeNull();
+
+    const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
+    // Regression guard: :last-child must not force .recorder-sources onto a separate row
+    // leaving empty space beside .recorder-config-panel.
+    expect(css).not.toMatch(/\.recorder-panel-full\s*>\s*:last-child/);
+    expect(css).toMatch(
+      /\.recorder-panel-full\s*>\s*:not\(\.recorder-config-panel\):not\(\.recorder-sources\)\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
+    );
+    expect(css).toMatch(
+      /\.recorder-panel-full:not\(:has\(>\s*\.recorder-config-panel\)\)\s*>\s*\.recorder-sources\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/,
     );
   });
 });

@@ -770,6 +770,199 @@ describe("DraftEditor reordering & section limits", () => {
     const first = dialog.querySelector("li.item")!;
     expect(first.textContent).toContain("Item 4");
   });
+
+  it("BUG-20 & BUG-19: always renders Show all at the top of each section and styles the search input", async () => {
+    const view = makeSectionedView(2);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    const headerA = host.querySelector('section[aria-label="Section A"] header.column-head')!;
+    const showAllA = [...headerA.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (2)"),
+    )!;
+    expect(showAllA).toBeTruthy();
+
+    const headerB = host.querySelector('section[aria-label="Section B"] header.column-head')!;
+    const showAllB = [...headerB.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (0)"),
+    )!;
+    expect(showAllB).toBeTruthy();
+
+    act(() => {
+      showAllA.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
+    const search = dialog.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!;
+    expect(search.classList.contains("show-all-search")).toBe(true);
+    expect(search.placeholder).toBe("Search items...");
+  });
+
+  it("W-8: supports multi-select tags, person filter, one-click open/done toggle, and Excel export", async () => {
+    const view = makeSectionedView(4);
+    view.participants = [
+      { id: "alice", name: "Alice" },
+      { id: "bob", name: "Bob" },
+    ];
+    view.draft.items = [
+      {
+        ...view.draft.items[0],
+        id: "i1",
+        type: "task",
+        text: "Alice task",
+        assignee: "alice",
+        assignees: ["alice"],
+      },
+      {
+        ...view.draft.items[1],
+        id: "i2",
+        type: "task",
+        text: "Bob task",
+        assignee: "bob",
+        assignees: ["bob"],
+      },
+      {
+        ...view.draft.items[2],
+        id: "i3",
+        type: "decision",
+        text: "Pick stack",
+        assignee: null,
+        assignees: [],
+      },
+      {
+        ...view.draft.items[3],
+        id: "i4",
+        type: "idea",
+        text: "Try dark mode",
+        assignee: null,
+        assignees: [],
+      },
+    ];
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const setTaskDone = vi.spyOn(backend, "setTaskDone").mockResolvedValue();
+    const saveFileAs = vi.spyOn(backend, "saveFileAs").mockResolvedValue("C:\\Exports\\sync.xlsx");
+    const saveExportFile = vi
+      .spyOn(backend, "saveExportFile")
+      .mockResolvedValue("C:\\Exports\\sync.xlsx");
+
+    mountEditor(backend);
+    await flush();
+
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (4)"),
+    )!;
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
+
+    // Multi-select tag chips: select Decision and Idea together.
+    const tagGroup = dialog.querySelector('[aria-label="Filter by tag"]')!;
+    const decisionChip = [...tagGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "Decision",
+    )!;
+    const ideaChip = [...tagGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "Idea",
+    )!;
+    act(() => {
+      decisionChip.click();
+      ideaChip.click();
+    });
+    await flush();
+    expect(dialog.querySelectorAll("li.item").length).toBe(2);
+    expect(dialog.textContent).toContain("Pick stack");
+    expect(dialog.textContent).toContain("Try dark mode");
+
+    // Clear filters.
+    const clearBtn = [...dialog.querySelectorAll("button")].find(
+      (b) => b.textContent === "Clear filters",
+    )!;
+    act(() => {
+      clearBtn.click();
+    });
+    await flush();
+    expect(dialog.querySelectorAll("li.item").length).toBe(4);
+
+    // Filter by person: Alice.
+    const personSelect = dialog.querySelector<HTMLSelectElement>(
+      'select[aria-label="Filter by person"]',
+    )!;
+    act(() => {
+      personSelect.value = "alice";
+      personSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(dialog.querySelectorAll("li.item").length).toBe(1);
+    expect(dialog.textContent).toContain("Alice task");
+
+    // Reset person filter and toggle Alice task to Done in one click.
+    act(() => {
+      personSelect.value = "";
+      personSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    const toggleBtn = dialog.querySelector<HTMLButtonElement>(
+      "button[aria-label='Mark \"Alice task\" as done']",
+    )!;
+    act(() => {
+      toggleBtn.click();
+    });
+    await flush();
+    expect(setTaskDone).toHaveBeenCalledWith("NOMAD", "draft:m1/i1", true);
+
+    // Filter by Done tasks -> only Alice task appears; Open -> only Bob task appears.
+    const statusGroup = dialog.querySelector('[aria-label="Filter by task status"]')!;
+    const doneBtn = [...statusGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "Done",
+    )!;
+    const openBtn = [...statusGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open",
+    )!;
+    act(() => {
+      doneBtn.click();
+    });
+    await flush();
+    expect(dialog.querySelectorAll("li.item").length).toBe(1);
+    expect(dialog.textContent).toContain("Alice task");
+
+    act(() => {
+      openBtn.click();
+    });
+    await flush();
+    expect(dialog.querySelectorAll("li.item").length).toBe(1);
+    expect(dialog.textContent).toContain("Bob task");
+
+    // Export to Excel (.xlsx) via Save dialog + mock.
+    const exportToggle = [...dialog.querySelectorAll("button")].find(
+      (b) => b.textContent === "Export (.xlsx)",
+    )!;
+    act(() => {
+      exportToggle.click();
+    });
+    await flush();
+    const saveBtn = [...dialog.querySelectorAll("button")].find(
+      (b) => b.textContent === "Save Excel (.xlsx)",
+    )!;
+    act(() => {
+      saveBtn.click();
+    });
+    await flush();
+    expect(saveFileAs).toHaveBeenCalledWith(
+      expect.objectContaining({ extension: "xlsx", title: "Export items to Excel" }),
+    );
+    expect(saveExportFile).toHaveBeenCalledTimes(1);
+    const [destPath, bytes] = saveExportFile.mock.calls[0];
+    expect(destPath).toBe("C:\\Exports\\sync.xlsx");
+    expect(bytes.slice(0, 4)).toEqual([0x50, 0x4b, 0x03, 0x04]);
+    expect(dialog.textContent).toContain("Saved to C:\\Exports\\sync.xlsx");
+  });
 });
 
 describe("PublishPanel Automatic mode visibility", () => {
