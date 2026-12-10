@@ -23,8 +23,8 @@ use cycle_store::schema::is_identifier;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::{
     covered_topic_ids, draft_tasks, draft_topics, group_tasks, meeting_ids_in, meeting_tasks,
-    merge_tasks, open_topics, same_task_key, topic_key, Draft, GroupKind, IssueCache, PullOutcome,
-    TaskEntry, TaskGroup, TaskItem, TaskOrigin, Topic, TopicStatus,
+    merge_tasks, merge_tasks_with_closed, open_topics, same_task_key, topic_key, Draft, GroupKind,
+    IssueCache, PullOutcome, TaskEntry, TaskGroup, TaskItem, TaskOrigin, Topic, TopicStatus,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -132,7 +132,7 @@ impl BriefingSource for CycleStoreSource {
             Some(g) => repo.meetings_dir_at(&g.path, cycle_id)?,
             None => repo.meetings_dir(cycle_id)?,
         };
-        let (meeting, skipped) = meeting_tasks(&meetings);
+        let (mut meeting, skipped) = meeting_tasks(&meetings);
         warnings.extend(skipped);
         let topics = repo.load_topics(cycle_id).unwrap_or_else(|e| {
             warnings.push(format!("topics.yaml could not be read: {e}"));
@@ -141,7 +141,45 @@ impl BriefingSource for CycleStoreSource {
         let cache = IssueCache::load(&repo.issue_cache_path(cycle_id)?);
         // A cache that was never filled says nothing about which issues are closed.
         let issues_known = cache.fetched_unix_ms.is_some();
-        let merged = merge_tasks(&cache.issues, issues_known, meeting, &topics);
+        let closed_set: HashSet<u64> = cache.closed.iter().copied().collect();
+        // A cache without a read of closed issues (an old file) keeps the older rule: whatever is
+        // not open is done, until the next refresh.
+        let closed_known = cache.closed_is_known();
+        if issues_known && closed_known {
+            let open_set: HashSet<u64> = cache.issues.iter().map(|i| i.number).collect();
+            for task in &mut meeting {
+                // The task's own marker link wins over a `relates_to` reference.
+                let own = cache.links.iter().find(|l| {
+                    task.aliases
+                        .contains(&cycle_store::draft_key(&l.meeting, &l.item))
+                });
+                if let Some(l) = own {
+                    task.issue =
+                        (!l.open || open_set.contains(&l.number) || closed_set.contains(&l.number))
+                            .then_some(l.number);
+                    continue;
+                }
+                // Without a link of its own, a reference to an issue another meeting made (open
+                // or closed) is only a relation, and one to an issue not known to be closed
+                // proves nothing: the task stays open.
+                if let Some(n) = task.issue {
+                    let owned_by_other = cache.links.iter().any(|l| l.number == n);
+                    if owned_by_other || (!open_set.contains(&n) && !closed_set.contains(&n)) {
+                        task.issue = None;
+                    }
+                }
+            }
+        }
+        let merged = if closed_known {
+            merge_tasks_with_closed(
+                &cache.issues,
+                issues_known.then_some(&closed_set),
+                meeting,
+                &topics,
+            )
+        } else {
+            merge_tasks(&cache.issues, issues_known, meeting, &topics)
+        };
 
         let dto = cycles::repo_dto(&located.setting);
         Ok(TaskFeed {
@@ -1061,6 +1099,7 @@ mod tests {
             label: "cycle:NOMAD".into(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
+            closed_known: true,
             links: Vec::new(),
             issues: vec![
                 cycle_store::OpenIssue {
@@ -1647,6 +1686,7 @@ mod tests {
             label: "cycle:NOMAD".into(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
+            closed_known: true,
             links: Vec::new(),
             issues: vec![cycle_store::OpenIssue {
                 number: 12,
@@ -1712,6 +1752,7 @@ mod tests {
             label: "cycle:NOMAD".into(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
+            closed_known: true,
             links: Vec::new(),
             issues: vec![cycle_store::OpenIssue {
                 number: 12,
@@ -1722,6 +1763,100 @@ mod tests {
         }
         .save(&repo.issue_cache_path("NOMAD").unwrap())
         .unwrap();
+    }
+
+    fn save_cache_for_relations(
+        repo: &Repo,
+        issues: Vec<cycle_store::OpenIssue>,
+        closed: Vec<u64>,
+        closed_known: bool,
+        links: Vec<cycle_store::IssueLink>,
+    ) {
+        cycle_store::IssueCache {
+            repo: "owner/rover".into(),
+            label: "cycle:NOMAD".into(),
+            fetched_unix_ms: Some(1_794_000_000_000),
+            issues,
+            closed,
+            closed_known,
+            links,
+        }
+        .save(&repo.issue_cache_path("NOMAD").unwrap())
+        .unwrap();
+    }
+
+    fn open_issue(number: u64, title: &str) -> cycle_store::OpenIssue {
+        cycle_store::OpenIssue {
+            number,
+            title: title.into(),
+            assignee: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn an_old_cache_without_closed_issues_keeps_the_older_done_rule() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, Some("#12"))],
+        );
+        // Written before `closed` existed: no closed numbers, and #12 is not among the open ones.
+        save_cache_for_relations(&repo, Vec::new(), Vec::new(), false, Vec::new());
+        let old = briefing(lab.repos(), false);
+        assert_eq!((old.open_count, old.done.len()), (0, 1), "{:?}", old.done);
+        // The same cache after a fetch of all states that found no closed issues: #12 is unknown.
+        save_cache_for_relations(&repo, Vec::new(), Vec::new(), true, Vec::new());
+        let fresh = briefing(lab.repos(), false);
+        assert_eq!((fresh.open_count, fresh.done.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_fresh_task_with_its_own_issue_is_not_closed_by_a_relation_to_a_closed_issue() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[("i1", "Design the mount", Some("alex"), None, None)],
+        );
+        write_meeting(
+            &repo,
+            "2026-11-13",
+            &[("i1", "Mount follow-up", Some("alex"), None, Some("#1"))],
+        );
+        let links = vec![
+            cycle_store::IssueLink {
+                number: 1,
+                meeting: "m-2026-11-06".into(),
+                item: "i1".into(),
+                open: false,
+            },
+            cycle_store::IssueLink {
+                number: 2,
+                meeting: "m-2026-11-13".into(),
+                item: "i1".into(),
+                open: true,
+            },
+        ];
+        save_cache_for_relations(
+            &repo,
+            vec![open_issue(2, "Mount follow-up")],
+            vec![1],
+            true,
+            links,
+        );
+        let b = briefing(lab.repos(), false);
+        let open: Vec<&str> = all_tasks(&b).iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(open, ["#2"], "{open:?}");
+        assert_eq!(b.done.len(), 1);
+        assert_eq!(b.done[0].id, "2026-11-06/i1");
     }
 
     #[test]

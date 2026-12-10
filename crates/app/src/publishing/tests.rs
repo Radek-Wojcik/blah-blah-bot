@@ -446,6 +446,7 @@ fn the_tasks_of_a_cycle_come_from_the_last_read_of_its_issues() {
             url: Some("https://example.com/7".into()),
         }],
         closed: vec![5, 6],
+        closed_known: true,
         links: vec![IssueLink {
             number: 5,
             meeting: MEETING.into(),
@@ -511,6 +512,7 @@ fn ticking_a_task_of_a_draft_queues_nothing_even_in_a_project_linked_to_github()
             url: None,
         }],
         closed: Vec::new(),
+        closed_known: true,
         links: vec![IssueLink {
             number: issue_num,
             meeting: MEETING.into(),
@@ -1629,6 +1631,7 @@ fn ticking_task_done_and_unticking_propagates_to_github_issue_via_outbox() {
             url: None,
         }],
         closed: Vec::new(),
+        closed_known: true,
         links: vec![cycle_store::IssueLink {
             number: issue_num,
             meeting: MEETING.into(),
@@ -1752,6 +1755,7 @@ fn sync_task_done_resolves_folder_item_key_and_errors_without_meeting_link() {
         fetched_unix_ms: Some(1),
         issues: Vec::new(),
         closed: Vec::new(),
+        closed_known: true,
         links: vec![cycle_store::IssueLink {
             number: linked_num,
             meeting: MEETING.into(),
@@ -1983,6 +1987,7 @@ fn sync_task_done_advances_seq_after_cancelled_op() {
         fetched_unix_ms: Some(1),
         issues: Vec::new(),
         closed: Vec::new(),
+        closed_known: true,
         links: vec![cycle_store::IssueLink {
             number: issue_num,
             meeting: MEETING.into(),
@@ -2318,4 +2323,93 @@ fn skip_tasks_ignores_draft_tasks_for_publishing_and_undo_restores_them() {
     let pub_restored = rig.publishing.publish(MEETING, &["notion".into()]).unwrap();
     assert_eq!(pub_restored.queued, 1);
     assert_eq!(pub_restored.plan.summary.notion.len(), 1);
+}
+
+#[test]
+fn apply_local_completions_matches_draft_and_folder_aliases() {
+    let mut dto = CycleTasksDto {
+        cycle_id: "NOMAD".into(),
+        repo: Some("owner/rover".into()),
+        as_of: Some("2026-12-10".into()),
+        open: vec![
+            TaskDto {
+                number: 1,
+                title: "Ticked via draft key".into(),
+                assignee: None,
+                url: None,
+                meeting: Some("m1".into()),
+            },
+            TaskDto {
+                number: 2,
+                title: "Ticked via folder key".into(),
+                assignee: None,
+                url: None,
+                meeting: Some("m1".into()),
+            },
+            TaskDto {
+                number: 3,
+                title: "Ticked via draft then reopened via issue".into(),
+                assignee: None,
+                url: None,
+                meeting: Some("m1".into()),
+            },
+        ],
+        done: Vec::new(),
+    };
+    let links = vec![
+        cycle_store::issues::IssueLink {
+            number: 1,
+            meeting: "m1".into(),
+            item: "i1".into(),
+            open: true,
+        },
+        cycle_store::issues::IssueLink {
+            number: 2,
+            meeting: "m1".into(),
+            item: "i2".into(),
+            open: true,
+        },
+        cycle_store::issues::IssueLink {
+            number: 3,
+            meeting: "m1".into(),
+            item: "i3".into(),
+            open: true,
+        },
+    ];
+    let folders = std::collections::HashMap::from([("m1".into(), "2026-12-10".into())]);
+    let completions = vec![
+        store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: "draft:m1/i1".into(),
+            done: true,
+            closed_by_meeting: None,
+            updated_unix_ms: 100,
+        },
+        store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: "2026-12-10/i2".into(),
+            done: true,
+            closed_by_meeting: None,
+            updated_unix_ms: 100,
+        },
+        store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: "draft:m1/i3".into(),
+            done: true,
+            closed_by_meeting: None,
+            updated_unix_ms: 100,
+        },
+        store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: "#3".into(),
+            done: false,
+            closed_by_meeting: None,
+            updated_unix_ms: 200,
+        },
+    ];
+    apply_local_completions(&mut dto, &completions, &links, &folders);
+    let open_nums: Vec<u64> = dto.open.iter().map(|t| t.number).collect();
+    let done_nums: Vec<u64> = dto.done.iter().map(|t| t.number).collect();
+    assert_eq!(open_nums, [3]);
+    assert_eq!(done_nums, [1, 2]);
 }

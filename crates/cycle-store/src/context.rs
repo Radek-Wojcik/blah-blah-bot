@@ -146,6 +146,11 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
     };
 
     let completions = CompletionLookup::new(req.task_completions);
+    let earlier = read_earlier(req, &mut warnings);
+    let folders_by_meeting: HashMap<&str, &str> = earlier
+        .iter()
+        .map(|e| (e.draft.meeting_id.as_str(), e.dir_name.as_str()))
+        .collect();
     let open_topics: Vec<Value> = req
         .topics
         .iter()
@@ -155,12 +160,17 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
     let open_issues: Vec<Value> = req
         .issues
         .iter()
-        .filter(|i| !completions.is_issue_done(i.number, req.issue_links))
+        .filter(|i| !completions.is_issue_done(i.number, req.issue_links, &folders_by_meeting))
         .map(|i| json!({"id": i.id(), "title": i.title, "assignee": i.assignee}))
         .collect();
 
-    let closed = ClosedThings::new(req.topics, req.closed_issue_ids, &completions);
-    let earlier = read_earlier(req, &mut warnings);
+    let closed = ClosedThings::new(
+        req.topics,
+        req.closed_issue_ids,
+        req.issue_links,
+        &folders_by_meeting,
+        &completions,
+    );
     let previous_items = collect_previous_items(req, &earlier, &closed, &completions);
     let corrections = collect_corrections(req, &earlier, &mut warnings);
 
@@ -307,31 +317,49 @@ impl<'a> CompletionLookup<'a> {
         self.is_done(&primary, &[topic_id])
     }
 
-    fn is_issue_done(&self, issue_number: u64, links: &[IssueLink]) -> bool {
+    fn is_issue_done(
+        &self,
+        issue_number: u64,
+        links: &[IssueLink],
+        folders_by_meeting: &HashMap<&str, &str>,
+    ) -> bool {
         if self.by_key.is_empty() {
             return false;
         }
         let primary = format!("#{issue_number}");
-        let draft_keys: Vec<String> = links
-            .iter()
-            .filter(|l| l.number == issue_number)
-            .map(|l| crate::briefing::draft_key(&l.meeting, &l.item))
-            .collect();
-        let aliases: Vec<&str> = draft_keys.iter().map(String::as_str).collect();
+        let mut alias_keys: Vec<String> = Vec::new();
+        for l in links.iter().filter(|l| l.number == issue_number) {
+            alias_keys.push(crate::briefing::draft_key(&l.meeting, &l.item));
+            if let Some(folder) = folders_by_meeting.get(l.meeting.as_str()) {
+                alias_keys.push(format!("{folder}/{}", l.item));
+            }
+        }
+        let aliases: Vec<&str> = alias_keys.iter().map(String::as_str).collect();
         self.is_done(&primary, &aliases)
     }
 
-    fn done_issue_refs(&self) -> Vec<String> {
-        self.by_key
+    fn done_issue_refs(
+        &self,
+        links: &[IssueLink],
+        folders_by_meeting: &HashMap<&str, &str>,
+    ) -> Vec<String> {
+        let mut numbers: HashSet<u64> = self
+            .by_key
             .values()
-            .filter(|c| c.done)
             .filter_map(|c| {
                 c.task_key
                     .starts_with('#')
                     .then(|| crate::briefing::issue_number(&c.task_key))
                     .flatten()
-                    .map(|n| n.to_string())
             })
+            .collect();
+        for l in links {
+            numbers.insert(l.number);
+        }
+        numbers
+            .into_iter()
+            .filter(|&n| self.is_issue_done(n, links, folders_by_meeting))
+            .map(|n| n.to_string())
             .collect()
     }
 }
@@ -371,10 +399,12 @@ impl ClosedThings {
     fn new(
         topics: &[Topic],
         closed_issue_ids: &[String],
+        issue_links: &[IssueLink],
+        folders_by_meeting: &HashMap<&str, &str>,
         completions: &CompletionLookup<'_>,
     ) -> Self {
         let mut refs: HashSet<String> = closed_issue_ids.iter().map(|r| normalize_ref(r)).collect();
-        for issue_ref in completions.done_issue_refs() {
+        for issue_ref in completions.done_issue_refs(issue_links, folders_by_meeting) {
             refs.insert(issue_ref);
         }
         let mut topic_texts = HashSet::new();
@@ -484,16 +514,24 @@ fn collect_previous_items(
     let mut done_task_sigs: HashSet<(String, String)> = HashSet::new();
     for earlier in earlier_meetings {
         for item in &earlier.draft.items {
-            if closed.is_closed(item) {
+            let link = req
+                .issue_links
+                .iter()
+                .find(|l| l.meeting == earlier.draft.meeting_id && l.item == item.id);
+            // A task that has an issue of its own is decided by that issue (below), not by a
+            // `relates_to` that merely points to the closed issue of another meeting.
+            let own_issue_decides = link.is_some()
+                && item.item_type == ItemType::Task
+                && item
+                    .relates_to
+                    .as_deref()
+                    .is_some_and(|r| crate::briefing::issue_number(r).is_some());
+            if !own_issue_decides && closed.is_closed(item) {
                 if item.item_type == ItemType::Task {
                     done_task_sigs.insert(task_signature(item));
                 }
                 continue;
             }
-            let link = req
-                .issue_links
-                .iter()
-                .find(|l| l.meeting == earlier.draft.meeting_id && l.item == item.id);
             // The issue of the item was closed (by a person or by an approved status
             // change): the item is done.
             if link.is_some_and(|l| !l.open) {
@@ -1139,6 +1177,41 @@ mod tests {
     }
 
     #[test]
+    fn a_task_with_its_own_open_issue_is_not_dropped_by_a_relation_to_a_closed_one() {
+        let dir = test_tmp::TestDir::new("context");
+        let mut follow_up = item("i1", ItemType::Task, "follow up on the battery");
+        follow_up.relates_to = Some("#1".into());
+        let mut plain = item("i2", ItemType::Task, "chase the supplier");
+        plain.relates_to = Some("#1".into());
+        write_meeting(
+            dir.path(),
+            "2026-11-13",
+            "20261113-140501",
+            "2026-11-13",
+            vec![follow_up, plain],
+        );
+        let links = vec![IssueLink {
+            number: 2,
+            meeting: "20261113-140501".into(),
+            item: "i1".into(),
+            open: true,
+        }];
+        let closed = vec!["1".to_string()];
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        req.issue_links = &links;
+        req.closed_issue_ids = &closed;
+        let ctx = build_context(&req).unwrap();
+        let items = ctx.value["previous_items"].as_array().unwrap();
+        let texts: Vec<_> = items.iter().map(|i| i["text"].as_str().unwrap()).collect();
+        // Only the task without an issue of its own follows the closed #1.
+        assert_eq!(texts, ["follow up on the battery"]);
+        assert_eq!(items[0]["issue"], "#2");
+    }
+
+    #[test]
     fn invalid_meeting_files_are_skipped_with_a_warning() {
         let dir = test_tmp::TestDir::new("context");
         write_meeting(
@@ -1439,5 +1512,74 @@ mod tests {
         assert!(yaml.contains("detail_level: short"), "{yaml}");
         let back = Cycle::from_yaml_str(&yaml).unwrap();
         assert_eq!(back.report.detail_level, DetailLevel::Short);
+    }
+
+    #[test]
+    fn task_marked_done_by_folder_key_drops_linked_open_issue_and_previous_item() {
+        let dir = test_tmp::TestDir::new("ctx-done-folder");
+        let root = dir.path();
+        let mut t1 = item("i1", ItemType::Task, "Order the battery");
+        t1.assignee = Some("alex".into());
+        let mut t2 = item("i2", ItemType::Task, "Test the wheels");
+        t2.assignee = Some("alex".into());
+        write_meeting(root, "2026-11-06", "m1", "2026-11-06", vec![t1, t2]);
+
+        let c = cycle();
+        let issues = vec![
+            OpenIssue {
+                number: 1,
+                title: "Order the battery".into(),
+                assignee: None,
+                url: None,
+            },
+            OpenIssue {
+                number: 2,
+                title: "Test the wheels".into(),
+                assignee: None,
+                url: None,
+            },
+        ];
+        let links = vec![
+            IssueLink {
+                number: 1,
+                meeting: "m1".into(),
+                item: "i1".into(),
+                open: true,
+            },
+            IssueLink {
+                number: 2,
+                meeting: "m1".into(),
+                item: "i2".into(),
+                open: true,
+            },
+        ];
+        let completions = vec![TaskCompletionRecord {
+            task_key: "2026-11-06/i1".into(),
+            done: true,
+            updated_unix_ms: 100,
+        }];
+        let dirs = vec![root.to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.issues = &issues;
+        req.issue_links = &links;
+        req.previous_dirs = &dirs;
+        req.task_completions = &completions;
+        let ctx = build_context(&req).unwrap();
+
+        let open_ids: Vec<&str> = ctx.value["open_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            open_ids,
+            ["#2"],
+            "issue #1 ticked via folder key must be dropped"
+        );
+        assert_eq!(
+            previous(&ctx),
+            vec![("2026-11-06".into(), "Test the wheels".into())]
+        );
     }
 }

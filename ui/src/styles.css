@@ -703,12 +703,19 @@ select {
   justify-content: flex-end;
 }
 .badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-family: var(--font-mono);
   font-size: 0.62em;
+  line-height: 1.2;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  padding: 0.15em 0.6em;
+  padding: 0.18em 0.6em;
   border: 1px solid currentColor;
+  vertical-align: middle;
+  text-decoration: none;
+  flex-shrink: 0;
 }
 .badge-recoverable {
   color: var(--yellow);
@@ -2720,12 +2727,18 @@ textarea {
   cursor: pointer;
   border: 1px solid currentColor;
   background: transparent;
+  line-height: 1.2;
+  transition: background-color 0.15s ease;
 }
-.task-status-toggle:hover {
-  filter: brightness(1.15);
+.task-status-toggle:hover,
+.task-status-toggle:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
 }
 .item-done .item-text {
-  text-decoration: line-through;
+  text-decoration-line: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-skip-ink: none;
+  line-height: 1.35;
   opacity: 0.72;
 }
 .pager {
@@ -3616,8 +3629,20 @@ textarea {
   cursor: pointer;
   margin-bottom: 8px;
 }
+.task-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .brief-done-text {
-  text-decoration: line-through;
+  text-decoration-line: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-skip-ink: none;
+  line-height: 1.35;
+  opacity: 0.78;
 }
 .brief-done-scroll {
   max-height: 22rem;
