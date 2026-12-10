@@ -255,4 +255,106 @@ describe("FirstRun wizard: env retry status and folder scan", () => {
 
     expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("shows stage + real percentage on determinate bar and clears old percent on determinate-to-indeterminate transition", async () => {
+    let emitSetup: ((p: SetupProgress) => void) | undefined;
+    let resolvePrepare: (() => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onSetupProgress").mockImplementation(async (cb) => {
+      emitSetup = cb;
+      return () => {
+        emitSetup = undefined;
+      };
+    });
+    vi.spyOn(backend, "prepareWorkerEnv").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePrepare = resolve;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="env" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      button("Prepare environment").click();
+    });
+    await flush();
+
+    // Stage without real percentage -> indeterminate bar (no aria-valuenow) + stage label.
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "progress",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 7,
+        message: "Resolved 120 packages in 1.2s",
+      });
+    });
+    await flush();
+
+    const bar = host.querySelector('[role="progressbar"][aria-label="Preparing the environment"]');
+    expect(bar?.getAttribute("aria-valuenow")).toBeNull();
+    expect(bar?.querySelector(".progress-busy")).not.toBeNull();
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe("Resolving packages · 7s");
+
+    // Stage with real package ratio -> determinate bar + "Installing packages 42%: torch".
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "progress",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 0,
+        message: "Installing packages (42/100): torch",
+      });
+    });
+    await flush();
+
+    expect(bar?.getAttribute("aria-valuenow")).toBe("42");
+    expect(bar?.querySelector(".progress-busy")).toBeNull();
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
+      "Installing packages 42%: torch",
+    );
+
+    // Determinate -> indeterminate transition clears the old percent and restores busy bar.
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "progress",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 25,
+        message: "Building wheel for torch",
+      });
+    });
+    await flush();
+
+    expect(bar?.getAttribute("aria-valuenow")).toBeNull();
+    expect(bar?.querySelector(".progress-busy")).not.toBeNull();
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
+      "Building packages: torch · 25s",
+    );
+
+    // Resolve the deferred prepareWorkerEnv promise at the end.
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "done",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 30,
+        message: "Environment ready.",
+      });
+      resolvePrepare?.();
+    });
+    await flush();
+  });
 });

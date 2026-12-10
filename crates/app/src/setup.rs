@@ -11,7 +11,8 @@
 //! expected kind. A path is never handed to a shell and nothing is run from it except the
 //! `--version` probe of a file that passed the check for `llama-server`.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -718,12 +719,13 @@ pub struct ModelScanProgress {
 }
 
 const GGUF_MAX_DEPTH: usize = 5;
-const GGUF_EXPLICIT_MAX_DEPTH: usize = 8;
+const GGUF_EXPLICIT_MAX_DEPTH: usize = 16;
 const GGUF_MAX_VISITED: usize = 5000;
-const GGUF_EXPLICIT_MAX_VISITED: usize = 20_000;
+const GGUF_EXPLICIT_MAX_VISITED: usize = 200_000;
+const GGUF_MAX_ENTRIES_PER_DIR: usize = 4096;
 const GGUF_MAX_RESULTS: usize = 200;
 const GGUF_MAX_DURATION: Duration = Duration::from_secs(4);
-const GGUF_EXPLICIT_MAX_DURATION: Duration = Duration::from_secs(15);
+const GGUF_EXPLICIT_MAX_DURATION: Duration = Duration::from_secs(45);
 const DRIVE_ROOT_MAX_DEPTH: usize = 4;
 const DRIVE_ROOT_MAX_VISITED: usize = 4000;
 const DRIVE_ROOT_PER_DRIVE_DURATION: Duration = Duration::from_secs(2);
@@ -739,21 +741,32 @@ enum ScanScope {
     DriveRoot,
 }
 
-fn should_skip_scan_dir(name_lower: &str, scope: ScanScope) -> bool {
-    let always_skip = matches!(
-        name_lower,
-        "blobs"
-            | "refs"
-            | ".locks"
-            | ".no_exist"
-            | ".git"
-            | "node_modules"
-            | ".venv"
-            | "venv"
-            | "__pycache__"
-            | "$recycle.bin"
-            | "system volume information"
-    );
+fn should_skip_scan_dir(parent: &Path, name_lower: &str, scope: ScanScope) -> bool {
+    let is_hidden_worktrees = name_lower == "worktrees"
+        && parent
+            .file_name()
+            .is_some_and(|p| p.to_string_lossy().starts_with('.'));
+    let always_skip = is_hidden_worktrees
+        || matches!(
+            name_lower,
+            "blobs"
+                | "refs"
+                | ".locks"
+                | ".no_exist"
+                | ".git"
+                | "node_modules"
+                | ".venv"
+                | "venv"
+                | "site-packages"
+                | "target"
+                | ".cargo"
+                | "__pycache__"
+                | "$recycle.bin"
+                | "system volume information"
+                | ".rustup"
+                | ".gradle"
+                | ".m2"
+        );
     if always_skip || scope == ScanScope::ExplicitDir {
         return always_skip;
     }
@@ -771,13 +784,8 @@ fn should_skip_scan_dir(name_lower: &str, scope: ScanScope) -> bool {
             | "amd"
             | "nvidia"
             | "drivers"
-            | "target"
             | "build"
             | "dist"
-            | ".cargo"
-            | ".rustup"
-            | ".gradle"
-            | ".m2"
             | ".npm"
             | "onedrive"
     );
@@ -788,6 +796,36 @@ fn should_skip_scan_dir(name_lower: &str, scope: ScanScope) -> bool {
         name_lower,
         "users" | "windows.old" | "$windows.~bt" | "$windows.~ws"
     )
+}
+
+fn is_model_hint_dir(name_lower: &str) -> bool {
+    name_lower.contains("model")
+        || name_lower.contains("gguf")
+        || name_lower.contains("huggingface")
+        || name_lower.contains("lm-studio")
+        || name_lower.contains("lmstudio")
+        || name_lower.contains("ollama")
+}
+
+/// Windows reparse tag for an NTFS directory junction / mount point (`IO_REPARSE_TAG_MOUNT_POINT`).
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+/// Windows reparse tag for a symbolic link (`IO_REPARSE_TAG_SYMLINK`).
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// True only for real symlinks and NTFS directory junctions, never for non-symlink reparse
+/// points such as OneDrive Files On-Demand (`IO_REPARSE_TAG_CLOUD*`) or NTFS deduplication.
+fn is_symlink_or_junction_reparse_tag(reparse_tag: u32) -> bool {
+    matches!(
+        reparse_tag,
+        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+    )
+}
+
+/// True when a directory entry should be skipped as a symlink or junction.
+/// `DirEntry::file_type().is_symlink()` already covers both `IO_REPARSE_TAG_SYMLINK` and
+/// `IO_REPARSE_TAG_MOUNT_POINT` in Rust's standard library without an extra syscall.
+fn is_skipped_dir_link(is_symlink: bool, reparse_tag: Option<u32>) -> bool {
+    is_symlink || reparse_tag.is_some_and(is_symlink_or_junction_reparse_tag)
 }
 
 fn normalize_path_key(path: &Path) -> String {
@@ -833,6 +871,7 @@ struct ScanState<'a> {
     total_scanned: usize,
     last_progress: Instant,
     on_progress: &'a mut dyn FnMut(&ModelScanProgress),
+    visited_dirs: HashSet<String>,
     seen_paths: HashSet<String>,
     out: Vec<GgufFile>,
 }
@@ -856,74 +895,124 @@ impl<'a> ScanState<'a> {
     }
 }
 
-fn scan_one(dir: &Path, depth: usize, visited: &mut usize, state: &mut ScanState<'_>) {
-    if depth > state.max_depth || *visited >= state.max_visited || state.stopped() {
-        return;
+struct DirItem {
+    rank: u8,
+    name_lower: String,
+    ft: std::fs::FileType,
+    path: PathBuf,
+}
+
+fn canonical_dir_key(dir: &Path) -> String {
+    match std::fs::canonicalize(dir) {
+        Ok(canon) => normalize_path_key(&canon),
+        Err(_) => normalize_path_key(dir),
     }
-    state.maybe_emit_progress(dir, false);
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let remaining = state.max_visited.saturating_sub(*visited);
-    if remaining == 0 {
-        return;
-    }
-    let mut entries = Vec::new();
-    for (idx, item) in read.enumerate() {
-        if (idx & 63) == 0 && state.stopped() {
-            return;
+}
+
+fn scan_one(root: &Path, visited: &mut usize, state: &mut ScanState<'_>) {
+    // Priority queue ordered by (depth, hint_rank, seq): shallower levels first (BFS),
+    // and model-hint directories before non-hint directories at each level.
+    let mut queue: BinaryHeap<Reverse<(usize, u8, usize, PathBuf)>> = BinaryHeap::new();
+    let mut next_seq: usize = 0;
+    queue.push(Reverse((0, 0, next_seq, root.to_path_buf())));
+    next_seq += 1;
+
+    while let Some(Reverse((depth, _hint_rank, _seq, dir))) = queue.pop() {
+        if depth > state.max_depth || *visited >= state.max_visited || state.stopped() {
+            break;
         }
-        if let Ok(entry) = item {
-            entries.push(entry);
-            if entries.len() >= remaining {
+        if !state.visited_dirs.insert(canonical_dir_key(&dir)) {
+            continue;
+        }
+        state.maybe_emit_progress(&dir, false);
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let remaining = state.max_visited.saturating_sub(*visited);
+        if remaining == 0 {
+            break;
+        }
+        let dir_cap = remaining.min(GGUF_MAX_ENTRIES_PER_DIR);
+        let mut items = Vec::new();
+        for (idx, item) in read.enumerate() {
+            if (idx & 63) == 0 && state.stopped() {
+                return;
+            }
+            let Ok(entry) = item else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let rank: u8 = if name_lower.ends_with(".gguf") {
+                0
+            } else if ft.is_dir() && is_model_hint_dir(&name_lower) {
+                1
+            } else {
+                2
+            };
+            items.push(DirItem {
+                rank,
+                name_lower,
+                ft,
+                path: entry.path(),
+            });
+            if items.len() >= dir_cap {
                 break;
             }
         }
-    }
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        *visited += 1;
-        state.total_scanned += 1;
-        if *visited > state.max_visited || state.stopped() {
-            return;
-        }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if should_skip_scan_dir(&dir_name, state.scope) {
-                continue;
+        items.sort_by(|a, b| (a.rank, &a.name_lower).cmp(&(b.rank, &b.name_lower)));
+
+        for item in items {
+            *visited += 1;
+            state.total_scanned += 1;
+            if *visited > state.max_visited || state.stopped() {
+                return;
             }
-            scan_one(&path, depth + 1, visited, state);
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        {
-            let key = normalize_path_key(&path);
-            if state.seen_paths.contains(&key) {
-                continue;
-            }
-            // A file symlink (Hugging Face snapshots) is followed by `metadata`.
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if meta.is_file() && !is_cloud_placeholder(&meta) && is_gguf(&path) {
-                let kind = if is_projector_name(&path) {
-                    GgufKind::Mmproj
-                } else if is_vision_model_path(&path) {
-                    GgufKind::Vision
-                } else {
-                    GgufKind::Llm
+            if item.ft.is_dir() && !is_skipped_dir_link(item.ft.is_symlink(), None) {
+                if depth < state.max_depth
+                    && !should_skip_scan_dir(&dir, &item.name_lower, state.scope)
+                {
+                    let hint_rank: u8 = if is_model_hint_dir(&item.name_lower) {
+                        0
+                    } else {
+                        1
+                    };
+                    queue.push(Reverse((depth + 1, hint_rank, next_seq, item.path)));
+                    next_seq += 1;
+                }
+            } else if !item.ft.is_dir()
+                && item
+                    .path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                let key = normalize_path_key(&item.path);
+                if state.seen_paths.contains(&key) {
+                    continue;
+                }
+                // Follows file symlinks (Hugging Face snapshots/<rev>/x.gguf -> ../../blobs/...).
+                // A symlink to a directory named *.gguf has meta.is_file() == false and is ignored.
+                let Ok(meta) = std::fs::metadata(&item.path) else {
+                    continue;
                 };
-                if state.seen_paths.insert(key) {
-                    state.out.push(GgufFile {
-                        path: path.to_string_lossy().into_owned(),
-                        size: meta.len(),
-                        kind,
-                    });
-                    state.maybe_emit_progress(dir, true);
+                if meta.is_file() && !is_cloud_placeholder(&meta) && is_gguf(&item.path) {
+                    let kind = if is_projector_name(&item.path) {
+                        GgufKind::Mmproj
+                    } else if is_vision_model_path(&item.path) {
+                        GgufKind::Vision
+                    } else {
+                        GgufKind::Llm
+                    };
+                    if state.seen_paths.insert(key) {
+                        state.out.push(GgufFile {
+                            path: item.path.to_string_lossy().into_owned(),
+                            size: meta.len(),
+                            kind,
+                        });
+                        state.maybe_emit_progress(&dir, true);
+                    }
                 }
             }
         }
@@ -983,6 +1072,7 @@ fn find_gguf_full(
             .checked_sub(SCAN_PROGRESS_THROTTLE)
             .unwrap_or(scan_started),
         on_progress,
+        visited_dirs: HashSet::new(),
         seen_paths: HashSet::new(),
         out: Vec::new(),
     };
@@ -995,7 +1085,7 @@ fn find_gguf_full(
             continue;
         }
         let mut visited = 0;
-        scan_one(dir, 0, &mut visited, &mut state);
+        scan_one(dir, &mut visited, &mut state);
     }
 
     state.scope = dirs_scope;
@@ -1008,7 +1098,7 @@ fn find_gguf_full(
             continue;
         }
         let mut visited = 0;
-        scan_one(dir, 0, &mut visited, &mut state);
+        scan_one(dir, &mut visited, &mut state);
     }
 
     if !drive_roots.is_empty()
@@ -1036,7 +1126,7 @@ fn find_gguf_full(
                 (now + DRIVE_ROOT_PER_DRIVE_DURATION).min(total_drive_deadline);
             state.deadline = Some(per_drive_deadline);
             let mut visited = 0;
-            scan_one(root, 0, &mut visited, &mut state);
+            scan_one(root, &mut visited, &mut state);
         }
     }
 
@@ -3737,6 +3827,261 @@ mod tests {
         let explicit_found = find_gguf_in_dir_cancellable(&d.path().join("build"), &cancel, |_| {});
         assert_eq!(explicit_found.len(), 1);
         assert!(explicit_found[0].path.ends_with("build-model.gguf"));
+    }
+
+    #[test]
+    fn explicit_dir_finds_deep_model_past_heavy_decoys_and_prioritizes_model_dirs() {
+        let d = test_tmp::TestDir::new("setup-bug13-deep-decoy");
+        let root = d.path();
+
+        // Build a 7-deep path to a .gguf model (mirroring Desktop/STUDYY/Projekty/repo/benchmarks/data/models/gemma-4-12b).
+        let deep_dir = join_segments(
+            root,
+            &[
+                "workspace",
+                "projects",
+                "repo",
+                "benchmarks",
+                "data",
+                "models",
+                "gemma-4-12b",
+            ],
+        );
+        let deep_model = fake_gguf(&deep_dir, "gemma-4-12b-q4.gguf");
+
+        // Build heavy decoy directories that must be skipped even for an explicit folder scan.
+        for heavy in [
+            &["aaa-repo", "node_modules", "pkg"][..],
+            &["aaa-repo", ".git", "objects"][..],
+            &["aaa-repo", "target", "debug"][..],
+            &["aaa-repo", ".venv", "Lib", "site-packages"][..],
+            &["aaa-repo", ".cargo", "registry"][..],
+            &["aaa-repo", ".tools", "worktrees", "wt1", "benchmarks"][..],
+            &["aaa-repo", "__pycache__"][..],
+        ] {
+            let dir = join_segments(root, heavy);
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..50 {
+                fs::write(dir.join(format!("decoy-{i}.txt")), b"x").unwrap();
+            }
+            // A model inside a skipped heavy dir should not be scanned.
+            fake_gguf(&dir, "skipped-decoy.gguf");
+        }
+
+        // Also add normal alphabetically-earlier decoy dirs.
+        for i in 0..20 {
+            let dir = root.join(format!("aaa-normal-{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for j in 0..25 {
+                fs::write(dir.join(format!("note-{j}.txt")), b"note").unwrap();
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut reported_found = Vec::new();
+        let found = find_gguf_in_dir_cancellable(root, &cancel, |p| {
+            if p.found_count > 0 {
+                reported_found.push(p.found_count);
+            }
+        });
+
+        assert_eq!(found.len(), 1, "expected only the deep model: {found:?}");
+        assert_eq!(PathBuf::from(&found[0].path), deep_model);
+        assert!(
+            !reported_found.is_empty(),
+            "model discovery must be reported immediately via progress callback"
+        );
+
+        // Verify model-hint directories are visited before alphabetically-earlier non-model dirs.
+        let prio_root = root.join("prio-check");
+        fake_gguf(&prio_root.join("aaa-other"), "other.gguf");
+        let hint_model = fake_gguf(&prio_root.join("zzz-models"), "preferred.gguf");
+        let cancel_prio = AtomicBool::new(false);
+        let first_found = find_gguf_in_dir_cancellable(&prio_root, &cancel_prio, |p| {
+            if p.found_count >= 1 {
+                cancel_prio.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(first_found.len(), 1);
+        assert_eq!(
+            PathBuf::from(&first_found[0].path),
+            hint_model,
+            "model-suggesting directory should be visited before aaa-other"
+        );
+    }
+
+    #[test]
+    fn reparse_tag_predicate_skips_only_symlinks_and_junctions() {
+        const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+        const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+
+        assert!(is_symlink_or_junction_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_symlink_or_junction_reparse_tag(
+            IO_REPARSE_TAG_MOUNT_POINT
+        ));
+        assert!(!is_symlink_or_junction_reparse_tag(IO_REPARSE_TAG_CLOUD));
+        assert!(!is_symlink_or_junction_reparse_tag(IO_REPARSE_TAG_DEDUP));
+        assert!(!is_symlink_or_junction_reparse_tag(0));
+
+        // A directory with a non-symlink reparse attribute (OneDrive cloud folder, NTFS dedup)
+        // must NOT be skipped.
+        assert!(!is_skipped_dir_link(false, Some(IO_REPARSE_TAG_CLOUD)));
+        assert!(!is_skipped_dir_link(false, Some(IO_REPARSE_TAG_DEDUP)));
+        assert!(!is_skipped_dir_link(false, None));
+        assert!(is_skipped_dir_link(true, None));
+        assert!(is_skipped_dir_link(false, Some(IO_REPARSE_TAG_SYMLINK)));
+        assert!(is_skipped_dir_link(false, Some(IO_REPARSE_TAG_MOUNT_POINT)));
+    }
+
+    #[test]
+    fn find_gguf_handles_directory_junction_loop_without_hanging() {
+        let d = test_tmp::TestDir::new("setup-junction-loop");
+        let root = d.path();
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let model = fake_gguf(&root.join("real"), "ok.gguf");
+        let loop_link = sub.join("loop_back");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &loop_link.to_string_lossy(),
+                    &root.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("mklink /J should run");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root, &loop_link).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let found = find_gguf_in_dir_cancellable(root, &cancel, |_| {});
+
+        // Clean up the junction before TestDir drops.
+        let _ = fs::remove_dir(&loop_link);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "directory loop must not hang"
+        );
+        assert_eq!(found.len(), 1, "expected only the real model: {found:?}");
+        assert_eq!(PathBuf::from(&found[0].path), model);
+    }
+
+    #[test]
+    fn find_gguf_follows_symlinked_gguf_file_and_ignores_symlinked_gguf_dir() {
+        let d = test_tmp::TestDir::new("setup-gguf-symlinks");
+        let root = d.path();
+        let blobs = root.join("blobs");
+        let snap = root.join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let blob_file = blobs.join("sha256-deadbeef");
+        fs::write(&blob_file, b"GGUF\x03\x00\x00\x00mock-blob-model").unwrap();
+
+        // A directory junction named *.gguf must be ignored (not reported as a GGUF file).
+        let fake_dir_gguf = snap.join("not-a-file.gguf");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &fake_dir_gguf.to_string_lossy(),
+                    &blobs.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("mklink /J should run");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&blobs, &fake_dir_gguf).unwrap();
+        }
+
+        // A file symlink named *.gguf (Hugging Face cache layout) must be found.
+        let linked_gguf = snap.join("linked-model.gguf");
+        #[cfg(windows)]
+        let file_symlink_created =
+            std::os::windows::fs::symlink_file(&blob_file, &linked_gguf).is_ok();
+        #[cfg(unix)]
+        let file_symlink_created = std::os::unix::fs::symlink(&blob_file, &linked_gguf).is_ok();
+
+        let cancel = AtomicBool::new(false);
+        let found = find_gguf_in_dir_cancellable(&snap, &cancel, |_| {});
+
+        let _ = fs::remove_dir(&fake_dir_gguf);
+
+        assert!(
+            !found.iter().any(|f| f.path.ends_with("not-a-file.gguf")),
+            "directory symlink named *.gguf must be ignored: {found:?}"
+        );
+        if file_symlink_created {
+            assert_eq!(
+                found.len(),
+                1,
+                "symlinked .gguf file must be found: {found:?}"
+            );
+            assert_eq!(PathBuf::from(&found[0].path), linked_gguf);
+        }
+    }
+
+    #[test]
+    fn bfs_finds_shallow_model_before_exhausting_budget_in_deep_decoy() {
+        let d = test_tmp::TestDir::new("setup-bfs-shallow");
+        let root = d.path();
+
+        // Deep decoy branch alphabetically first: DFS would exhaust the 60-entry budget inside it.
+        let mut deep = root.join("aaa-deep");
+        for level in 1..=8 {
+            deep = deep.join(format!("l{level}"));
+            fs::create_dir_all(&deep).unwrap();
+            for i in 0..25 {
+                fs::write(deep.join(format!("decoy-{i:02}.txt")), b"x").unwrap();
+            }
+        }
+
+        // Shallow model at depth 1 in a later folder.
+        let shallow_model = fake_gguf(&root.join("zzz-shallow"), "shallow.gguf");
+
+        let found = find_gguf_with_limits(&[], &[root.to_path_buf()], 60, None);
+        assert_eq!(
+            found.len(),
+            1,
+            "BFS must find the shallow model before exhausting budget in deep decoy: {found:?}"
+        );
+        assert_eq!(PathBuf::from(&found[0].path), shallow_model);
+
+        // Heavy dirs (.rustup, .gradle, .m2) are skipped in explicit scans unless explicitly chosen.
+        let gradle_models = root.join(".gradle").join("models");
+        let gradle_model = fake_gguf(&gradle_models, "inside-gradle.gguf");
+        let cancel = AtomicBool::new(false);
+        let from_root = find_gguf_in_dir_cancellable(root, &cancel, |_| {});
+        assert!(
+            !from_root.iter().any(|f| Path::new(&f.path) == gradle_model),
+            ".gradle should be skipped when scanning a parent folder"
+        );
+        let from_gradle = find_gguf_in_dir_cancellable(&gradle_models, &cancel, |_| {});
+        assert_eq!(from_gradle.len(), 1);
+        assert_eq!(PathBuf::from(&from_gradle[0].path), gradle_model);
     }
 
     #[test]

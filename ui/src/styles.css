@@ -3835,6 +3835,15 @@ a.task-issue-num:hover {
   padding: 0;
   border: none;
   background: transparent;
+  cursor: pointer;
+}
+
+.range-number-value {
+  color: var(--cyan);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .range-number-input,

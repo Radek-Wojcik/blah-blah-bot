@@ -441,7 +441,17 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE FinishPageLeave
 !insertmacro MUI_PAGE_FINISH
+
+Function FinishPageLeave
+  ; On update or reinstall, unticking "Create a desktop shortcut" removes any existing shortcut.
+  ${NSD_GetState} $mui.FinishPage.ShowReadme $0
+  ${If} $0 <> ${BST_CHECKED}
+    !insertmacro SetContext
+    Delete "$DESKTOP\${PRODUCTNAME}.lnk"
+  ${EndIf}
+FunctionEnd
 
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
@@ -769,10 +779,12 @@ Section Install
     Call CreateOrUpdateStartMenuShortcut
   !insertmacro MUI_STARTMENU_WRITE_END
 
-  ; Create desktop shortcut for silent and passive installers
-  ; because finish page will be skipped
-  ${If} $PassiveMode = 1
-  ${OrIf} ${Silent}
+  ; Silent install (/S) skips the finish page: keep and update the desktop shortcut
+  ; only if it already existed; never create a new one. Passive mode (/P) keeps default creation.
+  ${If} ${Silent}
+    IfFileExists "$DESKTOP\${PRODUCTNAME}.lnk" 0 +2
+      Call CreateOrUpdateDesktopShortcut
+  ${ElseIf} $PassiveMode = 1
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
 

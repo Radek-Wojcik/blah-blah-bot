@@ -35,10 +35,6 @@ Var /GLOBAL VerifiedInstDir
   Call VerifyWritableInstDir
 !macroend
 
-!macro NSIS_HOOK_POSTINSTALL
-  CreateShortcut "$DESKTOP\Blah Blah Bot.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-!macroend
-
 !macro NSIS_HOOK_PREUNINSTALL
   ; Verify $INSTDIR is our own installation directory before uninstall deletes files.
   StrCpy $VerifiedInstDir 0
@@ -52,7 +48,15 @@ Var /GLOBAL VerifiedInstDir
 !macro NSIS_HOOK_POSTUNINSTALL
   ; Keep the shortcut and registry data when this uninstall is part of an update.
   ${If} $UpdateMode <> 1
-    Delete "$DESKTOP\Blah Blah Bot.lnk"
+    ; Match the shell var context used when creating the desktop shortcut before deleting it.
+    !if "${INSTALLMODE}" == "perMachine"
+      SetShellVarContext all
+    !else if "${INSTALLMODE}" == "currentUser"
+      SetShellVarContext current
+    !else
+      !insertmacro SetContext
+    !endif
+    Delete "$DESKTOP\${PRODUCTNAME}.lnk"
     DeleteRegValue SHCTX "${MANUPRODUCTKEY}" ""
     DeleteRegKey /ifempty SHCTX "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty SHCTX "${MANUKEY}"

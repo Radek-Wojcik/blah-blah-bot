@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useBackend } from "../../backend-context";
 import { AudioRetentionHelp } from "../../components/AudioRetentionHelp";
 import { BrowseButton } from "../../components/BrowseButton";
 import { HelpPopover } from "../../components/HelpPopover";
+import { RangeNumberField } from "../../components/RangeNumberField";
 import { errorMessage } from "../../hooks";
 import type { ProcessingSettings } from "../../ipc/types";
 import { validateVoiceSettings } from "../../speakers";
@@ -63,6 +64,7 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
   const [draft, setDraft] = useState<ProcessingSettings | null>(null);
   const [speakerThreshold, setSpeakerThreshold] = useState<number | undefined>(undefined);
   const [message, setMessage] = useState<{ text: string; kind: "status" | "error" } | null>(null);
+  const idleSecInputId = useId();
 
   useEffect(() => {
     let cancelled = false;
@@ -217,15 +219,16 @@ export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: Pro
                   onChange={(e) => set({ gpuMaxUtilPercent: num(e.target.value) })}
                 />
               </label>
-              <label>
-                Wait for idle (seconds)
-                <input
-                  type="number"
-                  min={0}
-                  value={draft.gpuIdleSeconds}
-                  onChange={(e) => set({ gpuIdleSeconds: num(e.target.value) })}
-                />
-              </label>
+              <RangeNumberField
+                id={idleSecInputId}
+                label="Wait for idle (seconds)"
+                unit="s"
+                min={0}
+                sliderMax={60}
+                step={1}
+                value={String(draft.gpuIdleSeconds)}
+                onChange={(next) => set({ gpuIdleSeconds: num(next) })}
+              />
             </div>
             <small>
               Built-in VRAM guard reserves ~3,000 MB (ASR), ~3,500 MB (diarization), and ~9,500 MB
