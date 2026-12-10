@@ -436,6 +436,9 @@ fn record(
         source_ids: ids,
         report: None,
         use_last_report: true,
+        // A detected meeting starts without a prompt, so "Don't create tasks" (a one-off
+        // choice made on the Record tab) is not carried over: tasks are created as usual.
+        skip_tasks: false,
     };
     match commands::start_recording(app.clone(), app.state::<AppState>(), req) {
         Ok(()) => Ok(AnswerOutcome {

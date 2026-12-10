@@ -274,7 +274,7 @@ describe("RecorderPanel", () => {
     expect(checkedCount).toBe(2);
 
     // Toggle Teams checkbox and verify saveLastSources was updated.
-    const teamsCheckbox = checkboxes.find((c) => !c.checked)!;
+    const teamsCheckbox = checkboxes.find((c) => !c.checked && !c.closest(".recorder-skip-tasks"))!;
     await act(async () => {
       teamsCheckbox.click();
       await new Promise((r) => setTimeout(r, 10));

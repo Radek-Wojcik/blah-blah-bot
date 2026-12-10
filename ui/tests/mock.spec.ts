@@ -535,9 +535,9 @@ test.describe("processing settings on the mock backend", () => {
     await page.getByRole("button", { name: /^Download Speaker separation/ }).click();
     await expect(page.getByRole("alert").filter({ hasText: "Hugging Face token" })).toBeVisible();
 
-    await page.getByRole("button", { name: /^Download Whisper large v3/ }).click();
+    await page.getByRole("button", { name: /^Download Screenshot descriptions/ }).click();
     await expect(
-      page.getByRole("progressbar", { name: /Download of Whisper large v3/ }),
+      page.getByRole("progressbar", { name: /Download of Screenshot descriptions/ }),
     ).toBeVisible();
     await expect(models.getByText("Downloaded", { exact: true })).toHaveCount(2, {
       timeout: 10_000,

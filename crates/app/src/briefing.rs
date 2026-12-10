@@ -355,7 +355,14 @@ fn drafts_to_show(
                         "skipped the local draft of {}: it belongs to the meeting {}",
                         f.dir, d.meeting_id
                     )),
-                    Ok(d) if d.cycle == cycle_id => drafts.push(d),
+                    Ok(mut d) if d.cycle == cycle_id => {
+                        if f.skip_tasks {
+                            // "Don't create tasks": same non-destructive filter as the draft
+                            // view, so the tasks never reach the briefing.
+                            queue::draft::filter_tasks_from_draft(&mut d);
+                        }
+                        drafts.push(d);
+                    }
                     Ok(_) => {}
                     Err(why) => {
                         warnings.push(format!("skipped the local draft of {}: {why}", f.dir))
@@ -821,6 +828,15 @@ pub struct LocalDraftFile {
     /// The meeting folder.
     pub dir: String,
     pub file: PathBuf,
+    /// The meeting has "Don't create tasks" on: its draft tasks are not listed.
+    pub skip_tasks: bool,
+}
+
+/// Fills `skip_tasks` of `files` from the store.
+pub fn mark_skip_tasks(store: &store::Store, files: &mut [LocalDraftFile]) {
+    for f in files {
+        f.skip_tasks = store.meeting_skip_tasks(&f.meeting_id).unwrap_or(false);
+    }
 }
 
 /// The draft files of the meetings of a project. A meeting that is still being recorded has no
@@ -841,6 +857,7 @@ pub fn local_draft_files(
                 .join(&m.dir)
                 .join("work")
                 .join(queue::draft::DRAFT_FILE),
+            skip_tasks: false,
         })
         .collect()
 }
@@ -882,9 +899,13 @@ pub async fn get_briefing(
         .ok()
         .and_then(|root| {
             state
-                .with_store(|s| s.list_meetings_by_cycle(&cycle_id))
+                .with_store(|s| {
+                    let meetings = s.list_meetings_by_cycle(&cycle_id)?;
+                    let mut files = local_draft_files(&root, &meetings);
+                    mark_skip_tasks(s, &mut files);
+                    Ok::<_, store::StoreError>(files)
+                })
                 .ok()
-                .map(|meetings| local_draft_files(&root, &meetings))
         })
         .unwrap_or_default();
     // The Inbox lists only the tasks of the owner ("me").
@@ -1932,6 +1953,58 @@ mod tests {
         assert_eq!(skipped.len(), 2, "{:?}", b.warnings);
         assert!(skipped.iter().any(|w| w.contains("broken")));
         assert!(skipped.iter().any(|w| w.contains("swapped")));
+    }
+
+    #[test]
+    fn skip_tasks_meetings_do_not_leak_tasks_into_the_briefing() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let dir = test_tmp::TestDir::new("briefing-skip-tasks");
+        let root = dir.path();
+        let json = serde_json::to_string(
+            &local_draft(
+                "quiet",
+                "2026-11-13",
+                vec![fx::task("i1", "Hidden task", None, None)],
+                vec![],
+            )
+            .to_value(),
+        )
+        .unwrap();
+        let work = root.join("quiet").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("draft.json"), json).unwrap();
+        let store = store::Store::open_in_memory().unwrap();
+        let m = store::Meeting {
+            id: "quiet".into(),
+            title: "quiet".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: store::MeetingState::Stopped,
+            dir: "quiet".into(),
+        };
+        store.create_meeting(&m).unwrap();
+        let repos = lab.repos();
+        let tasks_for = |files: &[LocalDraftFile]| {
+            let b = build_briefing_with(
+                &source_of(repos.to_vec()),
+                repos,
+                "NOMAD",
+                false,
+                NOW_MS,
+                LocalDrafts::Files(files),
+            )
+            .unwrap();
+            b.open_count
+        };
+        let mut files = local_draft_files(root, &[m]);
+        mark_skip_tasks(&store, &mut files);
+        assert_eq!(tasks_for(&files), 1, "tasks are listed without the flag");
+        store.set_meeting_skip_tasks("quiet", true).unwrap();
+        mark_skip_tasks(&store, &mut files);
+        assert!(files[0].skip_tasks);
+        assert_eq!(tasks_for(&files), 0, "NO TASKS meeting leaks no task");
     }
 
     fn topic_fixture(id: &str, text: &str) -> Topic {

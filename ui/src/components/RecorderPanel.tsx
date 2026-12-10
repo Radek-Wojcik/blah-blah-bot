@@ -76,6 +76,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const [choice, setChoice] = useState<Set<string> | null>(null);
   const [cycles, setCycles] = useState<CycleListItem[] | null>(null);
   const [form, setForm] = useState<GateForm>(EMPTY_FORM);
+  const [skipTasks, setSkipTasks] = useState(false);
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
@@ -222,9 +223,11 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         .startRecording({
           sourceIds: [...picked],
           report: toReportChoice(effectiveForm),
+          ...(skipTasks ? { skipTasks: true } : {}),
         })
         .then(() => {
           setStartedIds(new Set(picked));
+          setSkipTasks(false);
           setForm((prev) => (prev.detailLevel === "" ? prev : { ...prev, detailLevel: "" }));
         }),
     );
@@ -437,11 +440,14 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
                     onChange={(e) => {
                       const nextId = e.target.value;
                       setDefaults(null);
+                      setSkipTasks(false);
                       setForm({ ...EMPTY_FORM, cycleId: nextId });
                       onCycleChange?.(nextId);
                     }}
                   >
-                    <option value="">Choose a project…</option>
+                    <option value="" disabled hidden>
+                      Choose a project…
+                    </option>
                     {(cycles ?? []).map((c) => (
                       <option key={c.id} value={c.id} disabled={!c.valid}>
                         {c.name}
@@ -581,6 +587,18 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
                       Applies to this meeting only. Recordings started from a hotkey, the tray or
                       the call prompt use the project setting.
                     </small>
+                  </label>
+
+                  <label
+                    className="check recorder-skip-tasks"
+                    title="Tasks will not be created or published for this recording. The meeting will be tagged NO TASKS."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={skipTasks}
+                      onChange={(e) => setSkipTasks(e.target.checked)}
+                    />
+                    Don&apos;t create tasks
                   </label>
                 </>
               )}

@@ -352,6 +352,8 @@ export interface StartRecordingRequest {
   report?: ReportChoice;
   /** For the widget: when `report` is absent use the last one (still checked by the backend). */
   useLastReport?: boolean;
+  /** When true, tasks are not created or processed for this recording. */
+  skipTasks?: boolean;
 }
 
 export interface ContinueRecordingRequest {
@@ -531,7 +533,7 @@ export interface ProcessingSettings {
   skipScreenshotAnalysis?: boolean;
 }
 
-export type ModelKey = "whisper-turbo" | "whisper-large-v3" | "diarization" | "vision";
+export type ModelKey = "whisper-turbo" | "diarization" | "vision";
 
 export type ModelCacheStatus = "ready" | "older" | "missing";
 

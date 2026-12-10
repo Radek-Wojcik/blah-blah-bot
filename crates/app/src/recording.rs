@@ -420,6 +420,7 @@ impl Recorder {
         let user_title = req.title.filter(|t| !t.trim().is_empty());
         let title_edited = user_title.is_some();
         let title = user_title.unwrap_or_else(|| default_title(started));
+        let skip_tasks = req.skip_tasks;
         self.with_store(|s| {
             s.create_meeting(&Meeting {
                 id: id.clone(),
@@ -431,6 +432,9 @@ impl Recorder {
             })?;
             if title_edited {
                 s.set_meeting_title_edited(&id, true)?;
+            }
+            if skip_tasks {
+                s.set_meeting_skip_tasks(&id, true)?;
             }
             s.set_report_settings(&id, &report).map(|_| ())
         })?;
@@ -888,6 +892,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder.start(root.path(), req, report.clone()).unwrap();
         let id = recorder.stop().unwrap();
@@ -914,6 +919,7 @@ mod tests {
                 source_ids: vec!["tone:220".into()],
                 report: None,
                 use_last_report: false,
+                skip_tasks: false,
             };
             recorder.start(root.path(), req, report).unwrap();
             let id = recorder
@@ -964,6 +970,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(root.path(), req, ReportSettings::default())
@@ -1000,6 +1007,7 @@ mod tests {
             source_ids: vec!["tone:440".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(root.path(), req, ReportSettings::default())
@@ -1025,6 +1033,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         custom_recorder
             .start(
@@ -1042,6 +1051,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         default_recorder
             .start(
@@ -1110,6 +1120,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(root.path(), req, ReportSettings::default())
@@ -1240,6 +1251,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(root.path(), req, ReportSettings::default())
@@ -1289,6 +1301,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(root.path(), req, ReportSettings::default())
@@ -1387,6 +1400,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder.start(root.path(), req, project).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(220));
@@ -1472,6 +1486,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder.start(root, req, project).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(220));
@@ -1623,6 +1638,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start_with_project_name(root.path(), req, report, None)
@@ -1644,5 +1660,48 @@ mod tests {
             Some("Nomad")
         );
         recorder.stop().unwrap();
+    }
+
+    #[test]
+    fn start_recording_persists_skip_tasks_flag() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-skip-tasks");
+
+        // Starting with skip_tasks = true sets the column at meeting creation.
+        let req_skip = StartRecordingRequest {
+            title: Some("No tasks meeting".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+            skip_tasks: true,
+        };
+        recorder
+            .start(root.path(), req_skip, ReportSettings::default())
+            .unwrap();
+        let id_skip = recorder.stop().unwrap();
+        assert!(store.lock().unwrap().meeting_skip_tasks(&id_skip).unwrap());
+
+        // Starting with skip_tasks = false leaves skip_tasks disabled.
+        let store_normal = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder_normal = Recorder::new(store_normal.clone(), Arc::new(ToneBackend), true);
+        let root_normal = test_tmp::TestDir::new("recording-skip-tasks-false");
+        let req_normal = StartRecordingRequest {
+            title: Some("Normal meeting".into()),
+            source_ids: vec!["tone:220".into()],
+            report: None,
+            use_last_report: false,
+            skip_tasks: false,
+        };
+        recorder_normal
+            .start(root_normal.path(), req_normal, ReportSettings::default())
+            .unwrap();
+        let id_normal = recorder_normal.stop().unwrap();
+        assert!(!store_normal
+            .lock()
+            .unwrap()
+            .meeting_skip_tasks(&id_normal)
+            .unwrap());
     }
 }

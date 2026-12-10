@@ -706,6 +706,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(root.path(), req, ReportSettings::default())
@@ -828,6 +829,7 @@ mod tests {
             source_ids: ids.iter().map(|s| (*s).to_string()).collect(),
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         rig.recorder
             .start(rig.root.path(), req, ReportSettings::default())
