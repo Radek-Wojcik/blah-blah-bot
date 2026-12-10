@@ -1650,11 +1650,25 @@ pub fn apply_names(
         .map(|s| (s.id.clone(), s.label.clone()))
         .collect();
     for sp in &mut view.speakers {
-        if let Some(name) = names.get(&sp.id) {
+        if let Some(name) = names.get(&sp.id).or_else(|| {
+            (!sp.id.contains(':'))
+                .then_some(sp.track.as_deref())
+                .flatten()
+                .and_then(|t| names.get(&format!("{t}:{}", sp.id)))
+        }) {
             sp.label = name.clone();
             continue;
         }
-        if let Some(v) = voices.iter().find(|v| v.voice_id == sp.id) {
+        let voice_opt = voices.iter().find(|v| v.voice_id == sp.id).or_else(|| {
+            (!sp.id.contains(':'))
+                .then_some(sp.track.as_deref())
+                .flatten()
+                .and_then(|t| {
+                    let qualified = format!("{t}:{}", sp.id);
+                    voices.iter().find(|v| v.voice_id == qualified)
+                })
+        });
+        if let Some(v) = voice_opt {
             // Follow the merge chain to the voice that carries the label.
             let mut target = v;
             for _ in 0..voices.len() {
@@ -1741,6 +1755,45 @@ pub struct SpeakerSyncSnapshot {
     pub title_auto: bool,
     pub voices: Vec<VoiceRow>,
     pub participants: Vec<ParticipantInfo>,
+    /// Participants of the meeting's project only (every participant when the meeting has no
+    /// project). Used for task assignment so a person outside the project is never matched to
+    /// a participant of another project.
+    pub cycle_participants: Vec<ParticipantInfo>,
+    /// The meeting has operations that were sent or are in flight, so its draft is read-only
+    /// and must not be rewritten (conservative: also true for unpushed local commits).
+    pub draft_locked: bool,
+}
+
+/// Participants scoped to the project the meeting belongs to (report settings first, then the
+/// draft's cycle). Meetings without a project see every participant; a project with no synced
+/// participants only sees the unscoped (project-less) ones, never other projects' people.
+fn meeting_cycle_participants(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+    all: &[ParticipantInfo],
+) -> Vec<ParticipantInfo> {
+    let report_cycle = store
+        .get_report_settings(meeting_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.cycle_id);
+    let cycle = report_cycle.or_else(|| {
+        crate::draft::DraftFiles::new(meeting_dir)
+            .load()
+            .ok()
+            .map(|d| d.cycle)
+            .filter(|c| !c.trim().is_empty())
+    });
+    match cycle.as_deref() {
+        Some(cid) => match store.participants_for_cycle(cid) {
+            Ok(list) if !list.is_empty() => list,
+            // A project without synced participants (or a placeholder cycle such as
+            // `general`): only people who belong to no project, never another project's.
+            _ => store.list_participants_for(None).unwrap_or_default(),
+        },
+        None => all.to_vec(),
+    }
 }
 
 /// Collects the database snapshot for [`apply_speaker_sync_files`].
@@ -1756,6 +1809,15 @@ pub fn collect_speaker_sync_snapshot(
     let meeting_dir = meeting_root.join(&details.meeting.dir);
     let voices = store.list_meeting_voices(meeting_id).map_err(err)?;
     let participants = store.list_participants().map_err(err)?;
+    let cycle_participants =
+        meeting_cycle_participants(store, meeting_id, &meeting_dir, &participants);
+    let draft_locked = store
+        .list_ops(Some(meeting_id))
+        .map(|ops| {
+            ops.iter()
+                .any(|o| matches!(o.state, store::OpState::Running | store::OpState::Done))
+        })
+        .unwrap_or(true);
     Ok(Some(SpeakerSyncSnapshot {
         meeting_id: meeting_id.to_string(),
         meeting_dir,
@@ -1764,7 +1826,36 @@ pub fn collect_speaker_sync_snapshot(
         title_auto,
         voices,
         participants,
+        cycle_participants,
+        draft_locked,
     }))
+}
+
+fn diarization_digits_of(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let suffix = trimmed
+        .rsplit_once(':')
+        .map(|(_, s)| s.trim())
+        .unwrap_or(trimmed);
+    let sep_idx = suffix.find(['_', '-'])?;
+    if !matches!(
+        suffix[..sep_idx].to_lowercase().as_str(),
+        "speaker" | "mówca" | "mowca" | "participant" | "uczestnik"
+    ) {
+        return None;
+    }
+    let digits = &suffix[sep_idx + 1..];
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn push_unique_pair(out: &mut Vec<(String, String)>, from: String, to: &str) {
+    if !out.iter().any(|(existing, _)| existing == &from) {
+        out.push((from, to.to_string()));
+    }
 }
 
 /// Runs all filesystem work for syncing speaker names (named transcript + `draft.json`)
@@ -1776,13 +1867,56 @@ pub fn apply_speaker_sync_files(
 ) -> Result<(bool, Option<String>), RunError> {
     let names = speaker_names(&snap.voices, &snap.participants);
 
+    // Track diarization numbers that belong to more than one distinct speaker identity.
+    let by_id: HashMap<&str, &VoiceRow> = snap
+        .voices
+        .iter()
+        .map(|v| (v.voice_id.as_str(), v))
+        .collect();
+    let mut num_identities: HashMap<u32, HashSet<String>> = HashMap::new();
+    for v in &snap.voices {
+        let Some(n) =
+            diarization_digits_of(&v.voice_id).or_else(|| diarization_digits_of(&v.label))
+        else {
+            continue;
+        };
+        let identity = if let Some(name) = names.get(&v.voice_id) {
+            format!("name:{}", name.trim().to_lowercase())
+        } else {
+            let mut root = v;
+            for _ in 0..snap.voices.len() {
+                match root
+                    .merged_into
+                    .as_deref()
+                    .and_then(|id| by_id.get(id).copied())
+                {
+                    Some(next) => root = next,
+                    None => break,
+                }
+            }
+            format!("voice:{}", root.voice_id)
+        };
+        num_identities.entry(n).or_default().insert(identity);
+    }
+    let colliding_nums: HashSet<u32> = num_identities
+        .into_iter()
+        .filter_map(|(n, ids)| (ids.len() > 1).then_some(n))
+        .collect();
+
     let mut replacements: Vec<(String, String)> = Vec::new();
     if let Ok(raw) = TranscriptFiles::new(&snap.meeting_dir).load_raw() {
         let mut view = crate::transcript::compose(&raw, &crate::transcript::Edits::default());
         apply_names(&mut view, &snap.voices, &names);
         for (orig, updated) in raw.speakers.iter().zip(view.speakers.iter()) {
             if orig.label != updated.label {
-                replacements.push((orig.label.clone(), updated.label.clone()));
+                // A bare diarization label (`SPEAKER_01`) shared by two speakers on different
+                // tracks must not be rewritten to just one of the names.
+                let bare_collides = !orig.label.contains(':')
+                    && diarization_digits_of(&orig.label)
+                        .is_some_and(|n| colliding_nums.contains(&n));
+                if !bare_collides {
+                    push_unique_pair(&mut replacements, orig.label.clone(), &updated.label);
+                }
             }
         }
         if let Err(e) = crate::context::write_named_transcript_from(
@@ -1797,26 +1931,147 @@ pub fn apply_speaker_sync_files(
             );
         }
     }
+
     for v in &snap.voices {
         if let Some(name) = names.get(&v.voice_id) {
-            if v.label != *name {
-                replacements.push((v.label.clone(), name.clone()));
+            let num =
+                diarization_digits_of(&v.voice_id).or_else(|| diarization_digits_of(&v.label));
+            let collides = num.is_some_and(|n| colliding_nums.contains(&n));
+            if v.voice_id != *name {
+                push_unique_pair(&mut replacements, v.voice_id.clone(), name);
+            }
+            if let Some(n) = num {
+                let padded = format!("{n:02}");
+                let mut forms = vec![padded.clone()];
+                let unpadded = n.to_string();
+                if unpadded != padded {
+                    forms.push(unpadded);
+                }
+                if !v.track.is_empty() {
+                    for d in &forms {
+                        push_unique_pair(
+                            &mut replacements,
+                            format!("{}:SPEAKER_{d}", v.track),
+                            name,
+                        );
+                        push_unique_pair(
+                            &mut replacements,
+                            format!("{}:Speaker_{d}", v.track),
+                            name,
+                        );
+                    }
+                }
+                if !collides {
+                    for d in &forms {
+                        push_unique_pair(&mut replacements, format!("SPEAKER_{d}"), name);
+                        push_unique_pair(&mut replacements, format!("Speaker_{d}"), name);
+                        push_unique_pair(&mut replacements, format!("speaker_{d}"), name);
+                        push_unique_pair(&mut replacements, format!("SPEAKER-{d}"), name);
+                        push_unique_pair(&mut replacements, format!("Speaker-{d}"), name);
+                    }
+                }
+            }
+            if v.label != *name && !collides {
+                push_unique_pair(&mut replacements, v.label.clone(), name);
             }
         }
     }
-    replacements.extend(extra_replacements.iter().cloned());
-    if replacements.is_empty() {
+    for (from, to) in extra_replacements {
+        push_unique_pair(&mut replacements, from.clone(), to);
+    }
+
+    let id_to_slug: HashMap<String, String> = snap
+        .cycle_participants
+        .iter()
+        .map(|p| {
+            let slug = p
+                .cycle_participant_id
+                .clone()
+                .unwrap_or_else(|| p.id.clone());
+            (p.id.clone(), slug)
+        })
+        .collect();
+    let participants: Vec<(String, String)> = snap
+        .cycle_participants
+        .iter()
+        .map(|p| {
+            let slug = p
+                .cycle_participant_id
+                .clone()
+                .unwrap_or_else(|| p.id.clone());
+            (slug, p.name.clone())
+        })
+        .collect();
+    let mut voice_to_participant: HashMap<String, String> = HashMap::new();
+    for v in &snap.voices {
+        let mut root = v;
+        for _ in 0..snap.voices.len() {
+            match root
+                .merged_into
+                .as_deref()
+                .and_then(|id| by_id.get(id).copied())
+            {
+                Some(next) => root = next,
+                None => break,
+            }
+        }
+        if !root.confirmed {
+            continue;
+        }
+        if let Some(slug) = root
+            .assigned_participant
+            .as_deref()
+            .and_then(|pid| id_to_slug.get(pid))
+        {
+            voice_to_participant.insert(v.voice_id.clone(), slug.clone());
+        }
+    }
+
+    if replacements.is_empty() && voice_to_participant.is_empty() {
         return Ok((false, None));
     }
 
     let draft_files = crate::draft::DraftFiles::new(&snap.meeting_dir);
-    let draft_short_title_edited = draft_files.exists()
-        && draft_files
-            .load()
-            .ok()
-            .is_some_and(|d| d.short_title_edited);
-
     let mut changed = false;
+    let mut draft_short_title_edited = false;
+
+    if draft_files.exists() && !snap.draft_locked {
+        let had_edits = draft_files.has_user_edits().map_err(err)?;
+        let mut draft = draft_files.load().map_err(err)?;
+        draft_short_title_edited = draft.short_title_edited;
+        let ctx = cycle_store::draft::SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &voice_to_participant,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: !snap.title_edited,
+            colliding_numbers: &colliding_nums,
+        };
+        if draft.refresh_after_speaker_change(&ctx) {
+            draft_files.save(&draft).map_err(err)?;
+            if !had_edits {
+                let work = snap.meeting_dir.join("work");
+                let base_path = work.join(crate::draft::BASE_HASH_FILE);
+                if base_path.is_file() {
+                    if let Ok(bytes) = fs::read(work.join(crate::draft::DRAFT_FILE)) {
+                        let _ = fs::write(&base_path, crate::draft::sha256_hex(&bytes).as_bytes());
+                    }
+                }
+            }
+            changed = true;
+        }
+        // A re-run of `reduce` that left an edited draft alone wrote `draft.new.json`: it gets
+        // the names too, so accepting it later does not bring the placeholders back.
+        if draft_files.has_new_draft() {
+            if let Ok(mut new_draft) = draft_files.load_new() {
+                if new_draft.refresh_after_speaker_change(&ctx) {
+                    draft_files.save_new(&new_draft).map_err(err)?;
+                    changed = true;
+                }
+            }
+        }
+    }
+
     let mut new_title: Option<String> = None;
     if !snap.title_edited
         && !draft_short_title_edited
@@ -1827,14 +2082,6 @@ pub fn apply_speaker_sync_files(
             new_title = Some(updated_title);
             changed = true;
         }
-    }
-
-    if draft_files.exists()
-        && draft_files
-            .refresh_speaker_names(&replacements, !snap.title_edited)
-            .map_err(err)?
-    {
-        changed = true;
     }
 
     Ok((changed, new_title))
@@ -4020,5 +4267,354 @@ mod tests {
         let done = trim_profiles(&s, 1, &root).unwrap();
         assert_eq!(done.samples, 0);
         assert_eq!(s.samples_of("p1").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn apply_speaker_sync_files_resolves_speaker_nn_placeholders_and_items_after_reduce() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sync-placeholders-reduce");
+        let m_dir = root.join("m1");
+        fs::create_dir_all(m_dir.join("work")).unwrap();
+        s.create_meeting(&Meeting {
+            id: "m1".into(),
+            title: "Speaker_01 sync".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        s.create_participant("alice", "Alice Example", 1).unwrap();
+        s.add_participant_to_project("alice", "NOMAD", Some("alice"), 1)
+            .unwrap();
+        let mut v1 = voice("system:SPEAKER_01", vec![1.0, 0.0], 10_000);
+        v1.track = "system".into();
+        v1.label = "SPEAKER_01".into();
+        let mut v2 = voice("system:SPEAKER_02", vec![0.0, 1.0], 8_000);
+        v2.track = "system".into();
+        v2.label = "SPEAKER_02".into();
+        s.put_meeting_voices("m1", &[v1, v2]).unwrap();
+        assign_voice(&s, "m1", "system:SPEAKER_01", Some("alice"), 2).unwrap();
+
+        let draft_json = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m1",
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "en",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": "Speaker_01 and Speaker_02 reviewed the backlog.",
+            "short_title": "Speaker_01 backlog review",
+            "items": [
+                {
+                    "id": "i1",
+                    "type": "task",
+                    "text": "Speaker_01 prepares the release",
+                    "assignee": null,
+                    "assignee_name": "Speaker_01",
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": null,
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                },
+                {
+                    "id": "i2",
+                    "type": "task",
+                    "text": "Speaker_02 checks staging",
+                    "assignee": null,
+                    "assignee_name": "Speaker_02",
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": null,
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                }
+            ],
+            "warnings": []
+        })
+        .to_string();
+        fs::write(m_dir.join("work").join("draft.json"), &draft_json).unwrap();
+        fs::write(
+            m_dir.join("work").join("draft.base.sha256"),
+            crate::draft::sha256_hex(draft_json.as_bytes()),
+        )
+        .unwrap();
+
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        let (changed, new_title) = apply_speaker_sync_files(&snap, &[]).unwrap();
+        assert!(changed);
+        assert_eq!(new_title.as_deref(), Some("Alice Example sync"));
+
+        let df = crate::draft::DraftFiles::new(&m_dir);
+        let updated = df.load().unwrap();
+        assert_eq!(
+            updated.summary,
+            "Alice Example and Speaker_02 reviewed the backlog."
+        );
+        assert_eq!(updated.items[0].text, "Alice Example prepares the release");
+        assert_eq!(updated.items[0].assignee.as_deref(), Some("alice"));
+        assert_eq!(updated.items[0].assignee_name, None);
+        assert_eq!(updated.items[1].assignee, None);
+        assert_eq!(
+            updated.items[1].assignee_name.as_deref(),
+            Some("Speaker_02")
+        );
+        assert!(!df.has_user_edits().unwrap());
+    }
+
+    fn sync_test_meeting(s: &Store, root: &Path, name: &str) -> PathBuf {
+        let m_dir = root.join(name);
+        fs::create_dir_all(m_dir.join("work")).unwrap();
+        s.create_meeting(&Meeting {
+            id: name.into(),
+            title: "Weekly".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: name.into(),
+        })
+        .unwrap();
+        m_dir
+    }
+
+    fn sync_test_draft(meeting_id: &str, summary: &str, items: serde_json::Value) -> String {
+        serde_json::json!({
+            "version": 1,
+            "meeting_id": meeting_id,
+            "cycle": "NOMAD",
+            "date": "2026-11-13",
+            "language": "pl",
+            "mode": "fixed",
+            "template": null,
+            "meeting_type": null,
+            "sections": [],
+            "summary": summary,
+            "short_title": "Weekly review",
+            "items": items,
+            "warnings": [{
+                "code": "assignee_unknown",
+                "message": "assignee 'Kasia' is not a participant",
+                "t_start_ms": 100,
+                "t_end_ms": 200
+            }]
+        })
+        .to_string()
+    }
+
+    fn write_sync_test_draft(m_dir: &Path, json: &str) {
+        fs::write(m_dir.join("work").join("draft.json"), json).unwrap();
+        fs::write(
+            m_dir.join("work").join("draft.base.sha256"),
+            crate::draft::sha256_hex(json.as_bytes()),
+        )
+        .unwrap();
+    }
+
+    fn task_json(
+        id: &str,
+        assignee_name: Option<&str>,
+        speaker: &str,
+        t: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "type": "task",
+            "text": "Prepare the plan",
+            "assignee": null,
+            "assignee_name": assignee_name,
+            "due": null,
+            "certainty": { "assignee": "unknown", "due": "unknown" },
+            "section": null,
+            "relates_to": null,
+            "source": {
+                "track": speaker.split(':').next().unwrap(),
+                "speaker": speaker,
+                "t_start_ms": t,
+                "t_end_ms": t + 100,
+                "quote": "Ja przygotuję plan.",
+                "verified": true,
+                "match": 0.9
+            },
+            "edited": false
+        })
+    }
+
+    #[test]
+    fn reduce_sync_only_uses_participants_of_the_meeting_project() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sync-project-scope");
+        let m_dir = sync_test_meeting(&s, &root, "m1");
+        s.create_participant("alice", "Alice Example", 1).unwrap();
+        s.create_participant("kasia", "Kasia Nowak", 1).unwrap();
+        s.create_participant("owner", "Olek Owner", 1).unwrap();
+        s.add_participant_to_project("alice", "NOMAD", Some("alice"), 1)
+            .unwrap();
+        s.add_participant_to_project("kasia", "OTHER", Some("kasia"), 1)
+            .unwrap();
+        // The owner is in two projects: the global id differs from the NOMAD slug.
+        s.add_participant_to_project("owner", "NOMAD", Some("olek"), 1)
+            .unwrap();
+        s.add_participant_to_project("owner", "OTHER", Some("owner-other"), 1)
+            .unwrap();
+        let mut v1 = voice("system:SPEAKER_01", vec![1.0, 0.0], 10_000);
+        v1.track = "system".into();
+        v1.label = "SPEAKER_01".into();
+        s.put_meeting_voices("m1", &[v1]).unwrap();
+        assign_voice(&s, "m1", "system:SPEAKER_01", Some("owner"), 2).unwrap();
+
+        // i1: an outsider named Kasia (only a participant of another project).
+        // i2: an unassigned first-person task of the confirmed owner voice.
+        let mut outsider = task_json("i1", Some("Kasia"), "system:SPEAKER_01", 100);
+        outsider["source"]["quote"] = "Kasia will prepare the plan.".into();
+        let draft = sync_test_draft(
+            "m1",
+            "Weekly sync.",
+            serde_json::json!([outsider, task_json("i2", None, "system:SPEAKER_01", 300)]),
+        );
+        write_sync_test_draft(&m_dir, &draft);
+
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.cycle_participants.len(), 2);
+        apply_speaker_sync_files(&snap, &[]).unwrap();
+
+        let d = crate::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d.items[0].assignee, None, "an outsider is not matched");
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Kasia"));
+        assert!(
+            d.warnings.iter().any(|w| w.message.contains("Kasia")),
+            "the outsider warning stays"
+        );
+        assert_eq!(
+            d.items[1].assignee.as_deref(),
+            Some("olek"),
+            "the project slug is used, not the global id"
+        );
+    }
+
+    #[test]
+    fn reduce_sync_with_empty_project_never_falls_back_to_all_participants() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sync-empty-project");
+        let m_dir = sync_test_meeting(&s, &root, "m1");
+        s.create_participant("kasia", "Kasia Nowak", 1).unwrap();
+        s.add_participant_to_project("kasia", "OTHER", Some("kasia"), 1)
+            .unwrap();
+        let mut v1 = voice("system:SPEAKER_01", vec![1.0, 0.0], 10_000);
+        v1.track = "system".into();
+        v1.label = "SPEAKER_01".into();
+        s.put_meeting_voices("m1", &[v1]).unwrap();
+        assign_voice(&s, "m1", "system:SPEAKER_01", Some("kasia"), 2).unwrap();
+        let draft = sync_test_draft(
+            "m1",
+            "Weekly sync.",
+            serde_json::json!([task_json("i1", Some("Kasia"), "system:SPEAKER_01", 100)]),
+        );
+        write_sync_test_draft(&m_dir, &draft);
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        assert!(
+            snap.cycle_participants.is_empty(),
+            "kasia belongs to another project"
+        );
+        apply_speaker_sync_files(&snap, &[]).unwrap();
+        let d = crate::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d.items[0].assignee, None);
+    }
+
+    #[test]
+    fn reduce_sync_keeps_bare_placeholder_when_the_number_collides_across_tracks() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sync-collision");
+        let m_dir = sync_test_meeting(&s, &root, "m1");
+        s.create_participant("alice", "Alice Example", 1).unwrap();
+        s.add_participant_to_project("alice", "NOMAD", Some("alice"), 1)
+            .unwrap();
+        let mut sys = voice("system:SPEAKER_01", vec![1.0, 0.0], 10_000);
+        sys.track = "system".into();
+        sys.label = "SPEAKER_01".into();
+        let mut mic = voice("mic:SPEAKER_01", vec![0.0, 1.0], 10_000);
+        mic.track = "mic".into();
+        mic.label = "SPEAKER_01".into();
+        s.put_meeting_voices("m1", &[sys, mic]).unwrap();
+        assign_voice(&s, "m1", "system:SPEAKER_01", Some("alice"), 2).unwrap();
+        let draft = sync_test_draft(
+            "m1",
+            "Speaker_01 opened the meeting.",
+            serde_json::json!([task_json("i1", Some("Speaker_01"), "mic:SPEAKER_01", 100)]),
+        );
+        write_sync_test_draft(&m_dir, &draft);
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        apply_speaker_sync_files(&snap, &[]).unwrap();
+        let d = crate::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(d.items[0].assignee, None, "the mic speaker is not Alice");
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Speaker_01"));
+        assert_eq!(d.summary, "Speaker_01 opened the meeting.");
+    }
+
+    #[test]
+    fn reduce_sync_skips_a_locked_draft_and_names_the_new_draft() {
+        let s = Store::open_in_memory().unwrap();
+        let root = tempdir("sync-locked");
+        let m_dir = sync_test_meeting(&s, &root, "m1");
+        s.create_participant("alice", "Alice Example", 1).unwrap();
+        s.add_participant_to_project("alice", "NOMAD", Some("alice"), 1)
+            .unwrap();
+        let mut v1 = voice("system:SPEAKER_01", vec![1.0, 0.0], 10_000);
+        v1.track = "system".into();
+        v1.label = "SPEAKER_01".into();
+        s.put_meeting_voices("m1", &[v1]).unwrap();
+        assign_voice(&s, "m1", "system:SPEAKER_01", Some("alice"), 2).unwrap();
+        let draft = sync_test_draft("m1", "Speaker_01 spoke.", serde_json::json!([]));
+        write_sync_test_draft(&m_dir, &draft);
+        let new_draft = sync_test_draft("m1", "Speaker_01 spoke again.", serde_json::json!([]));
+        fs::write(m_dir.join("work").join("draft.new.json"), &new_draft).unwrap();
+
+        // Not locked: the draft and the pending new draft both get the name.
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        assert!(!snap.draft_locked);
+        apply_speaker_sync_files(&snap, &[]).unwrap();
+        let files = crate::draft::DraftFiles::new(&m_dir);
+        assert_eq!(files.load().unwrap().summary, "Alice Example spoke.");
+        assert_eq!(
+            files.load_new().unwrap().summary,
+            "Alice Example spoke again."
+        );
+
+        // Locked (an operation is in flight): nothing is rewritten.
+        write_sync_test_draft(&m_dir, &draft);
+        s.enqueue_op(
+            &store::NewOp {
+                meeting_id: "m1".into(),
+                target: store::OutboxTarget::Discord,
+                kind: store::OutboxKind::PostDiscord,
+                op_key: "discord".into(),
+                payload: "{}".into(),
+                after_op_key: None,
+            },
+            1,
+        )
+        .unwrap();
+        s.claim_next_op(10, &[]).unwrap().unwrap();
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        assert!(snap.draft_locked);
+        apply_speaker_sync_files(&snap, &[]).unwrap();
+        assert_eq!(files.load().unwrap().summary, "Speaker_01 spoke.");
     }
 }

@@ -165,8 +165,38 @@ export function DraftEditor(props: {
       });
   }, [backend, meetingId]);
 
+  const [voiceMapState, setVoiceMapState] = useState<{
+    meetingId: string;
+    map: Record<string, string>;
+  }>({ meetingId, map: {} });
+  const voicesSeq = useRef(0);
+  const loadVoices = useCallback(() => {
+    voicesSeq.current += 1;
+    const seq = voicesSeq.current;
+    backend
+      .getMeetingVoices(meetingId)
+      .then((voicesData) => {
+        if (seq !== voicesSeq.current) return;
+        const byId = new Map(voicesData.voices.map((v) => [v.voiceId, v]));
+        const map: Record<string, string> = {};
+        for (const v of voicesData.voices) {
+          let target = v;
+          for (let hops = 0; hops < voicesData.voices.length && target.mergedInto; hops += 1) {
+            const next = byId.get(target.mergedInto);
+            if (!next) break;
+            target = next;
+          }
+          const resolved = target.assignedParticipantName?.trim() || target.label.trim();
+          if (resolved) map[v.voiceId] = resolved;
+        }
+        setVoiceMapState({ meetingId, map });
+      })
+      .catch(() => undefined);
+  }, [backend, meetingId]);
+
   useEffect(() => {
     load();
+    loadVoices();
     void backend
       .getMeeting(meetingId)
       .then((m) => setTitle(m.summary.title))
@@ -174,7 +204,12 @@ export function DraftEditor(props: {
     let off: (() => void) | undefined;
     let cancelled = false;
     void backend
-      .onDraftChanged((id) => id === meetingId && load())
+      .onDraftChanged((id) => {
+        if (id === meetingId) {
+          load();
+          loadVoices();
+        }
+      })
       .then((u) => {
         if (cancelled) u();
         else off = u;
@@ -183,7 +218,7 @@ export function DraftEditor(props: {
       cancelled = true;
       off?.();
     };
-  }, [backend, meetingId, load]);
+  }, [backend, meetingId, load, loadVoices]);
 
   // Publishing locks the draft and cancelling the operations unlocks it: neither changes the
   // draft itself, so the view is loaded again when the outbox says the lock changed.
@@ -209,36 +244,6 @@ export function DraftEditor(props: {
       cancelled = true;
     };
   }, [backend, cycleId]);
-
-  const [voiceMapState, setVoiceMapState] = useState<{
-    meetingId: string;
-    map: Record<string, string>;
-  }>({ meetingId, map: {} });
-  useEffect(() => {
-    let cancelled = false;
-    backend
-      .getMeetingVoices(meetingId)
-      .then((voicesData) => {
-        if (cancelled) return;
-        const byId = new Map(voicesData.voices.map((v) => [v.voiceId, v]));
-        const map: Record<string, string> = {};
-        for (const v of voicesData.voices) {
-          let target = v;
-          for (let hops = 0; hops < voicesData.voices.length && target.mergedInto; hops += 1) {
-            const next = byId.get(target.mergedInto);
-            if (!next) break;
-            target = next;
-          }
-          const resolved = target.assignedParticipantName?.trim() || target.label.trim();
-          if (resolved) map[v.voiceId] = resolved;
-        }
-        setVoiceMapState({ meetingId, map });
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [backend, meetingId]);
 
   const speakerMap = useMemo(() => {
     const map: Record<string, string> =

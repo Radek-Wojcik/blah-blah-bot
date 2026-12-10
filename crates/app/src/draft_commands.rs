@@ -5,7 +5,7 @@
 //! and a `&Store`; the commands at the end are thin wrappers that also emit `draft-changed`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cycle_store::{
     Certainty, Cycle, Decision, Draft, Item, ItemType, Language, Participant, ProposedStatus,
@@ -408,6 +408,42 @@ fn resolve_source_speaker(
         }
         return name.clone();
     }
+    if !raw_speaker.contains(':') && !is_colliding(raw_speaker) {
+        if let Some((_, target_num, _)) = parse_raw_diarization_id(raw_speaker) {
+            let mut matched: Option<&str> = None;
+            let mut ambiguous = false;
+            for (voice_id, name) in voice_display {
+                // With a known track only voices of that track can be the speaker.
+                let same_track = |v_track: Option<&str>| {
+                    track.is_empty() || v_track.is_none_or(|t| t.eq_ignore_ascii_case(track))
+                };
+                if parse_raw_diarization_id(voice_id)
+                    .is_some_and(|(vt, num, _)| num == target_num && same_track(vt))
+                {
+                    match matched {
+                        None => matched = Some(name.as_str()),
+                        Some(existing) if existing == name.as_str() => {}
+                        Some(_) => {
+                            ambiguous = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ambiguous {
+                if let Some(name) = matched {
+                    if let Some(formatted) = format_raw_speaker_label(
+                        name,
+                        track,
+                        is_colliding(name) || is_colliding(raw_speaker),
+                    ) {
+                        return formatted;
+                    }
+                    return name.to_string();
+                }
+            }
+        }
+    }
     if let Some(labels) = transcript_labels {
         if let Some(label) = lookup_by_speaker_or_track(labels, raw_speaker, track) {
             if let Some(formatted) = format_raw_speaker_label(
@@ -524,13 +560,36 @@ fn resolve_view_source_speakers_with_store(
 /// The view with its `locked` flag, `skip_tasks` filtering, and resolved source speaker names.
 fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResult<DraftView> {
     let dir = meeting_dir(state, meeting_id).ok();
-    let (locked, skip_tasks, voices, participants) = state.with_store(|s| {
+    let root = state.recordings_root().ok();
+    let (locked, skip_tasks, voices, participants, bundle) = state.with_store(|s| {
         let locked = publishers::flow::is_locked(s, meeting_id)?;
         let skip_tasks = s.meeting_skip_tasks(meeting_id)?;
         let voices = s.list_meeting_voices(meeting_id)?;
         let participants = s.list_participants()?;
-        Ok::<_, store::StoreError>((locked, skip_tasks, voices, participants))
+        let bundle = root
+            .as_deref()
+            .and_then(|r| crate::speaker_commands::collect_meeting_sync_bundle(s, meeting_id, r));
+        Ok::<_, store::StoreError>((locked, skip_tasks, voices, participants, bundle))
     })?;
+    // Names are applied in memory (nothing is written), so a locked draft shows the current
+    // speaker names too while the published data stays as it was sent.
+    if let (Some(bundle), Some(d)) = (bundle.as_ref(), dir.as_deref()) {
+        let files = DraftFiles::new(d);
+        if let Ok(mut draft) = files.load() {
+            if crate::speaker_commands::refresh_draft_from_bundle(bundle, &mut draft) {
+                if skip_tasks {
+                    queue::draft::filter_tasks_from_draft(&mut draft);
+                }
+                view = view_of_with_participants(
+                    &state.cycle_repos(),
+                    &participants,
+                    d,
+                    &draft,
+                    &files,
+                )?;
+            }
+        }
+    }
     if skip_tasks
         && view
             .draft
@@ -797,6 +856,14 @@ pub fn load_view_with_participants(
     view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
 }
 
+/// The recordings root a meeting directory lives under (the directory minus the meeting's
+/// relative `dir`).
+fn store_meeting_root(store: &Store, meeting_id: &str, meeting_dir: &Path) -> Option<PathBuf> {
+    let details = store.get_meeting(meeting_id).ok().flatten()?;
+    let depth = Path::new(&details.meeting.dir).components().count();
+    meeting_dir.ancestors().nth(depth).map(Path::to_path_buf)
+}
+
 /// Same as [`load_view_with_participants`], fetching store participants from `store` and
 /// applying non-destructive `skip_tasks` filtering when enabled on the meeting.
 pub fn load_view_with_store(
@@ -808,6 +875,15 @@ pub fn load_view_with_store(
     let files = DraftFiles::new(meeting_dir);
     let mut draft = files.load().map_err(draft_error)?;
     let meeting_id = draft.meeting_id.clone();
+    // Speaker names are applied in memory only: a locked (published) draft stays untouched on
+    // disk, yet the view and the exported report show the current names.
+    if let Some(root) = store_meeting_root(store, &meeting_id, meeting_dir) {
+        if let Some(bundle) =
+            crate::speaker_commands::collect_meeting_sync_bundle(store, &meeting_id, &root)
+        {
+            crate::speaker_commands::refresh_draft_from_bundle(&bundle, &mut draft);
+        }
+    }
     if store.meeting_skip_tasks(&meeting_id)? {
         queue::draft::filter_tasks_from_draft(&mut draft);
     }

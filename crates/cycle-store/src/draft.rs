@@ -345,11 +345,13 @@ impl Draft {
             }
 
             // 1. Re-resolve spoken `assignee_name` (including generic speaker labels like
-            //    "Speaker_01" and compound "Aleks i Paulina") against the current participants.
+            //    "Speaker_01", "Speaker 4", and compound "Aleks i Paulina") against confirmed
+            //    voices and current participants. Check placeholder-to-voice BEFORE label
+            //    substitution so a diarization placeholder still resolves directly to its exact
+            //    participant id even when participant names are ambiguous or incomplete.
             if let Some(raw_name) = item.assignee_name.clone() {
-                let substituted_name = substitute_labels(&raw_name, ctx.replacements);
-                let parts = split_person_names(&substituted_name);
-                if !parts.is_empty() {
+                let orig_parts = split_person_names(&raw_name);
+                if !orig_parts.is_empty() {
                     let mut ids: Vec<String> = item
                         .effective_assignees()
                         .into_iter()
@@ -357,18 +359,40 @@ impl Draft {
                         .collect();
                     let mut remaining: Vec<String> = Vec::new();
                     let mut matched_any = false;
-                    for part in parts {
-                        if let Some(pid) =
-                            match_participant_name(&part, ctx.participants).or_else(|| {
-                                match_speaker_placeholder_to_voice(&part, ctx.voice_to_participant)
-                            })
-                        {
+                    for orig_part in orig_parts {
+                        if let Some(pid) = match_speaker_placeholder_to_voice(
+                            &orig_part,
+                            ctx.voice_to_participant,
+                            ctx.colliding_numbers,
+                        ) {
                             if !ids.iter().any(|x| x == &pid) {
                                 ids.push(pid);
                             }
                             matched_any = true;
-                        } else {
-                            remaining.push(part);
+                            continue;
+                        }
+                        let substituted_part = substitute_labels(&orig_part, ctx.replacements);
+                        let sub_parts = split_person_names(&substituted_part);
+                        if sub_parts.is_empty() {
+                            continue;
+                        }
+                        for part in sub_parts {
+                            if let Some(pid) = match_participant_name(&part, ctx.participants)
+                                .or_else(|| {
+                                    match_speaker_placeholder_to_voice(
+                                        &part,
+                                        ctx.voice_to_participant,
+                                        ctx.colliding_numbers,
+                                    )
+                                })
+                            {
+                                if !ids.iter().any(|x| x == &pid) {
+                                    ids.push(pid);
+                                }
+                                matched_any = true;
+                            } else {
+                                remaining.push(part);
+                            }
                         }
                     }
                     let new_assignee_name = if remaining.is_empty() {
@@ -403,24 +427,30 @@ impl Draft {
                 }
             }
 
-            // 2. Re-resolve unassigned task whose speaker is now named.
-            if item.assignee.is_none() && item.assignees.is_empty() && item.assignee_name.is_none()
-            {
+            // 2. Re-resolve unassigned task whose speaker is now named (including tasks carrying
+            //    a speaker placeholder in `assignee_name` that refers to the source speaker).
+            if item.assignee.is_none() && item.assignees.is_empty() {
                 if let Some(src) = &item.source {
-                    if let Some(pid) = ctx.voice_to_participant.get(&src.speaker) {
-                        let first_person = is_first_person_commitment(&src.quote);
-                        let warned_speaker =
-                            speaker_warning_spans.contains(&(src.t_start_ms, src.t_end_ms));
-                        if first_person || warned_speaker {
-                            item.assignee = Some(pid.clone());
-                            item.assignees.clear();
-                            item.assignee_name = None;
-                            item.certainty.assignee = if first_person {
-                                CertaintyLevel::Stated
-                            } else {
-                                CertaintyLevel::Inferred
-                            };
-                            changed = true;
+                    let placeholder_matches_source = item
+                        .assignee_name
+                        .as_deref()
+                        .is_none_or(|n| placeholder_matches_source_speaker(n, &src.speaker));
+                    if placeholder_matches_source {
+                        if let Some(pid) = ctx.voice_to_participant.get(&src.speaker) {
+                            let first_person = is_first_person_commitment(&src.quote);
+                            let warned_speaker =
+                                speaker_warning_spans.contains(&(src.t_start_ms, src.t_end_ms));
+                            if first_person || warned_speaker {
+                                item.assignee = Some(pid.clone());
+                                item.assignees.clear();
+                                item.assignee_name = None;
+                                item.certainty.assignee = if first_person {
+                                    CertaintyLevel::Stated
+                                } else {
+                                    CertaintyLevel::Inferred
+                                };
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -499,6 +529,10 @@ pub struct SpeakerRefreshContext<'a> {
     pub participants: &'a [(String, String)],
     /// Whether `short_title` may be updated (false when the meeting title was hand-edited).
     pub update_short_title: bool,
+    /// Diarization numbers shared by more than one distinct speaker (e.g. `system:SPEAKER_01`
+    /// named and `mic:SPEAKER_01` not). A bare placeholder with such a number is ambiguous and
+    /// never resolved to a single voice.
+    pub colliding_numbers: &'a HashSet<u32>,
 }
 
 /// Parses generic numbered speaker placeholders like `Speaker_12`, `sys:SPEAKER_01`,
@@ -538,6 +572,7 @@ fn parse_speaker_placeholder(label: &str) -> Option<(Option<&str>, char, &str)> 
 fn match_speaker_placeholder_to_voice(
     placeholder: &str,
     voice_to_participant: &HashMap<String, String>,
+    colliding_numbers: &HashSet<u32>,
 ) -> Option<String> {
     let trimmed = placeholder.trim();
     if let Some((_, pid)) = voice_to_participant
@@ -552,6 +587,9 @@ fn match_speaker_placeholder_to_voice(
         return None;
     }
     let p_num: u32 = p_digits.parse().ok()?;
+    if p_track.is_none() && colliding_numbers.contains(&p_num) {
+        return None;
+    }
     let mut matched: Option<&str> = None;
     for (voice_id, pid) in voice_to_participant {
         let Some((v_track, _, v_digits)) = parse_speaker_placeholder(voice_id) else {
@@ -572,6 +610,43 @@ fn match_speaker_placeholder_to_voice(
         }
     }
     matched.map(str::to_string)
+}
+
+/// Whether `assignee_name` is a single speaker placeholder compatible with `src_speaker`.
+///
+/// - A 1-based localized space label (`"Speaker 4"`, `"Mówca 2"`) has no diarization index of
+///   its own and is treated as compatible with `src_speaker` (the caller separately verifies
+///   a first-person commitment or unrecognized-speaker warning on that fragment).
+/// - A 0-based diarization placeholder (`"Speaker_01"`, `"sys:Speaker_01"`) is compatible only
+///   when its diarization number (and optional track prefix) matches `src_speaker`, preventing
+///   Speaker A from stealing a task assigned to unnamed Speaker B.
+fn placeholder_matches_source_speaker(assignee_name: &str, src_speaker: &str) -> bool {
+    let trimmed = assignee_name.trim();
+    if trimmed.eq_ignore_ascii_case(src_speaker.trim()) {
+        return true;
+    }
+    let Some((p_track, sep, p_digits)) = parse_speaker_placeholder(trimmed) else {
+        return false;
+    };
+    if p_track.is_none() && sep == ' ' && !p_digits.starts_with('0') {
+        return true;
+    }
+    let Ok(p_num) = p_digits.parse::<u32>() else {
+        return false;
+    };
+    let Some((s_track, s_sep, s_digits)) = parse_speaker_placeholder(src_speaker) else {
+        return false;
+    };
+    if s_track.is_none() && s_sep == ' ' && !s_digits.starts_with('0') {
+        return false;
+    }
+    if s_digits.parse::<u32>().ok() != Some(p_num) {
+        return false;
+    }
+    if let Some(pt) = p_track {
+        return s_track.is_some_and(|st| st.eq_ignore_ascii_case(pt));
+    }
+    true
 }
 
 /// Lowercases, collapses whitespace, and folds Polish diacritics to ASCII.
@@ -1113,6 +1188,7 @@ mod tests {
             previous_voice_to_participant: &previous,
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
         assert!(d.refresh_after_speaker_change(&ctx));
         assert_eq!(d.items[0].assignee.as_deref(), Some("paulina"));
@@ -1123,6 +1199,7 @@ mod tests {
             previous_voice_to_participant: &current,
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
         assert!(d.refresh_after_speaker_change(&ctx_back));
         assert_eq!(d.items[0].assignee.as_deref(), Some("aleks"));
@@ -1157,6 +1234,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
         d.refresh_after_speaker_change(&ctx);
         assert_eq!(d.items[0].assignee, None);
@@ -1227,6 +1305,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: true,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1303,6 +1382,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: true,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1352,6 +1432,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1413,6 +1494,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &[],
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1463,6 +1545,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1499,6 +1582,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(!d.refresh_after_speaker_change(&ctx));
@@ -1517,6 +1601,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants_both,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx2));
@@ -1550,6 +1635,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1585,6 +1671,7 @@ mod tests {
             previous_voice_to_participant: &HashMap::new(),
             participants: &participants,
             update_short_title: false,
+            colliding_numbers: &HashSet::new(),
         };
 
         assert!(d.refresh_after_speaker_change(&ctx));
@@ -1594,5 +1681,98 @@ mod tests {
         // Track-prefixed placeholder resolves deterministically.
         assert_eq!(d.items[1].assignee.as_deref(), Some("bob"));
         assert_eq!(d.items[1].assignee_name, None);
+    }
+
+    #[test]
+    fn refresh_bare_placeholder_is_not_resolved_when_its_number_collides_with_an_unnamed_voice() {
+        // system:SPEAKER_01 is named, mic:SPEAKER_01 is not: a bare "Speaker_01" could be either.
+        let mut bare = item("i001", ItemType::Task, "Bare placeholder");
+        bare.assignee = None;
+        bare.assignee_name = Some("Speaker_01".into());
+        let mut prefixed = item("i002", ItemType::Task, "Prefixed placeholder");
+        prefixed.assignee = None;
+        prefixed.assignee_name = Some("system:Speaker_01".into());
+        let mut d = draft(vec![bare, prefixed]);
+
+        let voice_map = HashMap::from([("system:SPEAKER_01".to_string(), "alice".to_string())]);
+        let participants = vec![("alice".to_string(), "Alice Example".to_string())];
+        let colliding = HashSet::from([1u32]);
+        let ctx = SpeakerRefreshContext {
+            replacements: &[],
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+            colliding_numbers: &colliding,
+        };
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.items[0].assignee, None);
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Speaker_01"));
+        assert_eq!(d.items[1].assignee.as_deref(), Some("alice"));
+        assert_eq!(d.items[1].assignee_name, None);
+    }
+
+    #[test]
+    fn refresh_resolves_localized_placeholder_via_source_and_ambiguous_name_via_voice_map() {
+        // 1) Localized "Speaker 4" placeholder on a first-person task resolves via source.speaker
+        //    even when replacements do not carry "Speaker 4".
+        let mut localized = item("i001", ItemType::Task, "Prepare the presentation");
+        localized.assignee = None;
+        localized.assignee_name = Some("Speaker 4".into());
+        localized.certainty.assignee = CertaintyLevel::Unknown;
+        localized.source = Some(Source {
+            track: "system".into(),
+            speaker: "system:SPEAKER_03".into(),
+            t_start_ms: 1_000,
+            t_end_ms: 4_000,
+            quote: "I will prepare the presentation.".into(),
+            verified: true,
+            match_score: 0.95,
+        });
+
+        // 2) Diarization placeholder "Speaker_01" resolves directly via voice_to_participant
+        //    BEFORE label substitution, even when participant display names are duplicated.
+        let mut ambiguous = item("i002", ItemType::Task, "Deploy the service");
+        ambiguous.assignee = None;
+        ambiguous.assignee_name = Some("Speaker_01".into());
+        ambiguous.certainty.assignee = CertaintyLevel::Unknown;
+
+        // 3) Unnamed speaker placeholder "Speaker_02" stays as label until that speaker is named.
+        let mut unnamed = item("i003", ItemType::Task, "Write release notes");
+        unnamed.assignee = None;
+        unnamed.assignee_name = Some("Speaker_02".into());
+        unnamed.certainty.assignee = CertaintyLevel::Unknown;
+
+        let mut d = draft(vec![localized, ambiguous, unnamed]);
+
+        let mut voice_map = HashMap::new();
+        voice_map.insert("system:SPEAKER_03".to_string(), "jan".to_string());
+        voice_map.insert("system:SPEAKER_01".to_string(), "alice-1".to_string());
+        let participants = vec![
+            ("jan".to_string(), "Jan Kowalski".to_string()),
+            ("alice-1".to_string(), "Alice".to_string()),
+            ("alice-2".to_string(), "Alice".to_string()),
+        ];
+        let replacements = vec![("Speaker_01".to_string(), "Alice".to_string())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+            colliding_numbers: &HashSet::new(),
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.items[0].assignee.as_deref(), Some("jan"));
+        assert_eq!(d.items[0].assignee_name, None);
+        assert_eq!(d.items[0].certainty.assignee, CertaintyLevel::Stated);
+
+        assert_eq!(d.items[1].assignee.as_deref(), Some("alice-1"));
+        assert_eq!(d.items[1].assignee_name, None);
+        assert_eq!(d.items[1].certainty.assignee, CertaintyLevel::Inferred);
+
+        assert_eq!(d.items[2].assignee, None);
+        assert_eq!(d.items[2].assignee_name.as_deref(), Some("Speaker_02"));
     }
 }
