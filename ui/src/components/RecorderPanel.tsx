@@ -388,7 +388,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       </div>
 
       {!recording && continueTarget && (
-        <div className="panel quiet" role="status">
+        <div className="panel quiet recorder-continue-panel" role="status">
           <div
             className="panel-body"
             style={{
@@ -412,7 +412,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
       )}
 
       {!recording && !continueTarget && (
-        <div className="panel quiet">
+        <div className="panel quiet recorder-config-panel">
           <div className="panel-body">
             <div className="recorder-config-grid">
               {noCycles ? (

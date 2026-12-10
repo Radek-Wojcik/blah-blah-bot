@@ -735,7 +735,7 @@ mod tests {
         let inbox_source = |id: &str| -> Result<Option<CycleData>, RunError> {
             Ok((id == cycle_store::INBOX_ID).then(|| {
                 let mut data = cycle_data(vec![]);
-                data.cycle = Cycle::new(cycle_store::INBOX_ID, "Inbox");
+                data.cycle = Cycle::new(cycle_store::INBOX_ID, cycle_store::INBOX_NAME);
                 // A stale style must not reach the model either.
                 data.cycle.report.style = Some(cycle_store::ProjectStyle::default());
                 data

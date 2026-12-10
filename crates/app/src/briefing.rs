@@ -533,9 +533,10 @@ pub fn build_briefing_scoped(
         groups = only_owner(groups, owner);
         done_groups = only_owner(done_groups, owner);
         if owner.is_none() {
-            warnings.push(
-                "set yourself as the owner in Speakers to see your tasks in the Inbox".to_string(),
-            );
+            warnings.push(format!(
+                "set yourself as the owner in Speakers to see your tasks in {}",
+                cycle_store::INBOX_NAME
+            ));
         }
     }
     if cycle_store::is_inbox(cycle_id) {

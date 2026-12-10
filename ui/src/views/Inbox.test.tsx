@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
+import { INBOX_CYCLE_ID, INBOX_CYCLE_NAME } from "../cycles";
 import type { Backend } from "../ipc/backend";
 import { createMockBackend } from "../ipc/mock";
 import { ProjectDetailView } from "./ProjectDetail";
@@ -33,22 +34,26 @@ async function flush(rounds = 6) {
   }
 }
 
-/** A mock backend that has an Inbox project, listed last on purpose. */
+/** A mock backend that has the default local project (`inbox`), listed last on purpose. */
 async function backendWithInbox(): Promise<Backend> {
   const base = createMockBackend({ clockRate: 0 });
-  await base.createCycle("inbox", "Inbox");
+  await base.createCycle(INBOX_CYCLE_ID, INBOX_CYCLE_NAME);
   return {
     ...base,
     listCycles: async () => {
       const list = await base.listCycles();
-      return [...list.filter((c) => c.id !== "inbox"), ...list.filter((c) => c.id === "inbox")];
+      return [
+        ...list.filter((c) => c.id !== INBOX_CYCLE_ID),
+        ...list.filter((c) => c.id === INBOX_CYCLE_ID),
+      ];
     },
   };
 }
 
-describe("the Inbox project", () => {
+describe("the Default (no context) project", () => {
   it("is listed first with a hint and cannot be moved", async () => {
     const backend = await backendWithInbox();
+    const setOrderSpy = vi.spyOn(backend, "setProjectOrder");
     await act(async () => {
       root.render(
         <BackendProvider value={backend}>
@@ -58,19 +63,74 @@ describe("the Inbox project", () => {
     });
     await flush();
 
-    const titles = Array.from(host.querySelectorAll("ul[aria-label='Projects'] > li h3")).map(
-      (h) => h.textContent ?? "",
+    const titles = Array.from(host.querySelectorAll("ul[aria-label='Projects'] > li h3")).map((h) =>
+      (h.textContent ?? "").replace(/\s+/g, " ").trim(),
     );
-    expect(titles[0]).toContain("Inbox");
-    expect(titles[0]).toContain("Default");
+    expect(titles[0]).toBe("Default (no context)");
     expect(host.querySelector("[data-testid='inbox-hint']")?.textContent).toBe(INBOX_HINT);
 
-    const inboxCard = host.querySelector('article[aria-label="Project Inbox"]')!;
-    expect(inboxCard.querySelector('button[aria-label^="Move"]')).toBeNull();
-    expect(inboxCard.closest("li")?.getAttribute("draggable")).toBe("false");
-    // The first movable project cannot go above the Inbox.
-    const up = host.querySelector<HTMLButtonElement>('button[aria-label="Move Nomad rover up"]');
-    expect(up?.disabled).toBe(true);
+    const inboxCard = host.querySelector('article[aria-label="Project Default (no context)"]')!;
+    expect(inboxCard).not.toBeNull();
+    expect(inboxCard.querySelector("button.project-drag-handle")).toBeNull();
+    expect(inboxCard.closest("li")?.getAttribute("data-movable")).toBe("false");
+
+    // The first movable project cannot go above Default (no context) via Alt+ArrowUp.
+    const firstMovableHandle = host.querySelector<HTMLButtonElement>(
+      'button.project-drag-handle[aria-label="Reorder Nomad rover"]',
+    )!;
+    expect(firstMovableHandle).not.toBeNull();
+    await act(async () => {
+      firstMovableHandle.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true }),
+      );
+    });
+    await flush();
+    expect(setOrderSpy).not.toHaveBeenCalled();
+
+    // Dragging a movable project onto the default project is not allowed and never persists.
+    const list = host.querySelector<HTMLUListElement>("ul[aria-label='Projects']")!;
+    const items = Array.from(list.querySelectorAll<HTMLLIElement>(":scope > li"));
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: items.length * 360,
+      bottom: 200,
+      width: items.length * 360,
+      height: 200,
+      toJSON: () => ({}),
+    });
+    items.forEach((li, idx) => {
+      vi.spyOn(li, "getBoundingClientRect").mockReturnValue({
+        x: idx * 360,
+        y: 0,
+        left: idx * 360,
+        top: 0,
+        right: idx * 360 + 340,
+        bottom: 200,
+        width: 340,
+        height: 200,
+        toJSON: () => ({}),
+      });
+    });
+    const pointerEvt = (type: string, clientX: number, clientY: number) => {
+      const Ctor = typeof PointerEvent !== "undefined" ? PointerEvent : MouseEvent;
+      const evt = new Ctor(type, { bubbles: true, cancelable: true, button: 0, clientX, clientY });
+      Object.defineProperty(evt, "pointerId", { value: 1 });
+      return evt;
+    };
+    await act(async () => {
+      firstMovableHandle.dispatchEvent(pointerEvt("pointerdown", 400, 20));
+      window.dispatchEvent(pointerEvt("pointermove", 100, 100));
+    });
+    expect(items[0].classList.contains("project-card-dragover-before")).toBe(false);
+    expect(items[0].classList.contains("project-card-dragover-after")).toBe(false);
+    await act(async () => {
+      window.dispatchEvent(pointerEvt("pointerup", 100, 100));
+    });
+    await flush();
+    expect(setOrderSpy).not.toHaveBeenCalled();
   });
 
   it("shows only the tasks, with no discussion topics and no GitHub controls", async () => {
@@ -107,6 +167,7 @@ describe("the Inbox project", () => {
     const tabs = Array.from(host.querySelectorAll('[role="tab"]')).map((t) => t.textContent);
     expect(tabs).not.toContain("Integrations");
     expect(host.querySelector("fieldset.danger-zone")).toBeNull();
+    expect(host.textContent).toContain("The default project is for one-off meetings");
     expect(host.textContent).toContain("cannot be deleted");
 
     const reportTab = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(

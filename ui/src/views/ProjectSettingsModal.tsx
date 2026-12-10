@@ -905,8 +905,9 @@ export function ProjectSettingsModal({
 
       {tab === "local" && isInbox && (
         <p className="section-hint" role="note">
-          The Inbox is for one-off meetings: nothing is published, nothing is carried from earlier
-          recordings and only your tasks are listed. You can rename it, but it cannot be deleted.
+          The default project is for one-off meetings: notes do not link to each other, nothing is
+          published, nothing is carried from earlier recordings and only your tasks are listed. You
+          can rename it, but it cannot be deleted.
         </p>
       )}
 

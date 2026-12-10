@@ -773,7 +773,10 @@ impl Publishing {
         if cycle_store::is_inbox(&loaded.draft.cycle) {
             return Err(IpcError::new(
                 "inbox",
-                "meetings of the Inbox project stay on this computer and are not published",
+                format!(
+                    "meetings of the {} project stay on this computer and are not published",
+                    cycle_store::INBOX_NAME
+                ),
             ));
         }
         self.with_store_ipc(|s| ensure_draft_idle(s, meeting_id))?;
