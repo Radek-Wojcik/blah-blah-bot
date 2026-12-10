@@ -392,7 +392,22 @@ pub fn stage_local_drafts(
         }
         let folder = target.join(&meeting.id);
         fs::create_dir_all(&folder).map_err(err)?;
-        fs::copy(&draft, folder.join("meeting.json")).map_err(err)?;
+        if store.meeting_skip_tasks(&meeting.id).map_err(err)? {
+            // "Don't create tasks": the next meeting's context must not list its tasks.
+            // The draft on disk stays untouched; only the staged copy is filtered.
+            let text = fs::read_to_string(&draft).map_err(err)?;
+            let staged = match cycle_store::Draft::from_json_str(&text) {
+                Ok(mut d) => {
+                    crate::draft::filter_tasks_from_draft(&mut d);
+                    serde_json::to_string_pretty(&d.to_value()).map_err(err)?
+                }
+                // A draft that does not parse is copied as is, like before.
+                Err(_) => text,
+            };
+            fs::write(folder.join("meeting.json"), staged).map_err(err)?;
+        } else {
+            fs::copy(&draft, folder.join("meeting.json")).map_err(err)?;
+        }
         // The corrections written after the meeting was published (published or not yet).
         let corrections = meeting_root
             .join(&meeting.dir)
@@ -785,6 +800,30 @@ mod tests {
         assert_eq!(n, 1);
         assert!(!target.join("stale").exists());
         assert!(target.join("old/meeting.json").is_file());
+    }
+
+    #[test]
+    fn staging_filters_tasks_of_a_skip_tasks_meeting_but_not_the_file_on_disk() {
+        let lab = lab();
+        lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
+        lab.meeting("now", NOON, Some("TEAM"));
+        fs::write(lab.work("old").join("draft.json"), DRAFT).unwrap();
+        let target = lab.work("now").join(PREVIOUS_DIR);
+        let count_tasks = |p: &Path| {
+            let d = Draft::from_json_str(&fs::read_to_string(p).unwrap()).unwrap();
+            d.items
+                .iter()
+                .filter(|i| i.item_type == cycle_store::ItemType::Task)
+                .count()
+        };
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        let with_tasks = count_tasks(&target.join("old/meeting.json"));
+        assert!(with_tasks > 0, "the fixture has tasks");
+
+        lab.store.set_meeting_skip_tasks("old", true).unwrap();
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        assert_eq!(count_tasks(&target.join("old/meeting.json")), 0);
+        assert_eq!(count_tasks(&lab.work("old").join("draft.json")), with_tasks);
     }
 
     #[test]

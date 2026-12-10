@@ -412,15 +412,10 @@ pub struct ModelStatus {
     pub size_mb: Option<u64>,
 }
 
-const MODEL_INFO: [(&str, &str, bool); 4] = [
+const MODEL_INFO: [(&str, &str, bool); 3] = [
     (
         "whisper-turbo",
         "Whisper large-v3-turbo (speech recognition)",
-        false,
-    ),
-    (
-        "whisper-large-v3",
-        "Whisper large-v3 (speech recognition, optional)",
         false,
     ),
     ("diarization", "pyannote community-1 (speakers)", true),
@@ -3647,7 +3642,9 @@ mod tests {
         states.insert("vision".to_string(), ModelCacheState::Older);
 
         let list = build_model_statuses(&states);
+        assert_eq!(list.len(), 3);
         let by_key: HashMap<_, _> = list.iter().map(|m| (m.key.as_str(), m)).collect();
+        assert!(!by_key.contains_key("whisper-large-v3"));
         assert_eq!(by_key["whisper-turbo"].status, ModelCacheState::Ready);
         assert!(by_key["whisper-turbo"].cached);
         assert_eq!(by_key["vision"].status, ModelCacheState::Older);
@@ -4106,6 +4103,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder.start(dir.path(), req, report).unwrap();
         let meeting_id = recorder.stop().unwrap();
@@ -4146,6 +4144,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         let report = store::ReportSettings {
             cycle_id: Some("NOMAD".into()),
@@ -4214,6 +4213,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(dir.path(), req, store::ReportSettings::default())
@@ -4268,6 +4268,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         let report = store::ReportSettings {
             cycle_id: Some("NOMAD".into()),
@@ -4334,6 +4335,7 @@ mod tests {
             source_ids: vec!["tone:220".into()],
             report: None,
             use_last_report: false,
+            skip_tasks: false,
         };
         recorder
             .start(

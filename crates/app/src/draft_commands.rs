@@ -1289,7 +1289,7 @@ pub fn render_variant(
     meeting_dir: &Path,
     variant: &str,
 ) -> IpcResult<String> {
-    render_variant_with_participants(repos, &[], meeting_dir, variant)
+    render_variant_with_participants(repos, &[], meeting_dir, variant, false)
 }
 
 /// Same as [`render_variant_with_participants`], fetching store participants from `store`.
@@ -1301,7 +1301,11 @@ pub fn render_variant_with_store(
     variant: &str,
 ) -> IpcResult<String> {
     let store_people = store.list_participants()?;
-    render_variant_with_participants(repos, &store_people, meeting_dir, variant)
+    let skip_tasks = match DraftFiles::new(meeting_dir).load() {
+        Ok(d) => store.meeting_skip_tasks(&d.meeting_id)?,
+        Err(_) => false,
+    };
+    render_variant_with_participants(repos, &store_people, meeting_dir, variant, skip_tasks)
 }
 
 /// Renders the report variant using pre-fetched store participants (so callers do not hold
@@ -1311,13 +1315,18 @@ pub fn render_variant_with_participants(
     store_people: &[ParticipantInfo],
     meeting_dir: &Path,
     variant: &str,
+    skip_tasks: bool,
 ) -> IpcResult<String> {
     let variant = match variant {
         "markdown" => Variant::Markdown,
         "chat" => Variant::Chat,
         _ => return Err(IpcError::new("invalid", "the variant is markdown or chat")),
     };
-    let draft = DraftFiles::new(meeting_dir).load().map_err(draft_error)?;
+    let mut draft = DraftFiles::new(meeting_dir).load().map_err(draft_error)?;
+    if skip_tasks {
+        // "Don't create tasks": the rendered report has no task section either.
+        queue::draft::filter_tasks_from_draft(&mut draft);
+    }
     let located = cycles::locate(repos, &draft.cycle)?;
     let base = participants_of(located.as_ref());
     let participants = render_participants(&base, store_people);
@@ -1598,7 +1607,8 @@ pub fn render_report(
     let repos = state.cycle_repos();
     let dir = meeting_dir(&state, &meeting_id)?;
     let store_people = state.with_store(|s| s.list_participants())?;
-    render_variant_with_participants(&repos, &store_people, &dir, &variant)
+    let skip_tasks = state.with_store(|s| s.meeting_skip_tasks(&meeting_id))?;
+    render_variant_with_participants(&repos, &store_people, &dir, &variant, skip_tasks)
 }
 
 // ----- tests -------------------------------------------------------------------------------
@@ -2875,6 +2885,32 @@ mod tests {
             view.draft.items[0].source.as_ref().unwrap().speaker,
             "Speaker 6"
         );
+    }
+
+    #[test]
+    fn render_variant_with_store_omits_task_text_when_skip_tasks_is_enabled() {
+        let (lab, dir) = lab_with_draft();
+        let draft = DraftFiles::new(&dir).load().unwrap();
+        let meeting_id = draft.meeting_id.clone();
+        let task_text = draft
+            .items
+            .iter()
+            .find(|i| i.item_type == ItemType::Task)
+            .map(|i| i.text.clone())
+            .expect("the fixture has a task");
+        let _ = lab.store.create_meeting(&store::Meeting {
+            id: meeting_id.clone(),
+            title: "Sync".into(),
+            started_unix_ms: 1_700_000_000_000,
+            duration_ms: Some(60_000),
+            state: store::MeetingState::Stopped,
+            dir: meeting_id.clone(),
+        });
+        let before = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        assert!(before.contains(&task_text));
+        lab.store.set_meeting_skip_tasks(&meeting_id, true).unwrap();
+        let after = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        assert!(!after.contains(&task_text), "{after}");
     }
 
     #[test]

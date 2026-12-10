@@ -51,14 +51,6 @@ MODELS: dict[str, ModelSpec] = {
         False,
         "MIT",
     ),
-    "whisper-large-v3": ModelSpec(
-        "whisper-large-v3",
-        "Systran/faster-whisper-large-v3",
-        "edaa852ec7e145841d8ffdb056a99866b5f0a478",
-        WHISPER_FILES,
-        False,
-        "MIT",
-    ),
     "diarization": ModelSpec(
         "diarization",
         "pyannote/speaker-diarization-community-1",
@@ -143,7 +135,8 @@ def _snapshot_complete(
 
 
 def asr_key(asr_model: str) -> str:
-    return "whisper-large-v3" if asr_model == "large-v3" else "whisper-turbo"
+    del asr_model
+    return "whisper-turbo"
 
 
 def local_path(key: str) -> Path:

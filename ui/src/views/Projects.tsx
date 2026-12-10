@@ -580,52 +580,71 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
           No projects yet. Click &ldquo;New Project&rdquo; to set up your first meeting workspace.
         </p>
       ) : (
-        <ul
-          ref={listRef}
-          className={draggedId ? "cards cards-dragging" : "cards"}
-          aria-label="Projects"
-        >
-          {orderedCycles.map((c, index) => {
-            const b = briefings[c.id];
-            const summaryText = b
-              ? summaryLine(b)
-              : c.defaultMode
-                ? `Default layout: ${MODE_NAMES[c.defaultMode]}`
-                : "Project configuration needs attention";
-            const updatedText = c.stateAsOf ? `Updated ${c.stateAsOf}` : "Local project";
-            const isInbox = isInboxCycle(c.id);
-            const movableCount = orderedCycles.filter((item) => !isInboxCycle(item.id)).length;
-            // The default project stays first and cannot be moved; the others move among themselves.
-            const canReorder = movableCount > 1 && !isInbox;
-            const firstMovable = isInboxCycle(orderedCycles[0]?.id) ? 1 : 0;
-            const currentIds = orderedCycles.map((item) => item.id);
-            const draggedIndex = draggedId ? currentIds.indexOf(draggedId) : -1;
-            const isDropTarget = dragOverId === c.id && draggedId !== null && draggedId !== c.id;
-            const dropDirection =
-              isDropTarget && draggedIndex !== -1
-                ? draggedIndex > index
+        <>
+          {orderedCycles.filter((item) => !isInboxCycle(item.id)).length > 1 && (
+            <p className="projects-reorder-hint">
+              Drag <span aria-hidden="true">⋮⋮</span> or focus a handle and press{" "}
+              <kbd>Alt+Arrows</kbd> to reorder projects.
+            </p>
+          )}
+          <ul
+            ref={listRef}
+            className={draggedId ? "cards cards-dragging" : "cards"}
+            aria-label="Projects"
+          >
+            {orderedCycles.map((c, index) => {
+              const b = briefings[c.id];
+              const summaryText = b
+                ? summaryLine(b)
+                : c.defaultMode
+                  ? `Default layout: ${MODE_NAMES[c.defaultMode]}`
+                  : "Project configuration needs attention";
+              const updatedText = c.stateAsOf ? `Updated ${c.stateAsOf}` : "Local project";
+              const isInbox = isInboxCycle(c.id);
+              const movableCount = orderedCycles.filter((item) => !isInboxCycle(item.id)).length;
+              // The default project stays first and cannot be moved; the others move among themselves.
+              const canReorder = movableCount > 1 && !isInbox;
+              const firstMovable = isInboxCycle(orderedCycles[0]?.id) ? 1 : 0;
+              const currentIds = orderedCycles.map((item) => item.id);
+              const draggedIndex = draggedId ? currentIds.indexOf(draggedId) : -1;
+              const isDropTarget = dragOverId === c.id && draggedId !== null && draggedId !== c.id;
+              const dropSide: "before" | "after" | null =
+                isDropTarget && draggedIndex !== -1
+                  ? draggedIndex > index
+                    ? "before"
+                    : "after"
+                  : null;
+              const dropDirection =
+                dropSide === "before"
                   ? "project-card-dragover-before"
-                  : "project-card-dragover-after"
-                : "";
-            const itemClass = [
-              canReorder ? "project-card-item" : "",
-              draggedId === c.id ? "project-card-dragging" : "",
-              dropDirection,
-            ]
-              .filter(Boolean)
-              .join(" ");
-            return (
-              <li
-                key={c.id}
-                className={itemClass || undefined}
-                data-project-id={c.id}
-                data-movable={canReorder ? "true" : "false"}
-              >
-                <article className="panel" aria-label={`Project ${c.name}`}>
-                  <div className="panel-body">
-                    <div className="project-card-head">
-                      {canReorder && (
-                        <span className="project-drag-handle-wrap">
+                  : dropSide === "after"
+                    ? "project-card-dragover-after"
+                    : "";
+              const itemClass = [
+                canReorder ? "project-card-item" : "",
+                draggedId === c.id ? "project-card-dragging" : "",
+                dropDirection,
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return (
+                <li
+                  key={c.id}
+                  className={itemClass || undefined}
+                  data-project-id={c.id}
+                  data-movable={canReorder ? "true" : "false"}
+                >
+                  {dropSide && (
+                    <span
+                      className={`project-drop-indicator project-drop-indicator-${dropSide}`}
+                      data-drop-side={dropSide}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <article className="panel" aria-label={`Project ${c.name}`}>
+                    <div className="panel-body">
+                      <div className="project-card-head">
+                        {canReorder && (
                           <button
                             type="button"
                             className="project-drag-handle"
@@ -652,47 +671,44 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                           >
                             ⋮⋮
                           </button>
-                          <span className="project-drag-hint" aria-hidden="true">
-                            Alt+Arrows to reorder
-                          </span>
-                        </span>
+                        )}
+                        <h3 className="card-title" title={`Project ID: ${c.id}`}>
+                          {c.name}
+                        </h3>
+                        {isInbox && <span className="badge">Default</span>}
+                        {c.offline && <span className="badge badge-job-failed">Offline</span>}
+                        {!c.valid && <span className="badge badge-job-failed">Needs fixing</span>}
+                      </div>
+                      <p className="card-when">
+                        {plural(c.participantsCount, "participant", "participants")} · {updatedText}
+                      </p>
+                      {isInbox && (
+                        <p className="card-when" data-testid="inbox-hint">
+                          {INBOX_HINT}
+                        </p>
                       )}
-                      <h3 className="card-title" title={`Project ID: ${c.id}`}>
-                        {c.name}
-                      </h3>
-                      {isInbox && <span className="badge">Default</span>}
-                      {c.offline && <span className="badge badge-job-failed">Offline</span>}
-                      {!c.valid && <span className="badge badge-job-failed">Needs fixing</span>}
+                      <p className="summary-text">{summaryText}</p>
+                      {!c.valid && c.issues[0] && (
+                        <p className="error">
+                          {c.issues[0].path}: {c.issues[0].message}
+                        </p>
+                      )}
+                      <div className="card-actions">
+                        <button
+                          type="button"
+                          className="btn btn-small btn-record"
+                          onClick={() => onOpenProject(c.id)}
+                        >
+                          Open project
+                        </button>
+                      </div>
                     </div>
-                    <p className="card-when">
-                      {plural(c.participantsCount, "participant", "participants")} · {updatedText}
-                    </p>
-                    {isInbox && (
-                      <p className="card-when" data-testid="inbox-hint">
-                        {INBOX_HINT}
-                      </p>
-                    )}
-                    <p className="summary-text">{summaryText}</p>
-                    {!c.valid && c.issues[0] && (
-                      <p className="error">
-                        {c.issues[0].path}: {c.issues[0].message}
-                      </p>
-                    )}
-                    <div className="card-actions">
-                      <button
-                        type="button"
-                        className="btn btn-small btn-record"
-                        onClick={() => onOpenProject(c.id)}
-                      >
-                        Open project
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              </li>
-            );
-          })}
-        </ul>
+                  </article>
+                </li>
+              );
+            })}
+          </ul>
+        </>
       )}
 
       {standaloneMeetings.length > 0 && (
