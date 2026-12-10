@@ -963,6 +963,178 @@ describe("DraftEditor reordering & section limits", () => {
     expect(bytes.slice(0, 4)).toEqual([0x50, 0x4b, 0x03, 0x04]);
     expect(dialog.textContent).toContain("Saved to C:\\Exports\\sync.xlsx");
   });
+
+  it("N-8: Show all scope toggle lists all project meetings' tasks and marks GitHub-linked tasks done", async () => {
+    const view = makeSectionedView(2);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const briefing = {
+      cycleId: "NOMAD",
+      cycleName: "Nomad",
+      today: "2026-12-10",
+      groups: [
+        {
+          kind: "participant" as const,
+          participantId: "alice",
+          name: "Alice",
+          github: "alice-gh",
+          overdueCount: 0,
+          tasks: [
+            {
+              id: "#12",
+              text: "Order the battery",
+              due: "2026-12-20",
+              overdue: false,
+              source: "issue" as const,
+              issue: 12,
+              url: "https://github.com/org/repo/issues/12",
+              meeting: "2026-12-01",
+              closedByMeeting: null,
+              keys: ["2026-12-01/i1", "draft:m0/i1"],
+            },
+          ],
+        },
+      ],
+      openCount: 1,
+      overdueCount: 0,
+      done: [
+        {
+          id: "2026-11-20/i2",
+          text: "Shipped earlier task",
+          due: null,
+          overdue: false,
+          source: "meeting" as const,
+          issue: null,
+          url: null,
+          meeting: "2026-11-20",
+          closedByMeeting: null,
+          keys: ["draft:m-old/i2"],
+        },
+      ],
+      topics: [],
+      hasRemote: true,
+      stateAsOf: "2026-12-10",
+      offline: false,
+      fromCache: false,
+      pull: null,
+      error: null,
+      warnings: [],
+    };
+    vi.spyOn(backend, "getBriefing").mockResolvedValue(briefing);
+    const setTaskDone = vi.spyOn(backend, "setTaskDone").mockResolvedValue();
+
+    mountEditor(backend);
+    await flush();
+
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all (2)"),
+    )!;
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const scopeGroup = dialog.querySelector('[aria-label="Task scope"]')!;
+    expect(scopeGroup).toBeTruthy();
+
+    const allMeetingsBtn = [...scopeGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "All project meetings",
+    )!;
+    act(() => {
+      allMeetingsBtn.click();
+    });
+    await flush();
+
+    expect(dialog.textContent).toContain("Order the battery");
+    expect(dialog.textContent).toContain("#12");
+    expect(dialog.textContent).toContain("Shipped earlier task");
+
+    // BUG-31 check: strikethrough class is on the text span, not on the outer row wrapping Done badge.
+    const doneBadge = dialog.querySelector(".badge-job-done")!;
+    expect(doneBadge.closest(".brief-done-text")).toBeNull();
+    expect(dialog.querySelector(".brief-done-text")?.textContent).toBe("Shipped earlier task");
+
+    // Mark GitHub-linked task #12 done right from the Show all dialog.
+    const markDoneBtn = dialog.querySelector<HTMLButtonElement>(
+      "button[aria-label='Mark \"Order the battery\" as done']",
+    )!;
+    // A second click while the first is in flight is ignored.
+    act(() => {
+      markDoneBtn.click();
+      markDoneBtn.click();
+    });
+    await flush();
+
+    expect(setTaskDone).toHaveBeenCalledTimes(1);
+    expect(setTaskDone).toHaveBeenCalledWith("NOMAD", "#12", true);
+    // The briefing still lists #12 as open (the sync is not done yet): the click is not lost.
+    expect(
+      dialog.querySelector("button[aria-label='Mark \"Order the battery\" as open']"),
+    ).toBeTruthy();
+  });
+
+  it("keeps the local state when the GitHub sync of Mark done fails after the local save", async () => {
+    const view = makeSectionedView(2);
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const taskId = view.draft.items.find((i) => i.type === "task")?.id;
+    const makeBriefing = (done: boolean) => ({
+      cycleId: "NOMAD",
+      cycleName: "Nomad",
+      today: "2026-12-10",
+      groups: [],
+      openCount: 0,
+      overdueCount: 0,
+      done: done
+        ? [
+            {
+              id: `draft:${view.draft.meetingId}/${taskId}`,
+              text: "T",
+              due: null,
+              overdue: false,
+              source: "draft" as const,
+              issue: null,
+              url: null,
+              meeting: null,
+              closedByMeeting: null,
+              keys: [`draft:${view.draft.meetingId}/${taskId}`],
+            },
+          ]
+        : [],
+      topics: [],
+      hasRemote: true,
+      stateAsOf: "2026-12-10",
+      offline: false,
+      fromCache: false,
+      pull: null,
+      error: null,
+      warnings: [],
+    });
+    let saved = false;
+    vi.spyOn(backend, "getBriefing").mockImplementation(async () => makeBriefing(saved));
+    vi.spyOn(backend, "setTaskDone").mockImplementation(async () => {
+      saved = true;
+      throw new Error("Saved locally, but could not update GitHub");
+    });
+    mountEditor(backend);
+    await flush();
+    const showAll = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show all"),
+    )!;
+    act(() => {
+      showAll.click();
+    });
+    await flush();
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const toggle = dialog.querySelector<HTMLButtonElement>(".task-status-toggle");
+    expect(toggle).toBeTruthy();
+    act(() => {
+      toggle!.click();
+    });
+    await flush();
+    expect(dialog.querySelector(".task-status-toggle")?.textContent).toBe("Done");
+  });
 });
 
 describe("PublishPanel Automatic mode visibility", () => {

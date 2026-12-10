@@ -392,6 +392,34 @@ pub fn merge_tasks(
     meeting: Vec<TaskItem>,
     topics: &[Topic],
 ) -> MergedTasks {
+    merge_tasks_inner(issues, issues_known, None, meeting, topics)
+}
+
+/// Like [`merge_tasks`], but uses the explicit set of `closed_issues` when deciding whether
+/// a meeting task pointing to an issue not in `issues` is done. An issue that is neither in
+/// `issues` nor in `closed_issues` (e.g. a newly created or uncached issue) stays open.
+pub fn merge_tasks_with_closed(
+    issues: &[OpenIssue],
+    closed_issues: Option<&HashSet<u64>>,
+    meeting: Vec<TaskItem>,
+    topics: &[Topic],
+) -> MergedTasks {
+    merge_tasks_inner(
+        issues,
+        closed_issues.is_some(),
+        closed_issues,
+        meeting,
+        topics,
+    )
+}
+
+fn merge_tasks_inner(
+    issues: &[OpenIssue],
+    issues_known: bool,
+    closed_issues: Option<&HashSet<u64>>,
+    meeting: Vec<TaskItem>,
+    topics: &[Topic],
+) -> MergedTasks {
     let mut open: Vec<TaskItem> = issues.iter().map(TaskItem::from_issue).collect();
     let by_number: BTreeMap<u64, usize> = issues
         .iter()
@@ -436,7 +464,7 @@ pub fn merge_tasks(
                         issue.meeting = task.meeting;
                     }
                 }
-                None if issues_known => done.push(task),
+                None if closed_issues.map_or(issues_known, |c| c.contains(&n)) => done.push(task),
                 None => open.push(task),
             },
             None => open.push(task),
@@ -1152,5 +1180,18 @@ mod tests {
         let ids = meeting_ids_in(root);
         assert_eq!(ids, HashSet::from(["m-a".to_string()]));
         assert!(meeting_ids_in(&root.join("absent")).is_empty());
+    }
+
+    #[test]
+    fn merge_tasks_with_closed_keeps_uncached_issue_tasks_open() {
+        let uncached = pointing("2026-12-10-2/i1", "New task referencing #1", 1, None);
+        let closed_task = pointing("2026-11-06/i1", "Old closed task", 2, None);
+        let closed_set = HashSet::from([2u64]);
+        let merged =
+            merge_tasks_with_closed(&[], Some(&closed_set), vec![uncached, closed_task], &[]);
+        assert_eq!(merged.open.len(), 1);
+        assert_eq!(merged.open[0].id, "2026-12-10-2/i1");
+        assert_eq!(merged.done.len(), 1);
+        assert_eq!(merged.done[0].id, "2026-11-06/i1");
     }
 }

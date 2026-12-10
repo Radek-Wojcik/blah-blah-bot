@@ -175,22 +175,19 @@ export function BriefingTaskRow({
         />
       </label>
       <div className="cycle-main">
-        <span className={done ? "cycle-name brief-done-text" : "cycle-name"}>
+        <span className="cycle-name task-name-row">
           <span className={done ? "badge badge-job-done" : "badge badge-job-running"}>
             {done ? "Done" : "Open"}
-          </span>{" "}
-          {task.issue !== null && (
-            <>
-              {safeUrl ? (
-                <ExternalLink className="task-issue-num" href={safeUrl}>
-                  #{task.issue}
-                </ExternalLink>
-              ) : (
-                <span className="task-issue-num">#{task.issue}</span>
-              )}{" "}
-            </>
-          )}
-          {task.text}
+          </span>
+          {task.issue !== null &&
+            (safeUrl ? (
+              <ExternalLink className="task-issue-num" href={safeUrl}>
+                #{task.issue}
+              </ExternalLink>
+            ) : (
+              <span className="task-issue-num">#{task.issue}</span>
+            ))}
+          <span className={done ? "brief-done-text" : undefined}>{task.text}</span>
         </span>
         <span className="person-meta">
           {assignee}
@@ -254,18 +251,18 @@ export function CycleIssueRow({
         />
       </label>
       <div className="cycle-main">
-        <span className={done ? "cycle-name brief-done-text" : "cycle-name"}>
+        <span className="cycle-name task-name-row">
           <span className={done ? "badge badge-job-done" : "badge badge-job-running"}>
             {done ? "Done" : "Open"}
-          </span>{" "}
+          </span>
           {safeUrl ? (
             <ExternalLink className="task-issue-num" href={safeUrl}>
               #{task.number}
             </ExternalLink>
           ) : (
             <span className="task-issue-num">#{task.number}</span>
-          )}{" "}
-          {task.title}
+          )}
+          <span className={done ? "brief-done-text" : undefined}>{task.title}</span>
         </span>
         {(task.assignee || task.meeting) && (
           <span className="person-meta">

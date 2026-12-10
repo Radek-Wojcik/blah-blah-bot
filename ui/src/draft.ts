@@ -1,5 +1,6 @@
 import type {
   Briefing,
+  BriefingTask,
   CertaintyLevel,
   Draft,
   DraftItem,
@@ -274,8 +275,47 @@ export function draftTaskKey(meetingId: string, itemId: string): string {
 }
 
 /**
+ * Extracts the draft item id referenced by a briefing task for `meetingId`, matching
+ * `draft:<meetingId>/<itemId>` in `task.id` or `task.keys` first, then `<draftDate>/<itemId>`
+ * for legacy/mock entries without `keys`.
+ */
+export function itemIdForMeetingTask(
+  task: Pick<BriefingTask, "id" | "source" | "keys">,
+  meetingId: string,
+  draftDate: string,
+): string | null {
+  const draftPrefix = `draft:${meetingId}/`;
+  if (task.id.startsWith(draftPrefix)) {
+    return task.id.slice(draftPrefix.length);
+  }
+  if (task.keys) {
+    for (const key of task.keys) {
+      if (key.startsWith(draftPrefix)) {
+        return key.slice(draftPrefix.length);
+      }
+    }
+  }
+  // A task that carries a `draft:` key of another meeting is unambiguously not this one's:
+  // two meetings of the same day share the date prefix of their folder.
+  const namesOtherMeeting = task.keys?.some((key) => key.startsWith("draft:")) ?? false;
+  if (
+    !namesOtherMeeting &&
+    task.source === "meeting" &&
+    draftDate &&
+    task.id.startsWith(`${draftDate}/`)
+  ) {
+    const slash = task.id.lastIndexOf("/");
+    if (slash >= 0 && slash + 1 < task.id.length) {
+      return task.id.slice(slash + 1);
+    }
+  }
+  return null;
+}
+
+/**
  * Extracts the set of draft item ids that are marked done in the cycle briefing
- * (matching either `draft:<meetingId>/<itemId>` or a published report task `<date>.../<itemId>`).
+ * (matching `draft:<meetingId>/<itemId>` on `id` or `keys`, including GitHub-linked issues,
+ * or a published report task `<date>/<itemId>`).
  */
 export function doneItemIdsFromBriefing(
   briefing: Pick<Briefing, "done"> | null,
@@ -284,20 +324,177 @@ export function doneItemIdsFromBriefing(
 ): Set<string> {
   const done = new Set<string>();
   if (!briefing) return done;
-  const draftPrefix = `draft:${meetingId}/`;
   for (const task of briefing.done) {
-    if (task.id.startsWith(draftPrefix)) {
-      done.add(task.id.slice(draftPrefix.length));
-      continue;
+    const itemId = itemIdForMeetingTask(task, meetingId, draftDate);
+    if (itemId) done.add(itemId);
+  }
+  return done;
+}
+
+/**
+ * Resolves the canonical briefing task key (e.g. `#12`, `2026-12-10/i1`, or `draft:<m>/<id>`)
+ * for an item of the current meeting so toggling done reuses the same key (and GitHub sync)
+ * as the project panel. Falls back to `draft:<meetingId>/<itemId>`.
+ */
+export function briefingTaskKeyForItem(
+  briefing: Pick<Briefing, "groups" | "done"> | null,
+  meetingId: string,
+  itemId: string,
+  draftDate: string,
+): string {
+  if (briefing) {
+    for (const group of briefing.groups) {
+      for (const task of group.tasks) {
+        if (itemIdForMeetingTask(task, meetingId, draftDate) === itemId) {
+          return task.id;
+        }
+      }
     }
-    if (task.source === "meeting" && draftDate && task.id.startsWith(draftDate)) {
-      const slash = task.id.lastIndexOf("/");
-      if (slash >= 0 && slash + 1 < task.id.length) {
-        done.add(task.id.slice(slash + 1));
+    for (const task of briefing.done) {
+      if (itemIdForMeetingTask(task, meetingId, draftDate) === itemId) {
+        return task.id;
       }
     }
   }
-  return done;
+  return draftTaskKey(meetingId, itemId);
+}
+
+export interface ProjectBriefingTaskEntry {
+  task: BriefingTask;
+  assignee: string;
+  participantId: string | null;
+  done: boolean;
+}
+
+/**
+ * Collects, filters, and sorts all open and done tasks from a project's `Briefing` for the
+ * "All project meetings" scope of the meeting's "Show all" tasks dialog.
+ */
+export function filterAndSortProjectTasks(
+  briefing: Pick<Briefing, "groups" | "done"> | null,
+  options: {
+    query: string;
+    sortBy: ShowAllSort;
+    person?: string;
+    status?: ShowAllStatusFilter;
+    /** Local state that is newer than the briefing (a click whose effect is still syncing). */
+    doneOverrides?: Readonly<Record<string, boolean>>;
+  },
+): ProjectBriefingTaskEntry[] {
+  if (!briefing) return [];
+  const overrides = options.doneOverrides ?? {};
+  const all: ProjectBriefingTaskEntry[] = [];
+  for (const g of briefing.groups) {
+    for (const task of g.tasks) {
+      all.push({
+        task,
+        assignee: g.name,
+        participantId: g.participantId,
+        done: overrides[task.id] ?? false,
+      });
+    }
+  }
+  for (const task of briefing.done) {
+    all.push({
+      task,
+      assignee: "Completed",
+      participantId: null,
+      done: overrides[task.id] ?? true,
+    });
+  }
+
+  const needle = options.query.trim().toLowerCase();
+  const person = options.person ?? SHOW_ALL_PERSON_ALL;
+  const status = options.status ?? "all";
+
+  const filtered = all.filter((entry) => {
+    if (status === "open" && entry.done) return false;
+    if (status === "done" && !entry.done) return false;
+
+    // A done task carries no owner in the briefing, and "Everyone" means nothing for a task
+    // of another meeting: the person filter narrows the open tasks only.
+    if (person !== SHOW_ALL_PERSON_ALL && person !== SHOW_ALL_PERSON_EVERYONE && !entry.done) {
+      if (person === SHOW_ALL_PERSON_UNASSIGNED) {
+        if (entry.assignee.toLowerCase() !== "unassigned") return false;
+      } else if (person.startsWith("name:")) {
+        if (entry.assignee.toLowerCase() !== person.slice(5)) return false;
+      } else if (
+        entry.participantId !== person &&
+        entry.assignee.toLowerCase() !== person.toLowerCase()
+      ) {
+        return false;
+      }
+    }
+
+    if (needle) {
+      const hay = [
+        entry.task.text,
+        entry.assignee,
+        entry.task.due ?? "",
+        entry.task.meeting ?? "",
+        entry.task.issue !== null ? `#${entry.task.issue}` : "",
+        entry.task.closedByMeeting ?? "",
+        entry.done ? "done completed" : "open",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+
+    return true;
+  });
+
+  if (options.sortBy === "date") {
+    filtered.sort((a, b) => {
+      const da = a.task.due ?? "";
+      const db = b.task.due ?? "";
+      if (da === db) return a.task.text.localeCompare(b.task.text);
+      if (!da) return 1;
+      if (!db) return -1;
+      return da.localeCompare(db);
+    });
+  } else if (options.sortBy === "meeting") {
+    filtered.sort((a, b) => {
+      const ma = a.task.meeting ?? "";
+      const mb = b.task.meeting ?? "";
+      if (ma === mb) return a.task.text.localeCompare(b.task.text);
+      if (!ma) return 1;
+      if (!mb) return -1;
+      return mb.localeCompare(ma);
+    });
+  } else {
+    // Default: open tasks first (overdue, earliest due, text), then done tasks.
+    filtered.sort((a, b) => {
+      if (a.done !== b.done) return a.done ? 1 : -1;
+      if (!a.done) {
+        if (a.task.overdue !== b.task.overdue) return a.task.overdue ? -1 : 1;
+        if (a.task.due !== b.task.due) {
+          if (a.task.due === null) return 1;
+          if (b.task.due === null) return -1;
+          return a.task.due.localeCompare(b.task.due);
+        }
+      }
+      return a.task.text.localeCompare(b.task.text);
+    });
+  }
+
+  return filtered;
+}
+
+/** The people of the open tasks of a project briefing, for the person filter. */
+export function collectProjectPersonOptions(
+  briefing: Pick<Briefing, "groups"> | null,
+): ShowAllPersonOption[] {
+  const opts: ShowAllPersonOption[] = [];
+  for (const g of briefing?.groups ?? []) {
+    if (g.kind === "unassigned") continue;
+    if (g.kind === "participant" && g.participantId) {
+      opts.push({ value: g.participantId, label: g.name });
+    } else {
+      opts.push({ value: `name:${g.name.trim().toLowerCase()}`, label: g.name });
+    }
+  }
+  return opts;
 }
 
 function assignedIdsOf(item: DraftItem): string[] {
