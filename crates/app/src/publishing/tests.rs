@@ -1042,6 +1042,167 @@ fn a_discord_only_publication_has_no_repository_for_corrections() {
     assert_eq!(err.code, "not_in_repository");
 }
 
+fn edit_report(rig: &Rig, text: &str) {
+    crate::draft_commands::save_report_override(&rig.meeting_dir(), text).unwrap();
+}
+
+fn remote_file(lab: &PublishLab, name: &str) -> String {
+    git(
+        &lab.remote,
+        &["show", &format!("main:meetings/NOMAD/2026-11-13/{name}")],
+    )
+}
+
+#[test]
+fn a_report_update_needs_a_published_meeting_and_something_the_user_wrote() {
+    let (rig, _lab) = gated(Visibility::Private);
+    rig.save_draft(&draft());
+    edit_report(&rig, "# Mine\n");
+    assert_eq!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap_err()
+            .code,
+        "not_published"
+    );
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(rig.tick().done, 2);
+    // The published report is the edited one already: nothing to send.
+    let same = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert!(same.up_to_date && same.queued == 0);
+    // Without a hand edit a re-rendered report is not an update either.
+    crate::draft_commands::clear_report_override(&rig.meeting_dir()).unwrap();
+    let none = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert!(none.up_to_date && none.queued == 0);
+}
+
+#[test]
+fn report_updates_are_numbered_files_and_going_back_to_an_old_text_is_a_new_file() {
+    let (rig, lab) = published_rig();
+    let long = format!("# A\n\n{}", "A long line of the report.\n".repeat(300));
+    edit_report(&rig, &long);
+    let first = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert_eq!((first.queued, first.up_to_date), (1, false));
+    // Asked again before it ran: nothing new, and the same text is not "queued" twice.
+    assert!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap()
+            .up_to_date
+    );
+    assert_eq!(rig.tick().done, 1);
+    assert_eq!(
+        remote_file(&lab, "report-update.md").trim_end(),
+        long.trim_end()
+    );
+
+    edit_report(&rig, "# B\n");
+    assert_eq!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap()
+            .queued,
+        1
+    );
+    assert_eq!(rig.tick().done, 1);
+    assert_eq!(remote_file(&lab, "report-update-2.md").trim_end(), "# B");
+
+    // A again: the newest file in the repository must be A, not the old B.
+    edit_report(&rig, &long);
+    assert_eq!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap()
+            .queued,
+        1
+    );
+    assert_eq!(rig.tick().done, 1);
+    assert_eq!(
+        remote_file(&lab, "report-update-3.md").trim_end(),
+        long.trim_end()
+    );
+    assert!(rig
+        .ops()
+        .iter()
+        .any(|o| o.op_key == "report-update:3" && o.state == OpState::Done));
+    // No correction note was written.
+    assert!(!rig.meeting_dir().join("work/corrections.json").exists());
+}
+
+#[test]
+fn a_newer_report_update_replaces_one_that_did_not_go_out() {
+    let (rig, lab) = published_rig();
+    edit_report(&rig, "# A\n");
+    rig.publishing.publish_report_update(MEETING).unwrap();
+    edit_report(&rig, "# B\n");
+    let second = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert_eq!(second.queued, 1);
+    let ops = rig.ops();
+    let state_of = |key: &str| ops.iter().find(|o| o.op_key == key).map(|o| o.state);
+    assert_eq!(state_of("report-update:1"), Some(OpState::Cancelled));
+    assert_eq!(state_of("report-update:2"), Some(OpState::Queued));
+    assert_eq!(rig.tick().done, 1);
+    assert!(remote_file(&lab, "report-update-2.md").contains("# B"));
+    assert!(!remote_paths(&lab).contains("report-update.md"));
+    // A third text after a cancellation in the middle gets a fresh number.
+    edit_report(&rig, "# C\n");
+    assert_eq!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap()
+            .queued,
+        1
+    );
+    assert!(rig.ops().iter().any(|o| o.op_key == "report-update:3"));
+}
+
+#[test]
+fn a_report_update_of_a_discord_only_meeting_or_the_inbox_is_refused() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    )));
+    rig.save_draft(&draft());
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            "http://127.0.0.1:9/api/webhooks/123456789012345678/abcDEF_123-xyz",
+        )
+        .unwrap();
+    rig.publishing
+        .publish(MEETING, &["discord".to_string()])
+        .unwrap();
+    let op = rig
+        .store
+        .lock()
+        .unwrap()
+        .claim_next_op(rig.publishing.env.now_ms(), &[])
+        .unwrap()
+        .unwrap();
+    rig.store
+        .lock()
+        .unwrap()
+        .complete_op(op.id, r#"{"posted":true}"#, rig.publishing.env.now_ms())
+        .unwrap();
+    edit_report(&rig, "# Mine\n");
+    let err = rig.publishing.publish_report_update(MEETING).unwrap_err();
+    assert_eq!(err.code, "not_in_repository");
+    assert_eq!(rig.ops().len(), 1, "nothing was queued");
+
+    let (rig, lab) = Rig::local(None);
+    lab.repo().create_cycle(&Cycle::inbox()).unwrap();
+    let mut d = draft();
+    d.cycle = cycle_store::INBOX_ID.to_string();
+    rig.save_draft(&d);
+    assert_eq!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap_err()
+            .code,
+        "inbox"
+    );
+}
+
 #[test]
 fn the_corrections_the_interface_gets_hold_no_secret() {
     let (rig, _lab) = published_rig();

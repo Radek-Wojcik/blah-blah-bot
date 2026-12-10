@@ -11,7 +11,7 @@ use cycle_store::corrections::CorrectionsFile;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::Correction;
 use publishers::correction::{comment_key, discord_edit_key, file_key};
-use publishers::flow::{self, PreparedCorrection};
+use publishers::flow::{self, PreparedCorrection, PreparedReportUpdate};
 use publishers::outbox::Env;
 use publishers::rules::{PublishTarget, Trigger};
 use serde::Serialize;
@@ -80,6 +80,17 @@ pub struct PublishCorrectionsDto {
     /// Operations queued by this call.
     pub queued: usize,
     /// Things worth telling the user (an issue that gets no comment, for instance).
+    pub notes: Vec<String>,
+}
+
+/// What publishing the edited report of a published meeting did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportUpdateDto {
+    /// Operations queued by this call (0 when the report was published already).
+    pub queued: usize,
+    /// The repository already holds this report (the published one, or the newest update).
+    pub up_to_date: bool,
     pub notes: Vec<String>,
 }
 
@@ -388,6 +399,95 @@ impl Publishing {
             corrections: self.corrections_view(&loaded, &file)?,
             queued,
             notes,
+        })
+    }
+
+    /// Publishes the edited report of an already published meeting as a new file next to its
+    /// report (`report-update.md`, ...), through the outbox: the whole text, never cut, and
+    /// without writing a correction note. The same rule and public-repository check as for the
+    /// meeting (`public_repo_unconfirmed` until the user confirms). A meeting that reached only
+    /// Discord has no repository to hold the file: `nothing_to_publish`, and the text stays
+    /// local. Asking again for the same report queues nothing.
+    pub fn publish_report_update(&self, meeting_id: &str) -> IpcResult<ReportUpdateDto> {
+        let loaded = self.load(meeting_id)?;
+        if cycle_store::is_inbox(&loaded.draft.cycle) {
+            return Err(IpcError::new(
+                "inbox",
+                "meetings of the Inbox stay on this computer and are not published",
+            ));
+        }
+        self.with_store_ipc(|s| crate::draft_commands::ensure_draft_idle(s, meeting_id))?;
+        if !self.with_store(|s| flow::is_locked(s, meeting_id))? {
+            return Err(IpcError::new(
+                "not_published",
+                "the meeting is not published yet: publish it, the edited report goes with it",
+            ));
+        }
+        let material = self.material(&loaded)?;
+        let ops = self.with_store(|s| s.list_ops(Some(meeting_id)))?;
+        let has_update = ops.iter().any(|o| {
+            publishers::correction::is_report_update_key(&o.op_key) && o.state != OpState::Cancelled
+        });
+        // Without a hand edit and without an earlier update there is nothing the user wrote:
+        // a report rendered again (new participants, a new template) is not an update.
+        let has_override = crate::draft_commands::load_report_override(&loaded.dir)?.is_some();
+        if !has_update && !has_override {
+            return Ok(ReportUpdateDto {
+                queued: 0,
+                up_to_date: true,
+                notes: Vec::new(),
+            });
+        }
+        if !has_update {
+            let published = self
+                .with_store(|s| s.get_publication(meeting_id))?
+                .and_then(|row| {
+                    std::fs::read_to_string(
+                        self.env
+                            .snapshot_root()
+                            .join(row.snapshot_dir)
+                            .join("report.md"),
+                    )
+                    .ok()
+                });
+            if published.as_deref() == Some(material.report_md.as_str()) {
+                return Ok(ReportUpdateDto {
+                    queued: 0,
+                    up_to_date: true,
+                    notes: Vec::new(),
+                });
+            }
+        }
+        let prepared = PreparedReportUpdate {
+            meeting_id: &loaded.draft.meeting_id,
+            meeting_rel: &loaded.meeting_rel,
+            meeting_date: &loaded.draft.date,
+            ctx: &loaded.ctx,
+            report_markdown: &material.report_md,
+        };
+        let preview =
+            self.with_store(|s| flow::preview_report_update(self.env.as_ref(), s, &prepared))?;
+        if let Some(block) = preview.blocks.first() {
+            let mut error = start_error(flow::StartError::Blocked(vec![block.clone()]));
+            if !preview.notes.is_empty() {
+                error.message = preview.notes.join("; ");
+            }
+            return Err(error);
+        }
+        let outcome = {
+            let store = super::lock(&self.store);
+            flow::publish_report_update(self.env.as_ref(), &store, &prepared)
+                .map_err(start_error)?
+        };
+        let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
+        if queued > 0 {
+            self.wake();
+            self.env.outbox_changed();
+        }
+        Ok(ReportUpdateDto {
+            queued,
+            up_to_date: queued == 0,
+            notes: outcome.plan.notes,
         })
     }
 

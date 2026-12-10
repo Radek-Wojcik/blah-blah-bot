@@ -39,10 +39,36 @@ interface Hooks {
 const hooks = <T>(page: Page, run: (h: Hooks) => T): Promise<T> =>
   page.evaluate(`(${run.toString()})(window.__bbbMock)`) as Promise<T>;
 
-const panel = (page: Page) => page.getByRole("region", { name: "Publishing" });
-/** The switch of a target in the panel: Off, On approval, Automatic. */
-const rule = (page: Page, target: "GitHub" | "Discord") =>
-  panel(page).getByRole("radiogroup", { name: `${target} publishing rule` });
+const panel = (page: Page) => page.getByRole("region", { name: /What (will be|was) published/ });
+/** The meeting view has no rule switches: a rule is set in Settings > Publishing, per project. */
+async function setProjectRule(
+  page: Page,
+  target: "GitHub" | "Discord",
+  mode: "Off" | "On approval" | "Automatic",
+) {
+  await page.goto(`${MAIN}&page=settings&tab=publishing`);
+  await page.getByRole("button", { name: /Per-project publishing rules/ }).click();
+  await page
+    .getByRole("radiogroup", { name: `${target}, project Nomad rover publishing rule` })
+    .getByRole("radio", { name: mode })
+    .click();
+  await openDraftFromProject(page);
+}
+
+/** Opens the draft of the demo meeting from the project page. */
+async function openDraftFromProject(page: Page) {
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await page
+    .getByRole("article", { name: "Project Nomad rover" })
+    .getByRole("button", { name: "Open project" })
+    .click();
+  await page
+    .getByRole("list", { name: "Meetings list" })
+    .getByRole("listitem")
+    .filter({ hasText: "ORBIT weekly sync" })
+    .getByRole("button", { name: "Open" })
+    .click();
+}
 const statuses = (page: Page) => page.getByRole("region", { name: "Status changes" });
 
 async function approveAll(page: Page) {
@@ -82,7 +108,7 @@ test.describe("publishing on the mock backend", () => {
     );
 
     // Nothing is approved by itself, so nothing is written back yet.
-    const plan = panel(page).getByRole("list", { name: "What will happen" });
+    const plan = panel(page).getByRole("list", { name: "What will be published" });
     await expect(plan).toContainText("Create the issue");
     await expect(plan).not.toContainText("Close issue #12");
     await expect(panel(page)).toContainText("3 status changes are not approved");
@@ -116,7 +142,7 @@ test.describe("publishing on the mock backend", () => {
     ).toBeVisible();
 
     // Everything chosen was sent: there is nothing left to publish.
-    await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toBeDisabled();
+    await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
     await expect(panel(page).getByRole("list", { name: "What was published" })).toBeVisible();
 
     // The draft is read-only now.
@@ -268,28 +294,19 @@ test.describe("publishing on the mock backend", () => {
     expect(context.map((c) => c.issue)).toEqual(["#10", "#13", "#14", "#16"]);
   });
 
-  test("the rule of a target is changed in the panel", async ({ page }) => {
+  test("the rule of a target is changed in the settings and the meeting follows it", async ({
+    page,
+  }) => {
     await page.goto(DRAFT);
-    const discord = panel(page).getByRole("checkbox", { name: /Publish to Discord/ });
-    await expect(discord).toBeChecked();
-    await expect(rule(page, "Discord").getByRole("radio")).toHaveText([
-      "Off",
-      "On approval",
-      "Automatic",
-    ]);
-    await expect(rule(page, "Discord").getByRole("radio", { name: "On approval" })).toBeChecked();
-    await rule(page, "Discord").getByRole("radio", { name: "Off" }).click();
-    await expect(rule(page, "Discord").getByRole("radio", { name: "Off" })).toBeChecked();
-    await expect(discord).toBeDisabled();
-    await expect(discord).not.toBeChecked();
-    await expect(panel(page).getByRole("list", { name: "What will happen" })).not.toContainText(
-      "Discord",
-    );
-    await rule(page, "Discord").getByRole("radio", { name: "On approval" }).click();
-    await expect(discord).toBeEnabled();
-    await expect(panel(page).getByRole("list", { name: "What will happen" })).toContainText(
-      "Post the summary to Discord",
-    );
+    const plan = () => panel(page).getByRole("list", { name: "What will be published" });
+    await expect(plan()).toContainText("Post the summary to Discord");
+    // With more than one target waiting, the meeting can narrow them down.
+    await expect(panel(page).getByRole("checkbox", { name: /Publish to Discord/ })).toBeChecked();
+    await setProjectRule(page, "Discord", "Off");
+    await expect(plan()).not.toContainText("Discord");
+    await expect(panel(page).getByRole("checkbox", { name: /Publish to Discord/ })).toHaveCount(0);
+    await setProjectRule(page, "Discord", "On approval");
+    await expect(plan()).toContainText("Post the summary to Discord");
     // The choice is the project's: it shows in Project Settings too.
     await page
       .getByRole("navigation", { name: "Main navigation" })
@@ -309,25 +326,25 @@ test.describe("publishing on the mock backend", () => {
     ).toBeChecked();
   });
 
-  test("Automatic is a position of the switch with its warning, and status changes stay manual", async ({
+  test("Automatic is set in the settings with its warning, and status changes stay manual", async ({
     page,
   }) => {
-    await page.goto(DRAFT);
-    const auto = rule(page, "GitHub").getByRole("radio", { name: "Automatic" });
+    await page.goto(`${MAIN}&page=settings&tab=publishing`);
+    await page.getByRole("button", { name: /Per-project publishing rules/ }).click();
+    const auto = page
+      .getByRole("radiogroup", { name: "GitHub, project Nomad rover publishing rule" })
+      .getByRole("radio", { name: "Automatic" });
     await auto.click();
     await expect(auto).toBeChecked();
-    await expect(panel(page)).toContainText(
-      "Automatic: pushes report, transcript, screenshots and issues on completion",
-    );
-    await expect(panel(page)).toContainText("cannot be taken back");
     // What no rule changes is said next to the switch, and holds: nothing is approved by itself.
-    await expect(panel(page)).toContainText(
-      "Status changes are never written back automatically, with any rule",
-    );
+    await expect(
+      page.getByText("Status changes are never written back automatically").first(),
+    ).toBeVisible();
+    await openDraftFromProject(page);
     await expect(panel(page)).toContainText("3 status changes are not approved");
-    await expect(panel(page).getByRole("list", { name: "What will happen" })).not.toContainText(
-      "Close issue",
-    );
+    await expect(
+      panel(page).getByRole("list", { name: "What will be published" }),
+    ).not.toContainText("Close issue");
     // The choice reaches cycle.yaml: Project Settings shows it.
     await page
       .getByRole("navigation", { name: "Main navigation" })
@@ -348,8 +365,7 @@ test.describe("publishing on the mock backend", () => {
   });
 
   test("the public repository check still holds under Automatic", async ({ page }) => {
-    await page.goto(DRAFT);
-    await rule(page, "GitHub").getByRole("radio", { name: "Automatic" }).click();
+    await setProjectRule(page, "GitHub", "Automatic");
     await expect(panel(page)).toContainText(
       "is public: everybody can read what is published to it",
     );
@@ -358,10 +374,12 @@ test.describe("publishing on the mock backend", () => {
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(dialog).toHaveCount(0);
-    // Nothing was queued, and Off makes the target unavailable, also for a click.
+    // Nothing was queued, and Off takes the target out of the plan.
     await expect(panel(page).getByRole("list", { name: "Outbox" })).toHaveCount(0);
-    await rule(page, "GitHub").getByRole("radio", { name: "Off" }).click();
-    await expect(panel(page).getByRole("checkbox", { name: /Publish to GitHub/ })).toBeDisabled();
+    await setProjectRule(page, "GitHub", "Off");
+    await expect(
+      panel(page).getByRole("list", { name: "What will be published" }),
+    ).not.toContainText("Commit and push");
   });
 
   test("topics.yaml is shown before and after, per topic, before publishing", async ({ page }) => {
@@ -391,7 +409,7 @@ test.describe("publishing on the mock backend", () => {
     await statuses(page).getByRole("button", { name: "Approve t-1" }).click();
     await expect(panel(page)).toContainText("listed by name only");
     await expect(panel(page).getByRole("list", { name: "Planned topic changes" })).toHaveCount(0);
-    const plan = panel(page).getByRole("list", { name: "What will happen" });
+    const plan = panel(page).getByRole("list", { name: "What will be published" });
     await expect(plan).toContainText("Add the topic");
     await expect(plan).toContainText("Close the topic t-1");
   });
@@ -419,7 +437,9 @@ test.describe("publishing on the mock backend", () => {
       .filter({ hasText: "ORBIT weekly sync" })
       .getByRole("button", { name: "Open" })
       .click();
-    await expect(rule(page, "GitHub").getByRole("radio", { name: "Automatic" })).toBeChecked();
+    // The meeting view has no switch any more: it follows the project's rule.
+    await expect(panel(page)).toBeVisible();
+    await expect(page.getByRole("radiogroup", { name: /publishing rule/ })).toHaveCount(0);
   });
 
   test("the global rule is the default of a project and a project can override it", async ({
@@ -466,17 +486,12 @@ test.describe("publishing on the mock backend", () => {
       .filter({ hasText: "ORBIT weekly sync" })
       .getByRole("button", { name: "Open" })
       .click();
-    await expect(rule(page, "GitHub").getByRole("radio", { name: "Automatic" })).toBeChecked();
-    await expect(
-      panel(page).getByRole("checkbox", { name: "GitHub: use global setting" }),
-    ).toBeChecked();
-    await rule(page, "GitHub").getByRole("radio", { name: "Off" }).click();
-    await expect(
-      panel(page).getByRole("checkbox", { name: "GitHub: use global setting" }),
-    ).not.toBeChecked();
+    await expect(panel(page)).toBeVisible();
+    await expect(page.getByRole("radiogroup", { name: /publishing rule/ })).toHaveCount(0);
+    await expect(page.getByRole("checkbox", { name: "GitHub: use global setting" })).toHaveCount(0);
   });
 
-  test("Automatic project hides Publishing switches and keeps What will happen", async ({
+  test("Automatic project hides Publishing switches and keeps What will be published", async ({
     page,
   }) => {
     // Set both global GitHub and project Discord to Automatic so the project is fully Automatic.
@@ -502,11 +517,13 @@ test.describe("publishing on the mock backend", () => {
       .filter({ hasText: "ORBIT weekly sync" })
       .getByRole("button", { name: "Open" })
       .click();
-    const whatWillHappen = page.getByRole("region", { name: "What will happen" });
+    const whatWillHappen = page.getByRole("region", { name: "What will be published" });
     await expect(whatWillHappen).toBeVisible();
     await expect(page.getByRole("heading", { name: "Publishing" })).toHaveCount(0);
     await expect(whatWillHappen.getByRole("list", { name: "Targets" })).toHaveCount(0);
-    await expect(whatWillHappen.getByRole("list", { name: "What will happen" })).toBeVisible();
+    await expect(
+      whatWillHappen.getByRole("list", { name: "What will be published" }),
+    ).toBeVisible();
     // Public repo confirmation / manual Publish still works when needed.
     await whatWillHappen.getByRole("button", { name: "Publish", exact: true }).click();
     const confirmDialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
@@ -556,8 +573,10 @@ test.describe("publishing on the mock backend", () => {
       .getByRole("button", { name: "Open" })
       .click();
     await expect(panel(page)).toContainText("Configure a Discord webhook or bot channel first");
-    await expect(panel(page).getByRole("checkbox", { name: /Publish to Discord/ })).toBeDisabled();
-    await expect(rule(page, "Discord").getByRole("radio", { name: "Automatic" })).toBeDisabled();
+    await expect(
+      panel(page).getByRole("list", { name: "What will be published" }),
+    ).not.toContainText("Discord");
+    await expect(panel(page).getByRole("checkbox", { name: /Publish to Discord/ })).toHaveCount(0);
   });
 });
 
@@ -745,19 +764,22 @@ test.describe("the rule of a target is chosen explicitly", () => {
     await expect(page.locator(".target-rule-warn")).toHaveCount(0);
   });
 
-  test("the publishing panel shows the same three rules for each target", async ({ page }) => {
-    await page.goto(DRAFT);
+  test("the project settings show the three rules for each target", async ({ page }) => {
+    await page.goto(`${MAIN}&page=project&cycle=NOMAD`);
+    await page.getByRole("button", { name: "Project settings" }).click();
+    await page.getByRole("tab", { name: "Integrations" }).click();
     for (const target of ["GitHub", "Discord"] as const) {
-      const options = panel(page).getByRole("list", { name: `What each ${target} rule does` });
+      await page.getByRole("button", { name: `${target} details` }).click();
+      const options = page.getByRole("list", { name: `What each ${target} rule does` });
       await expect(options.getByRole("listitem")).toHaveCount(3);
       await expect(options.getByRole("listitem").nth(1)).toContainText("On approval (in use)");
     }
-    await rule(page, "Discord").getByRole("radio", { name: "Off" }).click();
+    await page
+      .getByRole("radiogroup", { name: "Discord publishing rule" })
+      .getByRole("radio", { name: "Off" })
+      .click();
     await expect(
-      panel(page)
-        .getByRole("list", { name: "What each Discord rule does" })
-        .getByRole("listitem")
-        .first(),
+      page.getByRole("list", { name: "What each Discord rule does" }).getByRole("listitem").first(),
     ).toContainText("Off (in use)");
   });
 });
@@ -766,6 +788,18 @@ test.describe("corrections to a published meeting", () => {
   const region = (page: Page) => page.getByRole("region", { name: "Corrections" });
   const correction = (page: Page, id: string) =>
     region(page).getByRole("listitem", { name: `Correction ${id}` });
+
+  /** Changes the GitHub rule of the project in Settings, then returns to the published meeting. */
+  async function setRuleOnPublishedMeeting(page: Page, mode: "Off" | "Automatic") {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("tab", { name: "When to publish", exact: true }).click();
+    await page.getByRole("button", { name: /Per-project publishing rules/ }).click();
+    await page
+      .getByRole("radiogroup", { name: "GitHub, project Nomad rover publishing rule" })
+      .getByRole("radio", { name: mode })
+      .click();
+    await openDraftFromProject(page);
+  }
 
   async function publishMeeting(page: Page) {
     await page.goto(DRAFT);
@@ -854,6 +888,32 @@ test.describe("corrections to a published meeting", () => {
     ).toContainText("c1");
   });
 
+  test("Update published report sends the whole edited text as a new file, once", async ({
+    page,
+  }) => {
+    await publishMeeting(page);
+    await page.getByRole("button", { name: "Rendered report" }).click();
+    const edited = `# Edited report\n\n${"A long line of the report.\n".repeat(300)}`;
+    expect(edited.length).toBeGreaterThan(2000);
+    await page.getByLabel("Rendered report", { exact: true }).fill(edited);
+    const update = page.getByRole("button", { name: "Update published report" });
+    await update.click();
+    await expect(page.getByText("Report update queued")).toBeVisible();
+    await expect
+      .poll(() => hooks(page, (h) => h.correctionFiles().map((f) => f.path.split("/").pop())), {
+        timeout: 15_000,
+      })
+      .toEqual(["report-update.md"]);
+    // Nothing is cut, and no correction note was written for it.
+    const files = await hooks(page, (h) => h.correctionFiles());
+    expect(files[0].text).toBe(edited);
+    await expect(region(page).getByRole("listitem", { name: /^Correction/ })).toHaveCount(0);
+    // The same text again changes nothing.
+    await update.click();
+    await expect(page.getByText("already has this text")).toBeVisible();
+    expect(await hooks(page, (h) => h.correctionFiles())).toHaveLength(1);
+  });
+
   test("a note that was not published can be deleted, and Publish all sends the rest", async ({
     page,
   }) => {
@@ -893,14 +953,14 @@ test.describe("corrections to a published meeting", () => {
 
   test("Automatic publishes a correction when it is added, Off never does", async ({ page }) => {
     await publishMeeting(page);
-    await rule(page, "GitHub").getByRole("radio", { name: "Automatic" }).click();
+    await setRuleOnPublishedMeeting(page, "Automatic");
     await expect(region(page)).toContainText("GitHub is Automatic for this project");
     await addCorrection(page, "Automatic note.");
     await expect(correction(page, "c1")).toContainText("Published as corrections.md", {
       timeout: 15_000,
     });
 
-    await rule(page, "GitHub").getByRole("radio", { name: "Off" }).click();
+    await setRuleOnPublishedMeeting(page, "Off");
     await expect(region(page)).toContainText("GitHub is Off for this project");
     await addCorrection(page, "Off note.");
     await expect(correction(page, "c2")).toContainText("Kept on this computer: publishing is Off");
@@ -1162,7 +1222,7 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
       .click();
     await openOrbitDraftFromProject(page);
     await expect(panel(page)).toContainText("Discord bot · thread");
-    await expect(panel(page).getByRole("list", { name: "What will happen" })).toContainText(
+    await expect(panel(page).getByRole("list", { name: "What will be published" })).toContainText(
       "Post the summary to Discord through the bot, with the issue links and the screenshots in a thread.",
     );
 
@@ -1231,8 +1291,8 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     await expect(page.getByLabel("Report mode", { exact: true })).toBeEnabled();
     await expect(panel(page)).toContainText("Connect a GitHub repository first");
-    await expect(rule(page, "GitHub").getByRole("radio", { name: "Automatic" })).toBeDisabled();
-    await expect(panel(page).getByRole("checkbox", { name: /Publish to GitHub/ })).toBeDisabled();
+    await expect(panel(page).getByRole("checkbox", { name: /Publish to GitHub/ })).toHaveCount(0);
+    await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
     await expect(panel(page).getByRole("list", { name: "Outbox" })).toHaveCount(0);
   });
 });

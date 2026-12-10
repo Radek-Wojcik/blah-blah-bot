@@ -53,6 +53,7 @@ import type {
   PublicRepoConfirmation,
   PublishMode,
   PublishedCorrections,
+  ReportUpdateResult,
   PublishPlan,
   PublishResult,
   PublishTargetName,
@@ -325,6 +326,10 @@ export interface Backend {
   /** Keep the edited draft and throw the newer one away. */
   discardNewDraft(meetingId: string): Promise<DraftView>;
   renderReport(meetingId: string, variant: RenderVariant): Promise<string>;
+  /** Save user-edited rendered report Markdown and return the updated draft view. */
+  saveReportMarkdown(meetingId: string, markdown: string): Promise<DraftView>;
+  /** Drop the hand-edited report: the report is generated from the draft again. */
+  resetReportMarkdown(meetingId: string): Promise<DraftView>;
   /**
    * Decide a proposed status change. Nothing is written back before it is `approved`. `comment`
    * absent keeps the text, an empty one clears it. Rejects with `published` while the draft is
@@ -507,6 +512,13 @@ export interface Backend {
    * `nothing_to_publish` (Off).
    */
   publishCorrections(meetingId: string, ids?: string[]): Promise<PublishedCorrections>;
+  /**
+   * Publish the edited report of a published meeting as a new file in its folder (the whole
+   * text, no correction note). Same rule and checks as the meeting: rejects with
+   * `public_repo_unconfirmed`, `not_in_repository`, `nothing_to_publish` (GitHub off, or the
+   * meeting reached only Discord) and `not_published`. The same report twice queues nothing.
+   */
+  publishReportUpdate(meetingId: string): Promise<ReportUpdateResult>;
   /** Deletes a correction that was never queued (`correction_queued` otherwise). */
   deleteCorrection(meetingId: string, id: string): Promise<Corrections>;
 

@@ -57,15 +57,21 @@ import type {
   ReportDefaults,
   ReportMode,
 } from "../ipc/types";
-import { noteFileName, useSaveNote } from "../note-export";
-import { lockedByOps, opsOf } from "../publish";
+import {
+  lookupProjectName,
+  neutralSummaryFileName,
+  noteFileName,
+  useSaveNeutralSummary,
+  useSaveNote,
+} from "../note-export";
+import { OP_STATE_LABELS, lockedByOps, opsOf, publicRepoBlock } from "../publish";
 import { MODE_HELP, MODE_NAMES, REPORT_MODES } from "../report-gate";
 import { ExternalLink } from "./ExternalLink";
 import { MarkdownView } from "./MarkdownView";
 import { Modal } from "./Modal";
 import { BuildDraftDialog } from "./ProcessDialogs";
 import { CorrectionsPanel } from "./CorrectionsPanel";
-import { PublishPanel } from "./PublishPanel";
+import { PublicRepoDialog, PublishPanel } from "./PublishPanel";
 import { StatusProposals } from "./StatusProposals";
 
 function splitPersonNames(raw: string): string[] {
@@ -109,6 +115,7 @@ function assigneePatch(ids: string[]): { assignee: string | null } | { assignees
 }
 
 type Pane = "items" | "report";
+type ReportKind = "classic" | "neutral";
 
 /**
  * The editor of the draft report of a meeting: the sections with their items, each item with its
@@ -128,6 +135,7 @@ export function DraftEditor(props: {
   const [title, setTitle] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>("items");
+  const [reportKind, setReportKind] = useState<ReportKind>("classic");
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
   const [sourceOf, setSourceOf] = useState<string | null>(null);
   const [editingSections, setEditingSections] = useState(false);
@@ -578,8 +586,9 @@ export function DraftEditor(props: {
             }
           : undefined,
       });
+      // Read now: the name of another meeting's project must never reach the file name.
       const defaultName = exportFileName(
-        title || (selectedColumns.length === 1 ? selectedColumns[0].title : "meeting-items"),
+        await lookupProjectName(backend, view.draft.cycle),
         view.draft.date,
       );
       const dest = await backend.saveFileAs({
@@ -857,7 +866,7 @@ export function DraftEditor(props: {
 
   const { draft } = view;
   const people = view.participants;
-  const locked = view.locked;
+  const locked = view.locked || lockedByOutbox === true;
   const movable = usesSections(draft);
 
   const changeMode = (mode: ReportMode) => {
@@ -1037,6 +1046,17 @@ export function DraftEditor(props: {
         >
           Rendered report
         </button>
+        <select
+          aria-label="Report type"
+          value={reportKind}
+          onChange={(e) => {
+            setReportKind(e.target.value as ReportKind);
+            setPane("report");
+          }}
+        >
+          <option value="classic">Classic report</option>
+          <option value="neutral">Neutral summary</option>
+        </select>
         {pane === "items" && draft.mode !== "fixed" && !locked && (
           <button
             className="btn btn-small"
@@ -1592,9 +1612,14 @@ export function DraftEditor(props: {
 
       {pane === "report" && (
         <ReportPane
+          key={meetingId}
           meetingId={meetingId}
           view={view}
+          locked={locked}
+          reportKind={reportKind}
           onOpenTranscript={() => onOpenTranscript(0)}
+          onViewUpdated={setView}
+          onSaveError={setError}
         />
       )}
 
@@ -2687,42 +2712,284 @@ function SectionsEditor(props: {
   );
 }
 
-const VARIANTS: { value: RenderVariant; label: string }[] = [
+const VARIANTS: { value: Exclude<RenderVariant, "neutral">; label: string }[] = [
   { value: "markdown", label: "GitHub Markdown (task checkboxes)" },
   { value: "chat", label: "Chat (Discord, Notion: plain bullets)" },
 ];
 
-/** The report as the layout renders it, as plain text (escaped, never interpreted as HTML). */
+const REPORT_AUTOSAVE_DEBOUNCE_MS = 400;
+
+/**
+ * Report edits whose save failed after their pane was gone (another meeting was opened). They
+ * are kept here and put back in the editor, with the reason, when the meeting is opened again.
+ */
+const failedReportSaves = new Map<string, { text: string; message: string }>();
+
+/** The report as the layout renders it: live-editable Markdown in Text mode, preview, and neutral summary. */
 function ReportPane({
   meetingId,
   view,
+  locked,
+  reportKind,
   onOpenTranscript,
+  onViewUpdated,
+  onSaveError,
 }: {
   meetingId: string;
   view: DraftView;
+  locked: boolean;
+  reportKind: ReportKind;
   onOpenTranscript: () => void;
+  onViewUpdated: (next: DraftView) => void;
+  /** A save that failed after the pane was gone (switching the view): the parent shows it. */
+  onSaveError: (message: string) => void;
 }) {
   const backend = useBackend();
-  const [variant, setVariant] = useState<RenderVariant>("markdown");
-  const [chat, setChat] = useState<string | null>(null);
+  const outbox = useOutbox();
+  const [variant, setVariant] = useState<Exclude<RenderVariant, "neutral">>("markdown");
+  // A rendered text belongs to the meeting and draft it was made for; an older one is not shown.
+  const [chatResult, setChatResult] = useState<{
+    key: string;
+    text: string | null;
+    error: string | null;
+  } | null>(null);
+  const [neutralResult, setNeutralResult] = useState<{
+    draft: unknown;
+    text: string | null;
+    error: string | null;
+  } | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const note = useSaveNote(meetingId);
+  const neutralSummary = useSaveNeutralSummary(meetingId);
   const [rendered, setRendered] = useState(false);
-  const markdown = view.reportMarkdown;
 
+  const markdown = view.reportMarkdown;
+  // An edit that could not be saved when this meeting was left comes back as unsaved text.
+  const [recovered] = useState(() => failedReportSaves.get(meetingId) ?? null);
+  const [editedMarkdown, setEditedMarkdown] = useState(recovered?.text ?? markdown);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">(
+    recovered ? "error" : "idle",
+  );
+  const [saveError, setSaveError] = useState<string | null>(
+    recovered ? `${recovered.message} It was put back here; saving again.` : null,
+  );
+  const [updatingPublished, setUpdatingPublished] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [confirmingPublic, setConfirmingPublic] = useState<{
+    visibility: string;
+    repo: string | null;
+  } | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+
+  // What the editor holds right now, and the last text sent to the backend. Both are plain refs
+  // that change synchronously: a flush or an unmount must never send an older text.
+  const editedRef = useRef(recovered?.text ?? markdown);
+  const lastSavedRef = useRef(markdown);
+  // Texts this pane saved: the draft view echoing one of them back is not an external change.
+  const echoRef = useRef(new Set<string>([markdown]));
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Saves run one after another, so a slow answer can never overwrite a newer text.
+  const chainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingRef = useRef(0);
+  const mountedRef = useRef(true);
+  const onViewUpdatedRef = useRef(onViewUpdated);
+  const onSaveErrorRef = useRef(onSaveError);
   useEffect(() => {
-    if (variant !== "chat") return;
+    onViewUpdatedRef.current = onViewUpdated;
+    onSaveErrorRef.current = onSaveError;
+  });
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const adopt = useCallback((text: string) => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    editedRef.current = text;
+    lastSavedRef.current = text;
+    echoRef.current = new Set([text]);
+    setEditedMarkdown(text);
+    setSaveState("idle");
+    setSaveError(null);
+  }, []);
+
+  // An external change of the report (an item edit, an accepted new draft, a reset) replaces the
+  // text, unless the user has typed something that was not saved yet or a save is under way.
+  useEffect(() => {
+    if (echoRef.current.has(markdown)) return;
+    const dirty =
+      editedRef.current !== lastSavedRef.current ||
+      timerRef.current !== null ||
+      pendingRef.current > 0;
+    if (dirty) return;
+    adopt(markdown);
+    setUpdateStatus(null);
+    setUpdateError(null);
+  }, [markdown, adopt]);
+
+  /** Saves the text the editor holds now (after the saves already under way). Never rejects. */
+  const persist = useCallback((): Promise<void> => {
+    pendingRef.current += 1;
+    const run = async () => {
+      try {
+        const value = editedRef.current;
+        if (value === lastSavedRef.current) return;
+        const previous = lastSavedRef.current;
+        lastSavedRef.current = value;
+        echoRef.current.add(value);
+        if (mountedRef.current) {
+          setSaveState("saving");
+          setSaveError(null);
+        }
+        try {
+          const next = await backend.saveReportMarkdown(meetingId, value);
+          onViewUpdatedRef.current(next);
+          if (mountedRef.current) setSaveState("saved");
+        } catch (e) {
+          // Not saved: the text stays unsaved, so the next change or flush tries again.
+          lastSavedRef.current = previous;
+          if (mountedRef.current) {
+            setSaveState("error");
+            setSaveError(errorMessage(e));
+          } else {
+            const message = `The report edit was not saved: ${errorMessage(e)}`;
+            failedReportSaves.set(meetingId, { text: value, message });
+            console.error(message);
+            onSaveErrorRef.current(message);
+          }
+        }
+      } finally {
+        pendingRef.current -= 1;
+      }
+    };
+    const next = chainRef.current.then(run);
+    chainRef.current = next;
+    return next;
+  }, [backend, meetingId]);
+
+  const flushPendingSave = useCallback((): Promise<void> => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    return persist();
+  }, [persist]);
+
+  const persistRef = useRef(persist);
+  useEffect(() => {
+    persistRef.current = persist;
+  });
+  // Leaving the pane (another tab, another meeting) keeps what was typed.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (editedRef.current !== lastSavedRef.current) void persistRef.current();
+    };
+  }, []);
+
+  // Coming back to a meeting whose last edit was not saved: say why and try again.
+  useEffect(() => {
+    if (!recovered) return;
+    failedReportSaves.delete(meetingId);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      void persistRef.current();
+    }, REPORT_AUTOSAVE_DEBOUNCE_MS);
+    // Only once, on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Closing the window or hiding the page while the debounce runs: start the save now.
+  useEffect(() => {
+    const flushNow = () => {
+      if (editedRef.current !== lastSavedRef.current) {
+        if (timerRef.current !== null) {
+          clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
+        void persistRef.current();
+      }
+    };
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flushNow();
+    };
+    window.addEventListener("beforeunload", flushNow);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.removeEventListener("beforeunload", flushNow);
+      document.removeEventListener("visibilitychange", onHide);
+    };
+  }, []);
+
+  const handleMarkdownChange = (next: string) => {
+    editedRef.current = next;
+    setEditedMarkdown(next);
+    setUpdateStatus(null);
+    setUpdateError(null);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      void persist();
+    }, REPORT_AUTOSAVE_DEBOUNCE_MS);
+  };
+
+  const chatKey = `${meetingId}\n${markdown}`;
+  useEffect(() => {
+    if (reportKind !== "classic" || variant !== "chat") return;
     let cancelled = false;
     backend
       .renderReport(meetingId, "chat")
-      .then((t) => !cancelled && setChat(t))
-      .catch(() => undefined);
+      .then((t) => !cancelled && setChatResult({ key: chatKey, text: t, error: null }))
+      .catch(
+        (e) => !cancelled && setChatResult({ key: chatKey, text: null, error: errorMessage(e) }),
+      );
     return () => {
       cancelled = true;
     };
-  }, [backend, meetingId, variant, markdown]);
+  }, [backend, meetingId, reportKind, variant, chatKey]);
 
-  const text = variant === "chat" ? (chat ?? "") : markdown;
+  useEffect(() => {
+    if (reportKind !== "neutral") return;
+    let cancelled = false;
+    backend
+      .renderReport(meetingId, "neutral")
+      .then((t) => !cancelled && setNeutralResult({ draft: view.draft, text: t, error: null }))
+      .catch(
+        (e) =>
+          !cancelled && setNeutralResult({ draft: view.draft, text: null, error: errorMessage(e) }),
+      );
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, meetingId, reportKind, view.draft]);
+
+  const chatNow = chatResult?.key === chatKey ? chatResult : null;
+  const neutralNow = neutralResult?.draft === view.draft ? neutralResult : null;
+  const renderError =
+    reportKind === "neutral"
+      ? (neutralNow?.error ?? null)
+      : variant === "chat"
+        ? (chatNow?.error ?? null)
+        : null;
+  const text =
+    reportKind === "neutral"
+      ? (neutralNow?.text ?? "")
+      : variant === "chat"
+        ? (chatNow?.text ?? "")
+        : editedMarkdown;
+
   const copy = () => {
     setCopied(null);
     navigator.clipboard
@@ -2730,7 +2997,97 @@ function ReportPane({
       .then(() => setCopied("Copied"))
       .catch(() => setCopied("Could not copy. Select the text and copy it."));
   };
-  const exportMarkdown = () => void note.save(noteFileName(view.draft.cycle, view.draft.date));
+
+  const exportMarkdown = async () => {
+    // The project name is read now: the one of another meeting must never reach the file name.
+    const projectName = await lookupProjectName(backend, view.draft.cycle);
+    if (reportKind === "neutral") {
+      await neutralSummary.save(neutralSummaryFileName(projectName, view.draft.date));
+      return;
+    }
+    await flushPendingSave();
+    await note.save(noteFileName(projectName, view.draft.date));
+  };
+
+  const publishUpdate = async () => {
+    // The text goes out only after it is saved: a failed save stops here, nothing is cut or
+    // sent half way.
+    await flushPendingSave();
+    if (editedRef.current !== lastSavedRef.current) {
+      throw new Error("The report edit is not saved yet, so it cannot be published.");
+    }
+    const result = await backend.publishReportUpdate(meetingId);
+    setUpdateStatus(
+      result.upToDate
+        ? "The published report already has this text."
+        : "Report update queued: the whole text goes to the repository as a new file.",
+    );
+  };
+
+  const updatePublishedReport = async () => {
+    setUpdateStatus(null);
+    setUpdateError(null);
+    setUpdatingPublished(true);
+    try {
+      await publishUpdate();
+    } catch (e) {
+      if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
+        // The same confirmation as when publishing the meeting; nothing was queued yet.
+        const plan = await backend.publishPlan(meetingId).catch(() => null);
+        setConfirmingPublic({
+          visibility: publicRepoBlock(plan)?.visibility ?? "public",
+          repo: plan?.repo.github ?? null,
+        });
+      } else {
+        setUpdateError(errorMessage(e));
+      }
+    } finally {
+      setUpdatingPublished(false);
+    }
+  };
+
+  const confirmPublicAndUpdate = async () => {
+    setUpdatingPublished(true);
+    setUpdateError(null);
+    try {
+      await backend.confirmPublicRepo(view.draft.cycle);
+      await publishUpdate();
+      setConfirmingPublic(null);
+    } catch (e) {
+      setUpdateError(errorMessage(e));
+      setConfirmingPublic(null);
+    } finally {
+      setUpdatingPublished(false);
+    }
+  };
+
+  const resetToGenerated = async () => {
+    setConfirmingReset(false);
+    clearTimer();
+    try {
+      await chainRef.current;
+      const next = await backend.resetReportMarkdown(meetingId);
+      adopt(next.reportMarkdown);
+      onViewUpdatedRef.current(next);
+    } catch (e) {
+      setSaveError(errorMessage(e));
+      setSaveState("error");
+    }
+  };
+
+  // The newest update of the published report, from the outbox: where it stands and a retry.
+  const updateOp = useMemo(() => {
+    const mine = outbox ? opsOf(outbox, meetingId) : [];
+    return (
+      mine
+        .filter((o) => o.opKey.startsWith("report-update:") && o.state !== "cancelled")
+        .sort((a, b) => b.id - a.id)[0] ?? null
+    );
+  }, [outbox, meetingId]);
+
+  const activeSave = reportKind === "neutral" ? neutralSummary : note;
+  const isEditableMarkdown = reportKind === "classic" && variant === "markdown";
+
   return (
     <section className="report-pane" aria-label="Report">
       <div className="report-tools" role="toolbar" aria-label="Report toolbar">
@@ -2747,51 +3104,175 @@ function ReportPane({
             type="button"
             className={rendered ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
             aria-pressed={rendered}
-            onClick={() => setRendered(true)}
+            onClick={() => {
+              void flushPendingSave();
+              setRendered(true);
+            }}
           >
             Preview
           </button>
         </span>
         <div className="report-tools-right">
-          <label className="report-format-field">
-            <span>Format</span>
-            <select
-              aria-label="Report format"
-              value={variant}
-              onChange={(e) => setVariant(e.target.value as RenderVariant)}
-            >
-              {VARIANTS.map((v) => (
-                <option key={v.value} value={v.value}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <span className="chip">{MODE_LABELS[view.draft.mode]}</span>
+          {reportKind === "classic" && (
+            <>
+              <label className="report-format-field">
+                <span>Format</span>
+                <select
+                  aria-label="Report format"
+                  value={variant}
+                  onChange={(e) => {
+                    void flushPendingSave();
+                    setVariant(e.target.value as Exclude<RenderVariant, "neutral">);
+                  }}
+                >
+                  {VARIANTS.map((v) => (
+                    <option key={v.value} value={v.value}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="chip">{MODE_LABELS[view.draft.mode]}</span>
+            </>
+          )}
           <button type="button" className="btn btn-small" onClick={copy}>
             Copy
           </button>
+          {reportKind === "classic" && locked && (
+            <button
+              type="button"
+              className="btn btn-small"
+              disabled={updatingPublished}
+              title="Publish the edited report to the repository as a new file next to the published one"
+              onClick={() => void updatePublishedReport()}
+            >
+              {updatingPublished ? "Updating…" : "Update published report"}
+            </button>
+          )}
           <button
             className="btn btn-small btn-record"
             type="button"
-            disabled={note.saving}
-            onClick={exportMarkdown}
+            disabled={activeSave.saving}
+            onClick={() => void exportMarkdown()}
           >
-            {note.saving ? "Saving…" : "Download note (.md)"}
+            {activeSave.saving
+              ? "Saving…"
+              : reportKind === "neutral"
+                ? "Download summary (.md)"
+                : "Download note (.md)"}
           </button>
         </div>
       </div>
-      {(copied || note.savedPath || note.error) && (
+      {reportKind === "classic" && view.reportEdited && (
+        <p className="section-hint report-edited-note">
+          This report was edited by hand, so changes to items, sections, the report mode or "Don't
+          create tasks" no longer update it.{" "}
+          {confirmingReset ? (
+            <>
+              Discard your edits?{" "}
+              <button
+                type="button"
+                className="btn btn-small btn-ghost"
+                onClick={() => void resetToGenerated()}
+              >
+                Discard edits
+              </button>{" "}
+              <button
+                type="button"
+                className="btn btn-small btn-ghost"
+                onClick={() => setConfirmingReset(false)}
+              >
+                Keep them
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-small btn-ghost"
+              onClick={() => setConfirmingReset(true)}
+            >
+              Reset to generated report
+            </button>
+          )}
+        </p>
+      )}
+      {reportKind === "classic" && variant === "chat" && view.reportEdited && (
+        <p className="section-hint">
+          The chat version is generated from the items of the draft, not from your edits of the
+          Markdown report.
+        </p>
+      )}
+      {(copied ||
+        activeSave.savedPath ||
+        activeSave.error ||
+        saveState === "saving" ||
+        saveState === "saved" ||
+        saveError ||
+        renderError ||
+        updateStatus ||
+        updateError ||
+        updateOp) && (
         <div className="report-status">
-          {copied && <span role="status">{copied}</span>}
-          {note.savedPath && (
-            <span className="valid-note" role="status">
-              Saved note to {note.savedPath}
+          {saveState === "saving" && <span role="status">Saving…</span>}
+          {saveState === "saved" && <span role="status">Saved</span>}
+          {saveError && (
+            <span className="error" role="alert">
+              {saveError}
             </span>
           )}
-          {note.error && (
+          {renderError && (
             <span className="error" role="alert">
-              {note.error}
+              {renderError}
+            </span>
+          )}
+          {updateStatus && (
+            <span className="valid-note" role="status">
+              {updateStatus}
+            </span>
+          )}
+          {updateError && (
+            <span className="error" role="alert">
+              {updateError}
+            </span>
+          )}
+          {updateOp && (
+            <span
+              className={updateOp.state === "failed" ? "error" : "valid-note"}
+              role="status"
+              aria-label="Report update status"
+            >
+              Report update: {OP_STATE_LABELS[updateOp.state].toLowerCase()}
+              {updateOp.state === "failed" && updateOp.lastError ? ` (${updateOp.lastError})` : ""}
+              {(updateOp.state === "failed" || updateOp.state === "queued") &&
+                updateOp.attempts > 0 && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      onClick={() =>
+                        void backend
+                          .retryOutboxOp(updateOp.id)
+                          .catch((e) => setUpdateError(errorMessage(e)))
+                      }
+                    >
+                      Retry now
+                    </button>
+                  </>
+                )}
+            </span>
+          )}
+          {copied && <span role="status">{copied}</span>}
+          {activeSave.savedPath && (
+            <span className="valid-note" role="status">
+              {reportKind === "neutral"
+                ? `Saved neutral summary to ${activeSave.savedPath}`
+                : `Saved note to ${activeSave.savedPath}`}
+            </span>
+          )}
+          {activeSave.error && (
+            <span className="error" role="alert">
+              {activeSave.error}
             </span>
           )}
         </div>
@@ -2799,14 +3280,41 @@ function ReportPane({
       {rendered ? (
         <MarkdownView
           source={text}
-          variant={variant === "chat" ? "discord" : "github"}
-          label={variant === "chat" ? "Discord message preview" : "Report preview"}
+          variant={reportKind === "classic" && variant === "chat" ? "discord" : "github"}
+          label={
+            reportKind === "neutral"
+              ? "Neutral summary preview"
+              : variant === "chat"
+                ? "Discord message preview"
+                : "Report preview"
+          }
           onOpenTranscript={onOpenTranscript}
         />
+      ) : isEditableMarkdown ? (
+        <textarea
+          className="report-pre report-editor"
+          aria-label="Rendered report"
+          rows={18}
+          value={editedMarkdown}
+          onChange={(e) => handleMarkdownChange(e.target.value)}
+        />
       ) : (
-        <pre className="report-pre" aria-label="Rendered report" tabIndex={0}>
+        <pre
+          className="report-pre"
+          aria-label={reportKind === "neutral" ? "Neutral summary" : "Rendered report"}
+          tabIndex={0}
+        >
           {text}
         </pre>
+      )}
+      {confirmingPublic && (
+        <PublicRepoDialog
+          visibility={confirmingPublic.visibility}
+          repo={confirmingPublic.repo}
+          busy={updatingPublished}
+          onCancel={() => setConfirmingPublic(null)}
+          onConfirm={() => void confirmPublicAndUpdate()}
+        />
       )}
     </section>
   );

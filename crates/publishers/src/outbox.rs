@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 use store::{ExternalRef, Failure, OpState, OutboxKind, OutboxOp, OutboxTarget, RefTarget, Store};
 
 use crate::addr;
-use crate::correction::{file_key, CorrectionPayload};
+use crate::correction::{file_key, CorrectionPayload, ReportUpdatePayload};
 use crate::discord::{self, Attachment, OutMessage, Pacing};
 use crate::discord_bot::{self, DiscordBot, EditOutcome};
 use crate::export::{self, Assignee, ExternalTask, TaskKey, TaskRecord, UpsertOutcome};
@@ -809,6 +809,9 @@ impl Dispatcher {
 
     /// Adds the correction as a new file to the meeting's folder in the repository.
     fn commit_correction(&self, op: &OutboxOp) -> OpResult {
+        if crate::correction::is_report_update_key(&op.op_key) {
+            return self.commit_report_update(op);
+        }
         let p: CorrectionPayload = payload(op)?;
         let ctx = self.context(&p.cycle)?;
         let expects_remote = ctx.github.is_some() || ctx.remote_url.is_some();
@@ -862,6 +865,88 @@ impl Dispatcher {
         if (expects_remote || ctx.has_remote) && !added.pushed {
             return Err(OpError::permanent(
                 "the correction was not pushed to the remote repository",
+            ));
+        }
+        let url = match (&ctx.github, added.pushed) {
+            (Some(g), true) => Some(format!(
+                "{}/{}/blob/{}/{}",
+                addr::web_base(&g.api),
+                g.repo.full_name(),
+                added.branch,
+                added.repo_path
+            )),
+            _ => None,
+        };
+        self.env.repo_changed(&p.cycle);
+        let (local, note) = match &added.local {
+            cycle_store::LocalSync::Updated => ("updated", None),
+            cycle_store::LocalSync::Behind(why) => ("behind", Some(why.clone())),
+        };
+        Ok(json!({
+            "file": added.file,
+            "path": added.repo_path,
+            "commit": added.commit,
+            "branch": added.branch,
+            "pushed": added.pushed,
+            "already_published": added.already_published,
+            "attempts": added.attempts,
+            "local": local,
+            "local_note": note,
+            "url": url,
+        }))
+    }
+
+    /// Adds the edited report of a published meeting to its folder as a new file
+    /// (`report-update.md`, `report-update-2.md`, ...). The report of the meeting is not
+    /// replaced and nothing is cut: the file holds the whole text that was queued.
+    fn commit_report_update(&self, op: &OutboxOp) -> OpResult {
+        let p: ReportUpdatePayload = payload(op)?;
+        let ctx = self.context(&p.cycle)?;
+        let expects_remote = ctx.github.is_some() || ctx.remote_url.is_some();
+        if expects_remote && !ctx.has_remote {
+            return Err(OpError::permanent(
+                "this project is linked to a remote repository, but its local Git folder has no remote configured; re-link the repository in Project Settings and retry",
+            ));
+        }
+        self.gate(&ctx)?;
+        let folder = self
+            .publication(op)?
+            .and_then(|row| row.folder)
+            .ok_or_else(|| {
+                OpError::permanent(
+                    "the meeting is not in the repository yet: publish it first, then retry",
+                )
+            })?;
+        let out = self.env.snapshot_root().join(&p.out_dir);
+        std::fs::create_dir_all(&out).map_err(|e| {
+            OpError::permanent(format!("the updated report cannot be written: {e}"))
+        })?;
+        // The name follows the number, so a text published again never lands on an older file.
+        let stem = crate::correction::report_update_stem(p.seq);
+        let path = out.join(format!("{stem}.md"));
+        std::fs::write(&path, p.report_markdown.as_bytes()).map_err(|e| {
+            OpError::permanent(format!("the updated report cannot be written: {e}"))
+        })?;
+        let auth = self.git_auth(&ctx);
+        let base_path = meetings_path(&ctx);
+        let message = format!("Update the report of meeting {}/{folder}", p.cycle);
+        let request = AddFileRequest {
+            cycle_id: &p.cycle,
+            base_path,
+            folder: &folder,
+            stem: &stem,
+            ext: "md",
+            path: &path,
+            message: &message,
+            auth: auth.as_ref(),
+        };
+        let added = cycle_store::publish::add_file_observed(&ctx.repo, &request, &mut |attempt| {
+            self.env.before_push(attempt)
+        })
+        .map_err(git_error)?;
+        if (expects_remote || ctx.has_remote) && !added.pushed {
+            return Err(OpError::permanent(
+                "the updated report was not pushed to the remote repository",
             ));
         }
         let url = match (&ctx.github, added.pushed) {

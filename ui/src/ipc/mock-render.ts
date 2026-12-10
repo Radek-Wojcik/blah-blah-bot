@@ -397,3 +397,170 @@ export function renderReport(
   // notify everybody where it is posted.
   return neutraliseMentions(tidy(out));
 }
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Words that are also given names: only a capitalised speaker label is replaced (as in the app). */
+const AMBIGUOUS_FIRST_NAMES = new Set(
+  (
+    "art bill bob cat dan don dot eve fay gil guy hal ian jan jay jin joe joy jun kai kay ken kim " +
+    "kit lee leo lin lou mae mark mat max may meg mel mia moe nat ned pam pat ray rob rod ron roy " +
+    "sam sue ted tim tom val van vic wes will zak"
+  ).split(" "),
+);
+const SPEAKER_VERBS =
+  "said|mentioned|noted|proposed|suggested|decided|asked|added|confirmed|agreed|" +
+  "powiedział[a]?|wspomniał[a]?|zauważył[a]?|zaproponował[a]?|zasugerował[a]?|" +
+  "zdecydował[a]?|zapytał[a]?|dodał[a]?|potwierdził[a]?|zgodził[a]?|stwierdził[a]?";
+
+function neutralizeMockText(text: string, names: string[], lang: Draft["language"]): string {
+  const teamLabel = lang === "pl" ? "zespół" : "the team";
+  let out = text
+    .trim()
+    .replace(/\b(?:[a-zA-Z0-9_-]{1,32}:)?(?:speaker|m[oó]wca)[ _-]\d+\b/gi, teamLabel);
+  for (const name of names) {
+    if (!name.trim()) continue;
+    const bare = `(?<![\\p{L}\\p{N}_])${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`;
+    if (AMBIGUOUS_FIRST_NAMES.has(name.trim().toLowerCase()) && !/\s/.test(name.trim())) {
+      // A word that is also a name ("May", "Will", "Jan") is replaced only as a capitalised
+      // speaker label (`May:` or `Will said ...`), never in running prose.
+      const upper = name.trim()[0]!.toUpperCase() + name.trim().slice(1).toLowerCase();
+      const labelled = new RegExp(
+        `(?<![\\p{L}\\p{N}_])${escapeRegExp(upper)}(?=:|\\s(?:${SPEAKER_VERBS})(?![\\p{L}\\p{N}_]))`,
+        "gu",
+      );
+      out = out.replace(labelled, teamLabel);
+      continue;
+    }
+    out = out.replace(new RegExp(bare, "giu"), teamLabel);
+  }
+  const prefixes =
+    lang === "pl"
+      ? [
+          "zespół: ",
+          ...[
+            "powiedział",
+            "powiedziała",
+            "wspomniał",
+            "wspomniała",
+            "zauważył",
+            "zauważyła",
+          ].flatMap((v) => [`zespół ${v}, że `, `zespół ${v} że `]),
+          ...["zaproponował", "zaproponowała"].flatMap((v) => [
+            `zespół ${v}, żeby `,
+            `zespół ${v}, aby `,
+            `zespół ${v} `,
+          ]),
+          ...["zasugerował", "zasugerowała", "zdecydował", "zdecydowała"].flatMap((v) => [
+            `zespół ${v}, że `,
+            `zespół ${v} `,
+          ]),
+          ...[
+            "stwierdził",
+            "stwierdziła",
+            "dodał",
+            "dodała",
+            "potwierdził",
+            "potwierdziła",
+          ].flatMap((v) => [`zespół ${v}, że `, `zespół ${v} że `]),
+          ...["zapytał", "zapytała"].flatMap((v) => [
+            `zespół ${v}, czy `,
+            `zespół ${v} czy `,
+            `zespół ${v}, `,
+            `zespół ${v} `,
+          ]),
+          ...["zgodził", "zgodziła"].flatMap((v) => [
+            `zespół ${v} się, że `,
+            `zespół ${v} się że `,
+            `zespół ${v} się `,
+          ]),
+        ]
+      : [
+          "the team: ",
+          "the team said that ",
+          "the team said ",
+          "the team mentioned that ",
+          "the team noted that ",
+          "the team proposed to ",
+          "the team proposed that ",
+          "the team suggested that ",
+          "the team suggested ",
+          "the team decided to ",
+          "the team decided that ",
+        ];
+  return out
+    .split("\n")
+    .map((line) => {
+      const collapsed = line.trim().replace(/\s+/g, " ");
+      const lower = collapsed.toLowerCase();
+      for (const prefix of prefixes) {
+        if (lower.startsWith(prefix)) {
+          const rest = collapsed.slice(prefix.length).trim();
+          return rest ? rest[0].toUpperCase() + rest.slice(1) : "";
+        }
+      }
+      return collapsed;
+    })
+    .join("\n")
+    .trim();
+}
+
+/** Render a localized neutral summary Markdown (no speaker attribution) for the mock backend. */
+export function renderNeutralSummary(draft: Draft, people: readonly Person[]): string {
+  const lang = draft.language;
+  const labels =
+    lang === "pl"
+      ? {
+          fallbackTitle: "Podsumowanie spotkania",
+          date: "Data",
+          summary: "Podsumowanie",
+          decisions: "Decyzje",
+          topics: "Tematy",
+        }
+      : {
+          fallbackTitle: "Meeting Summary",
+          date: "Date",
+          summary: "Summary",
+          decisions: "Decisions",
+          topics: "Topics",
+        };
+  const nameSet = new Set<string>();
+  for (const p of people) {
+    const trimmed = p.name.trim();
+    if (!trimmed) continue;
+    nameSet.add(trimmed);
+    const first = trimmed.split(/\s+/)[0];
+    if (first && first.length >= 3 && first !== trimmed) nameSet.add(first);
+  }
+  const names = [...nameSet].sort((a, b) => b.length - a.length || a.localeCompare(b));
+  const title = neutralizeMockText(draft.cycle || "", names, lang) || labels.fallbackTitle;
+  let out = `# ${title}\n\n- **${labels.date}:** ${draft.date}\n`;
+  const summary = neutralizeMockText(draft.summary, names, lang);
+  if (summary) out += `\n## ${labels.summary}\n\n${summary}\n`;
+  const decisions = draft.items
+    .filter((i) => i.type === "decision")
+    .map((i) => neutralizeMockText(i.text, names, lang).replace(/\s*\n\s*/g, " "))
+    .filter(Boolean);
+  if (decisions.length > 0) {
+    out += `\n## ${labels.decisions}\n\n${decisions.map((d) => `- ${d}`).join("\n")}\n`;
+  }
+  let topics = draft.items
+    .filter((i) => i.type === "topic")
+    .map((i) => neutralizeMockText(i.text, names, lang).replace(/\s*\n\s*/g, " "))
+    .filter(Boolean);
+  if (topics.length === 0) {
+    topics = draft.sections
+      .map((s) => {
+        const t = neutralizeMockText(s.title, names, lang);
+        const d = neutralizeMockText(s.description, names, lang);
+        return t && d ? `${t}: ${d}` : t || d;
+      })
+      .filter(Boolean);
+  }
+  if (topics.length > 0) {
+    out += `\n## ${labels.topics}\n\n${topics.map((t) => `- ${t}`).join("\n")}\n`;
+  }
+  return out;
+}

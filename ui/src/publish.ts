@@ -916,6 +916,21 @@ export function targetsSent(ops: OutboxOp[]): Set<PublishTargetName> {
   return out;
 }
 
+/**
+ * The targets that have an operation in the outbox that is not cancelled (queued, running, done
+ * or failed): their publication is under way or finished, so Publish is not offered for them.
+ */
+export function targetsStarted(ops: OutboxOp[]): Set<PublishTargetName> {
+  const out = new Set<PublishTargetName>();
+  const live = (o: OutboxOp) => o.state !== "cancelled" && !isLocalOnlyCommit(o);
+  for (const o of ops.filter(live)) {
+    if (o.target === "github" || o.target === "issues") out.add("github");
+    else if (o.target === "discord" && o.kind !== "edit_discord") out.add("discord");
+    else if (o.target === "notion") out.add("notion");
+  }
+  return out;
+}
+
 /** The commit operation of a meeting that is done, if any. */
 export function committedOp(ops: OutboxOp[]): OutboxOp | null {
   return (

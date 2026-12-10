@@ -749,16 +749,16 @@ export function buildDraftExportXlsx(opts: DraftExportOptions): Uint8Array {
   });
 }
 
-/** Default `.xlsx` filename offered in the Save as dialog. */
-export function exportFileName(title: string | null | undefined, date: string): string {
-  const slug = (title ?? "")
+/** Default `.xlsx` filename offered in the Save as dialog: `Tasks-<ProjectName>-<Date>.xlsx`. */
+export function exportFileName(projectName: string | null | undefined, date: string): string {
+  const cleaned = (projectName ?? "")
     .normalize("NFKC")
-    .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60)
     .replace(/-+$/, "");
-  return `${[slug === "" ? "meeting-items" : slug, date].filter((p) => p !== "").join("-")}.xlsx`;
+  const isoDate = /^\d{4}-\d{2}-\d{2}$/.test((date ?? "").trim()) ? date.trim() : "";
+  return `${["Tasks", cleaned === "" ? "General" : cleaned, isoDate].filter((p) => p !== "").join("-")}.xlsx`;
 }
 
 export interface PageSlice<T> {

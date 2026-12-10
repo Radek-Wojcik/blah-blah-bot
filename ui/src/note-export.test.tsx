@@ -6,7 +6,9 @@ import { BackendProvider } from "./backend-context";
 import { createMockBackend } from "./ipc/mock";
 import {
   neutralSummaryFileName,
+  lookupProjectName,
   noteFileName,
+  projectDisplayName,
   transcriptFileName,
   useSaveNeutralSummary,
   useSaveTranscript,
@@ -15,18 +17,41 @@ import {
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("note-export filename generators", () => {
-  it("avoids duplicated suffixes on empty or punctuation-only titles and empty dates", () => {
+  it("formats Transcript-<ProjectName>-<Date>.md and Summary-<ProjectName>-<Date>.md safely", () => {
     expect(noteFileName("Weekly Sync", "2026-11-16")).toBe("weekly-sync-2026-11-16.md");
-    expect(transcriptFileName("Weekly Sync", "2026-11-16")).toBe(
-      "weekly-sync-2026-11-16-transcript.md",
+    expect(transcriptFileName("Nomad Rover", "2026-11-16")).toBe(
+      "Transcript-Nomad-Rover-2026-11-16.md",
     );
-    expect(transcriptFileName("", "2026-11-16")).toBe("meeting-2026-11-16-transcript.md");
-    expect(transcriptFileName("!!!", "")).toBe("meeting-transcript.md");
-    expect(neutralSummaryFileName("Weekly Sync", "2026-11-16")).toBe(
-      "weekly-sync-2026-11-16-summary.md",
+    expect(transcriptFileName("Ops: Q4/2026", "2026-11-16")).toBe(
+      "Transcript-Ops-Q4-2026-2026-11-16.md",
     );
-    expect(neutralSummaryFileName("", "2026-11-16")).toBe("meeting-2026-11-16-summary.md");
-    expect(neutralSummaryFileName("...", "")).toBe("meeting-summary.md");
+    expect(transcriptFileName("", "2026-11-16")).toBe("Transcript-General-2026-11-16.md");
+    expect(transcriptFileName("!!!", "")).toBe("Transcript-General.md");
+    expect(neutralSummaryFileName("Nomad Rover", "2026-11-16")).toBe(
+      "Summary-Nomad-Rover-2026-11-16.md",
+    );
+    expect(neutralSummaryFileName("", "2026-11-16")).toBe("Summary-General-2026-11-16.md");
+    expect(neutralSummaryFileName("...", "")).toBe("Summary-General.md");
+  });
+});
+
+describe("note and project names for exports", () => {
+  it("never produces a reserved Windows device name or a bad date", () => {
+    expect(noteFileName("CON", "")).toBe("note-con.md");
+    expect(noteFileName("lpt1", "2026-11-16")).toBe("note-lpt1-2026-11-16.md");
+    expect(noteFileName("Weekly", "yesterday")).toBe("weekly.md");
+  });
+
+  it("names the Inbox and falls back to the id", async () => {
+    expect(projectDisplayName("_inbox", null)).toBe("Inbox");
+    expect(projectDisplayName("NOMAD", "  ")).toBe("NOMAD");
+    expect(projectDisplayName("NOMAD", "Nomad Rover")).toBe("Nomad Rover");
+    expect(projectDisplayName(null, null)).toBe("General");
+    const backend = createMockBackend({ clockRate: 0 });
+    expect(await lookupProjectName(backend, "_inbox")).toBe("Inbox");
+    const list = await backend.listCycles();
+    const first = list[0]!;
+    expect(await lookupProjectName(backend, first.id)).toBe(first.name?.trim() || first.id);
   });
 });
 

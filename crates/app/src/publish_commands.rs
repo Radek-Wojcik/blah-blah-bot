@@ -14,7 +14,7 @@ use crate::publish_secrets::{
 };
 use crate::publishing::{
     ConfirmDto, CorrectionsDto, CycleTasksDto, OutboxStateDto, PlanDto, PublishCorrectionsDto,
-    PublishResultDto,
+    PublishResultDto, ReportUpdateDto,
 };
 use crate::secrets::Credentials;
 use crate::state::AppState;
@@ -433,6 +433,20 @@ pub async fn publish_corrections(
     })
     .await
     .map_err(join_error)?
+}
+
+/// Publishes the edited report of a published meeting as a new file in the meeting's folder
+/// (no correction note, nothing cut). The same rule and public-repository check as for the
+/// meeting; asking again for the same report queues nothing.
+#[tauri::command]
+pub async fn publish_report_update(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<ReportUpdateDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.publish_report_update(&meeting_id))
+        .await
+        .map_err(join_error)?
 }
 
 /// Deletes a correction that was never queued.

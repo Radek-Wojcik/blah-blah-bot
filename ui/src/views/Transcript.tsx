@@ -5,7 +5,12 @@ import { formatDuration } from "../format";
 import { errorMessage } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type { ScreenshotDescription, TranscriptData, TranscriptSegment } from "../ipc/types";
-import { isoDateUtc, transcriptFileName, useSaveTranscript } from "../note-export";
+import {
+  isoDateUtc,
+  lookupProjectName,
+  transcriptFileName,
+  useSaveTranscript,
+} from "../note-export";
 import { buildTimeline, segmentAt, speakerColors } from "../processing";
 
 /** Transcript of one meeting: speakers, segments with screenshots in between, and the editor. */
@@ -18,13 +23,11 @@ export function TranscriptView(props: {
   const { meetingId, onOpenSpeakers, highlightMs } = props;
   const backend = useBackend();
   const [data, setData] = useState<TranscriptData | null>(null);
-  const [meta, setMeta] = useState<{
-    meetingId: string;
-    title: string;
-    startedUnixMs: number | null;
-  }>({ meetingId, title: "", startedUnixMs: null });
+  const [meta, setMeta] = useState<{ meetingId: string; title: string }>({
+    meetingId,
+    title: "",
+  });
   const title = meta.meetingId === meetingId ? meta.title : "";
-  const startedUnixMs = meta.meetingId === meetingId ? meta.startedUnixMs : null;
   const [notReady, setNotReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hideExcluded, setHideExcluded] = useState(false);
@@ -60,7 +63,6 @@ export function TranscriptView(props: {
           setMeta({
             meetingId,
             title: m.summary.shortTitle?.trim() || m.summary.title,
-            startedUnixMs: m.summary.startedUnixMs,
           });
         })
         .catch(() => undefined);
@@ -117,10 +119,23 @@ export function TranscriptView(props: {
   }, [target, data]);
 
   const excludedCount = data?.segments.filter((s) => s.excluded).length ?? 0;
-  const defaultTranscriptName = transcriptFileName(
-    title,
-    startedUnixMs !== null ? isoDateUtc(startedUnixMs) : "",
-  );
+  // The name is read when the button is pressed: the meeting and its project may not have been
+  // loaded yet, and a file called after another meeting's project would mislead.
+  const downloadTranscript = async () => {
+    let started: number | null = null;
+    let cycleId: string | null = null;
+    try {
+      const m = await backend.getMeeting(meetingId);
+      started = m.summary.startedUnixMs;
+      cycleId = m.summary.cycleId ?? null;
+    } catch {
+      // The default name just has no project and no date.
+    }
+    const projectName = await lookupProjectName(backend, cycleId);
+    await transcriptExport.save(
+      transcriptFileName(projectName, started !== null ? isoDateUtc(started) : ""),
+    );
+  };
 
   return (
     <>
@@ -135,7 +150,7 @@ export function TranscriptView(props: {
             type="button"
             className="btn btn-small"
             disabled={!data || transcriptExport.saving}
-            onClick={() => void transcriptExport.save(defaultTranscriptName)}
+            onClick={() => void downloadTranscript()}
           >
             {transcriptExport.saving ? "Saving…" : "Download transcript (.md)"}
           </button>

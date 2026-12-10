@@ -4,19 +4,10 @@ import { useBackend } from "../backend-context";
 import { ExternalLink } from "./ExternalLink";
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
-import type {
-  OutboxOp,
-  PublishMode,
-  PublishPlan,
-  PublishTargetName,
-  PublishTargetView,
-  Topic,
-  TopicsPlan,
-} from "../ipc/types";
+import type { OutboxOp, PublishPlan, PublishTargetName, Topic, TopicsPlan } from "../ipc/types";
 import {
   OP_STATE_LABELS,
   OP_TARGET_LABELS,
-  STATUS_WRITE_BACK_NOTE,
   TARGET_LABELS,
   UNCONFIGURED_TARGET_HINT,
   canCancel,
@@ -41,12 +32,12 @@ import {
   repoWarning,
   safeHttpsUrl,
   targetsSent,
+  targetsStarted,
   topicDifference,
   topicLine,
   topicsSummary,
 } from "../publish";
 import { Modal } from "./Modal";
-import { RuleChoice } from "./RuleChoice";
 
 /**
  * Publishing a meeting: where it goes and by which rule, what exactly will happen, the Publish
@@ -70,13 +61,14 @@ export function PublishPanel(props: {
   const [planError, setPlanError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  // Where this meeting goes follows the project's settings; the boxes only narrow it down when
+  // more than one target is still waiting.
   const [ticked, setTicked] = useState<Record<PublishTargetName, boolean>>({
     github: true,
     discord: true,
     notion: true,
   });
-  const [confirming, setConfirming] = useState(false);
-  const [ruleBusy, setRuleBusy] = useState(false);
 
   const allOps = useMemo(() => opsOf(outbox, meetingId), [outbox, meetingId]);
   // The operations of corrections have their own panel; here is the publication of the meeting.
@@ -136,16 +128,6 @@ export function PublishPanel(props: {
     work.then(() => loadPlan()).catch((e) => setError(errorMessage(e)));
   };
 
-  const setRule = (target: PublishTargetName, mode: PublishMode | null) => {
-    setError(null);
-    setRuleBusy(true);
-    backend
-      .setTargetRule(cycleId, target, mode)
-      .then(() => loadPlan())
-      .catch((e) => setError(errorMessage(e)))
-      .finally(() => setRuleBusy(false));
-  };
-
   const reexportNotion = () => {
     setError(null);
     setBusy(true);
@@ -162,59 +144,37 @@ export function PublishPanel(props: {
     if (commitId !== null) reloadFacts();
   }, [commitId, reloadFacts]);
 
-  const targets = chosenTargets(plan, ticked);
+  const available = useMemo(
+    () => (plan ? plan.targets.filter((t) => t.available).map((t) => t.target) : []),
+    [plan],
+  );
   const publicBlock = publicRepoBlock(plan);
-  const needsConfirm = publicBlock !== null && targets.includes("github");
   const blockers = otherBlocks(plan);
   const lines = plan ? planLines(plan, topics) : [];
   const offline = offlineText(outbox);
   const pending = pendingStatusNote(plan);
   const waiting = ops.some((o) => canRetry(o));
-  // Publishing again is idempotent, but there is nothing to do when everything chosen was sent.
+  // Publishing again is idempotent, but there is nothing to do when everything was sent.
   const sent = targetsSent(ops);
-  const allSent = targets.length > 0 && targets.every((t) => sent.has(t));
+  const started = targetsStarted(ops);
+  // Waiting for a target (queued, retrying, failed) is in the outbox below: Publish is for the
+  // ones that were not started.
+  const unsent = available.filter((t) => !started.has(t));
+  const targets = chosenTargets(plan, ticked).filter((t) => !started.has(t));
+  const needsConfirm = publicBlock !== null && targets.includes("github");
+  const allSent = available.length > 0 && available.every((t) => sent.has(t));
+  // Something went out (or is going out): a failed or cancelled attempt is still "will be".
+  const published = allSent || sent.size > 0 || locked;
+  const heading = published ? "What was published" : "What will be published";
   const notionAvailable = plan?.targets.some((t) => t.target === "notion" && t.available) ?? false;
-  const activeTargets = plan ? plan.targets.filter((t) => t.mode !== null) : [];
-  const isAutomatic =
-    activeTargets.length > 0 &&
-    activeTargets.every((t) => t.mode === "auto" || t.mode === "off") &&
-    activeTargets.some((t) => t.mode === "auto");
-  const showPublishingControls = plan !== null && !isAutomatic;
-  const showManualPublish =
-    plan !== null && (!isAutomatic || (!allSent && !locked && targets.length > 0));
+  // After a partial publication (GitHub done, Discord newly enabled) the rest can still go out.
+  const showManualPublish = plan !== null && unsent.length > 0;
   const canPublish =
-    plan !== null &&
-    targets.length > 0 &&
-    !allSent &&
-    !busy &&
-    !hasNewDraft &&
-    blockers.length === 0;
+    plan !== null && targets.length > 0 && !busy && !hasNewDraft && blockers.length === 0;
 
   return (
-    <section
-      className="panel quiet publish-panel"
-      aria-label={
-        isAutomatic ? (allSent ? "What was published" : "What will happen") : "Publishing"
-      }
-    >
+    <section className="panel quiet publish-panel" aria-label={heading}>
       <div className="panel-body">
-        {showPublishingControls && (
-          <div className="publish-head">
-            <h3 className="sub-head tight">Publishing</h3>
-            {plan.repo.github && (
-              <span className="chip" title="The GitHub repository the report goes to">
-                {plan.repo.github} · {plan.repo.visibility}
-              </span>
-            )}
-            {plan.summary.discordMode === "bot" && (
-              <span className="chip">
-                {plan.summary.discordThread ? "Discord bot · thread" : "Discord bot"}
-              </span>
-            )}
-            {locked && <span className="chip chip-locked">Draft locked</span>}
-          </div>
-        )}
-
         {offline && (
           <div className="banner banner-offline" role="status">
             <span>{offline}</span>
@@ -236,40 +196,29 @@ export function PublishPanel(props: {
           </p>
         )}
 
-        {showPublishingControls && (
-          <ul className="targets-list" aria-label="Targets">
-            {plan.targets.map((t) => (
-              <TargetRow
-                key={t.target}
-                view={t}
-                ticked={ticked[t.target]}
-                onTick={(v) => setTicked({ ...ticked, [t.target]: v })}
-                onRule={(rule) => setRule(t.target, rule)}
-                onInherit={() => setRule(t.target, null)}
-                ruleBusy={ruleBusy}
-              />
-            ))}
-          </ul>
-        )}
-
         {plan && (
           <>
-            {isAutomatic ? (
-              <h3 className="sub-head tight">
-                {allSent ? "What was published" : "What will happen"}
-              </h3>
-            ) : (
-              <h4 className="sub-head tight">
-                {allSent ? "What was published" : "What will happen"}
-              </h4>
-            )}
+            <div className="publish-head">
+              <h3 className="sub-head tight">{heading}</h3>
+              {plan.repo.github && (
+                <span className="chip" title="The GitHub repository the report goes to">
+                  {plan.repo.github} · {plan.repo.visibility}
+                </span>
+              )}
+              {plan.summary.discordMode === "bot" && (
+                <span className="chip">
+                  {plan.summary.discordThread ? "Discord bot · thread" : "Discord bot"}
+                </span>
+              )}
+              {locked && <span className="chip chip-locked">Draft locked</span>}
+            </div>
             {lines.length === 0 ? (
-              <p className="empty">Nothing: there is nothing to publish with these rules.</p>
+              <p className="empty">
+                Nothing: there is nothing to publish with these rules. Turn a target on in the
+                project settings, under Integrations.
+              </p>
             ) : (
-              <ul
-                className="plan-lines"
-                aria-label={allSent ? "What was published" : "What will happen"}
-              >
+              <ul className="plan-lines" aria-label={heading}>
                 {lines.map((l, i) => (
                   <li key={i}>{l}</li>
                 ))}
@@ -310,6 +259,13 @@ export function PublishPanel(props: {
                 {n}
               </p>
             ))}
+            {plan.targets
+              .filter((t) => t.mode !== null && t.configured === false)
+              .map((t) => (
+                <p key={t.target} className="notice">
+                  {UNCONFIGURED_TARGET_HINT[t.target]}
+                </p>
+              ))}
             {blockers.map((b) => (
               <p key={b.code} className="error" role="alert">
                 {b.message}
@@ -322,6 +278,29 @@ export function PublishPanel(props: {
               </p>
             )}
           </>
+        )}
+
+        {showManualPublish && unsent.length > 1 && (
+          <ul className="targets-list" aria-label="Publish to">
+            {unsent.map((t) => {
+              const name = t === "github" ? "GitHub" : t === "discord" ? "Discord" : "Notion";
+              return (
+                <li key={t} className="target-row">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={ticked[t]}
+                      onChange={(e) => setTicked({ ...ticked, [t]: e.target.checked })}
+                    />
+                    <span>
+                      Publish to {name}
+                      <small className="target-what">{TARGET_LABELS[t]}</small>
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
         )}
 
         {(showManualPublish || (locked && notionAvailable)) && (
@@ -374,60 +353,6 @@ export function PublishPanel(props: {
         />
       )}
     </section>
-  );
-}
-
-function TargetRow(props: {
-  view: PublishTargetView;
-  ticked: boolean;
-  onTick: (v: boolean) => void;
-  onRule: (rule: PublishMode) => void;
-  /** Remove the project's own rule: the global setting applies again. */
-  onInherit: () => void;
-  ruleBusy: boolean;
-}) {
-  const { view } = props;
-  const name =
-    view.target === "github" ? "GitHub" : view.target === "discord" ? "Discord" : "Notion";
-  const missingHint =
-    view.target === "notion"
-      ? "The project has no Notion target. Add one in the project settings, under Integrations, then store its integration token in Settings > Connectors."
-      : "The project has no Discord target. Add one in the project settings, under Integrations.";
-  return (
-    <li className="target-row">
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={view.available && props.ticked}
-          disabled={!view.available}
-          onChange={(e) => props.onTick(e.target.checked)}
-        />
-        <span>
-          Publish to {name}
-          <small className="target-what">{TARGET_LABELS[view.target]}</small>
-        </span>
-      </label>
-      {view.mode === null ? (
-        <p className="target-rule-help">{missingHint}</p>
-      ) : (
-        <>
-          <RuleChoice
-            name={name}
-            target={view.target}
-            value={view.mode}
-            disabled={props.ruleBusy}
-            disabledReason={
-              view.configured === false ? UNCONFIGURED_TARGET_HINT[view.target] : undefined
-            }
-            onChange={props.onRule}
-            inherit={{ global: view.global, source: view.source, onInherit: props.onInherit }}
-          />
-          {view.target === "github" && view.configured !== false && (
-            <span className="target-rule-help">{STATUS_WRITE_BACK_NOTE}</span>
-          )}
-        </>
-      )}
-    </li>
   );
 }
 

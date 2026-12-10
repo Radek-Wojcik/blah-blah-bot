@@ -344,8 +344,8 @@ test.describe("draft editor on the mock backend", () => {
     await expect(item(page, task).getByRole("img", { name: "unknown" })).toHaveCount(0);
     await expect(item(page, task).getByRole("img", { name: "Edited by you" })).toBeVisible();
     await page.getByRole("button", { name: "Rendered report" }).click();
-    await expect(page.getByLabel("Rendered report")).toContainText(
-      "- [ ] Share the budget sheet before the review. (@Kasia Demo, due 2026-12-01)",
+    await expect(page.getByLabel("Rendered report")).toHaveValue(
+      /- \[ \] Share the budget sheet before the review\. \(@Kasia Demo, due 2026-12-01\)/,
     );
   });
 
@@ -366,7 +366,7 @@ test.describe("draft editor on the mock backend", () => {
     ).toBeVisible();
     // The rendered report follows.
     await page.getByRole("button", { name: "Rendered report" }).click();
-    await expect(page.getByLabel("Rendered report")).toContainText(
+    await expect(page.getByLabel("Rendered report")).toHaveValue(
       /## Ground segment[\s\S]*The new valve causes/,
     );
   });
@@ -665,11 +665,11 @@ test.describe("draft editor on the mock backend", () => {
     await page.goto(DRAFT);
     await page.getByRole("button", { name: "Rendered report" }).click();
     const pre = page.getByLabel("Rendered report", { exact: true });
-    await expect(pre).toContainText("# Meeting NOMAD 2026-11-13");
-    await expect(pre).toContainText(
-      "- [ ] Update the ground station schedule for Thursday. (@Jan Demo, due 2026-11-19?)",
+    await expect(pre).toHaveValue(/# Meeting NOMAD 2026-11-13/);
+    await expect(pre).toHaveValue(
+      /- \[ \] Update the ground station schedule for Thursday\. \(@Jan Demo, due 2026-11-19\?\)/,
     );
-    await expect(pre).toContainText("(unverified quote)");
+    await expect(pre).toHaveValue(/\(unverified quote\)/);
     await page.getByLabel("Report format").selectOption("chat");
     await expect(pre).toContainText(
       "- Update the ground station schedule for Thursday. (@Jan Demo, due 2026-11-19?)",
@@ -903,12 +903,15 @@ test.describe("project integrations and reprocess UX", () => {
     expect(box!.height).toBeLessThanOrEqual(768);
   });
 
-  test("done meeting shows Reprocess with confirmation dialog and disables published ones", async ({
+  test("done meeting shows Reprocess with confirmation dialog and hides published ones", async ({
     page,
   }) => {
     await page.goto(`${MAIN}&page=project&cycle=NOMAD`);
-    const publishedReprocess = page.getByRole("button", { name: "Reprocess" }).first();
-    await expect(publishedReprocess).toBeDisabled();
+    const publishedRow = page
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("link", { name: "View on GitHub" }) })
+      .first();
+    await expect(publishedRow.getByRole("button", { name: "Reprocess" })).toHaveCount(0);
 
     await page.goto("/?view=main&backend=mock&jobms=40&page=project&cycle=SANDBOX");
     await page.getByRole("button", { name: "+ Add meeting" }).click();

@@ -895,6 +895,52 @@ describe("corrections to a published meeting", () => {
     expect(await codeOf(b.publishCorrections("m5"))).toBe("nothing_to_publish");
   });
 
+  it("publishes the whole edited report as its own file, never twice, without a correction note", async () => {
+    const b = await published();
+    // The published report already has this text.
+    expect(await b.publishReportUpdate("m5")).toMatchObject({ queued: 0, upToDate: true });
+    const long = `# Edited\n\n${"A long line of the report.\n".repeat(300)}`;
+    expect(long.length).toBeGreaterThan(2000);
+    await b.saveReportMarkdown("m5", long);
+    const first = await b.publishReportUpdate("m5");
+    expect(first).toMatchObject({ queued: 1, upToDate: false });
+    // Asked again before it is out: nothing new.
+    expect(await b.publishReportUpdate("m5")).toMatchObject({ queued: 0, upToDate: true });
+    await settled(b);
+    const files = hooks().correctionFiles();
+    expect(files).toHaveLength(1);
+    expect(files[0].path).toMatch(/report-update\.md$/);
+    expect(files[0].text).toBe(long);
+    // No correction note was written for it.
+    expect((await b.listCorrections("m5")).corrections).toEqual([]);
+    // A later edit is the next file.
+    await b.saveReportMarkdown("m5", `${long}more\n`);
+    expect((await b.publishReportUpdate("m5")).queued).toBe(1);
+    await settled(b);
+    expect(
+      hooks()
+        .correctionFiles()
+        .map((f) => f.path.split("/").pop()),
+    ).toEqual(["report-update.md", "report-update-2.md"]);
+    // Back to the first text: a new numbered file, so the newest file is the one published last.
+    await b.saveReportMarkdown("m5", long);
+    expect((await b.publishReportUpdate("m5")).queued).toBe(1);
+    await settled(b);
+    const last = hooks().correctionFiles().pop()!;
+    expect(last.path).toMatch(/report-update-3\.md$/);
+    expect(last.text).toBe(long);
+  });
+
+  it("refuses a report update the repository cannot take", async () => {
+    const b = createMockBackend({ clockRate: 0, jobStepMs: 1 });
+    await b.saveReportMarkdown("m5", "# Mine");
+    expect(await codeOf(b.publishReportUpdate("m5"))).toBe("not_published");
+    const c = await published();
+    await c.saveReportMarkdown("m5", "# Changed");
+    await c.setTargetRule("NOMAD", "github", "off");
+    expect(await codeOf(c.publishReportUpdate("m5"))).toBe("nothing_to_publish");
+  });
+
   it("deletes only a correction that was never queued", async () => {
     const b = await published();
     await b.addCorrection("m5", "Typo.");

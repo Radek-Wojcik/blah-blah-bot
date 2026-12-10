@@ -5,6 +5,7 @@ import { addItem, demoDraft, moveItem, setSections, updateItem } from "./mock-dr
 import {
   DEFAULT_TEMPLATE_TEXT,
   itemLine,
+  renderNeutralSummary,
   renderReport,
   tokenize,
   validateTemplateDto,
@@ -1105,5 +1106,26 @@ describe("meeting detection", () => {
     await expect(
       b.saveSettings({ ...initial, speakerRecognitionThreshold: 1.01 }),
     ).rejects.toMatchObject({ code: "invalid" });
+  });
+});
+
+describe("neutral summary of the mock", () => {
+  it("keeps a word that is also a name in prose, strips a speaker label, flattens lines", () => {
+    const d = demoDraft("m5");
+    d.language = "en";
+    d.summary = "In May we ship. May: said it works.";
+    const md = renderNeutralSummary(d, [{ id: "may", name: "May" }]);
+    expect(md).toContain("In May we ship.");
+    expect(md).toContain("the team: said it works.");
+  });
+
+  it("strips the Polish attributions without leaving an English word", () => {
+    const d = demoDraft("m5");
+    d.language = "pl";
+    d.summary = "Zespół zapytała czy termin jest realny";
+    const md = renderNeutralSummary(d, []);
+    expect(md).toContain("Termin jest realny");
+    expect(md).toContain("## Podsumowanie");
+    expect(md).not.toContain("Summary");
   });
 });

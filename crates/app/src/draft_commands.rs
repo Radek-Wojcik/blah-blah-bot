@@ -229,6 +229,9 @@ pub struct DraftView {
     pub transcript_present: bool,
     /// Set when the template could not be used and the built-in layout was rendered instead.
     pub report_warning: Option<String>,
+    /// `report_markdown` is the text the user edited by hand: it no longer follows edits of
+    /// the items, the sections or the report mode until it is reset to the generated report.
+    pub report_edited: bool,
     /// The draft is read-only: the meeting is published, or operations for it are queued.
     /// Cancelling them in the outbox unlocks it.
     pub locked: bool,
@@ -813,6 +816,56 @@ fn render_with_participants(
     Ok((text, warning))
 }
 
+const REPORT_OVERRIDE_FILE: &str = "report.edited.md";
+
+fn report_override_path(meeting_dir: &Path) -> std::path::PathBuf {
+    meeting_dir.join("work").join(REPORT_OVERRIDE_FILE)
+}
+
+/// Loads the user-edited rendered report Markdown override, if present.
+pub fn load_report_override(meeting_dir: &Path) -> IpcResult<Option<String>> {
+    match std::fs::read_to_string(report_override_path(meeting_dir)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(IpcError::new("io", e.to_string())),
+    }
+}
+
+/// Atomically writes the user-edited rendered report Markdown override.
+pub fn save_report_override(meeting_dir: &Path, markdown: &str) -> IpcResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let path = report_override_path(meeting_dir);
+    let parent = path
+        .parent()
+        .ok_or_else(|| IpcError::new("io", "invalid report override path"))?;
+    std::fs::create_dir_all(parent)?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{REPORT_OVERRIDE_FILE}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    if let Err(e) = std::fs::write(&tmp, markdown.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(IpcError::new("io", e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(IpcError::new("io", e.to_string()));
+    }
+    Ok(())
+}
+
+/// Removes the user-edited rendered report Markdown override if present.
+pub fn clear_report_override(meeting_dir: &Path) -> IpcResult<()> {
+    match std::fs::remove_file(report_override_path(meeting_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(IpcError::new("io", e.to_string())),
+    }
+}
+
 fn view_of_with_participants(
     repos: &[CycleRepoSetting],
     store_people: &[ParticipantInfo],
@@ -824,11 +877,17 @@ fn view_of_with_participants(
     let base = participants_of(located.as_ref());
     let render_people = render_participants(&base, store_people);
     let participants = view_participants(&base, store_people, draft);
-    let (report_markdown, report_warning) =
-        render_with_participants(located.as_ref(), &render_people, draft, Variant::Markdown)?;
+    let custom = load_report_override(meeting_dir)?;
+    let report_edited = custom.is_some();
+    let (report_markdown, report_warning) = if let Some(custom) = custom {
+        (custom, None)
+    } else {
+        render_with_participants(located.as_ref(), &render_people, draft, Variant::Markdown)?
+    };
     Ok(DraftView {
         draft: draft.into(),
         report_markdown,
+        report_edited,
         has_new_draft: files.has_new_draft(),
         participants,
         transcript_present: meeting_dir.join("work").join("transcript.json").is_file(),
@@ -1266,7 +1325,17 @@ pub fn accept_new_with_participants(
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.accept_new_draft().map_err(draft_error)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    // The new draft replaces the hand-edited report. A file that cannot be removed (locked by
+    // another program) is said in the view, not hidden: it would still override the new draft.
+    let cleared = clear_report_override(meeting_dir);
+    let mut view = view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)?;
+    if let Err(e) = cleared {
+        view.report_warning = Some(format!(
+            "The edited report could not be reset ({}): it still replaces the new draft. Use Reset to generated report.",
+            e.message
+        ));
+    }
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -1396,8 +1465,19 @@ pub fn render_variant_with_participants(
     let variant = match variant {
         "markdown" => Variant::Markdown,
         "chat" => Variant::Chat,
-        _ => return Err(IpcError::new("invalid", "the variant is markdown or chat")),
+        _ => {
+            return Err(IpcError::new(
+                "invalid",
+                "the variant is markdown, chat or neutral",
+            ))
+        }
     };
+    if variant == Variant::Markdown {
+        // A hand-edited report is returned as written (it does not follow "Don't create tasks").
+        if let Some(custom) = load_report_override(meeting_dir)? {
+            return Ok(custom);
+        }
+    }
     let mut draft = DraftFiles::new(meeting_dir).load().map_err(draft_error)?;
     if skip_tasks {
         // "Don't create tasks": the rendered report has no task section either.
@@ -1407,6 +1487,31 @@ pub fn render_variant_with_participants(
     let base = participants_of(located.as_ref());
     let participants = render_participants(&base, store_people);
     Ok(render_with_participants(located.as_ref(), &participants, &draft, variant)?.0)
+}
+
+/// Saves a user-edited rendered report Markdown override and returns the updated draft view.
+pub fn save_report_markdown_with_participants(
+    repos: &[CycleRepoSetting],
+    store_people: &[ParticipantInfo],
+    meeting_dir: &Path,
+    markdown: &str,
+) -> IpcResult<DraftView> {
+    let files = DraftFiles::new(meeting_dir);
+    let draft = files.load().map_err(draft_error)?;
+    save_report_override(meeting_dir, markdown)?;
+    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+}
+
+/// Drops the hand-edited report and returns the view with the report generated from the draft.
+pub fn reset_report_markdown_with_participants(
+    repos: &[CycleRepoSetting],
+    store_people: &[ParticipantInfo],
+    meeting_dir: &Path,
+) -> IpcResult<DraftView> {
+    let files = DraftFiles::new(meeting_dir);
+    let draft = files.load().map_err(draft_error)?;
+    clear_report_override(meeting_dir)?;
+    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
 }
 
 // ----- commands ----------------------------------------------------------------------------
@@ -1680,11 +1785,56 @@ pub fn render_report(
     meeting_id: String,
     variant: String,
 ) -> IpcResult<String> {
-    let repos = state.cycle_repos();
     let dir = meeting_dir(&state, &meeting_id)?;
+    if variant == "neutral" {
+        let snap = state
+            .with_store_ipc(|s| crate::local_export::collect_export_snapshot(s, &meeting_id))?;
+        return crate::local_export::render_neutral_summary_markdown_from_snapshot(&snap, &dir);
+    }
+    let repos = state.cycle_repos();
     let store_people = state.with_store(|s| s.list_participants())?;
     let skip_tasks = state.with_store(|s| s.meeting_skip_tasks(&meeting_id))?;
     render_variant_with_participants(&repos, &store_people, &dir, &variant, skip_tasks)
+}
+
+#[tauri::command]
+pub fn save_report_markdown(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    markdown: String,
+) -> IpcResult<DraftView> {
+    state.with_store_ipc(|s| ensure_draft_idle(s, &meeting_id))?;
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let store_people = state.with_store(|s| s.list_participants())?;
+    let view = save_report_markdown_with_participants(
+        &state.cycle_repos(),
+        &store_people,
+        &dir,
+        &markdown,
+    )
+    .and_then(|v| with_lock(&state, &meeting_id, v));
+    // The answer carries the view and nothing else shows the report text, so the other views
+    // are not told (no `draft-changed` for every autosave); the local export still follows.
+    if view.is_ok() {
+        if let Err(e) = crate::local_export::auto_export_if_enabled(&state, &meeting_id) {
+            tracing::warn!(meeting = %meeting_id, error = %e, "automatic local markdown export failed");
+        }
+    }
+    view
+}
+
+/// Drops the hand-edited report: the report is generated from the draft again.
+#[tauri::command]
+pub fn reset_report_markdown(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<DraftView> {
+    state.with_store_ipc(|s| ensure_draft_idle(s, &meeting_id))?;
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let store_people = state.with_store(|s| s.list_participants())?;
+    let view = reset_report_markdown_with_participants(&state.cycle_repos(), &store_people, &dir);
+    after(&app, &meeting_id, view)
 }
 
 // ----- tests -------------------------------------------------------------------------------
@@ -3036,5 +3186,39 @@ mod tests {
             .items
             .iter()
             .any(|i| i.item_type == ItemType::Task));
+    }
+
+    #[test]
+    fn save_report_markdown_persists_override_and_is_returned_by_render_variant() {
+        let (lab, dir) = lab_with_draft();
+        let edited = "# Edited Report\n\n- Custom line\n";
+        let view = save_report_markdown_with_participants(lab.repos(), &[], &dir, edited).unwrap();
+        assert_eq!(view.report_markdown, edited);
+
+        let reloaded = load_view(lab.repos(), &dir).unwrap();
+        assert_eq!(reloaded.report_markdown, edited);
+
+        let rendered =
+            render_variant_with_participants(lab.repos(), &[], &dir, "markdown", false).unwrap();
+        assert_eq!(rendered, edited);
+        assert!(reloaded.report_edited);
+    }
+
+    #[test]
+    fn reset_report_markdown_returns_the_generated_report() {
+        let (lab, dir) = lab_with_draft();
+        let generated = load_view(lab.repos(), &dir).unwrap();
+        assert!(!generated.report_edited);
+        let edits_before = DraftFiles::new(&dir).has_user_edits().unwrap();
+        save_report_markdown_with_participants(lab.repos(), &[], &dir, "# Mine\n").unwrap();
+        // A hand-edited report protects the draft from a re-run of reduce.
+        assert!(DraftFiles::new(&dir).has_user_edits().unwrap());
+        let reset = reset_report_markdown_with_participants(lab.repos(), &[], &dir).unwrap();
+        assert!(!reset.report_edited);
+        assert_eq!(reset.report_markdown, generated.report_markdown);
+        assert_eq!(
+            DraftFiles::new(&dir).has_user_edits().unwrap(),
+            edits_before
+        );
     }
 }

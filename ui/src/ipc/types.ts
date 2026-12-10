@@ -1128,6 +1128,8 @@ export interface DraftView {
   transcriptPresent: boolean;
   /** Set when the template could not be used and the built-in layout was rendered instead. */
   reportWarning: string | null;
+  /** `reportMarkdown` is the text edited by hand: it no longer follows the items until reset. */
+  reportEdited: boolean;
   /** The draft is read-only: the meeting is published or operations for it are queued. */
   locked: boolean;
 }
@@ -1152,7 +1154,7 @@ export interface NewDraftItem {
 }
 
 /** `markdown`: GitHub (task checkboxes). `chat`: Discord and Notion (plain bullets). */
-export type RenderVariant = "markdown" | "chat";
+export type RenderVariant = "markdown" | "chat" | "neutral";
 
 // ---------- Stage 6: the briefing ----------
 
@@ -1616,6 +1618,15 @@ export interface Corrections {
   /** The rule of the `github` target, which decides when a correction is published. */
   rule: PublishMode;
   corrections: Correction[];
+}
+
+/** What publishing the edited report of a published meeting did. */
+export interface ReportUpdateResult {
+  /** Operations queued by this call (0 when the repository holds this report already). */
+  queued: number;
+  /** The repository already holds this report (the published one, or the newest update). */
+  upToDate: boolean;
+  notes: string[];
 }
 
 export interface PublishedCorrections {

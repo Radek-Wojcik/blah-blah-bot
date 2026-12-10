@@ -58,7 +58,7 @@ describe("TranscriptView (W-2 & W-4)", () => {
 
     expect(saveFileSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        defaultName: expect.stringMatching(/-transcript\.md$/),
+        defaultName: "Transcript-Nomad-rover-2026-11-13.md",
         extension: "md",
         title: "Save transcript",
       }),

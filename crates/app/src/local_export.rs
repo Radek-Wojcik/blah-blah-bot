@@ -646,7 +646,14 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn strip_raw_voice_ids(text: &str) -> String {
+fn neutral_team_label(lang: cycle_store::Language) -> &'static str {
+    match lang {
+        cycle_store::Language::Pl => "zespół",
+        cycle_store::Language::En => "the team",
+    }
+}
+
+fn strip_raw_voice_ids(text: &str, team_label: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = 0;
@@ -663,7 +670,7 @@ fn strip_raw_voice_ids(text: &str) -> String {
                     .next()
                     .is_none_or(|c| !is_word_char(c));
                 if boundary_after {
-                    out.push_str("the team");
+                    out.push_str(team_label);
                     while i < chars.len() && chars[i].0 < after_byte {
                         i += 1;
                     }
@@ -758,6 +765,28 @@ const SPEAKER_CONTEXT_SUFFIXES: &[&str] = &[
     " added ",
     " confirmed ",
     " agreed ",
+    " powiedział ",
+    " powiedziała ",
+    " wspomniał ",
+    " wspomniała ",
+    " zauważył ",
+    " zauważyła ",
+    " zaproponował ",
+    " zaproponowała ",
+    " zasugerował ",
+    " zasugerowała ",
+    " zdecydował ",
+    " zdecydowała ",
+    " zapytał ",
+    " zapytała ",
+    " dodał ",
+    " dodała ",
+    " potwierdził ",
+    " potwierdziła ",
+    " zgodził ",
+    " zgodziła ",
+    " stwierdził ",
+    " stwierdziła ",
 ];
 
 fn has_speaker_label_context(text: &str, orig_start: usize, orig_end: usize) -> bool {
@@ -844,21 +873,79 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-fn strip_leading_attribution_prefix(line: &str) -> String {
+fn strip_leading_attribution_prefix(line: &str, lang: cycle_store::Language) -> String {
     let trimmed = line.trim();
-    for prefix in [
-        "the team: ",
-        "the team said that ",
-        "the team said ",
-        "the team mentioned that ",
-        "the team noted that ",
-        "the team proposed to ",
-        "the team proposed that ",
-        "the team suggested that ",
-        "the team suggested ",
-        "the team decided to ",
-        "the team decided that ",
-    ] {
+    let prefixes: &[&str] = match lang {
+        cycle_store::Language::Pl => &[
+            "zespół: ",
+            "zespół powiedział, że ",
+            "zespół powiedział że ",
+            "zespół powiedziała, że ",
+            "zespół powiedziała że ",
+            "zespół wspomniał, że ",
+            "zespół wspomniał że ",
+            "zespół wspomniała, że ",
+            "zespół wspomniała że ",
+            "zespół zauważył, że ",
+            "zespół zauważył że ",
+            "zespół zauważyła, że ",
+            "zespół zauważyła że ",
+            "zespół zaproponował, żeby ",
+            "zespół zaproponował, aby ",
+            "zespół zaproponował ",
+            "zespół zaproponowała, żeby ",
+            "zespół zaproponowała, aby ",
+            "zespół zaproponowała ",
+            "zespół zasugerował, że ",
+            "zespół zasugerował ",
+            "zespół zasugerowała, że ",
+            "zespół zasugerowała ",
+            "zespół zdecydował, że ",
+            "zespół zdecydował ",
+            "zespół zdecydowała, że ",
+            "zespół zdecydowała ",
+            "zespół stwierdził, że ",
+            "zespół stwierdził że ",
+            "zespół stwierdziła, że ",
+            "zespół stwierdziła że ",
+            "zespół dodał, że ",
+            "zespół dodał że ",
+            "zespół dodała, że ",
+            "zespół dodała że ",
+            "zespół potwierdził, że ",
+            "zespół potwierdził że ",
+            "zespół potwierdziła, że ",
+            "zespół potwierdziła że ",
+            "zespół zapytał, czy ",
+            "zespół zapytał czy ",
+            "zespół zapytała, czy ",
+            "zespół zapytała czy ",
+            "zespół zapytał, ",
+            "zespół zapytała, ",
+            "zespół zapytał ",
+            "zespół zapytała ",
+            "zespół zgodził się, że ",
+            "zespół zgodził się że ",
+            "zespół zgodził się ",
+            "zespół zgodziła się, że ",
+            "zespół zgodziła się że ",
+            "zespół zgodziła się ",
+        ],
+        cycle_store::Language::En => &[
+            "the team: ",
+            "the team said that ",
+            "the team said ",
+            "the team mentioned that ",
+            "the team noted that ",
+            "the team proposed to ",
+            "the team proposed that ",
+            "the team suggested that ",
+            "the team suggested ",
+            "the team decided to ",
+            "the team decided that ",
+        ],
+    };
+    for prefix in prefixes {
         if let Some(len) = match_prefix_word_ci(trimmed, prefix) {
             return capitalize_first(&trimmed[len..]);
         }
@@ -867,17 +954,22 @@ fn strip_leading_attribution_prefix(line: &str) -> String {
 }
 
 /// Remove speaker/person attributions from text so the exported summary stays neutral.
-fn neutralize_attribution(text: &str, person_names: &[String]) -> String {
-    let mut out = strip_raw_voice_ids(text.trim());
+fn neutralize_attribution(
+    text: &str,
+    person_names: &[String],
+    lang: cycle_store::Language,
+) -> String {
+    let team_label = neutral_team_label(lang);
+    let mut out = strip_raw_voice_ids(text.trim(), team_label);
     for name in person_names {
         let speaker_context_only = is_ambiguous_common_name(name);
-        out = replace_whole_token_case_insensitive(&out, name, "the team", speaker_context_only);
+        out = replace_whole_token_case_insensitive(&out, name, team_label, speaker_context_only);
     }
     // Clean up leading attribution prefixes per line and collapse internal whitespace.
     out.lines()
         .map(|line| {
             let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            strip_leading_attribution_prefix(&collapsed)
+            strip_leading_attribution_prefix(&collapsed, lang)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -964,7 +1056,22 @@ pub fn render_neutral_summary_markdown_from_snapshot(
 ) -> IpcResult<String> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.load().map_err(draft_commands::draft_error)?;
+    let lang = draft.language;
     let person_names = meeting_person_names(snap, &draft, meeting_dir);
+
+    let (fallback_title, date_label, summary_heading, decisions_heading, topics_heading) =
+        match lang {
+            cycle_store::Language::Pl => (
+                "Podsumowanie spotkania",
+                "Data",
+                "Podsumowanie",
+                "Decyzje",
+                "Tematy",
+            ),
+            cycle_store::Language::En => {
+                ("Meeting Summary", "Date", "Summary", "Decisions", "Topics")
+            }
+        };
 
     let raw_title = draft
         .short_title
@@ -973,9 +1080,9 @@ pub fn render_neutral_summary_markdown_from_snapshot(
         .filter(|s| !s.is_empty())
         .unwrap_or(&snap.title);
     let title = {
-        let neutralized = flatten_inline(&neutralize_attribution(raw_title, &person_names));
+        let neutralized = flatten_inline(&neutralize_attribution(raw_title, &person_names, lang));
         if neutralized.is_empty() {
-            "Meeting Summary".to_string()
+            fallback_title.to_string()
         } else {
             neutralized
         }
@@ -986,22 +1093,22 @@ pub fn render_neutral_summary_markdown_from_snapshot(
         draft.date.clone()
     };
 
-    let mut out = format!("# {title}\n\n- **Date:** {date}\n");
+    let mut out = format!("# {title}\n\n- **{date_label}:** {date}\n");
 
-    let summary = neutralize_attribution(&draft.summary, &person_names);
+    let summary = neutralize_attribution(&draft.summary, &person_names, lang);
     if !summary.is_empty() {
-        out.push_str(&format!("\n## Summary\n\n{summary}\n"));
+        out.push_str(&format!("\n## {summary_heading}\n\n{summary}\n"));
     }
 
     let decisions: Vec<String> = draft
         .items
         .iter()
         .filter(|item| item.item_type == cycle_store::ItemType::Decision)
-        .map(|item| flatten_inline(&neutralize_attribution(&item.text, &person_names)))
+        .map(|item| flatten_inline(&neutralize_attribution(&item.text, &person_names, lang)))
         .filter(|s| !s.is_empty())
         .collect();
     if !decisions.is_empty() {
-        out.push_str("\n## Decisions\n\n");
+        out.push_str(&format!("\n## {decisions_heading}\n\n"));
         for d in decisions {
             out.push_str(&format!("- {d}\n"));
         }
@@ -1011,7 +1118,7 @@ pub fn render_neutral_summary_markdown_from_snapshot(
         .items
         .iter()
         .filter(|item| item.item_type == cycle_store::ItemType::Topic)
-        .map(|item| flatten_inline(&neutralize_attribution(&item.text, &person_names)))
+        .map(|item| flatten_inline(&neutralize_attribution(&item.text, &person_names, lang)))
         .filter(|s| !s.is_empty())
         .collect();
     if topics.is_empty() {
@@ -1019,8 +1126,13 @@ pub fn render_neutral_summary_markdown_from_snapshot(
             .sections
             .iter()
             .map(|sec| {
-                let title = flatten_inline(&neutralize_attribution(&sec.title, &person_names));
-                let desc = flatten_inline(&neutralize_attribution(&sec.description, &person_names));
+                let title =
+                    flatten_inline(&neutralize_attribution(&sec.title, &person_names, lang));
+                let desc = flatten_inline(&neutralize_attribution(
+                    &sec.description,
+                    &person_names,
+                    lang,
+                ));
                 if desc.is_empty() {
                     title
                 } else if title.is_empty() {
@@ -1033,7 +1145,7 @@ pub fn render_neutral_summary_markdown_from_snapshot(
             .collect();
     }
     if !topics.is_empty() {
-        out.push_str("\n## Topics\n\n");
+        out.push_str(&format!("\n## {topics_heading}\n\n"));
         for t in topics {
             out.push_str(&format!("- {t}\n"));
         }
@@ -1103,7 +1215,9 @@ pub fn save_meeting_note_as_from_snapshot(
 ) -> IpcResult<String> {
     let path = validate_save_target(dest, "md", "Markdown")?;
     let files = DraftFiles::new(meeting_dir);
-    let report_md = if files.exists() {
+    let report_md = if let Some(custom) = draft_commands::load_report_override(meeting_dir)? {
+        custom
+    } else if files.exists() {
         let mut draft = files.load().map_err(draft_commands::draft_error)?;
         if snap.skip_tasks {
             queue::draft::filter_tasks_from_draft(&mut draft);
@@ -1840,5 +1954,144 @@ mod tests {
 
         let missing_dir = tmp.path().join("no-such-dir").join("items.xlsx");
         assert!(save_export_file(missing_dir.to_str().unwrap(), payload).is_err());
+    }
+
+    #[test]
+    fn neutral_summary_localizes_polish_headings_and_attributions_without_english_leftovers() {
+        let dir = test_tmp::TestDir::new("neutral-summary-pl");
+        let store = Store::open_in_memory().unwrap();
+        seed_meeting(&store, "m-pl", Some("ALPHA"));
+        store
+            .create_participant("p-anna", "Anna Kowalska", 1_700_000_000_000)
+            .unwrap();
+        let meeting_dir = dir.path().join("m-pl");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+
+        let draft = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m-pl",
+            "meeting_type": null,
+            "template": null,
+            "cycle": "ALPHA",
+            "date": "2026-11-16",
+            "language": "pl",
+            "mode": "fixed",
+            "short_title": "Plan wdrożenia",
+            "summary": "Anna Kowalska powiedziała, że wdrożenie jest gotowe, a Speaker_01 potwierdził termin.",
+            "sections": [{ "id": "sec1", "title": "Harmonogram", "description": "" }],
+            "items": [
+                {
+                    "id": "i001",
+                    "type": "decision",
+                    "text": "Anna zaproponowała wdrożenie w piątek.",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                },
+                {
+                    "id": "i002",
+                    "type": "topic",
+                    "text": "mic-1:SPEAKER_00: Lista kontrolna wdrożenia",
+                    "assignee": null,
+                    "due": null,
+                    "certainty": { "assignee": "unknown", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                },
+                {
+                    "id": "i003",
+                    "type": "task",
+                    "text": "Anna przygotuje notatkę",
+                    "assignee": "p-anna",
+                    "due": null,
+                    "certainty": { "assignee": "stated", "due": "unknown" },
+                    "section": "sec1",
+                    "relates_to": null,
+                    "source": null,
+                    "edited": false
+                }
+            ],
+            "status_proposals": [],
+            "warnings": []
+        });
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::to_string_pretty(&draft).unwrap(),
+        )
+        .unwrap();
+
+        let md = render_neutral_summary_markdown(&store, "m-pl", &meeting_dir).unwrap();
+        assert!(md.contains("# Plan wdrożenia"), "{md}");
+        assert!(md.contains("- **Data:** 2026-11-16"), "{md}");
+        assert!(md.contains("## Podsumowanie"), "{md}");
+        assert!(md.contains("## Decyzje"), "{md}");
+        assert!(md.contains("## Tematy"), "{md}");
+        assert!(md.contains("zespół"), "{md}");
+        assert!(md.contains("Lista kontrolna wdrożenia"), "{md}");
+        assert!(!md.contains("**Date:**"), "English leftover: {md}");
+        assert!(!md.contains("## Summary"), "English leftover: {md}");
+        assert!(!md.contains("## Decisions"), "English leftover: {md}");
+        assert!(!md.contains("## Topics"), "English leftover: {md}");
+        assert!(!md.contains("the team"), "English leftover: {md}");
+        assert!(!md.contains("Anna"), "Person name leaked: {md}");
+        assert!(!md.contains("SPEAKER_00"), "Speaker id leaked: {md}");
+        assert!(!md.contains("Speaker_01"), "Speaker id leaked: {md}");
+    }
+
+    #[test]
+    fn polish_attribution_prefixes_with_and_without_comma_are_stripped() {
+        use cycle_store::Language::Pl;
+        for (line, expected) in [
+            (
+                "Zespół zapytała czy termin jest realny",
+                "Termin jest realny",
+            ),
+            (
+                "Zespół zapytał, czy termin jest realny",
+                "Termin jest realny",
+            ),
+            (
+                "Zespół zgodził się, że wdrażamy w piątek",
+                "Wdrażamy w piątek",
+            ),
+            ("Zespół zgodziła się wdrożyć w piątek", "Wdrożyć w piątek"),
+            ("Zespół stwierdził że to działa", "To działa"),
+            ("Zespół dodała że jest gotowe", "Jest gotowe"),
+            ("Zespół potwierdził że to prawda", "To prawda"),
+        ] {
+            assert_eq!(
+                strip_leading_attribution_prefix(line, Pl),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_meeting_note_as_from_snapshot_prefers_edited_report_override() {
+        let dir = test_tmp::TestDir::new("save-note-override");
+        let store = Store::open_in_memory().unwrap();
+        seed_meeting(&store, "m-ov", Some("ALPHA"));
+        let meeting_dir = dir.path().join("m-ov");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+
+        draft_commands::save_report_override(
+            &meeting_dir,
+            "# Custom Edited Report\n\nSaved by user.\n",
+        )
+        .unwrap();
+
+        let target = dir.path().join("note.md");
+        let snap = collect_export_snapshot(&store, "m-ov").unwrap();
+        save_meeting_note_as_from_snapshot(&[], &snap, &meeting_dir, &target.to_string_lossy())
+            .unwrap();
+        let written = fs::read_to_string(&target).unwrap();
+        assert_eq!(written, "# Custom Edited Report\n\nSaved by user.\n");
     }
 }
