@@ -110,6 +110,8 @@ def _run_models(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # pyannote sends usage telemetry unless told otherwise; the application sets this too.
+    os.environ.setdefault("PYANNOTE_METRICS_ENABLED", "0")
     parser = argparse.ArgumentParser(prog="bbb_worker")
     sub = parser.add_subparsers(dest="step", required=True)
     for step in PIPELINE_STEPS:

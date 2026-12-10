@@ -81,3 +81,12 @@ def test_cloud_without_confirmation_exits_with_an_error_and_no_request(tmp_path)
     assert code == 1
     assert events[-1]["event"] == "error" and "not confirmed" in events[-1]["message"]
     assert "secret-key" not in json.dumps(events)
+
+
+def test_main_disables_pyannote_telemetry(monkeypatch):
+    monkeypatch.delenv("PYANNOTE_METRICS_ENABLED", raising=False)
+    try:
+        cli.main(["no-such-step"])
+    except SystemExit:
+        pass
+    assert os.environ["PYANNOTE_METRICS_ENABLED"] == "0"

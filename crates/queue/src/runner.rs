@@ -228,7 +228,16 @@ impl PipelineRunner {
                 if self.launcher.is_none() {
                     // Environment bootstrap is idempotent and quick once the environment
                     // exists.
-                    worker::ensure_environment(&settings.worker)?;
+                    tracing::info!(stage = stage.as_str(), "preparing the environment");
+                    match cancel {
+                        // Pause and cancel stop `uv sync`; it also has a time limit.
+                        Some(flag) => {
+                            if !worker::ensure_environment_cancellable(&settings.worker, flag)? {
+                                return Err(RunError::cancelled());
+                            }
+                        }
+                        None => worker::ensure_environment(&settings.worker)?,
+                    }
                 }
                 tracing::info!(stage = stage.as_str(), step, "starting the worker");
                 let mut cfg = settings.worker.clone();
