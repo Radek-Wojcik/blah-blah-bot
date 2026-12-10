@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use cycle_store::issues::{IssueCache, IssueLink, OpenIssue};
 use cycle_store::time::format_utc_date;
-use cycle_store::{meeting_tasks, merge_tasks, Draft, MergedTasks, TaskItem, TaskOrigin, Topic};
+use cycle_store::{
+    meeting_tasks, merge_tasks_with_closed, Draft, MergedTasks, TaskItem, TaskOrigin, Topic,
+};
 use publishers::http::HttpClient;
 
 use super::{oldest, BriefingSource, CycleStoreSource, SourceRefresh, TaskFeed, TopicFeed};
@@ -92,29 +94,49 @@ fn merge(
         })
         .collect();
     let open: HashSet<u64> = issues.iter().map(|i| i.number).collect();
+    let closed: HashSet<u64> = dto.done.iter().map(|d| d.number).collect();
 
     // The issue an item was made into, by its marker. A link that says "open" for an issue the
     // list does not hold (beyond the pages that were read) proves nothing: the task stays open.
-    for task in meeting.iter_mut().filter(|t| t.issue.is_none()) {
-        let Some(folder) = task.meeting.clone() else {
+    // A new meeting task whose `relates_to` merely references a closed issue from another meeting
+    // (or an issue not known to be closed) must stay open rather than inheriting that closed state.
+    for task in &mut meeting {
+        let folder_and_item = task.meeting.as_deref().and_then(|folder| {
+            let item = task
+                .id
+                .strip_prefix(folder)
+                .and_then(|rest| rest.strip_prefix('/'))?;
+            Some((folder, item))
+        });
+        let Some((folder, item)) = folder_and_item else {
+            // Not a meeting task of a known folder: keep only a reference that is not known to be stale.
+            if let Some(n) = task.issue {
+                if !open.contains(&n) && !closed.contains(&n) {
+                    task.issue = None;
+                }
+            }
             continue;
         };
-        let item = task
-            .id
-            .strip_prefix(&folder)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or("");
-        task.issue = links
-            .iter()
-            .find(|l| {
-                l.item == item
-                    && folders.get(&l.meeting) == Some(&folder)
-                    && (!l.open || open.contains(&l.number))
-            })
-            .map(|l| l.number);
+        // The task's own marker link always wins over a `relates_to` reference.
+        let own = links.iter().find(|l| {
+            l.item == item && folders.get(&l.meeting).map(String::as_str) == Some(folder)
+        });
+        if let Some(l) = own {
+            task.issue = (!l.open || open.contains(&l.number) || closed.contains(&l.number))
+                .then_some(l.number);
+            continue;
+        }
+        // No own link: a reference to an issue another meeting made (open or closed) is only a
+        // relation. It must neither absorb this task into that issue nor close it.
+        if let Some(n) = task.issue {
+            let owned_by_other = links.iter().any(|l| l.number == n);
+            if owned_by_other || (!open.contains(&n) && !closed.contains(&n)) {
+                task.issue = None;
+            }
+        }
     }
 
-    let mut merged = merge_tasks(&issues, true, meeting, topics);
+    let mut merged = merge_tasks_with_closed(&issues, Some(&closed), meeting, topics);
     let covered: HashSet<u64> = merged.done.iter().filter_map(|t| t.issue).collect();
     for closed in dto.done.iter().filter(|d| !covered.contains(&d.number)) {
         merged.done.push(TaskItem {
@@ -574,5 +596,83 @@ mod tests {
         let b = briefing(&src, &lab, false);
         assert_eq!(b.topics.len(), 1);
         assert_eq!(b.topics[0].id, "t-1");
+    }
+
+    #[test]
+    fn new_meeting_task_relating_to_closed_issue_from_earlier_meeting_stays_open() {
+        let d = dto(Vec::new(), vec![task(1, "Old task", None)]);
+        let links = [link(1, "i1", false)];
+        let mut f = folders();
+        f.insert("20261210-120000".into(), "2026-12-10-2".into());
+        let meeting = vec![
+            meeting_item("2026-12-10-2", "i1", "Fresh follow-up task", Some("#1")),
+            meeting_item("2026-11-06", "i1", "Old task", None),
+        ];
+        let m = merge(&d, &links, &f, meeting, &[]);
+        let open_ids: Vec<&str> = m.open.iter().map(|t| t.id.as_str()).collect();
+        let done_ids: Vec<&str> = m.done.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            open_ids,
+            ["2026-12-10-2/i1"],
+            "fresh task must remain open, not inherit closed #1"
+        );
+        assert_eq!(done_ids, ["2026-11-06/i1"]);
+    }
+
+    fn two_meeting_folders() -> HashMap<String, String> {
+        let mut f = folders();
+        f.insert("20261210-120000".into(), "2026-12-10-2".into());
+        f
+    }
+
+    fn second_meeting_link(number: u64, item: &str, open: bool) -> IssueLink {
+        IssueLink {
+            number,
+            meeting: "20261210-120000".into(),
+            item: item.into(),
+            open,
+        }
+    }
+
+    #[test]
+    fn a_task_with_its_own_issue_and_a_relation_to_a_closed_one_is_listed_once() {
+        // #1 (meeting 1) is closed; the fresh task of meeting 2 relates to it and has its own #2.
+        let d = dto(
+            vec![task(2, "Follow-up", None)],
+            vec![task(1, "Old task", None)],
+        );
+        let links = [link(1, "i1", false), second_meeting_link(2, "i1", true)];
+        let meeting = vec![
+            meeting_item("2026-12-10-2", "i1", "Follow-up", Some("#1")),
+            meeting_item("2026-11-06", "i1", "Old task", None),
+        ];
+        let m = merge(&d, &links, &two_meeting_folders(), meeting, &[]);
+        let open_ids: Vec<&str> = m.open.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            open_ids,
+            ["#2"],
+            "no standalone duplicate of the fresh task"
+        );
+        assert_eq!(m.done.len(), 1);
+        assert_eq!(m.done[0].issue, Some(1));
+        assert!(m.open[0].aliases.contains(&"2026-12-10-2/i1".to_string()));
+    }
+
+    #[test]
+    fn a_relation_to_an_open_issue_of_another_meeting_does_not_absorb_the_task() {
+        let d = dto(vec![task(1, "Old task", None)], Vec::new());
+        let links = [link(1, "i1", true)];
+        let meeting = vec![
+            meeting_item("2026-12-10-2", "i1", "Fresh task", Some("#1")),
+            meeting_item("2026-11-06", "i1", "Old task", None),
+        ];
+        let m = merge(&d, &links, &two_meeting_folders(), meeting, &[]);
+        let open: Vec<&str> = m.open.iter().map(|t| t.id.as_str()).collect();
+        assert!(open.contains(&"2026-12-10-2/i1"), "{open:?}");
+        let issue = m.open.iter().find(|t| t.id == "#1").expect("issue #1");
+        assert!(
+            !issue.aliases.contains(&"2026-12-10-2/i1".to_string()),
+            "marking the fresh task done must not close #1"
+        );
     }
 }

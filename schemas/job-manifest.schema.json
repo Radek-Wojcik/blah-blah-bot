@@ -49,7 +49,7 @@
       "additionalProperties": false,
       "properties": {
         "language": { "enum": ["auto", "pl", "en"], "default": "auto" },
-        "asr_model": { "enum": ["turbo", "large-v3"], "default": "turbo" },
+        "asr_model": { "enum": ["turbo"], "default": "turbo" },
         "glossary": { "type": "array", "items": { "type": "string" } },
         "max_speakers": { "type": ["integer", "null"], "minimum": 1 },
         "skip_vision": { "type": "boolean", "default": false, "description": "The user turned screenshot analysis off: the application skips the vision stage and the worker is not asked to run it" },

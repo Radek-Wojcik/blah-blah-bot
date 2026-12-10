@@ -184,4 +184,123 @@ describe("TranscriptView (W-2 & W-4)", () => {
     });
     expect(document.body.querySelector('[role="dialog"].lightbox-backdrop')).toBeNull();
   });
+
+  it("reloads speaker labels when draft-changed fires after naming speakers", async () => {
+    const backend = createMockBackend();
+    let draftListener: ((meetingId: string) => void) | undefined;
+    vi.spyOn(backend, "onDraftChanged").mockImplementation(async (cb) => {
+      draftListener = cb;
+      return () => {
+        draftListener = undefined;
+      };
+    });
+    const getTranscript = vi
+      .spyOn(backend, "getTranscript")
+      .mockResolvedValueOnce({
+        meetingId: "m5",
+        language: "en",
+        speakers: [{ id: "system:SPEAKER_03", label: "Speaker 4", kind: "voice" }],
+        segments: [
+          {
+            id: 1,
+            startMs: 0,
+            endMs: 3000,
+            track: "system",
+            speaker: "system:SPEAKER_03",
+            text: "I will deploy the release.",
+            originalText: null,
+            excluded: false,
+          },
+        ],
+        screenshots: [],
+        continuations: [],
+      })
+      .mockResolvedValueOnce({
+        meetingId: "m5",
+        language: "en",
+        speakers: [{ id: "system:SPEAKER_03", label: "Bob Example", kind: "voice" }],
+        segments: [
+          {
+            id: 1,
+            startMs: 0,
+            endMs: 3000,
+            track: "system",
+            speaker: "system:SPEAKER_03",
+            text: "I will deploy the release.",
+            originalText: null,
+            excluded: false,
+          },
+        ],
+        screenshots: [],
+        continuations: [],
+      });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <TranscriptView meetingId="m5" onOpenSpeakers={() => {}} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Speaker 4");
+    expect(host.textContent).not.toContain("Bob Example");
+
+    await act(async () => {
+      draftListener?.("m5");
+    });
+    await flush();
+
+    expect(getTranscript).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("Bob Example");
+    expect(host.textContent).not.toContain("Speaker 4");
+  });
+
+  it("ignores a stale transcript response that arrives after a newer one", async () => {
+    const backend = createMockBackend();
+    let draftListener: ((meetingId: string) => void) | undefined;
+    vi.spyOn(backend, "onDraftChanged").mockImplementation(async (cb) => {
+      draftListener = cb;
+      return () => {
+        draftListener = undefined;
+      };
+    });
+    const make = (label: string) => ({
+      meetingId: "m6",
+      language: "en",
+      speakers: [{ id: "system:SPEAKER_03", label, kind: "voice" as const }],
+      segments: [],
+      screenshots: [],
+      continuations: [],
+    });
+    let resolveFirst: ((v: ReturnType<typeof make>) => void) | undefined;
+    vi.spyOn(backend, "getTranscript")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(make("Bob Example"));
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <TranscriptView meetingId="m6" onOpenSpeakers={() => {}} />
+        </BackendProvider>,
+      );
+    });
+    await act(async () => {
+      draftListener?.("m6");
+    });
+    await flush();
+    await act(async () => {
+      resolveFirst?.(make("Speaker 4"));
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Bob Example");
+    expect(host.textContent).not.toContain("Speaker 4");
+  });
 });

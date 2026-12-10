@@ -176,7 +176,7 @@ pub struct LlmOptions {
 pub struct JobOptions {
     /// `auto`, `pl` or `en`.
     pub language: String,
-    /// `turbo` or `large-v3`.
+    /// `turbo`.
     pub asr_model: String,
     pub glossary: Vec<String>,
     pub max_speakers: Option<u32>,
@@ -209,7 +209,18 @@ impl Default for JobOptions {
 
 impl JobOptions {
     pub fn from_json(s: &str) -> Self {
-        serde_json::from_str(s).unwrap_or_default()
+        serde_json::from_str::<Self>(s)
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    /// Maps an ASR model that no longer exists (jobs queued before `large-v3` was removed)
+    /// to `turbo`, so old queue rows and retries keep passing the manifest schema.
+    pub fn normalized(mut self) -> Self {
+        if self.asr_model != "turbo" {
+            self.asr_model = "turbo".into();
+        }
+        self
     }
 }
 
@@ -284,6 +295,7 @@ pub fn build_manifest_with_continuations(
     continuations: &[f64],
 ) -> Result<Value, RunError> {
     check_llm_options(options)?;
+    let options = options.clone().normalized();
     let tracks: Vec<Value> = details
         .tracks
         .iter()
@@ -312,7 +324,7 @@ pub fn build_manifest_with_continuations(
         "meeting_id": details.meeting.id,
         "tracks": tracks,
         "screenshots": screenshots,
-        "options": options,
+        "options": &options,
     });
     if !continuations.is_empty() {
         doc["continuations"] = json!(continuations);
@@ -1466,6 +1478,20 @@ mod tests {
         assert_eq!(o.language, "pl");
         assert_eq!(o.max_speakers, Some(4));
         assert_eq!(o.asr_model, "turbo");
+    }
+
+    #[test]
+    fn removed_asr_model_in_old_jobs_is_normalized_to_turbo() {
+        let o = JobOptions::from_json(r#"{"language":"pl","asr_model":"large-v3"}"#);
+        assert_eq!(o.asr_model, "turbo");
+        assert_eq!(o.language, "pl");
+        // A manifest built from options that still carry the old value passes the schema.
+        let legacy = JobOptions {
+            asr_model: "large-v3".into(),
+            ..JobOptions::default()
+        };
+        let doc = build_manifest(&details(), &legacy).unwrap();
+        assert_eq!(doc["options"]["asr_model"], "turbo");
     }
 
     #[test]

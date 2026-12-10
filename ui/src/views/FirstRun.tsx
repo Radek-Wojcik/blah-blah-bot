@@ -36,6 +36,7 @@ import {
   formatCancelledMessage,
   formatFailureMessage,
   formatModelProgress,
+  formatScanLimitNotice,
   formatScanProgress,
   formatSetupProgress,
   isBusyError,
@@ -181,10 +182,27 @@ function useSetupTasks(backend: Backend, reload: () => Promise<void>): SetupTask
               ? [...prev.lines.slice(-5), trimmed]
               : prev.lines;
           const error = p.phase === "failed" ? formatFailureMessage(p.message) : null;
-          return { ...cur, [p.task]: { latest: p, lines, error } };
+          // Until the report is read again after a finished task, keep showing a checking state
+          // instead of the stale "missing" item and a Retry button.
+          const latest: SetupProgress =
+            p.phase === "done"
+              ? { ...p, phase: "verifying", message: "Checking the result..." }
+              : p;
+          return { ...cur, [p.task]: { latest, lines, error } };
         });
-        if (p.phase === "done" || p.phase === "failed" || p.phase === "cancelled") {
-          void reload();
+        if (p.phase === "done") {
+          reload()
+            .catch(() => undefined)
+            .finally(() => {
+              if (cancelled) return;
+              setTasks((cur) =>
+                cur[p.task].latest?.phase === "verifying"
+                  ? { ...cur, [p.task]: { ...cur[p.task], latest: p } }
+                  : cur,
+              );
+            });
+        } else if (p.phase === "failed" || p.phase === "cancelled") {
+          reload().catch(() => undefined);
         }
       })
       .then((u) => {
@@ -237,7 +255,7 @@ function useSetupTasks(backend: Backend, reload: () => Promise<void>): SetupTask
               },
             };
           });
-          void reload();
+          reload().catch(() => undefined);
           return;
         }
         const msg = errorMessage(e);
@@ -291,36 +309,29 @@ export function FirstRun(props: {
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [error, setError] = useState<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const reloadGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const reload = useCallback(
-    () =>
-      Promise.all([
-        backend.setupStatus(),
-        backend.getProcessingSettings(),
-        backend.modelStatus(),
-      ]).then(([st, se, mo]) => {
-        setStatus(st);
-        setSettings(se);
-        setModels(mo);
-      }),
-    [backend],
-  );
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.all([
+  const reload = useCallback(() => {
+    const gen = ++reloadGenRef.current;
+    return Promise.all([
       backend.setupStatus(),
       backend.getProcessingSettings(),
       backend.modelStatus(),
     ]).then(([st, se, mo]) => {
-      if (cancelled) return;
+      if (!mountedRef.current || reloadGenRef.current !== gen) return;
       setStatus(st);
       setSettings(se);
       setModels(mo);
     });
-    return () => {
-      cancelled = true;
-    };
   }, [backend]);
+  useEffect(() => {
+    mountedRef.current = true;
+    void reload();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [reload]);
 
   const downloads = useDownloads(backend, reload);
   const setupTasks = useSetupTasks(backend, reload);
@@ -943,6 +954,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
   const [picking, setPicking] = useState(false);
   const [scanProgress, setScanProgress] = useState<ModelScanProgress | null>(null);
   const [scanCancelled, setScanCancelled] = useState(false);
+  const [scanLimit, setScanLimit] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const scanningRef = useRef(false);
   const scanGenRef = useRef(0);
@@ -957,7 +969,11 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
     let disposed = false;
     void backend
       .onModelScanProgress((p) => {
-        if (!disposed) setScanProgress(p);
+        if (disposed || !scanningRef.current || scanCancelledRef.current) return;
+        setScanProgress(p);
+        if (p.limitReached) {
+          setScanLimit(p.limitReached);
+        }
       })
       .then((u) => {
         if (disposed) u();
@@ -984,6 +1000,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
     scanCancelledRef.current = false;
     setScanning(true);
     setScanCancelled(false);
+    setScanLimit(null);
     setScanProgress(null);
     void act(
       backend
@@ -1110,11 +1127,20 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
           Scan cancelled.
         </p>
       )}
+      {!scanning && !scanCancelled && scanLimit && models.length > 0 && (
+        <p className="notice" role="status">
+          {formatScanLimitNotice(scanLimit, models.length)}
+        </p>
+      )}
       {files !== null && (
         <fieldset className="backend-choice">
           <legend>Model files found</legend>
           {models.length === 0 ? (
-            <p className="empty">No .gguf model files found. Enter the path of one below.</p>
+            <p className="empty">
+              {!scanning && !scanCancelled && scanLimit
+                ? formatScanLimitNotice(scanLimit, 0)
+                : "No .gguf model files found. Enter the path of one below."}
+            </p>
           ) : (
             models.map((f) => (
               <label key={f.path} className="pick-row">

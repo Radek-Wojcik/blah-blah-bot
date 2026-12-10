@@ -370,6 +370,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   // ----- cycles, report settings and drafts -----
   const cycles = createCycleStore();
   const briefing = createMockBriefing(cycles);
+  /** Per-recording "Don't create tasks" flags set before recording starts. */
+  const recordingSkipTasks = new Map<string, boolean>();
   /** What each meeting was recorded with; a meeting without an entry has no cycle. */
   const reports = new Map<string, RecordingReport>([
     [
@@ -1113,7 +1115,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       if (state.status === "recording") fail("already_recording", "Already recording");
       continuingMode = null;
       begin(req.sourceIds, 0, undefined, false, 0, report.cycleId ?? null);
-      if (state.meetingId !== null) reports.set(state.meetingId, report);
+      if (state.meetingId !== null) {
+        reports.set(state.meetingId, report);
+        if (req.skipTasks) recordingSkipTasks.set(state.meetingId, true);
+      }
       cycles.setLastReport({
         cycleId: report.cycleId!,
         mode: report.mode!,
@@ -1188,21 +1193,23 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
             : m,
         );
       } else {
-        meetings = [
-          meeting(
-            stoppedId,
-            "Untitled meeting",
-            DEMO_NOW,
-            state.elapsedMs,
-            "stopped",
-            state.sources.length,
-            state.screenshotCount,
-            null,
-            null,
-            cycleOf(stoppedId),
-          ),
-          ...meetings,
-        ];
+        const created = meeting(
+          stoppedId,
+          "Untitled meeting",
+          DEMO_NOW,
+          state.elapsedMs,
+          "stopped",
+          state.sources.length,
+          state.screenshotCount,
+          null,
+          null,
+          cycleOf(stoppedId),
+        );
+        if (recordingSkipTasks.get(stoppedId)) {
+          created.skipTasks = true;
+        }
+        recordingSkipTasks.delete(stoppedId);
+        meetings = [created, ...meetings];
       }
       state = {
         status: "idle",

@@ -357,4 +357,260 @@ describe("FirstRun wizard: env retry status and folder scan", () => {
     });
     await flush();
   });
+
+  it("shows a clear scan-stopped-by-limit notice instead of a silent empty result", async () => {
+    let emitScan: ((p: ModelScanProgress) => void) | undefined;
+    let resolveScan: ((files: GgufFile[]) => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onModelScanProgress").mockImplementation(async (cb) => {
+      emitScan = cb;
+      return () => {
+        emitScan = undefined;
+      };
+    });
+    vi.spyOn(backend, "findGgufModels").mockImplementation(
+      () =>
+        new Promise<GgufFile[]>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="llm" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      button("Find model files").click();
+    });
+    await flush();
+
+    await act(async () => {
+      emitScan?.({
+        currentDir: "C:\\",
+        foundCount: 0,
+        scannedCount: 25_000,
+        limitReached: "time limit",
+      });
+      resolveScan?.([]);
+    });
+    await flush();
+
+    expect(host.textContent).toContain("stopped by limit (time limit)");
+  });
+
+  it("ignores stale out-of-order setupStatus responses after uv-sync finishes", async () => {
+    let emitSetup: ((p: SetupProgress) => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onSetupProgress").mockImplementation(async (cb) => {
+      emitSetup = cb;
+      return () => {
+        emitSetup = undefined;
+      };
+    });
+    vi.spyOn(backend, "prepareWorkerEnv").mockResolvedValue(undefined);
+
+    const freshMissing = await backend.setupStatus();
+    const freshReady = {
+      ...freshMissing,
+      items: freshMissing.items.map((i) =>
+        i.key === "workerEnv"
+          ? {
+              key: "workerEnv",
+              state: "ok" as const,
+              message: "The processing environment is ready.",
+            }
+          : i,
+      ),
+    };
+
+    let resolveFirstStatus: ((s: typeof freshMissing) => void) | undefined;
+    let statusCalls = 0;
+    vi.spyOn(backend, "setupStatus").mockImplementation(() => {
+      statusCalls += 1;
+      if (statusCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstStatus = resolve;
+        });
+      }
+      return Promise.resolve(freshReady);
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="env" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    // Task finishes and triggers a second reload that resolves immediately with "ok".
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "done",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 10,
+        message: "The processing environment is ready",
+      });
+    });
+    await flush();
+
+    expect(host.textContent).toContain("The processing environment is ready.");
+
+    // Now the stale first setupStatus() resolves with MISSING — it must NOT overwrite "ok".
+    await act(async () => {
+      resolveFirstStatus?.(freshMissing);
+    });
+    await flush();
+
+    expect(host.textContent).toContain("The processing environment is ready.");
+    expect(host.textContent).not.toContain("has not been created yet");
+  });
+  it("keeps a checking state while the report reloads after uv-sync finishes", async () => {
+    let emitSetup: ((p: SetupProgress) => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onSetupProgress").mockImplementation(async (cb) => {
+      emitSetup = cb;
+      return () => {
+        emitSetup = undefined;
+      };
+    });
+    const missing = await backend.setupStatus();
+    let resolveReload: ((s: typeof missing) => void) | undefined;
+    let calls = 0;
+    vi.spyOn(backend, "setupStatus").mockImplementation(() => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve(missing);
+      return new Promise((resolve) => {
+        resolveReload = resolve;
+      });
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="env" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "done",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 10,
+        message: "The processing environment is ready",
+      });
+    });
+    await flush();
+
+    const labels = Array.from(host.querySelectorAll("button")).map((b) => b.textContent);
+    expect(labels).not.toContain("Retry");
+    expect(host.querySelector(".setup-run")).not.toBeNull();
+
+    await act(async () => {
+      resolveReload?.(missing);
+    });
+    await flush();
+    expect(host.querySelector(".setup-run")).toBeNull();
+  });
+
+  it("does not leave an unhandled rejection when the reload after uv-sync fails", async () => {
+    let emitSetup: ((p: SetupProgress) => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onSetupProgress").mockImplementation(async (cb) => {
+      emitSetup = cb;
+      return () => {
+        emitSetup = undefined;
+      };
+    });
+    const missing = await backend.setupStatus();
+    let calls = 0;
+    vi.spyOn(backend, "setupStatus").mockImplementation(() => {
+      calls += 1;
+      return calls === 1 ? Promise.resolve(missing) : Promise.reject(new Error("boom"));
+    });
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      await act(async () => {
+        root.render(
+          <BackendProvider value={backend}>
+            <FirstRun onClose={() => undefined} initialStep="env" />
+          </BackendProvider>,
+        );
+      });
+      await flush();
+      await act(async () => {
+        emitSetup?.({
+          task: "uv-sync",
+          phase: "done",
+          downloadedBytes: null,
+          totalBytes: null,
+          elapsedSecs: 10,
+          message: "The processing environment is ready",
+        });
+      });
+      await flush();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(host.querySelector(".setup-run")).toBeNull();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("ignores a limit event that arrives after the scan was cancelled", async () => {
+    let emitScan: ((p: ModelScanProgress) => void) | undefined;
+    let resolveScan: ((files: GgufFile[]) => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onModelScanProgress").mockImplementation(async (cb) => {
+      emitScan = cb;
+      return () => {
+        emitScan = undefined;
+      };
+    });
+    vi.spyOn(backend, "findGgufModels").mockImplementation(
+      () =>
+        new Promise<GgufFile[]>((resolve) => {
+          resolveScan = resolve;
+        }),
+    );
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="llm" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    await act(async () => {
+      button("Find model files").click();
+    });
+    await flush();
+    await act(async () => {
+      button("Cancel scan").click();
+    });
+    await act(async () => {
+      emitScan?.({
+        currentDir: "C:\\",
+        foundCount: 0,
+        scannedCount: 10,
+        limitReached: "time limit",
+      });
+      resolveScan?.([]);
+    });
+    await flush();
+    expect(host.textContent).not.toContain("stopped by limit");
+  });
 });

@@ -284,13 +284,6 @@ export function demoModels(): ModelStatus[] {
       sizeMb: 1600,
     },
     {
-      key: "whisper-large-v3",
-      label: "Whisper large v3 (higher accuracy)",
-      cached: false,
-      gated: false,
-      sizeMb: 3100,
-    },
-    {
       key: "diarization",
       label: "Speaker separation (pyannote)",
       cached: false,

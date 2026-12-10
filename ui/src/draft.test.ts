@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  collectProjectPersonOptions,
   EXPORT_COLUMNS,
   SECTION_ITEM_LIMIT,
   SHOW_ALL_PERSON_EVERYONE,
   SHOW_ALL_PERSON_UNASSIGNED,
   addSection,
+  briefingTaskKeyForItem,
   buildColumns,
   buildDraftExportRows,
   buildDraftExportXlsx,
@@ -14,6 +16,7 @@ import {
   doneItemIdsFromBriefing,
   dropBefore,
   exportFileName,
+  filterAndSortProjectTasks,
   filterAndSortSectionItems,
   formatClock,
   formatDue,
@@ -618,5 +621,155 @@ describe("Excel (.xlsx) export builder", () => {
     expect(sheet).toContain("Verify &quot;A &amp; B&quot; &lt; 5");
     expect(sheet).toContain("Open");
     expect(sheet).toContain("Ops Review");
+  });
+
+  it("matches done items via keys (GitHub issues) without confusing same-day meetings", () => {
+    const briefing = {
+      groups: [
+        {
+          kind: "participant" as const,
+          participantId: "alice",
+          name: "Alice",
+          github: "alice-gh",
+          overdueCount: 0,
+          tasks: [
+            {
+              id: "#12",
+              text: "Order the battery",
+              due: "2026-12-20",
+              overdue: false,
+              source: "issue" as const,
+              issue: 12,
+              url: "https://example.invalid/issues/12",
+              meeting: "2026-12-10",
+              closedByMeeting: null,
+              keys: ["2026-12-10/i1", "draft:m1/i1"],
+            },
+          ],
+        },
+      ],
+      done: [
+        {
+          id: "#9",
+          text: "Shipped task",
+          due: null,
+          overdue: false,
+          source: "issue" as const,
+          issue: 9,
+          url: null,
+          meeting: "2026-12-10",
+          closedByMeeting: null,
+          keys: ["2026-12-10/i2", "draft:m1/i2"],
+        },
+        {
+          id: "2026-12-10-2/i3",
+          text: "Second meeting task",
+          due: null,
+          overdue: false,
+          source: "meeting" as const,
+          issue: null,
+          url: null,
+          meeting: "2026-12-10-2",
+          closedByMeeting: null,
+          keys: ["draft:m2/i3"],
+        },
+      ],
+    };
+
+    const doneM1 = doneItemIdsFromBriefing(briefing, "m1", "2026-12-10");
+    expect([...doneM1]).toEqual(["i2"]);
+    expect(briefingTaskKeyForItem(briefing, "m1", "i1", "2026-12-10")).toBe("#12");
+    expect(briefingTaskKeyForItem(briefing, "m1", "i99", "2026-12-10")).toBe("draft:m1/i99");
+
+    const allOpen = filterAndSortProjectTasks(briefing, {
+      query: "",
+      sortBy: "default",
+      status: "open",
+    });
+    expect(allOpen.map((e) => e.task.id)).toEqual(["#12"]);
+
+    const allTasks = filterAndSortProjectTasks(briefing, {
+      query: "second",
+      sortBy: "default",
+      status: "all",
+    });
+    expect(allTasks.map((e) => e.task.id)).toEqual(["2026-12-10-2/i3"]);
+  });
+
+  it("does not mix up two meetings of the same day when they share the date prefix", () => {
+    const task = (id: string, keys: string[]) => ({
+      id,
+      text: "Same text",
+      due: null,
+      overdue: false,
+      source: "meeting" as const,
+      issue: null,
+      url: null,
+      meeting: "2026-12-10",
+      closedByMeeting: null,
+      keys,
+    });
+    // m1 published into the folder 2026-12-10; m2 (same date) has its own fresh item i1.
+    const done = { groups: [], done: [task("2026-12-10/i1", ["draft:m1/i1"])] };
+    expect([...doneItemIdsFromBriefing(done, "m2", "2026-12-10")]).toEqual([]);
+    expect([...doneItemIdsFromBriefing(done, "m1", "2026-12-10")]).toEqual(["i1"]);
+    const open = {
+      groups: [
+        {
+          kind: "unassigned" as const,
+          participantId: null,
+          name: "Unassigned",
+          github: null,
+          overdueCount: 0,
+          tasks: [task("2026-12-10/i1", ["draft:m1/i1"])],
+        },
+      ],
+      done: [],
+    };
+    expect(briefingTaskKeyForItem(open, "m2", "i1", "2026-12-10")).toBe("draft:m2/i1");
+    expect(briefingTaskKeyForItem(open, "m1", "i1", "2026-12-10")).toBe("2026-12-10/i1");
+  });
+
+  it("keeps done tasks under a person filter and honours local overrides", () => {
+    const base = {
+      due: null,
+      overdue: false,
+      source: "issue" as const,
+      url: null,
+      meeting: null,
+      closedByMeeting: null,
+    };
+    const briefing = {
+      groups: [
+        {
+          kind: "participant" as const,
+          participantId: "alice",
+          name: "Alice",
+          github: null,
+          overdueCount: 0,
+          tasks: [{ ...base, id: "#1", text: "Open one", issue: 1 }],
+        },
+      ],
+      done: [{ ...base, id: "#2", text: "Done one", issue: 2 }],
+    };
+    const byAlice = filterAndSortProjectTasks(briefing, {
+      query: "",
+      sortBy: "default",
+      person: "alice",
+    });
+    expect(byAlice.map((e) => e.task.id)).toEqual(["#1", "#2"]);
+    const everyone = filterAndSortProjectTasks(briefing, {
+      query: "",
+      sortBy: "default",
+      person: "__everyone__",
+    });
+    expect(everyone).toHaveLength(2);
+    const overridden = filterAndSortProjectTasks(briefing, {
+      query: "",
+      sortBy: "default",
+      doneOverrides: { "#2": false },
+    });
+    expect(overridden.find((e) => e.task.id === "#2")?.done).toBe(false);
+    expect(collectProjectPersonOptions(briefing)).toEqual([{ value: "alice", label: "Alice" }]);
   });
 });

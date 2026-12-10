@@ -2140,5 +2140,79 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     await flush();
     expect(host.querySelector("button.project-drag-handle")).toBeNull();
     expect(host.querySelectorAll('li[data-movable="true"]').length).toBe(0);
+    expect(host.querySelector(".projects-reorder-hint")).toBeNull();
+  });
+
+  it("N-2 & BUG-24: places the Alt+Arrows hint outside clipped cards and renders an unclipped drop-position indicator on drag", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={base}>
+          <ProjectsView onOpenProject={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    // Hint sits outside any clipped .panel card and contains Alt+Arrows text.
+    const hint = host.querySelector(".projects-reorder-hint");
+    expect(hint).not.toBeNull();
+    expect(hint!.closest(".panel")).toBeNull();
+    expect(hint!.textContent).toContain("Alt+Arrows");
+    expect(host.querySelector(".panel .project-drag-hint")).toBeNull();
+
+    // Mock bounding rects and drag the last movable card over the first movable card.
+    const items = Array.from(
+      host.querySelectorAll<HTMLLIElement>('ul[aria-label="Projects"] > li'),
+    );
+    const movable = items.filter((li) => li.dataset.movable === "true");
+    expect(movable.length).toBeGreaterThanOrEqual(2);
+    movable.forEach((li, idx) => {
+      vi.spyOn(li, "getBoundingClientRect").mockReturnValue({
+        left: idx * 360,
+        top: 0,
+        right: idx * 360 + 340,
+        bottom: 180,
+        width: 340,
+        height: 180,
+        x: idx * 360,
+        y: 0,
+        toJSON: () => ({}),
+      });
+    });
+
+    const sourceHandle = movable[1].querySelector<HTMLButtonElement>("button.project-drag-handle")!;
+    await act(async () => {
+      sourceHandle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          clientX: 380,
+          clientY: 20,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 1,
+          clientX: 100,
+          clientY: 20,
+        }),
+      );
+    });
+    await flush();
+
+    // Drop indicator renders as a direct child of <li> (outside .panel's clip-path).
+    const indicator = movable[0].querySelector(":scope > .project-drop-indicator");
+    expect(indicator).not.toBeNull();
+    expect(indicator!.getAttribute("data-drop-side")).toBe("before");
+
+    // Cancel drag with Escape and verify indicator disappears.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector(".project-drop-indicator")).toBeNull();
   });
 });

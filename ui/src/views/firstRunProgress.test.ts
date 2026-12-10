@@ -9,6 +9,7 @@ import {
   formatFailureMessage,
   formatMb,
   formatModelProgress,
+  formatScanLimitNotice,
   formatScanProgress,
   formatSetupProgress,
   isBusyError,
@@ -309,6 +310,26 @@ describe("formatScanProgress", () => {
       "Scanning for model files · 0 models found",
     );
   });
+
+  it("formats clear scan-stopped-by-limit notices for both empty and partial results", () => {
+    expect(formatScanLimitNotice("time limit", 0)).toBe(
+      "No .gguf model files found before the scan stopped by limit (time limit). Choose a more specific folder to scan.",
+    );
+    expect(formatScanLimitNotice("entry limit", 2)).toBe(
+      "Scan stopped by limit (entry limit). Showing partial results — choose a more specific folder to search deeper.",
+    );
+  });
+
+  it("maps Preparing the processing environment and Verifying environment 100% cleanly", () => {
+    expect(
+      describeSetupProgress(
+        progress({ task: "uv-sync", message: "Preparing the processing environment" }),
+      ),
+    ).toEqual({ stage: "Preparing environment", detail: null, percent: null });
+    expect(
+      describeSetupProgress(progress({ task: "uv-sync", message: "Verifying environment 100%" })),
+    ).toEqual({ stage: "Verifying environment", detail: null, percent: 100 });
+  });
 });
 
 describe("network failure detection and setup note", () => {
@@ -348,6 +369,22 @@ describe("network failure detection and setup note", () => {
       expect(isNetworkFailure(msg)).toBe(true);
       expect(formatFailureMessage(msg)).toBe(OFFLINE_MESSAGE);
     }
+  });
+  it("recognises the Windows and HTTP transport errors that the backend retries", () => {
+    const messages = [
+      "error sending request for url (https://pypi.org/): os error 10054",
+      "connection was forcibly closed by the remote host",
+      "http2 error: stream error received",
+      "request failed: body write aborted",
+      "unexpected end of file",
+      "failed to lookup address information",
+      "429 Too Many Requests",
+      "503 Service Unavailable",
+    ];
+    for (const msg of messages) {
+      expect(isNetworkFailure(msg), msg).toBe(true);
+    }
+    expect(isNetworkFailure("failed (os error 32): file in use")).toBe(false);
   });
 });
 

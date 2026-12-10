@@ -384,7 +384,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                 downloaded_bytes: None,
                 total_bytes: None,
                 elapsed_secs: 0,
-                message: "Preparing the processing environment".to_string(),
+                message: "Starting environment setup".to_string(),
             });
             let result = setup::run_uv_sync(
                 &uv,
@@ -845,7 +845,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let env = DetectEnv {
-            user_profile: Some(home),
+            user_profile: Some(home.clone()),
             ..DetectEnv::default()
         };
 
@@ -865,7 +865,10 @@ mod tests {
                 settings_models,
             ]
         );
-        assert_eq!(common, vec![user_models.clone(), user_docs.clone()]);
+        assert_eq!(
+            common,
+            vec![user_models.clone(), user_docs.clone(), home.clone()]
+        );
 
         // Duplicate BBB_MODELS_DIR equal to downloads is not added twice, and UNC paths are ignored.
         let (dedup_priority, dedup_common) = default_model_dir_groups(
@@ -876,6 +879,6 @@ mod tests {
             &env,
         );
         assert_eq!(dedup_priority, vec![downloads]);
-        assert_eq!(dedup_common, vec![user_models, user_docs]);
+        assert_eq!(dedup_common, vec![user_models, user_docs, home]);
     }
 }
