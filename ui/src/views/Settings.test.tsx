@@ -1014,4 +1014,17 @@ describe("Settings cards and compact Detection panel", () => {
     const savedProc = await backend.getProcessingSettings();
     expect(savedProc.voiceSuggest).toBe(0.8);
   });
+
+  it("N-3: does not list the removed whisper-large-v3 model in AI Models settings", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await mount(backend, "models");
+
+    const items = Array.from(host.querySelectorAll<HTMLLIElement>('ul[aria-label="Models"] li'));
+    expect(items).toHaveLength(3);
+    const text = items.map((li) => li.textContent ?? "").join("\n");
+    expect(text).toContain("Whisper turbo");
+    expect(text).toContain("Speaker separation");
+    expect(text).toContain("Screenshot descriptions");
+    expect(text).not.toMatch(/large[- ]v3(?!-turbo)/i);
+  });
 });

@@ -58,8 +58,7 @@ def test_cache_status_distinguishes_ready_older_and_missing(isolated_cache: Path
     assert models.cache_status("diarization") == "missing"
     assert models.is_cached("diarization") is False
 
-    assert models.cache_status("whisper-large-v3") == "missing"
-    assert models.is_cached("whisper-large-v3") is False
+    assert "whisper-large-v3" not in models.MODELS
 
 
 def test_cli_models_status_emits_cached_and_states(

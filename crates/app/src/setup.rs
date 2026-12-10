@@ -14,7 +14,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -716,21 +716,23 @@ pub struct ModelScanProgress {
     pub current_dir: String,
     pub found_count: usize,
     pub scanned_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<String>,
 }
 
-const GGUF_MAX_DEPTH: usize = 5;
+const GGUF_MAX_DEPTH: usize = 10;
 const GGUF_EXPLICIT_MAX_DEPTH: usize = 16;
-const GGUF_MAX_VISITED: usize = 5000;
+const GGUF_MAX_VISITED: usize = 25_000;
 const GGUF_EXPLICIT_MAX_VISITED: usize = 200_000;
 const GGUF_MAX_ENTRIES_PER_DIR: usize = 4096;
 const GGUF_MAX_RESULTS: usize = 200;
-const GGUF_MAX_DURATION: Duration = Duration::from_secs(4);
+const GGUF_MAX_DURATION: Duration = Duration::from_secs(15);
 const GGUF_EXPLICIT_MAX_DURATION: Duration = Duration::from_secs(45);
 const DRIVE_ROOT_MAX_DEPTH: usize = 4;
 const DRIVE_ROOT_MAX_VISITED: usize = 4000;
 const DRIVE_ROOT_PER_DRIVE_DURATION: Duration = Duration::from_secs(2);
 const DRIVE_ROOT_TOTAL_DURATION: Duration = Duration::from_secs(6);
-const ALL_DRIVES_TOTAL_DURATION: Duration = Duration::from_secs(10);
+const ALL_DRIVES_TOTAL_DURATION: Duration = Duration::from_secs(25);
 const SCAN_PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 const HF_MAX_REPOS: usize = 200;
 
@@ -741,12 +743,52 @@ enum ScanScope {
     DriveRoot,
 }
 
-fn should_skip_scan_dir(parent: &Path, name_lower: &str, scope: ScanScope) -> bool {
-    let is_hidden_worktrees = name_lower == "worktrees"
-        && parent
-            .file_name()
-            .is_some_and(|p| p.to_string_lossy().starts_with('.'));
+/// Operating-system and vendor folders are skipped only directly below a drive root
+/// (`C:\Windows`, `D:\NVIDIA`), never deeper (`D:\Models\nvidia`) and never when the user chose
+/// the folder explicitly.
+fn is_system_or_vendor_dir(parent: &Path, name_lower: &str, known_roots: &HashSet<String>) -> bool {
+    (parent.parent().is_none() || known_roots.contains(&normalize_path_key(parent)))
+        && (name_lower.starts_with("$windows.~")
+            || matches!(
+                name_lower,
+                "windows"
+                    | "program files"
+                    | "program files (x86)"
+                    | "programdata"
+                    | "recovery"
+                    | "perflogs"
+                    | "msocache"
+                    | "windows.old"
+                    | "winsxs"
+                    | "intel"
+                    | "amd"
+                    | "nvidia"
+                    | "drivers"
+            ))
+}
+
+/// True for a folder like `C:\Users\<name>`.
+fn is_user_profile_dir(dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("users"))
+}
+
+fn should_skip_scan_dir(
+    parent: &Path,
+    name_lower: &str,
+    scope: ScanScope,
+    known_roots: &HashSet<String>,
+) -> bool {
+    let parent_lower = parent
+        .file_name()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase());
+    let is_hidden_worktrees =
+        name_lower == "worktrees" && parent_lower.as_deref().is_some_and(|p| p.starts_with('.'));
+    let is_system_temp =
+        name_lower == "temp" && matches!(parent_lower.as_deref(), Some("local" | "windows"));
     let always_skip = is_hidden_worktrees
+        || is_system_temp
         || matches!(
             name_lower,
             "blobs"
@@ -766,36 +808,19 @@ fn should_skip_scan_dir(parent: &Path, name_lower: &str, scope: ScanScope) -> bo
                 | ".rustup"
                 | ".gradle"
                 | ".m2"
-        );
+        )
+        || is_system_or_vendor_dir(parent, name_lower, known_roots)
+        || (scope != ScanScope::ExplicitDir
+            && name_lower == "appdata"
+            && is_user_profile_dir(parent));
     if always_skip || scope == ScanScope::ExplicitDir {
         return always_skip;
     }
-    let common_skip = matches!(
-        name_lower,
-        "windows"
-            | "program files"
-            | "program files (x86)"
-            | "programdata"
-            | "recovery"
-            | "perflogs"
-            | "msocache"
-            | "appdata"
-            | "intel"
-            | "amd"
-            | "nvidia"
-            | "drivers"
-            | "build"
-            | "dist"
-            | ".npm"
-            | "onedrive"
-    );
+    let common_skip = matches!(name_lower, "build" | "dist" | ".npm" | "onedrive");
     if common_skip || scope == ScanScope::CommonDirs {
         return common_skip;
     }
-    matches!(
-        name_lower,
-        "users" | "windows.old" | "$windows.~bt" | "$windows.~ws"
-    )
+    name_lower == "users"
 }
 
 fn is_model_hint_dir(name_lower: &str) -> bool {
@@ -805,6 +830,10 @@ fn is_model_hint_dir(name_lower: &str) -> bool {
         || name_lower.contains("lm-studio")
         || name_lower.contains("lmstudio")
         || name_lower.contains("ollama")
+        || matches!(
+            name_lower,
+            "desktop" | "documents" | "downloads" | "ai" | "llm" | "llms"
+        )
 }
 
 /// Windows reparse tag for an NTFS directory junction / mount point (`IO_REPARSE_TAG_MOUNT_POINT`).
@@ -870,26 +899,48 @@ struct ScanState<'a> {
     cancel: &'a AtomicBool,
     total_scanned: usize,
     last_progress: Instant,
+    last_dir: PathBuf,
+    limit_reason: Option<&'static str>,
     on_progress: &'a mut dyn FnMut(&ModelScanProgress),
+    /// Drive roots of this scan, in addition to filesystem roots, below which operating-system
+    /// and vendor folders are skipped.
+    root_keys: HashSet<String>,
     visited_dirs: HashSet<String>,
     seen_paths: HashSet<String>,
     out: Vec<GgufFile>,
 }
 
 impl<'a> ScanState<'a> {
-    fn stopped(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-            || self.out.len() >= GGUF_MAX_RESULTS
-            || self.deadline.is_some_and(|d| Instant::now() >= d)
+    fn record_limit(&mut self, reason: &'static str) {
+        if !self.cancel.load(Ordering::Relaxed) && self.limit_reason.is_none() {
+            self.limit_reason = Some(reason);
+        }
+    }
+
+    fn stopped(&mut self) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.out.len() >= GGUF_MAX_RESULTS {
+            self.record_limit("result limit");
+            return true;
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.record_limit("time limit");
+            return true;
+        }
+        false
     }
 
     fn maybe_emit_progress(&mut self, dir: &Path, force: bool) {
+        self.last_dir = dir.to_path_buf();
         if force || self.last_progress.elapsed() >= SCAN_PROGRESS_THROTTLE {
             self.last_progress = Instant::now();
             (self.on_progress)(&ModelScanProgress {
                 current_dir: dir.to_string_lossy().into_owned(),
                 found_count: self.out.len(),
                 scanned_count: self.total_scanned,
+                limit_reached: None,
             });
         }
     }
@@ -900,6 +951,15 @@ struct DirItem {
     name_lower: String,
     ft: std::fs::FileType,
     path: PathBuf,
+}
+
+/// True when `child` lies below `root` on a path-component boundary (`c:\users\al` is not a
+/// parent of `c:\users\alice`). Both keys come from `normalize_path_key`.
+fn key_is_inside(child: &str, root: &str) -> bool {
+    let Some(rest) = child.strip_prefix(root) else {
+        return false;
+    };
+    root.ends_with(['\\', '/']) || rest.starts_with(['\\', '/'])
 }
 
 fn canonical_dir_key(dir: &Path) -> String {
@@ -918,7 +978,14 @@ fn scan_one(root: &Path, visited: &mut usize, state: &mut ScanState<'_>) {
     next_seq += 1;
 
     while let Some(Reverse((depth, _hint_rank, _seq, dir))) = queue.pop() {
-        if depth > state.max_depth || *visited >= state.max_visited || state.stopped() {
+        if depth > state.max_depth {
+            continue;
+        }
+        if *visited >= state.max_visited {
+            state.record_limit("entry limit");
+            break;
+        }
+        if state.stopped() {
             break;
         }
         if !state.visited_dirs.insert(canonical_dir_key(&dir)) {
@@ -930,6 +997,7 @@ fn scan_one(root: &Path, visited: &mut usize, state: &mut ScanState<'_>) {
         };
         let remaining = state.max_visited.saturating_sub(*visited);
         if remaining == 0 {
+            state.record_limit("entry limit");
             break;
         }
         let dir_cap = remaining.min(GGUF_MAX_ENTRIES_PER_DIR);
@@ -952,27 +1020,32 @@ fn scan_one(root: &Path, visited: &mut usize, state: &mut ScanState<'_>) {
             } else {
                 2
             };
+            if items.len() >= dir_cap {
+                state.record_limit("entry limit");
+                break;
+            }
             items.push(DirItem {
                 rank,
                 name_lower,
                 ft,
                 path: entry.path(),
             });
-            if items.len() >= dir_cap {
-                break;
-            }
         }
         items.sort_by(|a, b| (a.rank, &a.name_lower).cmp(&(b.rank, &b.name_lower)));
 
         for item in items {
             *visited += 1;
             state.total_scanned += 1;
-            if *visited > state.max_visited || state.stopped() {
+            if *visited > state.max_visited {
+                state.record_limit("entry limit");
+                return;
+            }
+            if state.stopped() {
                 return;
             }
             if item.ft.is_dir() && !is_skipped_dir_link(item.ft.is_symlink(), None) {
                 if depth < state.max_depth
-                    && !should_skip_scan_dir(&dir, &item.name_lower, state.scope)
+                    && !should_skip_scan_dir(&dir, &item.name_lower, state.scope, &state.root_keys)
                 {
                     let hint_rank: u8 = if is_model_hint_dir(&item.name_lower) {
                         0
@@ -1039,7 +1112,9 @@ fn find_gguf_with_limits(
         priority_dirs,
         dirs,
         &[],
+        &[],
         ScanScope::CommonDirs,
+        false,
         GGUF_MAX_DEPTH,
         max_visited,
         max_duration,
@@ -1053,7 +1128,9 @@ fn find_gguf_full(
     priority_dirs: &[PathBuf],
     dirs: &[PathBuf],
     drive_roots: &[PathBuf],
+    known_roots: &[PathBuf],
     dirs_scope: ScanScope,
+    priority_uses_deadline: bool,
     max_depth: usize,
     max_visited: usize,
     max_duration: Option<Duration>,
@@ -1061,22 +1138,38 @@ fn find_gguf_full(
     on_progress: &mut dyn FnMut(&ModelScanProgress),
 ) -> Vec<GgufFile> {
     let scan_started = Instant::now();
+    let deadline_if_timed = max_duration.map(|d| scan_started + d);
     let mut state = ScanState {
         scope: ScanScope::ExplicitDir,
         max_depth,
         max_visited,
-        deadline: None,
+        deadline: if priority_uses_deadline {
+            deadline_if_timed
+        } else {
+            None
+        },
         cancel,
         total_scanned: 0,
         last_progress: scan_started
             .checked_sub(SCAN_PROGRESS_THROTTLE)
             .unwrap_or(scan_started),
+        last_dir: PathBuf::new(),
+        limit_reason: None,
         on_progress,
+        root_keys: drive_roots
+            .iter()
+            .chain(known_roots)
+            .map(|r| normalize_path_key(r))
+            .collect(),
         visited_dirs: HashSet::new(),
         seen_paths: HashSet::new(),
         out: Vec::new(),
     };
+    // An explicit scan shares one entry budget across the priority folders and the chosen folder;
+    // the automatic scan gives every folder its own budget.
+    let shared_budget = dirs_scope == ScanScope::ExplicitDir;
 
+    let mut shared_visited = 0;
     for dir in priority_dirs {
         if state.stopped() {
             break;
@@ -1084,12 +1177,24 @@ fn find_gguf_full(
         if !is_local_dir(dir) {
             continue;
         }
-        let mut visited = 0;
-        scan_one(dir, &mut visited, &mut state);
+        let mut own_visited = 0;
+        scan_one(
+            dir,
+            if shared_budget {
+                &mut shared_visited
+            } else {
+                &mut own_visited
+            },
+            &mut state,
+        );
     }
 
     state.scope = dirs_scope;
-    state.deadline = max_duration.map(|d| Instant::now() + d);
+    state.deadline = if priority_uses_deadline {
+        deadline_if_timed
+    } else {
+        max_duration.map(|d| Instant::now() + d)
+    };
     for dir in dirs {
         if state.stopped() {
             break;
@@ -1097,10 +1202,21 @@ fn find_gguf_full(
         if !is_local_dir(dir) {
             continue;
         }
-        let mut visited = 0;
-        scan_one(dir, &mut visited, &mut state);
+        let mut own_visited = 0;
+        scan_one(
+            dir,
+            if shared_budget {
+                &mut shared_visited
+            } else {
+                &mut own_visited
+            },
+            &mut state,
+        );
     }
 
+    // The best-effort drive-root walk is bounded by design; hitting its own caps is not reported
+    // as a limit when the earlier phases finished without one (a full result list still is).
+    let earlier_limit = state.limit_reason;
     if !drive_roots.is_empty()
         && !cancel.load(Ordering::Relaxed)
         && state.out.len() < GGUF_MAX_RESULTS
@@ -1113,10 +1229,14 @@ fn find_gguf_full(
         state.max_visited = DRIVE_ROOT_MAX_VISITED;
         for root in drive_roots {
             let now = Instant::now();
-            if now >= total_drive_deadline
-                || cancel.load(Ordering::Relaxed)
-                || state.out.len() >= GGUF_MAX_RESULTS
-            {
+            if now >= total_drive_deadline {
+                state.record_limit("time limit");
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) || state.out.len() >= GGUF_MAX_RESULTS {
+                if state.out.len() >= GGUF_MAX_RESULTS {
+                    state.record_limit("result limit");
+                }
                 break;
             }
             if !is_local_dir(root) {
@@ -1125,12 +1245,67 @@ fn find_gguf_full(
             let per_drive_deadline =
                 (now + DRIVE_ROOT_PER_DRIVE_DURATION).min(total_drive_deadline);
             state.deadline = Some(per_drive_deadline);
-            let mut visited = 0;
-            scan_one(root, &mut visited, &mut state);
+            let mut drive_visited = 0;
+            scan_one(root, &mut drive_visited, &mut state);
+        }
+        if earlier_limit.is_none() && state.out.len() < GGUF_MAX_RESULTS {
+            state.limit_reason = None;
+        }
+    }
+
+    if !cancel.load(Ordering::Relaxed) {
+        if let Some(reason) = state.limit_reason {
+            (state.on_progress)(&ModelScanProgress {
+                current_dir: state.last_dir.to_string_lossy().into_owned(),
+                found_count: state.out.len(),
+                scanned_count: state.total_scanned,
+                limit_reached: Some(reason.to_string()),
+            });
         }
     }
 
     finalize_gguf_results(state.out)
+}
+
+/// Returns likely model/user-profile subdirectories located strictly inside `root` so that
+/// scanning a broad folder (such as `C:\`) visits Desktop, Documents, Downloads, and Models
+/// before generic or large decoy subtrees.
+fn prioritized_subdirs_in(root: &Path, env: &DetectEnv) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let root_key = canonical_dir_key(root);
+    let mut push_if_inside = |candidate: PathBuf| {
+        if !is_local_dir(&candidate) {
+            return;
+        }
+        let cand_key = canonical_dir_key(&candidate);
+        if cand_key == root_key || !key_is_inside(&cand_key, &root_key) {
+            return;
+        }
+        if seen.insert(cand_key) {
+            dirs.push(candidate);
+        }
+    };
+    if let Some(home) = &env.user_profile {
+        for sub in ["Models", "models", "Desktop", "Documents", "Downloads"] {
+            push_if_inside(home.join(sub));
+        }
+        push_if_inside(home.clone());
+    }
+    for sub in [
+        "Models",
+        "models",
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "AI",
+        "LLM",
+        "LLMs",
+        "GGUF",
+    ] {
+        push_if_inside(root.join(sub));
+    }
+    dirs
 }
 
 #[cfg(test)]
@@ -1146,18 +1321,43 @@ pub fn find_gguf(dirs: &[PathBuf]) -> Vec<GgufFile> {
     find_gguf_with_limits(&[], dirs, GGUF_MAX_VISITED, Some(GGUF_MAX_DURATION))
 }
 
-/// Scans a user-chosen folder recursively with generous depth/entry budgets, cancellation, and
-/// throttled progress callbacks.
+#[allow(clippy::too_many_arguments)]
+fn find_gguf_in_dir_with_env_and_limits(
+    dir: &Path,
+    env: &DetectEnv,
+    max_depth: usize,
+    max_visited: usize,
+    max_duration: Option<Duration>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&ModelScanProgress),
+) -> Vec<GgufFile> {
+    let priority = prioritized_subdirs_in(dir, env);
+    find_gguf_full(
+        &priority,
+        &[dir.to_path_buf()],
+        &[],
+        &env.fixed_drives,
+        ScanScope::ExplicitDir,
+        true,
+        max_depth,
+        max_visited,
+        max_duration,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Scans a user-chosen folder recursively with generous depth/entry budgets, prioritising likely
+/// user/model locations first, with cancellation and throttled progress callbacks.
 pub fn find_gguf_in_dir_cancellable(
     dir: &Path,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(&ModelScanProgress),
 ) -> Vec<GgufFile> {
-    find_gguf_full(
-        &[],
-        &[dir.to_path_buf()],
-        &[],
-        ScanScope::ExplicitDir,
+    let env = DetectEnv::from_process();
+    find_gguf_in_dir_with_env_and_limits(
+        dir,
+        &env,
         GGUF_EXPLICIT_MAX_DEPTH,
         GGUF_EXPLICIT_MAX_VISITED,
         Some(GGUF_EXPLICIT_MAX_DURATION),
@@ -1193,7 +1393,9 @@ pub fn find_gguf_all_drives_cancellable(
         priority_dirs,
         common_dirs,
         drive_roots,
+        &[],
         ScanScope::CommonDirs,
+        false,
         GGUF_MAX_DEPTH,
         GGUF_MAX_VISITED,
         Some(GGUF_MAX_DURATION),
@@ -1332,9 +1534,9 @@ pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
     if let Some(home) = &env.user_profile {
         push_local_unique(&mut dirs, &mut seen, home.join("Models"));
         push_local_unique(&mut dirs, &mut seen, home.join("models"));
-        push_local_unique(&mut dirs, &mut seen, home.join("Downloads"));
-        push_local_unique(&mut dirs, &mut seen, home.join("Documents"));
         push_local_unique(&mut dirs, &mut seen, home.join("Desktop"));
+        push_local_unique(&mut dirs, &mut seen, home.join("Documents"));
+        push_local_unique(&mut dirs, &mut seen, home.join("Downloads"));
     }
     if let Some(local) = &env.local_app_data {
         push_local_unique(&mut dirs, &mut seen, local.join("llama.cpp"));
@@ -1359,6 +1561,10 @@ pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
         ] {
             push_local_unique(&mut dirs, &mut seen, join_segments(drive, rel));
         }
+    }
+    // The whole profile is the broadest (and slowest) location, so it goes last.
+    if let Some(home) = &env.user_profile {
+        push_local_unique(&mut dirs, &mut seen, home.clone());
     }
     dirs
 }
@@ -1883,8 +2089,47 @@ pub fn legacy_venv_migration_notice(
     ))
 }
 
-/// Whether a Python environment exists in `env_dir` (the interpreter is there).
+/// Path of the "sync in progress" marker for `env_dir`. It lives next to the environment (not in
+/// it) because `uv sync` refuses to reuse a non-empty folder that is not yet a virtual environment.
+fn sync_marker_path(env_dir: &Path) -> Option<PathBuf> {
+    let name = env_dir.file_name()?;
+    let mut marker = name.to_os_string();
+    marker.push(".sync-incomplete");
+    Some(env_dir.parent()?.join(marker))
+}
+
+/// Records that a `uv sync` into `env_dir` has started. The marker stays until the sync finishes
+/// successfully, so a cancelled, failed, or killed sync never leaves a half-installed environment
+/// that looks ready (`uv` creates `pyvenv.cfg` and the interpreter before installing packages).
+/// Environments created earlier have no marker and keep counting as ready.
+fn mark_sync_started(env_dir: &Path) {
+    if let Some(marker) = sync_marker_path(env_dir) {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(marker, b"uv sync started\n");
+    }
+}
+
+fn mark_sync_finished(env_dir: &Path) {
+    if let Some(marker) = sync_marker_path(env_dir) {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+/// Whether a complete Python environment exists in `env_dir`: the interpreter is there and the
+/// last `uv sync` into it did not stop half way.
 pub fn env_ready(env_dir: &Path) -> bool {
+    let sync_interrupted = sync_marker_path(env_dir).is_some_and(|m| m.exists());
+    !sync_interrupted
+        && env_dir.join("pyvenv.cfg").is_file()
+        && (env_dir.join("Scripts").join("python.exe").is_file()
+            || env_dir.join("bin").join("python").is_file())
+}
+
+/// Interpreter check without the interrupted-sync marker (used right after a successful sync,
+/// before the marker is cleared).
+fn env_files_present(env_dir: &Path) -> bool {
     env_dir.join("pyvenv.cfg").is_file()
         && (env_dir.join("Scripts").join("python.exe").is_file()
             || env_dir.join("bin").join("python").is_file())
@@ -2059,15 +2304,191 @@ pub fn parse_uv_progress_line(raw: &str, elapsed_secs: u64) -> Option<UvProgress
     })
 }
 
+/// Counts locked packages (`[[package]]` entries) in `<worker_dir>/uv.lock`.
+pub fn count_lockfile_packages(worker_dir: &Path) -> Option<usize> {
+    let content = std::fs::read_to_string(worker_dir.join("uv.lock")).ok()?;
+    let count = content
+        .lines()
+        .filter(|line| line.trim() == "[[package]]")
+        .count();
+    (count > 0).then_some(count)
+}
+
+fn parse_uv_package_count(line: &str, prefix: &str) -> Option<usize> {
+    let rest = line.strip_prefix(prefix)?;
+    let mut parts = rest.split_whitespace();
+    let n: usize = parts.next()?.parse().ok()?;
+    parts.next()?.starts_with("package").then_some(n)
+}
+
+fn extract_uv_pkg_name(raw: &str) -> Option<String> {
+    let token = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ':' | ';' | '(' | ')'));
+    if token.is_empty() || token.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let name = token
+        .split(['=', '<', '>', '!', '~'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "packages" | "package" | "wheel" | "wheels" | "distribution" | "distributions"
+    ) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn line_has_explicit_progress(line: &str) -> bool {
+    if line.contains('%') {
+        return true;
+    }
+    for (idx, _) in line.match_indices('/') {
+        let left_digit = line[..idx]
+            .trim_end()
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_digit());
+        let right_digit = line[idx + 1..]
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit());
+        if left_digit && right_digit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tracks real `uv sync` stage and package counts across output lines so the UI receives
+/// real completion percentages even when `uv` runs without a TTY progress bar.
+#[derive(Debug, Default)]
+pub struct UvProgressTracker {
+    total_packages: Option<usize>,
+    downloaded_packages: usize,
+    installed_packages: usize,
+    installed_summary_seen: bool,
+    last_message: Option<String>,
+    last_downloaded_bytes: Option<u64>,
+    last_total_bytes: Option<u64>,
+}
+
+impl UvProgressTracker {
+    pub fn new(total_packages: Option<usize>) -> Self {
+        Self {
+            total_packages: total_packages.filter(|&n| n > 0),
+            ..Self::default()
+        }
+    }
+
+    pub fn process_line(&mut self, raw: &str, elapsed_secs: u64) -> Option<UvProgressUpdate> {
+        let mut update = parse_uv_progress_line(raw, elapsed_secs)?;
+        let msg = update.message.clone();
+        let has_byte_ratio =
+            update.downloaded_bytes.is_some() && update.total_bytes.is_some_and(|t| t > 0);
+        let has_explicit = has_byte_ratio || line_has_explicit_progress(&msg);
+
+        if let Some(n) = parse_uv_package_count(&msg, "Resolved ") {
+            if n > 0 {
+                self.total_packages = Some(n);
+            }
+        } else if !has_explicit {
+            if let Some(rest) = msg.strip_prefix("+ ") {
+                if !self.installed_summary_seen {
+                    self.installed_packages += 1;
+                }
+                if let Some(total) = self.total_packages {
+                    let done = self.installed_packages.min(total);
+                    if let Some(pkg) =
+                        extract_uv_pkg_name(rest.split_whitespace().next().unwrap_or(""))
+                    {
+                        update.message = format!("Installing packages ({done}/{total}): {pkg}");
+                    } else {
+                        update.message = format!("Installing packages ({done}/{total})");
+                    }
+                }
+            } else if let Some(n) = parse_uv_package_count(&msg, "Downloaded ") {
+                self.downloaded_packages = self.downloaded_packages.max(n);
+                let total = self.total_packages.unwrap_or(n).max(n);
+                if total > 0 {
+                    update.message = format!("Downloading packages ({n}/{total})");
+                }
+            } else if let Some(rest) = msg.strip_prefix("Downloaded ") {
+                if let Some(pkg) = extract_uv_pkg_name(rest.split_whitespace().next().unwrap_or(""))
+                {
+                    self.downloaded_packages += 1;
+                    if let Some(total) = self.total_packages {
+                        let done = self.downloaded_packages.min(total);
+                        update.message = format!("Downloading packages ({done}/{total}): {pkg}");
+                    }
+                }
+            } else if let Some(rest) = msg.strip_prefix("Downloading ") {
+                if let Some(pkg) = extract_uv_pkg_name(rest.split_whitespace().next().unwrap_or(""))
+                {
+                    if let Some(total) = self.total_packages {
+                        let done = self.downloaded_packages.min(total);
+                        update.message = format!("Downloading packages ({done}/{total}): {pkg}");
+                    }
+                }
+            } else if let Some(n) = parse_uv_package_count(&msg, "Prepared ") {
+                let total = self.total_packages.unwrap_or(n).max(n);
+                if total > 0 {
+                    update.message = format!("Preparing packages ({n}/{total})");
+                }
+            } else if let Some(n) = parse_uv_package_count(&msg, "Installed ") {
+                self.installed_packages = self.installed_packages.max(n);
+                self.installed_summary_seen = true;
+                let total = self.total_packages.unwrap_or(n).max(n);
+                if total > 0 {
+                    update.message = format!("Installing packages ({n}/{total})");
+                }
+            } else if parse_uv_package_count(&msg, "Audited ").is_some() {
+                update.message = "Verifying environment 100%".to_string();
+            }
+        }
+
+        self.last_message = Some(update.message.clone());
+        self.last_downloaded_bytes = update.downloaded_bytes;
+        self.last_total_bytes = update.total_bytes;
+        Some(update)
+    }
+
+    fn heartbeat(&self, elapsed_secs: u64) -> Option<UvProgressUpdate> {
+        let message = self.last_message.clone()?;
+        Some(UvProgressUpdate {
+            downloaded_bytes: self.last_downloaded_bytes,
+            total_bytes: self.last_total_bytes,
+            elapsed_secs,
+            message,
+        })
+    }
+}
+
 /// Per-request HTTP timeout passed to `uv` so large wheels (e.g. PyTorch CUDA) and cold
 /// connections do not fail prematurely at `uv`'s 30 s default.
 pub const UV_HTTP_TIMEOUT_SECS: &str = "300";
 /// Number of in-process retries `uv` itself performs on transient HTTP failures.
 pub const UV_HTTP_RETRIES: &str = "5";
-/// Total attempts of `uv sync` on transient network failures before surfacing an error.
-pub const UV_SYNC_MAX_ATTEMPTS: usize = 3;
+/// Total attempts of `uv sync` on transient network or file-lock failures before surfacing an error.
+pub const UV_SYNC_MAX_ATTEMPTS: usize = 4;
 /// Backoff delays between automatic `uv sync` retry attempts.
-const UV_SYNC_RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(8)];
+const UV_SYNC_RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+/// How long to wait for `pyvenv.cfg` and the Python interpreter to become visible after `uv sync` exits.
+const ENV_READY_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Interval between elapsed-time heartbeat updates while `uv` is silent during large downloads.
+const UV_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 fn contains_ascii_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
@@ -2084,6 +2505,21 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
         from = start + 1;
     }
     false
+}
+
+/// Returns true when a `uv sync` failure message is a file-lock problem (another process, such as
+/// an antivirus scanner, holds a file) and not a network error.
+fn is_file_lock_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "os error 32",
+        "sharing violation",
+        "being used by another process",
+        "os error 145",
+        "directory is not empty",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 /// Returns true when a `uv sync` failure message looks like a transient network or server error
@@ -2164,6 +2600,27 @@ pub fn is_transient_network_error(message: &str) -> bool {
         "503 service unavailable",
         "504 gateway timeout",
         "429 too many requests",
+        "os error 10054",
+        "os error 10053",
+        "os error 10060",
+        "os error 10051",
+        "os error 11001",
+        "os error 10061",
+        "forcibly closed",
+        "reset by peer",
+        "http2 error",
+        "h2 protocol error",
+        "error sending request",
+        "body write aborted",
+        "channel closed",
+        "unexpected end of file",
+        "incomplete chunked",
+        "os error 32",
+        "sharing violation",
+        "being used by another process",
+        "os error 145",
+        "directory is not empty",
+        "processing environment was not created",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
 }
@@ -2217,11 +2674,27 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Waits briefly for the interpreter files of `env_dir` to appear after `uv sync` exits, smoothing over
+/// transient Windows filesystem or antivirus flush delays.
+fn verify_env_ready(env_dir: &Path, cancel: &AtomicBool, timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if env_files_present(env_dir) {
+            return true;
+        }
+        if cancel.load(Ordering::SeqCst) || started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Runs `uv sync --frozen` for the worker, streaming stdout and stderr lines into `on_progress`.
-/// Automatically retries up to [`UV_SYNC_MAX_ATTEMPTS`] times with backoff on transient network
-/// errors, emitting a `"Network error, retrying (N/M)..."` progress message between attempts.
-/// Stops the child process tree and returns [`UvSyncOutcome::Cancelled`] when `cancel` is set.
-/// Needs the network on the first run. Stopped after two hours.
+/// Automatically retries up to [`UV_SYNC_MAX_ATTEMPTS`] times with backoff on transient network,
+/// file-lock, or incomplete-environment errors, emitting a `"Network error, retrying (N/M)..."`
+/// progress message between attempts. Stops the child process tree and returns
+/// [`UvSyncOutcome::Cancelled`] when `cancel` is set. Needs the network on the first run.
+/// Stopped after two hours.
 pub fn run_uv_sync(
     uv: &Path,
     worker_dir: &Path,
@@ -2230,14 +2703,23 @@ pub fn run_uv_sync(
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
-    run_uv_sync_with_retries(
+    let expected_packages = count_lockfile_packages(worker_dir);
+    mark_sync_started(env_dir);
+    let outcome = run_uv_sync_with_retries_and_verify(
         |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir),
         uv,
         UV_SYNC_MAX_ATTEMPTS,
         &UV_SYNC_RETRY_BACKOFF,
+        ENV_TIMEOUT,
+        expected_packages,
+        || verify_env_ready(env_dir, cancel, ENV_READY_VERIFY_TIMEOUT),
         cancel,
         on_progress,
-    )
+    );
+    if matches!(outcome, Ok(UvSyncOutcome::Done)) {
+        mark_sync_finished(env_dir);
+    }
+    outcome
 }
 
 enum UvSyncAttemptError {
@@ -2253,6 +2735,7 @@ impl UvSyncAttemptError {
     }
 }
 
+#[cfg(test)]
 fn run_uv_sync_with_retries(
     make_cmd: impl FnMut(usize) -> Command,
     program_label: &Path,
@@ -2261,23 +2744,51 @@ fn run_uv_sync_with_retries(
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
-    run_uv_sync_with_retries_timeout(
+    run_uv_sync_with_retries_and_verify(
         make_cmd,
         program_label,
         max_attempts,
         backoff,
         ENV_TIMEOUT,
+        None,
+        || true,
         cancel,
         on_progress,
     )
 }
 
+#[cfg(test)]
 fn run_uv_sync_with_retries_timeout(
+    make_cmd: impl FnMut(usize) -> Command,
+    program_label: &Path,
+    max_attempts: usize,
+    backoff: &[Duration],
+    timeout: Duration,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<UvSyncOutcome, String> {
+    run_uv_sync_with_retries_and_verify(
+        make_cmd,
+        program_label,
+        max_attempts,
+        backoff,
+        timeout,
+        None,
+        || true,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_uv_sync_with_retries_and_verify(
     mut make_cmd: impl FnMut(usize) -> Command,
     program_label: &Path,
     max_attempts: usize,
     backoff: &[Duration],
     timeout: Duration,
+    expected_packages: Option<usize>,
+    mut verify_ready: impl FnMut() -> bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
@@ -2287,14 +2798,28 @@ fn run_uv_sync_with_retries_timeout(
         if cancel.load(Ordering::SeqCst) {
             return Ok(UvSyncOutcome::Cancelled);
         }
-        match run_uv_sync_cmd_since(
+        let outcome = run_uv_sync_cmd_since(
             make_cmd(attempt),
             program_label,
             started,
             timeout,
+            expected_packages,
             cancel,
             &mut on_progress,
-        ) {
+        )
+        .and_then(|res| {
+            if res == UvSyncOutcome::Done && !verify_ready() {
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(UvSyncOutcome::Cancelled);
+                }
+                return Err(UvSyncAttemptError::Failed(
+                    "creating the environment failed: processing environment was not created"
+                        .into(),
+                ));
+            }
+            Ok(res)
+        });
+        match outcome {
             Ok(outcome) => return Ok(outcome),
             Err(UvSyncAttemptError::TimedOut(err)) => return Err(err),
             Err(UvSyncAttemptError::Failed(err))
@@ -2306,13 +2831,20 @@ fn run_uv_sync_with_retries_timeout(
                     next_attempt = next,
                     max_attempts = attempts,
                     error = %err,
-                    "uv sync hit a transient network error; retrying"
+                    "uv sync hit a transient error; retrying"
                 );
+                let retry_msg = if err.contains("processing environment was not created") {
+                    format!("Environment incomplete, retrying ({next}/{attempts})...")
+                } else if is_file_lock_error(&err) {
+                    format!("File in use, retrying ({next}/{attempts})...")
+                } else {
+                    format!("Network error, retrying ({next}/{attempts})...")
+                };
                 on_progress(UvProgressUpdate {
                     downloaded_bytes: None,
                     total_bytes: None,
                     elapsed_secs: started.elapsed().as_secs(),
-                    message: format!("Network error, retrying ({next}/{attempts})..."),
+                    message: retry_msg,
                 });
                 let delay = backoff
                     .get(attempt - 1)
@@ -2340,10 +2872,45 @@ fn run_uv_sync_cmd(
         program_label,
         Instant::now(),
         ENV_TIMEOUT,
+        None,
         cancel,
         on_progress,
     )
     .map_err(UvSyncAttemptError::into_message)
+}
+
+/// Reads lines split on either `\n` or `\r` so carriage-return progress updates from `uv`
+/// are forwarded immediately instead of waiting for a newline.
+fn read_cr_lf_lines(reader: impl Read, tx: mpsc::Sender<String>) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = tx.send(line);
+                }
+                break;
+            }
+            Ok(_) => {
+                let b = byte[0];
+                if b == b'\n' || b == b'\r' {
+                    if !buf.is_empty() {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        buf.clear();
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                } else if buf.len() < 4096 {
+                    buf.push(b);
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 fn run_uv_sync_cmd_since(
@@ -2351,6 +2918,7 @@ fn run_uv_sync_cmd_since(
     program_label: &Path,
     started: Instant,
     timeout: Duration,
+    expected_packages: Option<usize>,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, UvSyncAttemptError> {
@@ -2366,25 +2934,15 @@ fn run_uv_sync_cmd_since(
     let (tx, rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx_out.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        std::thread::spawn(move || read_cr_lf_lines(stdout, tx_out));
     }
     if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        std::thread::spawn(move || read_cr_lf_lines(stderr, tx));
     } else {
         drop(tx);
     }
+    let mut tracker = UvProgressTracker::new(expected_packages);
+    let mut last_emit = Instant::now();
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -2393,15 +2951,26 @@ fn run_uv_sync_cmd_since(
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
-                if let Some(update) = parse_uv_progress_line(&line, started.elapsed().as_secs()) {
-                    if tail.len() == 6 {
+                let raw_clean = strip_ansi(&line).trim().to_string();
+                if !raw_clean.is_empty() {
+                    if tail.len() == 20 {
                         tail.pop_front();
                     }
-                    tail.push_back(update.message.clone());
+                    tail.push_back(raw_clean);
+                }
+                if let Some(update) = tracker.process_line(&line, started.elapsed().as_secs()) {
+                    last_emit = Instant::now();
                     on_progress(update);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_emit.elapsed() >= UV_HEARTBEAT_INTERVAL {
+                    if let Some(hb) = tracker.heartbeat(started.elapsed().as_secs()) {
+                        last_emit = Instant::now();
+                        on_progress(hb);
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if started.elapsed() > timeout {
@@ -2846,7 +3415,11 @@ mod tests {
         let dirs = common_model_dirs("", &env);
         assert_eq!(
             dirs,
-            vec![home.join(".lmstudio/models"), home.join("Downloads")]
+            vec![
+                home.join(".lmstudio/models"),
+                home.join("Downloads"),
+                home.clone(),
+            ]
         );
         let own = d.path().join("my-models");
         fs::create_dir_all(&own).unwrap();
@@ -2925,8 +3498,8 @@ mod tests {
         let user_docs = d.path().join("Documents");
 
         fake_gguf(&app_downloads, "gemma-4-12B-it-Q4_K_M.gguf");
-        // Depth > GGUF_MAX_DEPTH (5) must not be returned.
-        let too_deep = user_docs.join("a/b/c/d/e/f/g");
+        // Depth > GGUF_MAX_DEPTH (10) must not be returned.
+        let too_deep = user_docs.join("a/b/c/d/e/f/g/h/i/j/k/l");
         fake_gguf(&too_deep, "too-deep.gguf");
         // Ignored heavy dirs must be skipped.
         fake_gguf(&user_docs.join("node_modules/pkg"), "ignored.gguf");
@@ -3243,7 +3816,8 @@ mod tests {
         let gone = d.path().join(exe("uv"));
         let cache = d.path().join("uv-cache");
         let cancel = Arc::new(AtomicBool::new(false));
-        let err = run_uv_sync(&gone, d.path(), d.path(), &cache, &cancel, |_| {}).unwrap_err();
+        let env_dir = d.path().join("env");
+        let err = run_uv_sync(&gone, d.path(), &env_dir, &cache, &cancel, |_| {}).unwrap_err();
         assert!(err.contains("could not be started"), "{err}");
         assert!(probe_llama_version(&gone, Duration::from_secs(1)).is_err());
     }
@@ -3279,7 +3853,7 @@ mod tests {
         let res = run_uv_sync(
             &d.path().join(exe("uv")),
             d.path(),
-            d.path(),
+            &d.path().join("env"),
             &d.path().join("cache"),
             &pre_cancelled,
             |_| {},
@@ -4115,5 +4689,527 @@ mod tests {
         assert_eq!(json["describeScreenshots"], true);
         assert_eq!(json["firstRunDone"], false);
         assert_eq!(json["skipReports"], false);
+    }
+
+    #[test]
+    fn scan_prioritizes_user_desktop_with_spaces_at_depth_7_past_big_decoy_tree_and_reports_limit()
+    {
+        let d = test_tmp::TestDir::new("setup-bug22-desktop-depth7");
+        let fake_c = d.path();
+        let home = fake_c.join("Users").join("alice");
+        let desktop = home.join("Desktop");
+
+        // Model at depth 7 under Desktop with spaces in path.
+        let gemma_dir = join_segments(
+            &desktop,
+            &[
+                "STUDYY",
+                "Projekty moje",
+                "blah-blah-bot",
+                "benchmarks",
+                "data",
+                "models",
+                "gemma-4-12b",
+            ],
+        );
+        let gemma_model = fake_gguf(&gemma_dir, "gemma-4-12b-it-Q4_K_M.gguf");
+
+        // Worktree copy under .hidden-tool/worktrees must be skipped.
+        let wt_dir = join_segments(
+            &desktop,
+            &[
+                "STUDYY",
+                "Projekty moje",
+                "blah-blah-bot",
+                ".hidden-tool",
+                "worktrees",
+                "w7",
+                "benchmarks",
+                "data",
+                "models",
+                "gemma-4-12b",
+            ],
+        );
+        fake_gguf(&wt_dir, "gemma-worktree-copy.gguf");
+
+        // System / OS decoys (Windows, Program Files, AppData\Local\Temp) must be skipped.
+        for sys in [
+            &["Windows", "WinSxS", "pkg"][..],
+            &["Program Files", "BigApp"][..],
+            &["Users", "alice", "AppData", "Local", "Temp", "cache"][..],
+        ] {
+            let dir = join_segments(fake_c, sys);
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..40 {
+                fs::write(dir.join(format!("sys-{i:02}.bin")), b"x").unwrap();
+            }
+            fake_gguf(&dir, "sys-ignored.gguf");
+        }
+
+        // Large non-system decoy tree alphabetically before Users.
+        for i in 0..15 {
+            let dir = fake_c.join(format!("aaa-decoy-{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for j in 0..30 {
+                fs::write(dir.join(format!("file-{j:02}.txt")), b"decoy").unwrap();
+            }
+        }
+
+        let env = DetectEnv {
+            user_profile: Some(home.clone()),
+            fixed_drives: vec![fake_c.to_path_buf()],
+            ..DetectEnv::default()
+        };
+
+        // 1. Auto scan (common_model_dirs + drive roots) finds the depth-7 model on Desktop.
+        let common = common_model_dirs("", &env);
+        let cancel = AtomicBool::new(false);
+        let auto_found = find_gguf_all_drives_cancellable(
+            &[],
+            &common,
+            &[fake_c.to_path_buf()],
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(
+            auto_found.len(),
+            1,
+            "auto scan must find Gemma at depth 7 under Desktop and skip worktree/system decoys: {auto_found:?}"
+        );
+        assert_eq!(PathBuf::from(&auto_found[0].path), gemma_model);
+
+        // 2. Explicit scan of drive root C:\ with tight entry limit still finds Gemma first
+        //    because Desktop is prioritized, AND emits a clear limit_reached progress notice.
+        let mut limit_events = Vec::new();
+        let explicit_found = find_gguf_in_dir_with_env_and_limits(
+            fake_c,
+            &env,
+            GGUF_EXPLICIT_MAX_DEPTH,
+            120,
+            Some(Duration::from_secs(10)),
+            &cancel,
+            &mut |p| {
+                if let Some(reason) = &p.limit_reached {
+                    limit_events.push(reason.clone());
+                }
+            },
+        );
+        assert_eq!(
+            explicit_found.len(),
+            1,
+            "explicit drive root scan must find Gemma before decoy exhausts budget: {explicit_found:?}"
+        );
+        assert_eq!(PathBuf::from(&explicit_found[0].path), gemma_model);
+        assert!(
+            limit_events.iter().any(|r| r == "entry limit"),
+            "expected entry limit notice when decoy hits cap, got: {limit_events:?}"
+        );
+    }
+
+    #[test]
+    fn uv_progress_tracker_emits_stage_and_real_percent_from_lockfile_and_output() {
+        let d = test_tmp::TestDir::new("setup-bug23-uv-tracker");
+        fs::write(
+            d.path().join("uv.lock"),
+            "version = 1\n[[package]]\nname = \"a\"\n[[package]]\nname = \"b\"\n[[package]]\nname = \"c\"\n[[package]]\nname = \"d\"\n",
+        )
+        .unwrap();
+        assert_eq!(count_lockfile_packages(d.path()), Some(4));
+
+        let mut tracker = UvProgressTracker::new(count_lockfile_packages(d.path()));
+        let u1 = tracker
+            .process_line("Downloading torch (2.3 GiB)", 2)
+            .unwrap();
+        assert_eq!(u1.message, "Downloading packages (0/4): torch");
+
+        let u2 = tracker.process_line("Downloaded torch", 5).unwrap();
+        assert_eq!(u2.message, "Downloading packages (1/4): torch");
+
+        let u3 = tracker
+            .process_line("Prepared 2 packages in 4.0s", 8)
+            .unwrap();
+        assert_eq!(u3.message, "Preparing packages (2/4)");
+
+        let u4 = tracker.process_line(" + torch==2.5.1", 10).unwrap();
+        assert_eq!(u4.message, "Installing packages (1/4): torch");
+
+        let u5 = tracker.process_line(" + numpy==2.1.0", 11).unwrap();
+        assert_eq!(u5.message, "Installing packages (2/4): numpy");
+
+        let u6 = tracker
+            .process_line("Audited 4 packages in 0.2s", 12)
+            .unwrap();
+        assert_eq!(u6.message, "Verifying environment 100%");
+
+        // Heartbeat preserves the last stage/percent while updating elapsed_secs.
+        let hb = tracker.heartbeat(15).unwrap();
+        assert_eq!(hb.message, "Verifying environment 100%");
+        assert_eq!(hb.elapsed_secs, 15);
+    }
+
+    #[test]
+    fn is_transient_network_error_recognizes_windows_socket_and_file_lock_errors() {
+        for retryable in [
+            "creating the environment failed: An existing connection was forcibly closed (os error 10054)",
+            "creating the environment failed: http2 error: stream reset",
+            "creating the environment failed: The process cannot access the file because it is being used by another process. (os error 32)",
+            "creating the environment failed: processing environment was not created",
+        ] {
+            assert!(
+                is_transient_network_error(retryable),
+                "expected retryable: {retryable}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_uv_sync_retries_when_exit_zero_leaves_env_not_ready() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut calls = 0usize;
+        let mut verify_calls = 0usize;
+        let mut messages = Vec::new();
+        let outcome = run_uv_sync_with_retries_and_verify(
+            |_| {
+                calls += 1;
+                fake_shell_cmd("echo Prepared 10 packages", "echo 'Prepared 10 packages'")
+            },
+            Path::new("fake-uv"),
+            3,
+            &[Duration::from_millis(5), Duration::from_millis(5)],
+            ENV_TIMEOUT,
+            Some(10),
+            || {
+                verify_calls += 1;
+                verify_calls >= 2
+            },
+            &cancel,
+            |u| messages.push(u.message),
+        )
+        .expect("should auto-retry when first exit-0 attempt leaves env unready");
+
+        assert_eq!(outcome, UvSyncOutcome::Done);
+        assert_eq!(calls, 2);
+        assert_eq!(verify_calls, 2);
+        assert!(
+            messages.iter().any(|m| m.contains("retrying (2/3)")),
+            "expected retrying (2/3) message in {messages:?}"
+        );
+    }
+
+    #[test]
+    fn parse_uv_package_count_handles_unicode_and_repeated_whitespace() {
+        assert_eq!(
+            parse_uv_package_count("Resolved 5 packages in 1s", "Resolved "),
+            Some(5)
+        );
+        assert_eq!(
+            parse_uv_package_count("Resolved  10 packages", "Resolved "),
+            Some(10)
+        );
+        assert_eq!(
+            parse_uv_package_count("Resolved \u{00A0}5 packages", "Resolved "),
+            Some(5)
+        );
+        assert_eq!(
+            parse_uv_package_count("Resolved \u{2003}\u{2003}7\u{2003}packages", "Resolved "),
+            Some(7)
+        );
+        assert_eq!(
+            parse_uv_package_count("Resolved \u{00A0}", "Resolved "),
+            None
+        );
+        assert_eq!(
+            parse_uv_package_count("Resolved 5 files", "Resolved "),
+            None
+        );
+        assert_eq!(
+            parse_uv_package_count("Resolved x packages", "Resolved "),
+            None
+        );
+    }
+
+    #[test]
+    fn tracker_does_not_count_plus_lines_after_the_installed_summary() {
+        let mut t = UvProgressTracker::new(Some(150));
+        t.process_line("Installed 90 packages in 12s", 1).unwrap();
+        let mut last = String::new();
+        for i in 0..90 {
+            last = t
+                .process_line(&format!(" + pkg{i}==1.0"), 2)
+                .unwrap()
+                .message;
+        }
+        assert!(last.contains("(90/150)"), "{last}");
+    }
+
+    #[test]
+    fn path_prefix_collisions_do_not_count_as_inside() {
+        assert!(key_is_inside(
+            "c:\\users\\alice\\desktop",
+            "c:\\users\\alice"
+        ));
+        assert!(key_is_inside("c:\\users", "c:\\"));
+        assert!(!key_is_inside("c:\\users\\alice", "c:\\users\\al"));
+        assert!(!key_is_inside("c:\\users\\alice", "c:\\users\\alice"));
+    }
+
+    #[test]
+    fn explicit_folder_does_not_leak_into_a_sibling_with_the_same_name_prefix() {
+        let d = test_tmp::TestDir::new("setup-prefix-collision");
+        let chosen = d.path().join("al");
+        let home = d.path().join("alice");
+        fs::create_dir_all(&chosen).unwrap();
+        fake_gguf(&home.join("Desktop"), "outside.gguf");
+        let env = DetectEnv {
+            user_profile: Some(home),
+            ..DetectEnv::default()
+        };
+        assert!(prioritized_subdirs_in(&chosen, &env).is_empty());
+        let cancel = AtomicBool::new(false);
+        let found = find_gguf_in_dir_with_env_and_limits(
+            &chosen,
+            &env,
+            GGUF_EXPLICIT_MAX_DEPTH,
+            GGUF_EXPLICIT_MAX_VISITED,
+            None,
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn system_and_vendor_dirs_are_skipped_only_below_a_drive_root() {
+        let none = HashSet::new();
+        let root = if cfg!(windows) {
+            PathBuf::from("C:\\")
+        } else {
+            PathBuf::from("/")
+        };
+        for name in [
+            "windows",
+            "nvidia",
+            "amd",
+            "intel",
+            "drivers",
+            "programdata",
+        ] {
+            assert!(should_skip_scan_dir(
+                &root,
+                name,
+                ScanScope::CommonDirs,
+                &none
+            ));
+            assert!(should_skip_scan_dir(
+                &root,
+                name,
+                ScanScope::DriveRoot,
+                &none
+            ));
+            assert!(should_skip_scan_dir(
+                &root,
+                name,
+                ScanScope::ExplicitDir,
+                &none
+            ));
+            let nested = root.join("Models");
+            for scope in [
+                ScanScope::CommonDirs,
+                ScanScope::DriveRoot,
+                ScanScope::ExplicitDir,
+            ] {
+                assert!(!should_skip_scan_dir(&nested, name, scope, &none), "{name}");
+            }
+        }
+        let profile = root.join("Users").join("alice");
+        // A drive root that is not a filesystem root (as in a scan of known drives).
+        let fake_drive = root.join("fake-drive");
+        let known = HashSet::from([normalize_path_key(&fake_drive)]);
+        assert!(should_skip_scan_dir(
+            &fake_drive,
+            "nvidia",
+            ScanScope::CommonDirs,
+            &known
+        ));
+        assert!(should_skip_scan_dir(
+            &profile,
+            "appdata",
+            ScanScope::CommonDirs,
+            &none
+        ));
+        assert!(!should_skip_scan_dir(
+            &profile,
+            "appdata",
+            ScanScope::ExplicitDir,
+            &none
+        ));
+        assert!(!should_skip_scan_dir(
+            &root.join("Models"),
+            "appdata",
+            ScanScope::CommonDirs,
+            &none
+        ));
+    }
+
+    #[test]
+    fn explicit_scan_finds_models_in_nvidia_amd_and_windows_folders() {
+        let d = test_tmp::TestDir::new("setup-vendor-names");
+        let root = d.path().join("Models");
+        let a = fake_gguf(&root.join("nvidia"), "a.gguf");
+        let b = fake_gguf(&root.join("amd"), "b.gguf");
+        let c = fake_gguf(&root.join("windows"), "c.gguf");
+        let cancel = AtomicBool::new(false);
+        let found = find_gguf_in_dir_with_env_and_limits(
+            &root,
+            &DetectEnv::default(),
+            GGUF_EXPLICIT_MAX_DEPTH,
+            GGUF_EXPLICIT_MAX_VISITED,
+            None,
+            &cancel,
+            &mut |_| {},
+        );
+        let paths: HashSet<PathBuf> = found.iter().map(|f| PathBuf::from(&f.path)).collect();
+        assert_eq!(paths, HashSet::from([a, b, c]));
+    }
+
+    #[test]
+    fn interrupted_sync_is_not_ready_but_older_environments_stay_ready() {
+        let d = scratch("interrupted-sync");
+        let env_dir = d.path().join("env");
+        fs::create_dir_all(env_dir.join("Scripts")).unwrap();
+        fs::create_dir_all(env_dir.join("bin")).unwrap();
+        fs::write(env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        fs::write(env_dir.join("Scripts/python.exe"), "MZ").unwrap();
+        fs::write(env_dir.join("bin/python"), "x").unwrap();
+        // No marker (environment made by an earlier version): still ready.
+        assert!(env_ready(&env_dir));
+        mark_sync_started(&env_dir);
+        assert!(!env_ready(&env_dir), "interrupted sync must not be ready");
+        mark_sync_finished(&env_dir);
+        assert!(env_ready(&env_dir));
+    }
+
+    #[test]
+    fn failed_sync_leaves_the_marker_and_does_not_look_ready() {
+        let d = scratch("failed-sync");
+        let env_dir = d.path().join("env");
+        fs::create_dir_all(env_dir.join("Scripts")).unwrap();
+        fs::create_dir_all(env_dir.join("bin")).unwrap();
+        fs::write(env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        fs::write(env_dir.join("Scripts/python.exe"), "MZ").unwrap();
+        fs::write(env_dir.join("bin/python"), "x").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let missing_uv = d.path().join(exe("uv"));
+        let res = run_uv_sync(
+            &missing_uv,
+            d.path(),
+            &env_dir,
+            &d.path().join("cache"),
+            &cancel,
+            |_| {},
+        );
+        assert!(res.is_err());
+        assert!(!env_ready(&env_dir));
+    }
+
+    #[test]
+    fn entry_limit_is_not_reported_when_a_folder_has_exactly_the_allowed_entries() {
+        let d = test_tmp::TestDir::new("setup-dir-cap");
+        let root = d.path().join("exact");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut limits = Vec::new();
+        find_gguf_in_dir_with_env_and_limits(
+            &root,
+            &DetectEnv::default(),
+            4,
+            5,
+            None,
+            &cancel,
+            &mut |p| limits.extend(p.limit_reached.clone()),
+        );
+        assert!(limits.is_empty(), "{limits:?}");
+        fs::write(root.join("f5.txt"), b"x").unwrap();
+        find_gguf_in_dir_with_env_and_limits(
+            &root,
+            &DetectEnv::default(),
+            4,
+            5,
+            None,
+            &cancel,
+            &mut |p| limits.extend(p.limit_reached.clone()),
+        );
+        assert_eq!(limits, vec!["entry limit".to_string()]);
+    }
+
+    #[test]
+    fn the_whole_profile_is_scanned_after_the_dedicated_model_folders() {
+        let d = test_tmp::TestDir::new("setup-home-last");
+        let home = d.path().join("home");
+        let drive = d.path().join("drive");
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        fs::create_dir_all(drive.join("Models")).unwrap();
+        let env = DetectEnv {
+            user_profile: Some(home.clone()),
+            fixed_drives: vec![drive.clone()],
+            ..DetectEnv::default()
+        };
+        let dirs = common_model_dirs("", &env);
+        assert_eq!(dirs.last(), Some(&home));
+        let pos = |p: &Path| dirs.iter().position(|d| d == p).unwrap();
+        assert!(pos(&drive.join("Models")) < pos(&home));
+    }
+
+    #[test]
+    fn drive_root_budget_alone_does_not_report_a_scan_limit() {
+        let d = test_tmp::TestDir::new("setup-drive-limit");
+        let drive = d.path().join("drive");
+        let models = drive.join("Models");
+        fake_gguf(&models, "m.gguf");
+        let wide = drive.join("wide");
+        fs::create_dir_all(&wide).unwrap();
+        for i in 0..(DRIVE_ROOT_MAX_VISITED + 50) {
+            fs::write(wide.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut limits = Vec::new();
+        let found = find_gguf_all_drives_cancellable(&[], &[models], &[drive], &cancel, |p| {
+            limits.extend(p.limit_reached.clone())
+        });
+        assert_eq!(found.len(), 1);
+        assert!(limits.is_empty(), "{limits:?}");
+    }
+
+    #[test]
+    fn file_lock_errors_are_told_apart_from_network_errors() {
+        assert!(is_file_lock_error("failed (os error 32)"));
+        assert!(is_file_lock_error(
+            "The process cannot access the file because it is being used by another process."
+        ));
+        assert!(!is_file_lock_error("connection reset by peer"));
+    }
+
+    #[test]
+    fn explicit_scan_shares_one_entry_budget_across_priority_folders_and_the_chosen_folder() {
+        let d = test_tmp::TestDir::new("setup-shared-budget");
+        let root = d.path().join("root");
+        fs::create_dir_all(root.join("Desktop")).unwrap();
+        for i in 0..3 {
+            fs::write(root.join("Desktop").join(format!("d{i}.txt")), b"x").unwrap();
+            fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let env = DetectEnv {
+            user_profile: Some(root.clone()),
+            ..DetectEnv::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut limits = Vec::new();
+        find_gguf_in_dir_with_env_and_limits(&root, &env, 4, 4, None, &cancel, &mut |p| {
+            limits.extend(p.limit_reached.clone())
+        });
+        assert_eq!(limits, vec!["entry limit".to_string()]);
     }
 }

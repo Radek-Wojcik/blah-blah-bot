@@ -72,6 +72,14 @@ def test_manifest_loads_and_reads_segments(tmp_path):
     assert len(manifest.load_track_audio(m, m.tracks[0])) == 1600
 
 
+def test_manifest_with_removed_large_v3_model_still_loads_as_turbo(tmp_path):
+    doc = fixture("manifest.json")
+    doc["options"]["asr_model"] = "large-v3"
+    (tmp_path / "m.json").write_text(json.dumps(doc), encoding="utf-8")
+    m = manifest.load(tmp_path / "m.json", tmp_path)
+    assert m.options["asr_model"] == "turbo"
+
+
 def test_manifest_rejects_wrong_sample_rate(tmp_path):
     bad = tmp_path / "bad.wav"
     with wave.open(str(bad), "wb") as w:

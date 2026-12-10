@@ -632,7 +632,7 @@ impl Dispatcher {
 
     fn create_issue(&self, op: &OutboxOp) -> OpResult {
         let p: IssuePayload = payload(op)?;
-        let (_, identity, github, report_url) = self.repository_for_issues(op, &p.cycle)?;
+        let (ctx, identity, github, report_url) = self.repository_for_issues(op, &p.cycle)?;
         let transcript_url = p
             .anchor
             .as_ref()
@@ -681,6 +681,53 @@ impl Dispatcher {
             is_republish,
             &mut on_created,
         )?;
+        if let Ok(cache_path) = ctx.repo.issue_cache_path(&p.cycle) {
+            let _guard = ctx.repo.lock();
+            let mut cache = cycle_store::IssueCache::load(&cache_path);
+            if cache.fetched_unix_ms.is_some() {
+                // A retry or republish finds the existing issue and keeps its state on GitHub,
+                // so an issue the cache knows as closed must stay closed. Only a freshly
+                // created issue is certainly open.
+                let known_closed = !outcome.created
+                    && (cache.closed.contains(&outcome.number)
+                        || cache.links.iter().any(|l| {
+                            l.number == outcome.number
+                                && l.meeting == op.meeting_id
+                                && l.item == p.item_id
+                                && !l.open
+                        }));
+                if known_closed {
+                    if !cache.closed.contains(&outcome.number) {
+                        cache.closed.push(outcome.number);
+                    }
+                } else {
+                    cache.closed.retain(|&n| n != outcome.number);
+                    if !cache.issues.iter().any(|i| i.number == outcome.number) {
+                        cache.issues.push(cycle_store::OpenIssue {
+                            number: outcome.number,
+                            title: p.title.clone(),
+                            assignee: outcome.assigned.clone(),
+                            url: Some(outcome.url.clone()),
+                        });
+                    }
+                }
+                if let Some(link) = cache.links.iter_mut().find(|l| {
+                    l.number == outcome.number && l.meeting == op.meeting_id && l.item == p.item_id
+                }) {
+                    link.open = !known_closed;
+                } else {
+                    cache.links.push(cycle_store::IssueLink {
+                        number: outcome.number,
+                        meeting: op.meeting_id.clone(),
+                        item: p.item_id.clone(),
+                        open: !known_closed,
+                    });
+                }
+                if let Err(e) = cache.save(&cache_path) {
+                    tracing::warn!(error = %e, "could not update local issue cache after create");
+                }
+            }
+        }
         if outcome.created || is_republish {
             self.env.sleep(WRITE_PACING);
         }

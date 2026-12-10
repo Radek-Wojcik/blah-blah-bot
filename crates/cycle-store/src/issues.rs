@@ -52,12 +52,23 @@ pub struct IssueCache {
     /// Old cache files have none.
     #[serde(default)]
     pub closed: Vec<u64>,
+    /// True when `closed` came from a fetch of all states. A cache written before `closed`
+    /// existed (or by an open-only fetch) has it false and an empty `closed`: it says nothing
+    /// about which issues are closed.
+    #[serde(default)]
+    pub closed_known: bool,
     /// The issues created from meeting items, found by their marker, open or closed.
     #[serde(default)]
     pub links: Vec<IssueLink>,
 }
 
 impl IssueCache {
+    /// Whether `closed` is trustworthy: it was read from GitHub (or holds numbers, which only
+    /// such a read produces).
+    pub fn closed_is_known(&self) -> bool {
+        self.closed_known || !self.closed.is_empty()
+    }
+
     /// Reads a cache file. A missing or unreadable file is an empty cache: the cache is only
     /// ever a fallback.
     pub fn load(path: &Path) -> IssueCache {
@@ -254,6 +265,7 @@ impl IssueCache {
             repo: repo.to_string(),
             label: label.to_string(),
             fetched_unix_ms: Some(fetched_unix_ms),
+            closed_known: true,
             ..IssueCache::default()
         };
         for r in records {
