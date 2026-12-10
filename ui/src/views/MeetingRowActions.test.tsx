@@ -46,18 +46,15 @@ function makeMeeting(patch: Partial<MeetingSummary> = {}): MeetingSummary {
 }
 
 describe("MeetingRowCard (W-3 & W-5)", () => {
-  it("disables Neutral summary (.md) with a hint when draft is missing, and saves via dialog when ready", async () => {
-    const backend = createMockBackend({
-      pick: { save: "C:\\Notes\\weekly-sync-summary.md" },
-    });
-    const saveNeutralSpy = vi.spyOn(backend, "saveNeutralSummaryAs");
+  it("does not render a separate Neutral summary button and hides Reprocess when published or locked", async () => {
+    const backend = createMockBackend();
 
     await act(async () => {
       root.render(
         <BackendProvider value={backend}>
           <ul>
             <MeetingRowCard
-              meeting={makeMeeting({ job: null, hasDraft: false })}
+              meeting={makeMeeting({ job: "done", hasDraft: true, publishLocked: true })}
               recordingMeetingId={null}
               onOpen={() => {}}
               onProcess={() => {}}
@@ -69,20 +66,17 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
       );
     });
 
-    const disabledBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Neutral summary (.md)"),
-    );
-    expect(disabledBtn).toBeTruthy();
-    expect(disabledBtn?.disabled).toBe(true);
-    expect(disabledBtn?.title).toContain("draft");
+    const buttons = Array.from(host.querySelectorAll("button")).map((b) => b.textContent?.trim());
+    expect(buttons.some((t) => t?.includes("Neutral summary"))).toBe(false);
+    expect(buttons.includes("Reprocess")).toBe(false);
 
-    // Re-render with a draft present.
+    // Unlocked done meeting still shows Reprocess.
     await act(async () => {
       root.render(
         <BackendProvider value={backend}>
           <ul>
             <MeetingRowCard
-              meeting={makeMeeting({ job: "done", hasDraft: true })}
+              meeting={makeMeeting({ job: "done", hasDraft: true, publishLocked: false })}
               recordingMeetingId={null}
               onOpen={() => {}}
               onProcess={() => {}}
@@ -93,20 +87,10 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
         </BackendProvider>,
       );
     });
-
-    const enabledBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Neutral summary (.md)"),
+    const unlockedButtons = Array.from(host.querySelectorAll("button")).map((b) =>
+      b.textContent?.trim(),
     );
-    expect(enabledBtn?.disabled).toBe(false);
-    await act(async () => {
-      enabledBtn!.click();
-    });
-    await flush();
-
-    expect(saveNeutralSpy).toHaveBeenCalledWith("m5", "C:\\Notes\\weekly-sync-summary.md");
-    expect(host.textContent).toContain(
-      "Saved neutral summary to C:\\Notes\\weekly-sync-summary.md",
-    );
+    expect(unlockedButtons.includes("Reprocess")).toBe(true);
   });
 
   it("toggles Don't create tasks per recording, supports undo, and shows errors", async () => {

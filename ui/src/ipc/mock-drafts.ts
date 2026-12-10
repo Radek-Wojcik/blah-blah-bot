@@ -7,7 +7,7 @@ import type { Backend, Unsubscribe } from "./backend";
 import type { CycleStore, RecordingReport } from "./mock-cycles";
 import { demoDraft, demoNewDraft } from "./mock-draft";
 import * as ops from "./mock-draft";
-import { DEFAULT_TEMPLATE_TEXT, renderReport } from "./mock-render";
+import { DEFAULT_TEMPLATE_TEXT, renderNeutralSummary, renderReport } from "./mock-render";
 import { fail } from "./mock-util";
 import type { Draft, DraftView, RenderVariant, ReportMode } from "./types";
 
@@ -23,6 +23,8 @@ type DraftMethods = Pick<
   | "acceptNewDraft"
   | "discardNewDraft"
   | "renderReport"
+  | "saveReportMarkdown"
+  | "resetReportMarkdown"
   | "setStatusDecision"
   | "addStatusProposal"
   | "onDraftChanged"
@@ -31,6 +33,7 @@ type DraftMethods = Pick<
 interface Held {
   draft: Draft;
   newDraft: Draft | null;
+  reportOverride?: string | null;
 }
 
 export interface MockDrafts {
@@ -96,7 +99,10 @@ export function createMockDrafts(
 
   function view(id: string): DraftView {
     const h = held(id);
-    const { text, warning } = render(h.draft, "markdown");
+    const { text, warning } =
+      h.reportOverride != null
+        ? { text: h.reportOverride, warning: null }
+        : render(h.draft, "markdown");
     return {
       draft: structuredClone(h.draft),
       reportMarkdown: text,
@@ -107,6 +113,7 @@ export function createMockDrafts(
       })),
       transcriptPresent: hasTranscript(id),
       reportWarning: warning,
+      reportEdited: h.reportOverride != null,
       locked: isLocked(id),
     };
   }
@@ -186,6 +193,7 @@ export function createMockDrafts(
       if (h.newDraft === null) fail("no_new_draft", "there is no newer draft to accept");
       h.draft = h.newDraft;
       h.newDraft = null;
+      h.reportOverride = null;
       emit(id);
       return view(id);
     },
@@ -196,9 +204,29 @@ export function createMockDrafts(
       return view(id);
     },
     renderReport: async (id, variant) => {
-      if (variant !== "markdown" && variant !== "chat")
-        fail("invalid", "the variant is markdown or chat");
-      return render(held(id).draft, variant).text;
+      if (variant !== "markdown" && variant !== "chat" && variant !== "neutral")
+        fail("invalid", "the variant is markdown, chat or neutral");
+      const h = held(id);
+      if (variant === "neutral") {
+        const people = cycles.cycle(h.draft.cycle)?.participants ?? [];
+        return renderNeutralSummary(h.draft, people);
+      }
+      if (variant === "markdown" && h.reportOverride != null) {
+        return h.reportOverride;
+      }
+      return render(h.draft, variant).text;
+    },
+    saveReportMarkdown: async (id, markdown) => {
+      const h = held(id);
+      h.reportOverride = markdown;
+      emit(id);
+      return view(id);
+    },
+    resetReportMarkdown: async (id) => {
+      const h = held(id);
+      h.reportOverride = null;
+      emit(id);
+      return view(id);
     },
     setStatusDecision: async (id, proposalId, decision, comment) =>
       edit(id, (d) => ops.setStatusDecision(d, proposalId, decision, comment)),

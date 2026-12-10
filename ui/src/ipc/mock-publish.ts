@@ -62,6 +62,7 @@ import type {
   PublishPlan,
   PublishResult,
   PublishedCorrections,
+  ReportUpdateResult,
   PublishTargetName,
   PublishTargetView,
   PublishingSecrets,
@@ -106,6 +107,7 @@ type PublishMethods = Pick<
   | "listCorrections"
   | "addCorrection"
   | "publishCorrections"
+  | "publishReportUpdate"
   | "deleteCorrection"
   | "onOutboxChanged"
 >;
@@ -266,6 +268,7 @@ interface StoredCorrection {
 type Payload =
   | { kind: "commit" }
   | { kind: "correction"; correction: StoredCorrection; meetingDate: string }
+  | { kind: "report-update"; seq: number; markdown: string }
   | {
       kind: "issue";
       itemId: string;
@@ -494,6 +497,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         return payload.bot !== null
           ? postBot(op, snap, payload.bot)
           : post(op, snap, payload.reference);
+      case "report-update":
+        return reportUpdateFile(op, snap, payload);
       case "correction":
         if (op.kind === "commit_correction") return correctionFile(op, snap, payload);
         if (op.kind === "edit_discord") return correctionDiscordEdit(op, snap, payload);
@@ -829,12 +834,42 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       (o) =>
         o.meetingId === op.meetingId &&
         o.kind === "commit_correction" &&
+        !o.opKey.startsWith("report-update:") &&
         o.state === "done" &&
         o.id !== op.id,
     ).length;
     const file = done === 0 ? "corrections.md" : `corrections-${done + 1}.md`;
     const path = `${folder}/${file}`;
     world.correctionFiles.push({ meeting: op.meetingId, path, text: p.correction.text });
+    const pushed = cycles.repoOf(snap.cycleId).remote !== null;
+    return {
+      file,
+      path,
+      commit: fakeSha(`${op.meetingId}:${path}`),
+      branch: "main",
+      pushed,
+      already_published: false,
+      local: "updated",
+      local_note: null,
+      url:
+        pushed && snap.github ? `${webBase(snap.api)}/${snap.github}/blob/main/${path}` : undefined,
+    };
+  }
+
+  function reportUpdateFile(
+    op: OutboxOp,
+    snap: Snapshot,
+    p: Extract<Payload, { kind: "report-update" }>,
+  ): OpResult {
+    const commitOp = ops.find(
+      (o) => o.meetingId === op.meetingId && o.kind === "commit_meeting" && o.state === "done",
+    );
+    const folder = commitOp?.result?.folder;
+    if (!folder)
+      return refuse("The meeting is not in the repository yet: publish it first, then retry.");
+    const file = p.seq === 1 ? "report-update.md" : `report-update-${p.seq}.md`;
+    const path = `${folder}/${file}`;
+    world.correctionFiles.push({ meeting: op.meetingId, path, text: p.markdown });
     const pushed = cycles.repoOf(snap.cycleId).remote !== null;
     return {
       file,
@@ -1344,6 +1379,85 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     let queued = 0;
     for (const c of wanted) queued += queueCorrection(meetingId, c, true);
     return { corrections: correctionsView(meetingId), queued, notes: [] };
+  }
+
+  /** The real backend's `publish_report_update`: the whole report as a new file, no note. */
+  async function publishReportUpdate(meetingId: string): Promise<ReportUpdateResult> {
+    const view = await drafts.methods.getDraft(meetingId);
+    const cycleId = view.draft.cycle;
+    if (cycleId === "_inbox")
+      fail("inbox", "Meetings of the Inbox stay on this computer and are not published.");
+    if (!isLocked(meetingId))
+      fail(
+        "not_published",
+        "The meeting is not published yet: publish it, the edited report goes with it.",
+      );
+    const report = view.reportMarkdown;
+    const mine = opsOfMeeting(meetingId);
+    const seqOf = (o: OutboxOp) => Number(o.opKey.slice("report-update:".length));
+    const isUpdate = (o: OutboxOp) =>
+      o.kind === "commit_correction" && o.opKey.startsWith("report-update:");
+    const everQueued = mine.filter(isUpdate);
+    const updates = everQueued.filter((o) => o.state !== "cancelled");
+    const newest = updates.sort((a, b) => seqOf(a) - seqOf(b))[updates.length - 1];
+    // Without a hand edit and without an earlier update there is nothing the user wrote.
+    if (!newest && !view.reportEdited) return { queued: 0, upToDate: true, notes: [] };
+    if (!newest && snapshots.get(meetingId)?.markdown === report)
+      return { queued: 0, upToDate: true, notes: [] };
+    const rule = githubRule(cycleId);
+    if (rule === "off" || !isGithubConfigured(cycleId))
+      fail(
+        "nothing_to_publish",
+        rule === "off"
+          ? "GitHub is off in project settings: the updated report stays on this computer."
+          : "This meeting was not published to a repository: the updated report stays on this computer.",
+      );
+    const commit = mine.find((o) => o.kind === "commit_meeting" && o.state !== "cancelled");
+    if (!commit)
+      fail(
+        "not_in_repository",
+        "The meeting is not in the repository: publish it to GitHub first.",
+      );
+    const lastPayload = newest ? payloads.get(newest.id) : undefined;
+    if (
+      newest &&
+      newest.state !== "failed" &&
+      lastPayload?.kind === "report-update" &&
+      lastPayload.markdown === report
+    )
+      return { queued: 0, upToDate: true, notes: [] };
+    const info = repoInfo(cycleId);
+    if (info.repo.remote !== null && !info.confirmed && info.visibility !== "private")
+      fail(
+        "public_repo_unconfirmed",
+        `The repository is ${info.visibility}, so what is published is visible to everybody: confirm publishing to it first.`,
+      );
+    // Keys are never reused; an update that did not go out is replaced by the newer one.
+    const seq = Math.max(0, ...everQueued.map(seqOf)) + 1;
+    for (const o of updates)
+      if (o.state === "queued" || o.state === "failed") {
+        o.state = "cancelled";
+        o.nextAttemptUnixMs = null;
+        o.updatedUnixMs = deps.now();
+      }
+    const waitFor = updates
+      .filter((o) => o.state === "running" || o.state === "done")
+      .sort((a, b) => seqOf(a) - seqOf(b))
+      .pop();
+    const queuedOp = queue(
+      meetingId,
+      "commit_correction",
+      "github",
+      `report-update:${seq}`,
+      "Add the updated report to the repository",
+      { kind: "report-update", seq, markdown: report },
+      waitFor?.id ?? commit!.id,
+    );
+    if (queuedOp.created) {
+      pump();
+      emit();
+    }
+    return { queued: queuedOp.created ? 1 : 0, upToDate: !queuedOp.created, notes: [] };
   }
 
   async function deleteCorrection(meetingId: string, id: string): Promise<Corrections> {
@@ -1928,6 +2042,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     listCorrections,
     addCorrection,
     publishCorrections,
+    publishReportUpdate,
     deleteCorrection,
     onOutboxChanged: (cb): Promise<Unsubscribe> => {
       const entry = { cb };

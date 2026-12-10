@@ -14,6 +14,7 @@ DRAFT = "draft.json"
 DRAFT_NEW = "draft.new.json"
 # SHA-256 (lowercase hex) of the exact bytes of the `draft.json` that `reduce` wrote last.
 BASE_HASH = "draft.base.sha256"
+REPORT_EDITED = "report.edited.md"
 
 # Built-in sections of the fixed layout, in this order.
 FIXED_ORDER = ("decision", "task", "topic", "note", "idea", "budget")
@@ -74,6 +75,10 @@ def has_user_edits(path: Path) -> bool:
     the draft is not ours to overwrite blindly."""
     if not path.exists():
         return False
+    # A report the user edited by hand (`report.edited.md`) is theirs too: a re-run must not
+    # replace the draft under it (the new one goes to `draft.new.json`, accepted or kept).
+    if path.with_name(REPORT_EDITED).exists():
+        return True
     try:
         raw = path.read_bytes()
         doc = json.loads(raw.decode("utf-8"))

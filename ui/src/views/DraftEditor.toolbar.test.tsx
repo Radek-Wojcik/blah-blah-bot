@@ -110,4 +110,371 @@ describe("DraftEditor report toolbar", () => {
     expect(statusBar).not.toBeNull();
     expect(statusBar?.querySelector('[role="status"]')?.textContent?.trim()).toBe("Copied");
   });
+
+  it("supports Report type selector for Neutral summary and saves with Summary-<Project>-<Date>.md", async () => {
+    const backend = createMockBackend({
+      clockRate: 0,
+      pick: { save: "C:\\Notes\\Summary-Nomad-rover-2026-11-13.md" },
+    });
+    const saveFileAsSpy = vi.spyOn(backend, "saveFileAs");
+    const saveNeutralSpy = vi.spyOn(backend, "saveNeutralSummaryAs");
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <BackendProvider value={backend}>
+          <DraftEditor
+            meetingId="m5"
+            onOpenTranscript={() => undefined}
+            onOpenQueue={() => undefined}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const kindSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Report type"]',
+    );
+    expect(kindSelect).not.toBeNull();
+
+    await act(async () => {
+      kindSelect!.value = "neutral";
+      kindSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+
+    const neutralPre = container.querySelector('[aria-label="Neutral summary"]');
+    expect(neutralPre).not.toBeNull();
+    expect(neutralPre?.textContent).toContain("## Summary");
+
+    const downloadBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Download summary (.md)",
+    );
+    expect(downloadBtn).toBeDefined();
+    await act(async () => {
+      downloadBtn!.click();
+    });
+    await flush();
+
+    expect(saveFileAsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultName: "Summary-Nomad-rover-2026-11-13.md",
+        extension: "md",
+      }),
+    );
+    expect(saveNeutralSpy).toHaveBeenCalledWith(
+      "m5",
+      "C:\\Notes\\Summary-Nomad-rover-2026-11-13.md",
+    );
+  });
+
+  it("live-edits report markdown in Text mode, auto-saves, reflects in Preview, and updates published report", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 1 });
+    await backend.confirmPublicRepo("NOMAD");
+    const saveSpy = vi.spyOn(backend, "saveReportMarkdown");
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <BackendProvider value={backend}>
+          <DraftEditor
+            meetingId="m5"
+            onOpenTranscript={() => undefined}
+            onOpenQueue={() => undefined}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    // N-6: Publishing section is removed; "What will be published" is shown before Publish.
+    const headings = [...container.querySelectorAll("h3, h4")].map((h) => h.textContent?.trim());
+    expect(headings).not.toContain("Publishing");
+    expect(headings).toContain("What will be published");
+
+    const reportTabBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Rendered report",
+    );
+    await act(async () => {
+      reportTabBtn?.click();
+    });
+    await flush();
+
+    const editor = container.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Rendered report"]',
+    );
+    expect(editor).not.toBeNull();
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(editor!, "# Custom Edited Report\n\nLive edit body.");
+      editor!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // Switch to Preview immediately -> shows edits and flushes auto-save.
+    const previewBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Preview",
+    );
+    await act(async () => {
+      previewBtn?.click();
+    });
+    await flush();
+
+    expect(saveSpy).toHaveBeenCalledWith("m5", "# Custom Edited Report\n\nLive edit body.");
+    const preview = container.querySelector('[aria-label="Report preview"]');
+    expect(preview?.textContent).toContain("Custom Edited Report");
+    expect(preview?.textContent).toContain("Live edit body.");
+
+    // Publish the meeting -> heading becomes "What was published" and "Update published report" appears.
+    const publishBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Publish",
+    );
+    expect(publishBtn).toBeDefined();
+    await act(async () => {
+      publishBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    await flush();
+
+    const afterHeadings = [...container.querySelectorAll("h3, h4")].map((h) =>
+      h.textContent?.trim(),
+    );
+    expect(afterHeadings).toContain("What was published");
+
+    const updateBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Update published report",
+    );
+    expect(updateBtn).toBeDefined();
+
+    // The published report already has the first text: pressing the button says so and queues nothing.
+    const early = vi.spyOn(backend, "publishReportUpdate");
+    await act(async () => {
+      updateBtn!.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("already has this text");
+    expect((await early.mock.results[0]!.value).queued).toBe(0);
+    early.mockRestore();
+
+    // Edit the report again, now that it is published.
+    const textBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Text",
+    );
+    await act(async () => {
+      textBtn?.click();
+    });
+    const editor2 = container.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Rendered report"]',
+    )!;
+    await act(async () => {
+      setter.call(editor2, `# Custom Edited Report\n\n${"Long body line.\n".repeat(400)}`);
+      editor2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const addCorrectionSpy = vi.spyOn(backend, "addCorrection");
+    const updateSpy = vi.spyOn(backend, "publishReportUpdate");
+    await act(async () => {
+      updateBtn!.click();
+    });
+    await flush();
+    // The whole report goes out through its own path, not as a correction note.
+    expect(updateSpy).toHaveBeenCalledWith("m5");
+    expect(addCorrectionSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Report update queued");
+
+    // The same text again queues nothing and writes no duplicate.
+    await act(async () => {
+      updateBtn!.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("already has this text");
+    expect((await updateSpy.mock.results[1]!.value).queued).toBe(0);
+  });
+});
+
+describe("DraftEditor report auto-save and update", () => {
+  async function mountPane(backend: ReturnType<typeof createMockBackend>) {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <BackendProvider value={backend}>
+          <DraftEditor
+            meetingId="m5"
+            onOpenTranscript={() => undefined}
+            onOpenQueue={() => undefined}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    const tab = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Rendered report",
+    );
+    await act(async () => {
+      tab?.click();
+    });
+    await flush();
+    return container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Rendered report"]')!;
+  }
+
+  async function type(editor: HTMLTextAreaElement, value: string) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(editor, value);
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("saves after the debounce, keeps typing made while the save is in flight, and saves on leaving", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const editor = await mountPane(backend);
+    let release: (() => void) | undefined;
+    const real = backend.saveReportMarkdown.bind(backend);
+    const saveSpy = vi.spyOn(backend, "saveReportMarkdown").mockImplementation(async (id, md) => {
+      if (md === "A") await new Promise<void>((resolve) => (release = resolve));
+      return real(id, md);
+    });
+    vi.useFakeTimers();
+    try {
+      await type(editor, "A");
+      expect(saveSpy).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(450);
+      });
+      expect(saveSpy).toHaveBeenCalledWith("m5", "A");
+      // Typing continues while "A" is being saved; the echo of "A" must not erase the "B".
+      await type(editor, "AB");
+      await act(async () => {
+        release?.();
+        await vi.advanceTimersByTimeAsync(450);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await flush();
+    expect(saveSpy).toHaveBeenLastCalledWith("m5", "AB");
+    expect(container!.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("AB");
+
+    // Leaving the pane at once keeps what was typed.
+    await type(editor, "ABC");
+    const items = [...container!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Items",
+    );
+    await act(async () => {
+      items?.click();
+    });
+    await flush();
+    expect(saveSpy).toHaveBeenLastCalledWith("m5", "ABC");
+    expect((await backend.getDraft("m5")).reportMarkdown).toBe("ABC");
+  });
+
+  it("shows a save that failed after leaving the pane", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const editor = await mountPane(backend);
+    vi.spyOn(backend, "saveReportMarkdown").mockRejectedValue({
+      code: "io",
+      message: "disk full",
+    });
+    await type(editor, "lost?");
+    const items = [...container!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Items",
+    );
+    await act(async () => {
+      items?.click();
+    });
+    await flush();
+    expect(container!.textContent).toContain("disk full");
+  });
+
+  it("keeps an edit whose save failed after the whole editor was closed and restores it on return", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const editor = await mountPane(backend);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failing = vi
+      .spyOn(backend, "saveReportMarkdown")
+      .mockRejectedValueOnce({ code: "io", message: "disk full" });
+    await type(editor, "unsaved text");
+    // Another meeting is opened: the whole editor goes away before the debounce ran.
+    await act(async () => {
+      root?.unmount();
+    });
+    root = null;
+    container?.remove();
+    container = null;
+    expect(failing).toHaveBeenCalledWith("m5", "unsaved text");
+    const again = await mountPane(backend);
+    expect(again.value).toBe("unsaved text");
+    expect(container!.textContent).toContain("disk full");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    await flush();
+    expect((await backend.getDraft("m5")).reportMarkdown).toBe("unsaved text");
+  });
+
+  it("asks to confirm a public repository before updating the published report", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 1 });
+    await backend.confirmPublicRepo("NOMAD");
+    await mountPane(backend);
+    const publishBtn = [...container!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Publish",
+    );
+    await act(async () => {
+      publishBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    await flush();
+    const real = backend.publishReportUpdate.bind(backend);
+    const updateSpy = vi
+      .spyOn(backend, "publishReportUpdate")
+      .mockRejectedValueOnce({ code: "public_repo_unconfirmed", message: "public" })
+      .mockImplementation(real);
+    const confirmSpy = vi.spyOn(backend, "confirmPublicRepo");
+    const updateBtn = [...container!.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Update published report",
+    );
+    await act(async () => {
+      updateBtn!.click();
+    });
+    await flush();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("Publish to a public repository?");
+    await act(async () => {
+      (dialog!.querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+    });
+    await act(async () => {
+      [...dialog!.querySelectorAll("button")]
+        .find((b) => b.textContent?.trim() === "Publish to a public repository")!
+        .click();
+    });
+    await flush();
+    expect(confirmSpy).toHaveBeenCalledWith("NOMAD");
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers the rest of the targets after a partial publication", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 1 });
+    await backend.confirmPublicRepo("NOMAD");
+    await backend.publishMeeting("m5", ["github"]);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await mountPane(backend);
+    const section = () => container!.querySelector('section[aria-label*="published"]')!;
+    expect(section().getAttribute("aria-label")).toBe("What was published");
+    const buttons = [...section().querySelectorAll("button")].map((b) => b.textContent?.trim());
+    // GitHub went out; Discord was enabled too and can still be published.
+    expect(buttons).toContain("Publish");
+  });
 });

@@ -78,6 +78,7 @@ function makeView(item: DraftItem, extra: Partial<DraftView> = {}): DraftView {
     participants: [{ id: "alex", name: "Alex" }],
     transcriptPresent: false,
     reportWarning: null,
+    reportEdited: false,
     locked: false,
     ...extra,
   };
@@ -523,6 +524,7 @@ describe("DraftEditor reordering & section limits", () => {
       participants: [{ id: "alex", name: "Alex" }],
       transcriptPresent: false,
       reportWarning: null,
+      reportEdited: false,
       locked: false,
     };
   }
@@ -1026,7 +1028,7 @@ describe("PublishPanel Automatic mode visibility", () => {
     };
   }
 
-  it("hides Publishing heading and switches for Automatic projects and keeps What will happen", async () => {
+  it("hides Publishing heading and switches for Automatic projects and keeps What will be published", async () => {
     const backend = createMockBackend();
     vi.spyOn(backend, "publishPlan").mockResolvedValue(makePlan("auto", "global"));
 
@@ -1041,7 +1043,7 @@ describe("PublishPanel Automatic mode visibility", () => {
 
     expect(host.querySelector('ul[aria-label="Targets"]')).toBeNull();
     expect(host.textContent).not.toContain("Publishing");
-    expect(host.querySelector("h3")?.textContent).toBe("What will happen");
+    expect(host.querySelector("h3")?.textContent).toBe("What will be published");
     expect(
       [...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Publish"),
     ).toBe(true);
@@ -1071,7 +1073,7 @@ describe("PublishPanel Automatic mode visibility", () => {
 
     expect(host.querySelector('ul[aria-label="Targets"]')).toBeNull();
     expect(host.textContent).not.toContain("Publishing");
-    expect(host.querySelector("h3")?.textContent).toBe("What will happen");
+    expect(host.querySelector("h3")?.textContent).toBe("What will be published");
     expect(
       [...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Publish"),
     ).toBe(true);
@@ -1122,7 +1124,7 @@ describe("PublishPanel Automatic mode visibility", () => {
     expect(host.querySelector("h3")?.textContent).toBe("What was published");
   });
 
-  it("shows full Publishing section with switches for on-approval projects", async () => {
+  it("hides Publishing section and switches for on-approval projects too, showing What will be published", async () => {
     const backend = createMockBackend();
     vi.spyOn(backend, "publishPlan").mockResolvedValue(makePlan("on-approval", "project"));
 
@@ -1135,8 +1137,8 @@ describe("PublishPanel Automatic mode visibility", () => {
     });
     await flush();
 
-    expect(host.querySelector('ul[aria-label="Targets"]')).toBeTruthy();
-    expect(host.textContent).toContain("Publishing");
-    expect(host.textContent).toContain("What will happen");
+    expect(host.querySelector('ul[aria-label="Targets"]')).toBeNull();
+    expect(host.textContent).not.toContain("Publishing");
+    expect(host.querySelector("h3")?.textContent).toBe("What will be published");
   });
 });

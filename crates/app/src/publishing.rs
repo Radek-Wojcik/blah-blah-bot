@@ -378,6 +378,11 @@ fn label_of(op: &OutboxOp) -> String {
             format!("{verb} issue #{number}")
         }
         OutboxKind::PostDiscord => "Post the summary to Discord".to_string(),
+        OutboxKind::CommitCorrection
+            if publishers::correction::is_report_update_key(&op.op_key) =>
+        {
+            "Add the updated report to the repository".to_string()
+        }
         OutboxKind::CommitCorrection => {
             let id = payload
                 .pointer("/correction/id")
@@ -707,12 +712,19 @@ impl Publishing {
 
     fn material(&self, loaded: &Loaded) -> IpcResult<Material> {
         let store_people = self.with_store(|s| s.list_participants())?;
-        let (report_md, _) = crate::draft_commands::render(
-            Some(&loaded.located),
-            &store_people,
-            &loaded.draft,
-            Variant::Markdown,
-        )?;
+        let report_md =
+            if let Some(custom) = crate::draft_commands::load_report_override(&loaded.dir)? {
+                // The same rule as a generated report: nobody is pinged by a pasted mention.
+                cycle_store::neutralise_mentions(&custom)
+            } else {
+                crate::draft_commands::render(
+                    Some(&loaded.located),
+                    &store_people,
+                    &loaded.draft,
+                    Variant::Markdown,
+                )?
+                .0
+            };
         let view = loaded.view.as_ref();
         let transcript_md = view.map(transcript::published_markdown);
         let mut anchors = BTreeMap::new();
@@ -1419,7 +1431,7 @@ pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
 }
 
 mod corrections;
-pub use corrections::{CorrectionsDto, PublishCorrectionsDto};
+pub use corrections::{CorrectionsDto, PublishCorrectionsDto, ReportUpdateDto};
 
 #[cfg(test)]
 mod tests;

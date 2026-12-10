@@ -838,6 +838,65 @@ pub fn publish_correction(
     Ok(CorrectionOutcome { plan, ops })
 }
 
+/// What the application knows when the edited report of a published meeting is published.
+pub struct PreparedReportUpdate<'a> {
+    pub meeting_id: &'a str,
+    pub meeting_rel: &'a str,
+    pub meeting_date: &'a str,
+    pub ctx: &'a RepoContext,
+    pub report_markdown: &'a str,
+}
+
+/// What publishing the edited report would do, without queueing anything.
+pub fn preview_report_update(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedReportUpdate<'_>,
+) -> Result<CorrectionPlan, StoreError> {
+    let facts = repo_facts(env, store, p.ctx)?;
+    let existing = store.list_ops(Some(p.meeting_id))?;
+    let in_repository = meeting_in_repository(store, p.meeting_id, &existing)?;
+    let out_dir = correction_out_dir(p.meeting_rel);
+    Ok(correction::build_report_update(
+        &correction::ReportUpdateInput {
+            meeting_id: p.meeting_id,
+            meeting_date: p.meeting_date,
+            cycle: &p.ctx.cycle,
+            global_rules: env.global_publish_rules(),
+            repo: &facts,
+            existing: &existing,
+            out_dir: &out_dir,
+            in_repository,
+            report_markdown: p.report_markdown,
+        },
+    ))
+}
+
+/// Plans and queues the report update. A refused plan queues nothing; the same report twice
+/// queues one operation.
+pub fn publish_report_update(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedReportUpdate<'_>,
+) -> Result<CorrectionOutcome, StartError> {
+    let plan = preview_report_update(env, store, p)?;
+    if plan.is_blocked() {
+        return Err(StartError::Blocked(plan.blocks.clone()));
+    }
+    let mut ops = Vec::new();
+    if !plan.ops.is_empty() {
+        // The new update is the whole report: older ones that did not go out are not needed.
+        let existing = store.list_ops(Some(p.meeting_id))?;
+        for id in correction::superseded_updates(&existing) {
+            store.cancel_op_releasing_dependents(id, env.now_ms())?;
+        }
+    }
+    for op in &plan.ops {
+        ops.push(store.enqueue_op(op, env.now_ms())?);
+    }
+    Ok(CorrectionOutcome { plan, ops })
+}
+
 /// Records that the user confirmed publishing to the repository, with the visibility it has
 /// now, and lets the operations the check had refused run again. Returns the visibility and
 /// the number of operations that were released.

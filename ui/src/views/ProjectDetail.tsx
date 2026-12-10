@@ -21,7 +21,6 @@ import { type StepId, stepForError } from "../first-run";
 import { errorMessage, useCycleFacts, useMeetings, useRecordingState } from "../hooks";
 import type { Briefing, CycleDetails, MeetingSummary } from "../ipc/types";
 import type { ContinueTarget } from "../navigation";
-import { isoDateUtc, neutralSummaryFileName, useSaveNeutralSummary } from "../note-export";
 import {
   canProcess,
   canShowContinueButton,
@@ -185,16 +184,16 @@ export function MeetingRowCard(props: {
   const [confirmReprocess, setConfirmReprocess] = useState(false);
   const [skipBusy, setSkipBusy] = useState(false);
   const [skipError, setSkipError] = useState<string | null>(null);
-  const neutralSummary = useSaveNeutralSummary(m.id);
   const headline = m.shortTitle?.trim() || m.title;
   const showSubtitle = Boolean(m.shortTitle?.trim() && m.shortTitle.trim() !== m.title);
   const safeUrl = isSafeHttpUrl(m.reportUrl) ? m.reportUrl : null;
   const isReprocess = m.job === "done";
   const isProcessing =
     m.state === "recording" || m.job === "queued" || m.job === "waiting" || m.job === "running";
-  const hasDraft = m.hasDraft ?? isReprocess;
   const publishedLock =
     !m.needsReprocess && isReprocess && (Boolean(m.reportUrl) || m.publishLocked === true);
+  const canProcessMeeting = canProcess(m, recordingMeetingId);
+  const hideReprocess = isReprocess && !canProcessMeeting;
   const skipDisabled = skipBusy || publishedLock || isProcessing;
   const skipTooltip = publishedLock
     ? "Cannot change task creation after the meeting has been published."
@@ -203,7 +202,6 @@ export function MeetingRowCard(props: {
       : undefined;
   const showContinue = Boolean(onContinue) && canShowContinueButton(m, isLatestInProject);
   const anotherRecordingRuns = recordingMeetingId !== null;
-  const defaultNeutralName = neutralSummaryFileName(headline, isoDateUtc(m.startedUnixMs));
 
   const toggleSkipTasks = async (next: boolean) => {
     setSkipError(null);
@@ -248,16 +246,6 @@ export function MeetingRowCard(props: {
           />
           Don&apos;t create tasks
         </label>
-        {neutralSummary.savedPath && (
-          <p className="valid-note" role="status" style={{ margin: "4px 0 0" }}>
-            Saved neutral summary to {neutralSummary.savedPath}
-          </p>
-        )}
-        {neutralSummary.error && (
-          <p className="error" role="alert" style={{ margin: "4px 0 0" }}>
-            {neutralSummary.error}
-          </p>
-        )}
         {skipError && (
           <p className="error" role="alert" style={{ margin: "4px 0 0" }}>
             {skipError}
@@ -278,19 +266,6 @@ export function MeetingRowCard(props: {
         <button className="btn btn-small" type="button" onClick={() => onOpen(m.id)}>
           Open
         </button>
-        <button
-          className="btn btn-small"
-          type="button"
-          disabled={!hasDraft || neutralSummary.saving}
-          title={
-            hasDraft
-              ? "Export a neutral summary (.md) without speaker attribution"
-              : "Process this meeting to generate a draft before exporting a neutral summary."
-          }
-          onClick={() => void neutralSummary.save(defaultNeutralName)}
-        >
-          {neutralSummary.saving ? "Saving…" : "Neutral summary (.md)"}
-        </button>
         {showContinue && (
           <button
             className="btn btn-small"
@@ -308,26 +283,23 @@ export function MeetingRowCard(props: {
             Recover
           </button>
         )}
-        <button
-          className="btn btn-small btn-stop"
-          type="button"
-          disabled={!canProcess(m, recordingMeetingId)}
-          title={
-            publishedLock
-              ? "Published meetings cannot be reprocessed because the draft is locked."
-              : undefined
-          }
-          onClick={() => {
-            if (isReprocess) {
-              if (onRequestReprocess) onRequestReprocess(m);
-              else setConfirmReprocess(true);
-            } else {
-              onProcess(m.id);
-            }
-          }}
-        >
-          {isReprocess ? "Reprocess" : "Process"}
-        </button>
+        {!hideReprocess && (
+          <button
+            className="btn btn-small btn-stop"
+            type="button"
+            disabled={!canProcessMeeting}
+            onClick={() => {
+              if (isReprocess) {
+                if (onRequestReprocess) onRequestReprocess(m);
+                else setConfirmReprocess(true);
+              } else {
+                onProcess(m.id);
+              }
+            }}
+          >
+            {isReprocess ? "Reprocess" : "Process"}
+          </button>
+        )}
         <button className="btn btn-small btn-ghost" type="button" onClick={() => onDelete(m.id)}>
           Delete
         </button>

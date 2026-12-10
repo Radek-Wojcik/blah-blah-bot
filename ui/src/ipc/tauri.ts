@@ -119,6 +119,9 @@ export function createTauriBackend(): Backend {
     acceptNewDraft: (meetingId) => invoke("accept_new_draft", { meetingId }),
     discardNewDraft: (meetingId) => invoke("discard_new_draft", { meetingId }),
     renderReport: (meetingId, variant) => invoke("render_report", { meetingId, variant }),
+    saveReportMarkdown: (meetingId, markdown) =>
+      invoke("save_report_markdown", { meetingId, markdown }),
+    resetReportMarkdown: (meetingId) => invoke("reset_report_markdown", { meetingId }),
     setStatusDecision: (meetingId, proposalId, decision, comment) =>
       invoke("set_status_decision", { meetingId, proposalId, decision, comment }),
     addStatusProposal: (meetingId, target, status, comment) =>
@@ -164,6 +167,7 @@ export function createTauriBackend(): Backend {
     addCorrection: (meetingId, text, item, issue, date) =>
       invoke("add_correction", { meetingId, text, item, issue, date }),
     publishCorrections: (meetingId, ids) => invoke("publish_corrections", { meetingId, ids }),
+    publishReportUpdate: (meetingId) => invoke("publish_report_update", { meetingId }),
     deleteCorrection: (meetingId, id) => invoke("delete_correction", { meetingId, id }),
     saveLastSources: (keys) => invoke("save_last_sources", { keys }),
     setQueueGpuOverride: (overrideCfg) => invoke("set_queue_gpu_override", { overrideCfg }),

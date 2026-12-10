@@ -331,22 +331,14 @@ test.describe("UI polish layout regressions", () => {
     expect(ruleLayout.cbBorderWidth).toBe("0px");
   });
 
-  test("PublishPanel target rows hug their content without 240px empty gaps and section headings align with //", async ({
+  test("PublishPanel shows What will be published without Publishing section and section headings align with //", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/?view=main&backend=mock&rate=0&jobms=80&page=draft&meeting=m5");
-    const panel = page.getByRole("region", { name: "Publishing" });
+    const panel = page.getByRole("region", { name: "What will be published" });
     await expect(panel).toBeVisible();
-
-    const inheritHeights = await panel
-      .locator(".target-row .rule-choice .rule-inherit")
-      .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
-    expect(inheritHeights.length).toBeGreaterThanOrEqual(2);
-    for (const h of inheritHeights) {
-      expect(h).toBeGreaterThan(0);
-      expect(h).toBeLessThan(90);
-    }
+    await expect(page.getByRole("heading", { name: "Publishing" })).toHaveCount(0);
 
     for (const view of ["settings", "record", "projects"]) {
       await page.goto(`/?window=main&backend=mock&page=${view}`);

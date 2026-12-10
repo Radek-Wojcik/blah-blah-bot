@@ -566,7 +566,9 @@ describe("Excel (.xlsx) export builder", () => {
     expect(filteredRows).toHaveLength(1);
     expect(filteredRows[0][0]).toBe("Decisions");
     expect(formatItemPeople(taskItem, people)).toBe("Alice");
-    expect(exportFileName("Weekly Sync", "2026-11-13")).toBe("weekly-sync-2026-11-13.xlsx");
+    expect(exportFileName("Nomad Rover", "2026-11-13")).toBe("Tasks-Nomad-Rover-2026-11-13.xlsx");
+    expect(exportFileName("Ops: Q4/2026", "2026-11-13")).toBe("Tasks-Ops-Q4-2026-2026-11-13.xlsx");
+    expect(exportFileName("", "")).toBe("Tasks-General.xlsx");
   });
 
   it("generates a valid OOXML .xlsx archive with escaped cell text", () => {

@@ -310,3 +310,118 @@ fn bot_mode_with_edit_on_correction_queues_edit_discord() {
     assert!(!disabled.summary.discord_edit);
     assert_eq!(keys(&disabled), ["correction:c1", "correction-issue:c1"]);
 }
+
+impl Case {
+    fn report_update(&self, report: &str) -> CorrectionPlan {
+        build_report_update(&ReportUpdateInput {
+            meeting_id: MEETING,
+            meeting_date: "2026-11-13",
+            cycle: &self.cycle,
+            global_rules: Default::default(),
+            repo: &self.repo,
+            existing: &self.existing,
+            out_dir: "m1/work/corrections-out",
+            in_repository: self.in_repository,
+            report_markdown: report,
+        })
+    }
+}
+
+fn update_op(id: i64, seq: u32, report: &str, state: OpState) -> OutboxOp {
+    let mut op = commit_op(state);
+    op.id = id;
+    op.kind = OutboxKind::CommitCorrection;
+    op.op_key = report_update_key(seq);
+    op.payload = serde_json::to_string(&ReportUpdatePayload {
+        cycle: "NOMAD".into(),
+        meeting_date: "2026-11-13".into(),
+        seq,
+        out_dir: "m1/work/corrections-out".into(),
+        report_markdown: report.into(),
+    })
+    .unwrap();
+    op
+}
+
+#[test]
+fn a_report_update_carries_the_whole_report_untruncated() {
+    let case = Case::new(Some(PublishMode::OnApproval));
+    let long = "line of the report\n".repeat(600);
+    assert!(long.chars().count() > 2000);
+    let plan = case.report_update(&long);
+    assert!(plan.blocks.is_empty(), "{:?}", plan.blocks);
+    assert_eq!(keys(&plan), ["report-update:1"]);
+    assert_eq!(plan.ops[0].kind, OutboxKind::CommitCorrection);
+    assert_eq!(plan.ops[0].after_op_key.as_deref(), Some("commit"));
+    let payload: ReportUpdatePayload = serde_json::from_str(&plan.ops[0].payload).unwrap();
+    assert_eq!(payload.report_markdown, long);
+    assert_eq!(payload.seq, 1);
+    assert!(is_report_update_key(&plan.ops[0].op_key));
+    // Not a correction note: the other readers of correction payloads skip it.
+    assert!(serde_json::from_str::<CorrectionPayload>(&plan.ops[0].payload).is_err());
+}
+
+#[test]
+fn the_same_report_is_not_queued_twice_and_a_changed_one_gets_a_new_number() {
+    let mut case = Case::new(Some(PublishMode::OnApproval));
+    case.existing.push(update_op(2, 1, "one", OpState::Queued));
+    let same = case.report_update("one");
+    assert!(same.ops.is_empty() && same.blocks.is_empty());
+    // An older update that did not go out is superseded: the new one follows the commit.
+    let next = case.report_update("two");
+    assert_eq!(keys(&next), ["report-update:2"]);
+    assert_eq!(next.ops[0].after_op_key.as_deref(), Some("commit"));
+    assert_eq!(superseded_updates(&case.existing), [2]);
+    // A done update is waited for.
+    case.existing[1].state = OpState::Done;
+    let after_done = case.report_update("two");
+    assert_eq!(
+        after_done.ops[0].after_op_key.as_deref(),
+        Some("report-update:1")
+    );
+}
+
+#[test]
+fn a_key_is_never_reused_after_a_cancellation_in_the_middle() {
+    let mut case = Case::new(Some(PublishMode::OnApproval));
+    case.existing.push(update_op(2, 1, "A", OpState::Cancelled));
+    case.existing.push(update_op(3, 2, "B", OpState::Queued));
+    // :1 cancelled, :2 live: the next text is :3, never a second :2 that would be ignored.
+    assert_eq!(keys(&case.report_update("C")), ["report-update:3"]);
+    // Going back to a text that was cancelled gets its own number too.
+    assert_eq!(keys(&case.report_update("A")), ["report-update:3"]);
+    // A failed update with the same text is not "already published": it is queued again.
+    case.existing[2].state = OpState::Failed;
+    assert_eq!(keys(&case.report_update("B")), ["report-update:3"]);
+}
+
+#[test]
+fn report_update_files_are_named_by_their_number() {
+    assert_eq!(report_update_stem(1), "report-update");
+    assert_eq!(report_update_stem(2), "report-update-2");
+    assert_eq!(report_update_stem(7), "report-update-7");
+}
+
+#[test]
+fn a_report_update_respects_the_repository_the_rule_and_the_public_check() {
+    // Off or not configured (a meeting that reached only Discord): nothing to publish.
+    let off = Case::new(Some(PublishMode::Off)).report_update("x");
+    assert_eq!(off.blocks, [Block::NothingToPublish]);
+    assert!(!off.notes.is_empty());
+    // Not in the repository yet.
+    let mut case = Case::new(Some(PublishMode::OnApproval));
+    case.in_repository = false;
+    assert_eq!(
+        case.report_update("x").blocks,
+        [Block::MeetingNotInRepository]
+    );
+    // A public repository must be confirmed.
+    let mut case = Case::new(Some(PublishMode::OnApproval));
+    case.repo = facts(RepoVisibility::Public, false);
+    assert!(matches!(
+        case.report_update("x").blocks.as_slice(),
+        [Block::PublicRepoUnconfirmed { .. }]
+    ));
+    case.repo = facts(RepoVisibility::Public, true);
+    assert!(case.report_update("x").blocks.is_empty());
+}

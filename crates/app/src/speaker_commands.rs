@@ -672,7 +672,7 @@ fn apply_meeting_speaker_sync(
     let mut updated_draft_short_title: Option<String> = None;
 
     if draft_files.exists() {
-        let had_edits = draft_files.has_user_edits().map_err(|e| e.to_string())?;
+        let had_edits = draft_files.has_draft_edits().map_err(|e| e.to_string())?;
         let mut draft = draft_files.load().map_err(|e| e.to_string())?;
         draft_short_title_edited = draft.short_title_edited;
         let old_short_title = draft.short_title.clone();

@@ -52,6 +52,160 @@ pub struct CorrectionPayload {
     pub out_dir: String,
 }
 
+/// File stem of a published report update: `report-update.md`, `report-update-2.md`, ...
+pub const REPORT_UPDATE_STEM: &str = "report-update";
+
+/// File stem of the n-th (1-based) report update: `report-update`, `report-update-2`, ... so the
+/// name follows the number and a text published again later never reuses an older file.
+pub fn report_update_stem(seq: u32) -> String {
+    if seq <= 1 {
+        REPORT_UPDATE_STEM.to_string()
+    } else {
+        format!("{REPORT_UPDATE_STEM}-{seq}")
+    }
+}
+
+/// The operations of a meeting's report updates that have not gone out and are replaced by a
+/// newer update: queued or failed ones.
+pub fn superseded_updates(existing: &[OutboxOp]) -> Vec<i64> {
+    existing
+        .iter()
+        .filter(|o| {
+            is_report_update_key(&o.op_key) && matches!(o.state, OpState::Queued | OpState::Failed)
+        })
+        .map(|o| o.id)
+        .collect()
+}
+
+/// `op_key` of the n-th (1-based) report update of a meeting.
+pub fn report_update_key(seq: u32) -> String {
+    format!("{REPORT_UPDATE_PREFIX}{seq}")
+}
+
+const REPORT_UPDATE_PREFIX: &str = "report-update:";
+
+/// Whether an `op_key` belongs to a report update.
+pub fn is_report_update_key(key: &str) -> bool {
+    key.starts_with(REPORT_UPDATE_PREFIX)
+}
+
+/// The payload of a report update: the whole edited report, written as a new file next to the
+/// report of the meeting. Never truncated, and never a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportUpdatePayload {
+    pub cycle: String,
+    /// `YYYY-MM-DD`, the day of the meeting.
+    pub meeting_date: String,
+    /// Position of the update among the updates of the meeting (1-based).
+    pub seq: u32,
+    /// Where the file is written before it is committed, relative to the snapshot root.
+    pub out_dir: String,
+    pub report_markdown: String,
+}
+
+pub struct ReportUpdateInput<'a> {
+    pub meeting_id: &'a str,
+    pub meeting_date: &'a str,
+    pub cycle: &'a Cycle,
+    pub global_rules: GlobalPublishRules,
+    pub repo: &'a RepoFacts,
+    pub existing: &'a [OutboxOp],
+    pub out_dir: &'a str,
+    pub in_repository: bool,
+    pub report_markdown: &'a str,
+}
+
+/// What publishing an edited report of an already published meeting does: one file operation
+/// in the meeting's folder, after the meeting's own commit when that is still queued. Pure.
+/// `ops` is empty (and `blocks` too) when the newest live update already carries this report.
+pub fn build_report_update(input: &ReportUpdateInput<'_>) -> CorrectionPlan {
+    let github_configured = input.repo.has_remote || input.repo.github.is_some();
+    let rules = TargetRules::for_repo(input.cycle, &input.global_rules, github_configured, false);
+    let mut plan = CorrectionPlan {
+        rules,
+        ops: Vec::new(),
+        summary: CorrectionSummary::default(),
+        blocks: Vec::new(),
+        notes: Vec::new(),
+    };
+    if !rules.allows(PublishTarget::Github, Trigger::Explicit) {
+        plan.notes.push(if rules.is_configured(PublishTarget::Github) {
+            "github is off in project settings: the updated report stays on this computer".into()
+        } else {
+            "this meeting was not published to a repository: the updated report stays on this computer"
+                .into()
+        });
+        plan.blocks.push(Block::NothingToPublish);
+        return plan;
+    }
+    if !input.in_repository {
+        plan.blocks.push(Block::MeetingNotInRepository);
+        return plan;
+    }
+    // Keys are never reused: the next number is above every update ever queued, cancelled or not.
+    let seq_of = |o: &OutboxOp| {
+        o.op_key
+            .strip_prefix(REPORT_UPDATE_PREFIX)
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let all: Vec<&OutboxOp> = input
+        .existing
+        .iter()
+        .filter(|o| is_report_update_key(&o.op_key))
+        .collect();
+    let seq = all.iter().map(|o| seq_of(o)).max().unwrap_or(0) + 1;
+    let live_updates: Vec<&OutboxOp> = all.iter().copied().filter(|o| live(o)).collect();
+    let newest = live_updates.iter().copied().max_by_key(|o| seq_of(o));
+    // The newest live update already carries this text and has not failed: nothing to add.
+    let same = newest.is_some_and(|o| {
+        o.state != OpState::Failed
+            && serde_json::from_str::<ReportUpdatePayload>(&o.payload)
+                .is_ok_and(|p| p.report_markdown == input.report_markdown)
+    });
+    if same {
+        return plan;
+    }
+    let commit_is_live = input
+        .existing
+        .iter()
+        .any(|o| o.op_key == COMMIT_KEY && live(o));
+    // Every update is the whole report, so an older one that has not gone out (queued or failed)
+    // is superseded (the caller cancels it). The new one follows the newest update that is
+    // running or done, or the meeting's commit.
+    let after_op_key = live_updates
+        .iter()
+        .copied()
+        .filter(|o| matches!(o.state, OpState::Running | OpState::Done))
+        .max_by_key(|o| seq_of(o))
+        .map(|o| o.op_key.clone())
+        .or_else(|| commit_is_live.then(|| COMMIT_KEY.to_string()));
+    plan.summary.file = true;
+    plan.summary.pushes = input.repo.has_remote;
+    plan.ops.push(NewOp {
+        meeting_id: input.meeting_id.to_string(),
+        target: OutboxTarget::Github,
+        kind: OutboxKind::CommitCorrection,
+        op_key: report_update_key(seq),
+        payload: to_json(&ReportUpdatePayload {
+            cycle: input.cycle.id.clone(),
+            meeting_date: input.meeting_date.to_string(),
+            seq,
+            out_dir: input.out_dir.to_string(),
+            report_markdown: input.report_markdown.to_string(),
+        }),
+        after_op_key,
+    });
+    if input.repo.has_remote {
+        if let Err(e) = gate::require(input.repo.visibility, input.repo.confirmed) {
+            plan.blocks.push(Block::PublicRepoUnconfirmed {
+                visibility: e.visibility.as_str().to_string(),
+            });
+        }
+    }
+    plan
+}
+
 pub struct CorrectionPlanInput<'a> {
     pub meeting_id: &'a str,
     pub meeting_date: &'a str,

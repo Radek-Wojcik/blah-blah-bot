@@ -34,6 +34,8 @@ pub const DRAFT_FILE: &str = "draft.json";
 pub const NEW_DRAFT_FILE: &str = "draft.new.json";
 /// Hash of the bytes of the draft as `reduce` wrote it (lowercase hex SHA-256).
 pub const BASE_HASH_FILE: &str = "draft.base.sha256";
+/// The rendered report the user edited by hand; it counts as an edit of the draft.
+pub const REPORT_EDITED_FILE: &str = "report.edited.md";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DraftError {
@@ -119,6 +121,15 @@ impl DraftFiles {
     /// bytes of `draft.json` differ from the hash `reduce` recorded in `draft.base.sha256`.
     /// Without that file only the marks count. `false` when there is no draft.
     pub fn has_user_edits(&self) -> Result<bool, DraftError> {
+        if self.exists() && self.work.join(REPORT_EDITED_FILE).is_file() {
+            return Ok(true);
+        }
+        self.has_draft_edits()
+    }
+
+    /// [`Self::has_user_edits`] without the hand-edited report: only `draft.json` itself. For
+    /// code that rewrites the draft and keeps the recorded hash in step (speaker names).
+    pub fn has_draft_edits(&self) -> Result<bool, DraftError> {
         let bytes = match fs::read(self.path()) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -192,7 +203,7 @@ impl DraftFiles {
         if replacements.is_empty() || !self.exists() {
             return Ok(false);
         }
-        let had_edits = self.has_user_edits()?;
+        let had_edits = self.has_draft_edits()?;
         let mut draft = self.load()?;
         let mut changed = false;
 
@@ -1324,6 +1335,15 @@ mod tests {
         // Without a recorded hash only the marks on items count.
         fs::remove_file(dir.path().join("work").join(BASE_HASH_FILE)).unwrap();
         assert!(!files.has_user_edits().unwrap());
+    }
+
+    #[test]
+    fn a_hand_edited_report_counts_as_a_user_edit() {
+        let dir = tmp();
+        let files = reduced(dir.path());
+        assert!(!files.has_user_edits().unwrap());
+        fs::write(dir.path().join("work").join(REPORT_EDITED_FILE), "# Mine\n").unwrap();
+        assert!(files.has_user_edits().unwrap());
     }
 
     #[test]

@@ -2947,6 +2947,13 @@ textarea {
   font-size: 0.85rem;
   line-height: 1.5;
 }
+.report-editor {
+  width: 100%;
+  min-height: 22rem;
+  resize: vertical;
+  color: var(--ink);
+  box-sizing: border-box;
+}
 .seg-highlight {
   border-left-color: var(--yellow);
   background: rgba(252, 238, 10, 0.1);

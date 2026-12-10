@@ -1148,7 +1148,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(doneList.querySelectorAll("li").length).toBeGreaterThan(0);
   });
 
-  it("labels done meetings Reprocess with confirmation and disables published ones", async () => {
+  it("labels done meetings Reprocess with confirmation and hides published ones", async () => {
     const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
     const processSpy = vi.spyOn(backend, "processMeeting");
     const listSpy = vi.spyOn(backend, "listMeetings").mockResolvedValue([
@@ -1193,10 +1193,12 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(rows).toHaveLength(2);
     expect(rows[0].textContent).toContain("Published done");
     expect(rows[1].textContent).toContain("Unpublished done");
-    const publishedBtn = findButton("Reprocess", rows[0]);
+    const publishedReprocess = Array.from(rows[0].querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Reprocess",
+    );
+    expect(publishedReprocess).toBeUndefined();
     const unlockedBtn = findButton("Reprocess", rows[1]);
     expect(unlockedBtn.disabled).toBe(false);
-    expect(publishedBtn.disabled).toBe(true);
 
     await act(async () => {
       unlockedBtn.click();
