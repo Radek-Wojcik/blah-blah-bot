@@ -156,13 +156,16 @@ def speaker_placeholder(speaker: str | None) -> str | None:
     track = m.group("track")
     sep = m.group("sep")
     num = m.group("num")
-    is_localized_space = track is None and sep.strip() == "" and sep != "" and not num.startswith("0")
+    is_localized_space = (
+        track is None and sep.strip() == "" and sep != "" and not num.startswith("0")
+    )
     if is_localized_space:
         return f"Speaker {int(num)}"
     padded = f"{int(num):02d}"
     if track:
         return f"{track}:Speaker_{padded}"
     return f"Speaker_{padded}"
+
 
 _NAME_TOKEN = r"[A-ZĄĆĘŁŃÓŚŹŻ][a-ząćęłńóśźż]{1,24}"
 
@@ -1056,7 +1059,9 @@ def normalize_item_assignees(
             warnings.append(_outsider_warning(item, unmatched[0]))
         combined_unmatched = [*placeholders, *unmatched]
         if resolved:
-            cert = "unknown" if placeholders else ("inferred" if unmatched else _kept_certainty(item))
+            cert = (
+                "unknown" if placeholders else ("inferred" if unmatched else _kept_certainty(item))
+            )
             _set_multiple(item, resolved, cert)
             item["assignee_name"] = ", ".join(combined_unmatched) if combined_unmatched else None
         else:
