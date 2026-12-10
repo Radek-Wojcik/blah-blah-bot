@@ -170,7 +170,9 @@ describe("ProjectsView and ProjectWizard", () => {
     );
     expect(host.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
 
-    const localSaveCheckbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const localSaveCheckbox = host.querySelector<HTMLInputElement>(
+      '[role="dialog"] input[type="checkbox"]',
+    )!;
     await act(async () => {
       localSaveCheckbox.click();
     });

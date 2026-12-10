@@ -24,6 +24,7 @@ import {
   exportFileName,
   filterAndSortSectionItems,
   formatClock,
+  formatSourceSpeaker,
   isIsoDate,
   isUnverified,
   matchPercent,
@@ -208,6 +209,45 @@ export function DraftEditor(props: {
       cancelled = true;
     };
   }, [backend, cycleId]);
+
+  const [voiceMapState, setVoiceMapState] = useState<{
+    meetingId: string;
+    map: Record<string, string>;
+  }>({ meetingId, map: {} });
+  useEffect(() => {
+    let cancelled = false;
+    backend
+      .getMeetingVoices(meetingId)
+      .then((voicesData) => {
+        if (cancelled) return;
+        const byId = new Map(voicesData.voices.map((v) => [v.voiceId, v]));
+        const map: Record<string, string> = {};
+        for (const v of voicesData.voices) {
+          let target = v;
+          for (let hops = 0; hops < voicesData.voices.length && target.mergedInto; hops += 1) {
+            const next = byId.get(target.mergedInto);
+            if (!next) break;
+            target = next;
+          }
+          const resolved = target.assignedParticipantName?.trim() || target.label.trim();
+          if (resolved) map[v.voiceId] = resolved;
+        }
+        setVoiceMapState({ meetingId, map });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, meetingId]);
+
+  const speakerMap = useMemo(() => {
+    const map: Record<string, string> =
+      voiceMapState.meetingId === meetingId ? { ...voiceMapState.map } : {};
+    for (const p of view?.participants ?? []) {
+      if (p.id && p.name.trim()) map[p.id] = p.name.trim();
+    }
+    return map;
+  }, [voiceMapState, meetingId, view?.participants]);
 
   // A click outside the open source popover closes it.
   useEffect(() => {
@@ -866,6 +906,7 @@ export function DraftEditor(props: {
                 column={col}
                 draft={draft}
                 people={people}
+                speakerMap={speakerMap}
                 movable={movable && !locked}
                 locked={locked}
                 dragId={dragId}
@@ -1181,6 +1222,7 @@ export function DraftEditor(props: {
                       item={item}
                       draft={draft}
                       people={people}
+                      speakerMap={speakerMap}
                       movable={movable && !locked}
                       locked={locked}
                       dragging={dragId === item.id}
@@ -1249,6 +1291,7 @@ export function DraftEditor(props: {
           locked={locked}
           tasks={tasks}
           topics={topics}
+          speakerMap={speakerMap}
           transcriptPresent={view.transcriptPresent}
           onDecide={(id, decision, comment) =>
             apply(backend.setStatusDecision(meetingId, id, decision, comment))
@@ -1278,6 +1321,7 @@ function SectionColumn(props: {
   column: DraftColumn;
   draft: DraftView["draft"];
   people: DraftView["participants"];
+  speakerMap?: Record<string, string>;
   movable: boolean;
   /** The draft is read-only: nothing can be edited, added or removed. */
   locked: boolean;
@@ -1343,6 +1387,7 @@ function SectionColumn(props: {
             item={item}
             draft={draft}
             people={props.people}
+            speakerMap={props.speakerMap}
             movable={movable}
             locked={locked}
             dragging={dragId === item.id}
@@ -1400,6 +1445,7 @@ function ItemCard(props: {
   item: DraftItem;
   draft: DraftView["draft"];
   people: DraftView["participants"];
+  speakerMap?: Record<string, string>;
   movable: boolean;
   locked: boolean;
   dragging: boolean;
@@ -1825,7 +1871,12 @@ function ItemCard(props: {
             <dl className="facts">
               <div>
                 <dt>Speaker</dt>
-                <dd>{item.source.speaker}</dd>
+                <dd>
+                  {formatSourceSpeaker(item.source.speaker, {
+                    speakerMap: props.speakerMap,
+                    track: item.source.track,
+                  })}
+                </dd>
               </div>
               <div>
                 <dt>Time</dt>

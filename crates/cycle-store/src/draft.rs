@@ -358,7 +358,11 @@ impl Draft {
                     let mut remaining: Vec<String> = Vec::new();
                     let mut matched_any = false;
                     for part in parts {
-                        if let Some(pid) = match_participant_name(&part, ctx.participants) {
+                        if let Some(pid) =
+                            match_participant_name(&part, ctx.participants).or_else(|| {
+                                match_speaker_placeholder_to_voice(&part, ctx.voice_to_participant)
+                            })
+                        {
                             if !ids.iter().any(|x| x == &pid) {
                                 ids.push(pid);
                             }
@@ -410,6 +414,7 @@ impl Draft {
                         if first_person || warned_speaker {
                             item.assignee = Some(pid.clone());
                             item.assignees.clear();
+                            item.assignee_name = None;
                             item.certainty.assignee = if first_person {
                                 CertaintyLevel::Stated
                             } else {
@@ -494,6 +499,79 @@ pub struct SpeakerRefreshContext<'a> {
     pub participants: &'a [(String, String)],
     /// Whether `short_title` may be updated (false when the meeting title was hand-edited).
     pub update_short_title: bool,
+}
+
+/// Parses generic numbered speaker placeholders like `Speaker_12`, `sys:SPEAKER_01`,
+/// `Speaker 12`, `Mówca_03`, etc. into `(optional_track, separator, digits)`.
+fn parse_speaker_placeholder(label: &str) -> Option<(Option<&str>, char, &str)> {
+    let trimmed = label.trim();
+    let (track, suffix) = match trimmed.rsplit_once(':') {
+        Some((t, s))
+            if !t.is_empty()
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            (Some(t), s.trim())
+        }
+        _ => (None, trimmed),
+    };
+    let sep_idx = suffix.find([' ', '_', '-'])?;
+    if !matches!(
+        suffix[..sep_idx].to_lowercase().as_str(),
+        "speaker" | "mówca" | "mowca" | "participant" | "uczestnik"
+    ) {
+        return None;
+    }
+    let sep = suffix[sep_idx..].chars().next()?;
+    let digits = &suffix[sep_idx + sep.len_utf8()..];
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some((track, sep, digits))
+    } else {
+        None
+    }
+}
+
+/// Matches a diarization-style placeholder (e.g. `Speaker_01`, `sys:Speaker_01`) directly against
+/// `voice_to_participant` keys without relying on `item.source.speaker`.
+/// Returns `None` when the placeholder is a 1-based localized label (handled via `replacements`)
+/// or when multiple tracks share the same speaker number and map to different participants.
+fn match_speaker_placeholder_to_voice(
+    placeholder: &str,
+    voice_to_participant: &HashMap<String, String>,
+) -> Option<String> {
+    let trimmed = placeholder.trim();
+    if let Some((_, pid)) = voice_to_participant
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(pid.clone());
+    }
+    let (p_track, sep, p_digits) = parse_speaker_placeholder(trimmed)?;
+    // Keep 1-based localized space labels (e.g. "Speaker 1") separate from 0-based diarization IDs.
+    if sep == ' ' && !p_digits.starts_with('0') {
+        return None;
+    }
+    let p_num: u32 = p_digits.parse().ok()?;
+    let mut matched: Option<&str> = None;
+    for (voice_id, pid) in voice_to_participant {
+        let Some((v_track, _, v_digits)) = parse_speaker_placeholder(voice_id) else {
+            continue;
+        };
+        if v_digits.parse::<u32>().ok() != Some(p_num) {
+            continue;
+        }
+        if let Some(pt) = p_track {
+            if !v_track.is_some_and(|vt| vt.eq_ignore_ascii_case(pt)) {
+                continue;
+            }
+        }
+        match matched {
+            None => matched = Some(pid.as_str()),
+            Some(existing) if existing == pid.as_str() => {}
+            Some(_) => return None,
+        }
+    }
+    matched.map(str::to_string)
 }
 
 /// Lowercases, collapses whitespace, and folds Polish diacritics to ASCII.
@@ -1356,5 +1434,165 @@ mod tests {
             d.status_proposals[1].comment.as_deref(),
             Some("Speaker_1 edited comment")
         );
+    }
+
+    #[test]
+    fn refresh_resolves_speaker_placeholder_assignee_when_voice_is_named() {
+        let mut task = item("i001", ItemType::Task, "Handle the migration");
+        task.assignee = None;
+        task.assignees.clear();
+        task.assignee_name = Some("Speaker_11".into());
+        task.certainty.assignee = CertaintyLevel::Unknown;
+        task.source = Some(Source {
+            track: "sys".into(),
+            speaker: "sys:SPEAKER_11".into(),
+            t_start_ms: 5_000,
+            t_end_ms: 8_000,
+            quote: "Will handle the migration.".into(),
+            verified: true,
+            match_score: 0.95,
+        });
+        let mut d = draft(vec![task]);
+
+        let mut voice_map = HashMap::new();
+        voice_map.insert("sys:SPEAKER_11".to_string(), "alex".to_string());
+        let participants = vec![("alex".to_string(), "Alex Example".to_string())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &[],
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.items[0].assignee.as_deref(), Some("alex"));
+        assert_eq!(d.items[0].assignee_name, None);
+        assert_eq!(d.items[0].certainty.assignee, CertaintyLevel::Inferred);
+    }
+
+    #[test]
+    fn refresh_does_not_let_speaker_a_steal_task_assigned_to_unnamed_speaker_b() {
+        let mut task = item("i001", ItemType::Task, "Run database migration");
+        task.assignee = None;
+        task.assignees.clear();
+        task.assignee_name = Some("Speaker_01".into());
+        task.certainty.assignee = CertaintyLevel::Unknown;
+        task.source = Some(Source {
+            track: "mic".into(),
+            speaker: "mic:SPEAKER_00".into(),
+            t_start_ms: 1_000,
+            t_end_ms: 4_000,
+            quote: "Speaker_01 will run the database migration.".into(),
+            verified: true,
+            match_score: 0.95,
+        });
+        let mut d = draft(vec![task]);
+
+        // Only Speaker_00 (Alice) is named so far; Speaker_01 is still unnamed.
+        let mut voice_map = HashMap::new();
+        voice_map.insert("mic:SPEAKER_00".to_string(), "alice".to_string());
+        let participants = vec![("alice".to_string(), "Alice Example".to_string())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &[],
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+        };
+
+        assert!(!d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.items[0].assignee, None);
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Speaker_01"));
+
+        // Once Speaker_01 (Bob) is named, the task resolves to Bob even though Alice spoke it.
+        voice_map.insert("sys:SPEAKER_01".to_string(), "bob".to_string());
+        let participants_both = vec![
+            ("alice".to_string(), "Alice Example".to_string()),
+            ("bob".to_string(), "Bob Example".to_string()),
+        ];
+        let ctx2 = SpeakerRefreshContext {
+            replacements: &[],
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants_both,
+            update_short_title: false,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx2));
+        assert_eq!(d.items[0].assignee.as_deref(), Some("bob"));
+        assert_eq!(d.items[0].assignee_name, None);
+    }
+
+    #[test]
+    fn refresh_resolves_placeholder_without_source_and_skips_edited_items() {
+        let mut no_source = item("i001", ItemType::Task, "Prepare release notes");
+        no_source.assignee = None;
+        no_source.assignees.clear();
+        no_source.assignee_name = Some("Speaker_00".into());
+        no_source.source = None;
+
+        let mut edited = item("i002", ItemType::Task, "Edited task");
+        edited.assignee = None;
+        edited.assignees.clear();
+        edited.assignee_name = Some("Speaker_00".into());
+        edited.source = None;
+        edited.edited = true;
+
+        let mut d = draft(vec![no_source, edited]);
+
+        let mut voice_map = HashMap::new();
+        voice_map.insert("sys:SPEAKER_00".to_string(), "alice".to_string());
+        let participants = vec![("alice".to_string(), "Alice Example".to_string())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &[],
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(d.items[0].assignee.as_deref(), Some("alice"));
+        assert_eq!(d.items[0].assignee_name, None);
+        // Edited item must remain untouched.
+        assert_eq!(d.items[1].assignee, None);
+        assert_eq!(d.items[1].assignee_name.as_deref(), Some("Speaker_00"));
+    }
+
+    #[test]
+    fn refresh_placeholder_respects_track_prefix_on_collision() {
+        let mut bare = item("i001", ItemType::Task, "Bare placeholder");
+        bare.assignee = None;
+        bare.assignee_name = Some("Speaker_00".into());
+
+        let mut sys_prefixed = item("i002", ItemType::Task, "Sys placeholder");
+        sys_prefixed.assignee = None;
+        sys_prefixed.assignee_name = Some("sys:Speaker_00".into());
+
+        let mut d = draft(vec![bare, sys_prefixed]);
+
+        let mut voice_map = HashMap::new();
+        voice_map.insert("mic:SPEAKER_00".to_string(), "alice".to_string());
+        voice_map.insert("sys:SPEAKER_00".to_string(), "bob".to_string());
+        let participants = vec![
+            ("alice".to_string(), "Alice Example".to_string()),
+            ("bob".to_string(), "Bob Example".to_string()),
+        ];
+        let ctx = SpeakerRefreshContext {
+            replacements: &[],
+            voice_to_participant: &voice_map,
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &participants,
+            update_short_title: false,
+        };
+
+        assert!(d.refresh_after_speaker_change(&ctx));
+        // Ambiguous unprefixed placeholder must not pick the wrong track.
+        assert_eq!(d.items[0].assignee, None);
+        assert_eq!(d.items[0].assignee_name.as_deref(), Some("Speaker_00"));
+        // Track-prefixed placeholder resolves deterministically.
+        assert_eq!(d.items[1].assignee.as_deref(), Some("bob"));
+        assert_eq!(d.items[1].assignee_name, None);
     }
 }

@@ -138,6 +138,56 @@ pub fn recover_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -
     Ok(())
 }
 
+fn set_meeting_skip_tasks_in_store(
+    store: &store::Store,
+    id: &str,
+    skip_tasks: bool,
+) -> IpcResult<()> {
+    let details = store
+        .get_meeting(id)?
+        .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
+    if details.meeting.state == store::MeetingState::Recording {
+        return Err(IpcError::new(
+            "busy",
+            "cannot change task setting while recording is in progress",
+        ));
+    }
+    if let Some(job) = store.get_job(id)? {
+        let active = !job.paused
+            && job.stages.iter().any(|s| {
+                matches!(
+                    s.status,
+                    store::StageStatus::Running | store::StageStatus::Pending
+                )
+            });
+        if active {
+            return Err(IpcError::new(
+                "busy",
+                "cannot change task setting while the meeting is processing",
+            ));
+        }
+    }
+    crate::draft_commands::ensure_draft_unlocked(store, id)?;
+    let updated = store.set_meeting_skip_tasks(id, skip_tasks)?;
+    if !updated {
+        return Err(IpcError::new("not_found", "meeting not found"));
+    }
+    Ok(())
+}
+
+/// Toggle the per-recording "Don't create tasks" flag.
+#[tauri::command]
+pub fn set_meeting_skip_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    skip_tasks: bool,
+) -> IpcResult<()> {
+    state.with_store_ipc(|s| set_meeting_skip_tasks_in_store(s, &id, skip_tasks))?;
+    emit_meetings_changed(&app);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn list_sources(state: State<'_, AppState>) -> IpcResult<Vec<SourceInfo>> {
     let mut sources = state.recorder.list_sources()?;
@@ -929,5 +979,62 @@ mod tests {
         assert_eq!(resolve_project_name(&repos, Some("UNKNOWN")), None);
         assert_eq!(resolve_project_name(&repos, Some("   ")), None);
         assert_eq!(resolve_project_name(&repos, None), None);
+    }
+
+    #[test]
+    fn set_meeting_skip_tasks_toggles_and_rejects_missing_processing_or_published() {
+        let store = store::Store::open_in_memory().unwrap();
+        let err = set_meeting_skip_tasks_in_store(&store, "missing", true).unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        store
+            .create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Standup".into(),
+                started_unix_ms: 1_000,
+                duration_ms: Some(10_000),
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+
+        set_meeting_skip_tasks_in_store(&store, "m1", true).unwrap();
+        assert!(store.meeting_skip_tasks("m1").unwrap());
+        set_meeting_skip_tasks_in_store(&store, "m1", false).unwrap();
+        assert!(!store.meeting_skip_tasks("m1").unwrap());
+
+        // Active processing job blocks toggling.
+        store
+            .create_job("m1", &["extract", "reduce"], "{}", 1_500)
+            .unwrap();
+        let busy = set_meeting_skip_tasks_in_store(&store, "m1", true).unwrap_err();
+        assert_eq!(busy.code, "busy");
+
+        // Once job is done (no running/pending stages), toggling works again.
+        for stage in &store.get_job("m1").unwrap().unwrap().stages {
+            store
+                .set_stage_status("m1", &stage.stage, store::StageStatus::Done, None, 1_600)
+                .unwrap();
+        }
+        set_meeting_skip_tasks_in_store(&store, "m1", true).unwrap();
+        assert!(store.meeting_skip_tasks("m1").unwrap());
+
+        // Published / locked meeting blocks toggling.
+        store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: "m1".into(),
+                    target: store::OutboxTarget::Github,
+                    kind: store::OutboxKind::CommitMeeting,
+                    op_key: "commit".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        assert!(store.claim_next_op(2_000, &[]).unwrap().is_some());
+        let locked = set_meeting_skip_tasks_in_store(&store, "m1", false).unwrap_err();
+        assert_eq!(locked.code, "published");
     }
 }

@@ -125,11 +125,47 @@ _POLISH_SUFFIXES = (
 )
 
 _GENERIC_SPEAKER_RE = re.compile(
-    r"^(?:speaker|mówca|mowca|participant|uczestnik)(?:[\s_-]*\d+)?$",
+    r"^(?:[A-Za-z0-9_-]+:\s*)?(?:speaker|mówca|mowca|participant|uczestnik)(?:[\s_-]*\d+)?$",
+    re.IGNORECASE,
+)
+_NUMBERED_SPEAKER_RE = re.compile(
+    r"^(?:(?P<track>[A-Za-z0-9_-]+):\s*)?"
+    r"(?:speaker|mówca|mowca|participant|uczestnik)"
+    r"(?P<sep>[\s_-]*)(?P<num>\d+)$",
     re.IGNORECASE,
 )
 _GENERIC_SPEAKER_LABELS = frozenset({"you", "unknown", "ty", "ja", "me", "none", "null", "n/a", ""})
 _RECORDER_SPEAKER_LABELS = frozenset({"you", "ja", "me"})
+
+
+def speaker_placeholder(speaker: str | None) -> str | None:
+    """Return a normalized placeholder for an unnamed numbered speaker, or None.
+
+    - Diarization IDs (`SPEAKER_00`, `Speaker_1`, `mic:SPEAKER_00`) are normalized to
+      zero-padded 0-based `Speaker_NN` (preserving track prefix when present so
+      `mic:SPEAKER_00` and `sys:SPEAKER_00` never collapse).
+    - Localized 1-based space labels (`Speaker 2`, `Mówca 3`) stay space-separated
+      (`Speaker 2`, `Speaker 3`) so they never collide with 0-based diarization IDs.
+    """
+    if not speaker:
+        return None
+    cleaned = speaker.strip()
+    m = _NUMBERED_SPEAKER_RE.fullmatch(cleaned)
+    if not m:
+        return None
+    track = m.group("track")
+    sep = m.group("sep")
+    num = m.group("num")
+    is_localized_space = (
+        track is None and sep.strip() == "" and sep != "" and not num.startswith("0")
+    )
+    if is_localized_space:
+        return f"Speaker {int(num)}"
+    padded = f"{int(num):02d}"
+    if track:
+        return f"{track}:Speaker_{padded}"
+    return f"Speaker_{padded}"
+
 
 _NAME_TOKEN = r"[A-ZĄĆĘŁŃÓŚŹŻ][a-ząćęłńóśźż]{1,24}"
 
@@ -767,8 +803,16 @@ def resolve_item_assignment(
             speaker, track, participants, owner_id, speaker_kind=speaker_kind
         )
         if speaker_id is None:
-            # Half of the owners is unknown: assigning only X would be a guess.
-            _set_unassigned(item)
+            placeholder = speaker_placeholder(speaker)
+            if placeholder is not None and matched_targets:
+                _set_multiple(item, matched_targets, "unknown")
+                item["assignee_name"] = ", ".join([placeholder, *unmatched])
+            elif placeholder is not None:
+                _set_unassigned(item)
+                item["assignee_name"] = ", ".join([placeholder, *unmatched])
+            else:
+                # Half of the owners is unknown: assigning only X would be a guess.
+                _set_unassigned(item)
             warnings.append(
                 _hint_warning(
                     item,
@@ -904,8 +948,12 @@ def resolve_item_assignment(
         if speaker_id is not None:
             _set_single(item, speaker_id, speaker_cert)
             return warnings
-        # Speaker not recognized and not the recorder's voice: do not guess.
+        # Speaker not recognized and not the recorder's voice: keep a numbered placeholder
+        # (`Speaker_NN`) in `assignee_name` so the task is not lost and gets rewritten on naming.
         _set_unassigned(item)
+        placeholder = speaker_placeholder(speaker)
+        if placeholder is not None:
+            item["assignee_name"] = placeholder
         warnings.append(
             _hint_warning(
                 item,
@@ -951,6 +999,27 @@ def _collect_raw_names(item: dict[str, Any]) -> tuple[list[str], bool]:
     return names, had_generic_only
 
 
+def _collect_placeholders(item: dict[str, Any]) -> list[str]:
+    """Collect all deduplicated numbered speaker placeholders from an item's assignee fields."""
+    raw_fields: list[str] = []
+    for raw in (
+        item.get("assignee_name"),
+        item.get("assignee"),
+        *(item.get("assignees") or []),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            raw_fields.append(raw.strip())
+    placeholders: list[str] = []
+    seen: set[str] = set()
+    for field in raw_fields:
+        for token in re.split(r"[,;&]+", field):
+            p = speaker_placeholder(token)
+            if p is not None and p.casefold() not in seen:
+                seen.add(p.casefold())
+                placeholders.append(p)
+    return placeholders
+
+
 def normalize_item_assignees(
     item: dict[str, Any], participants: Sequence[dict[str, str]]
 ) -> list[dict[str, Any]]:
@@ -958,7 +1027,8 @@ def normalize_item_assignees(
 
     Compound names like 'Aleks i Paulina' are split into separate people; participant matches
     go into `assignee`/`assignees` and remaining named outsiders into `assignee_name`
-    (comma-separated). Generic speaker labels ('Speaker 2', 'Mówca 2') are never kept.
+    (comma-separated). Numbered speaker placeholders are preserved in `assignee_name` while
+    non-numbered generic labels ('Speaker', 'unknown') are dropped.
     """
     warnings: list[dict[str, Any]] = []
     if item.get("assign_everyone"):
@@ -967,14 +1037,19 @@ def normalize_item_assignees(
         return warnings
 
     names, had_generic_only = _collect_raw_names(item)
+    placeholders = _collect_placeholders(item)
     if had_generic_only:
-        # Leave generic speaker label in `assignee` only if caller (e.g. reduce.validate_items)
-        # handles it; clear `assignees` and `assignee_name`.
+        if placeholders:
+            _set_unassigned(item)
+            item["assignee_name"] = ", ".join(placeholders)
+            return warnings
+        # Leave non-numbered generic speaker label in `assignee` only if caller (e.g.
+        # reduce.validate_items) handles it; clear `assignees` and `assignee_name`.
         item["assignees"] = []
         item["assignee_name"] = None
         return warnings
 
-    if len(names) > 1:
+    if len(names) > 1 or (len(names) >= 1 and placeholders):
         resolved, unmatched, ambiguous = _resolve_targets(names, participants)
         if ambiguous is not None:
             _set_unassigned(item)
@@ -982,16 +1057,16 @@ def normalize_item_assignees(
             return warnings
         if unmatched:
             warnings.append(_outsider_warning(item, unmatched[0]))
+        combined_unmatched = [*placeholders, *unmatched]
         if resolved:
-            _set_multiple(item, resolved, "inferred" if unmatched else _kept_certainty(item))
-            item["assignee_name"] = ", ".join(unmatched) if unmatched else None
+            cert = (
+                "unknown" if placeholders else ("inferred" if unmatched else _kept_certainty(item))
+            )
+            _set_multiple(item, resolved, cert)
+            item["assignee_name"] = ", ".join(combined_unmatched) if combined_unmatched else None
         else:
-            item["assignee"] = None
-            item["assignees"] = []
-            item["assign_everyone"] = False
-            item["assignee_name"] = ", ".join(unmatched) if unmatched else None
-            if not unmatched:
-                item["certainty"]["assignee"] = "unknown"
+            _set_unassigned(item)
+            item["assignee_name"] = ", ".join(combined_unmatched) if combined_unmatched else None
         return warnings
 
     # Single assignee path (inflection/diminutive matching); a one-element list counts.

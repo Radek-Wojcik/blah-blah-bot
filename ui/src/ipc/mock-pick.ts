@@ -28,8 +28,23 @@ export const MOCK_PICK_DEFAULTS = {
 
 type PickMethods = Pick<
   Backend,
-  "pickFile" | "pickFolder" | "saveFileAs" | "saveMeetingNoteAs" | "saveExportFile"
+  | "pickFile"
+  | "pickFolder"
+  | "saveFileAs"
+  | "saveMeetingNoteAs"
+  | "saveTranscriptAs"
+  | "saveNeutralSummaryAs"
+  | "saveExportFile"
 >;
+
+function validateMockMdPath(destPath: string): string {
+  const dest = destPath.trim();
+  const hasDir = /[\\/]/.test(dest);
+  if (!hasDir || !/\.md$/i.test(dest) || /(?:^|[\\/])\.md$/i.test(dest)) {
+    fail("invalid", "choose a full path to a Markdown file that ends in .md");
+  }
+  return dest;
+}
 
 /** The file dialogs and the note writer of the mock backend. */
 export function createMockPicker(preset: MockPickResults | undefined): PickMethods {
@@ -52,13 +67,9 @@ export function createMockPicker(preset: MockPickResults | undefined): PickMetho
       const given = answer("save");
       return given === undefined ? `${MOCK_PICK_DEFAULTS.saveDir}\\${req.defaultName}` : given;
     },
-    saveMeetingNoteAs: async (_meetingId, destPath) => {
-      const dest = destPath.trim();
-      if (!/\.md$/i.test(dest) || /[\\/]\.md$/i.test(dest)) {
-        fail("invalid", "choose a full path to a Markdown file that ends in .md");
-      }
-      return dest;
-    },
+    saveMeetingNoteAs: async (_meetingId, destPath) => validateMockMdPath(destPath),
+    saveTranscriptAs: async (_meetingId, destPath) => validateMockMdPath(destPath),
+    saveNeutralSummaryAs: async (_meetingId, destPath) => validateMockMdPath(destPath),
     saveExportFile: async (destPath, bytes) => {
       const dest = destPath.trim();
       if (!/\.xlsx$/i.test(dest) || /[\\/]\.xlsx$/i.test(dest)) {

@@ -2237,3 +2237,85 @@ fn locally_ticked_draft_task_skips_issue_creation_on_publish_and_stays_done_in_b
         open_i2.keys
     );
 }
+
+#[test]
+fn skip_tasks_ignores_draft_tasks_for_publishing_and_undo_restores_them() {
+    use publishers::testing::notion::DATABASE_ID;
+    use publishers::testing::FakeNotion;
+
+    let notion = FakeNotion::start();
+    let mut cycle = fixture_cycle(Some(PublishMode::OnApproval), None);
+    cycle.targets.notion = Some(cycle_store::NotionTarget {
+        token: "cred:notion/nomad".into(),
+        database: DATABASE_ID.into(),
+        data_source: None,
+        publish: Some(PublishMode::OnApproval),
+        properties: cycle_store::NotionProperties {
+            title: "Name".into(),
+            key: "BBB key".into(),
+            assignee: Some("Assignee".into()),
+            due: Some("Due".into()),
+            status: Some("Status".into()),
+            status_value: Some("Not started".into()),
+            meeting: Some("Meeting".into()),
+            cycle: None,
+        },
+    });
+    let (rig, _lab) = rig_with_apis(cycle, Some(notion.api_base()), None);
+    rig.save_draft(&draft());
+    let token = notion.token();
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:notion/nomad").unwrap(),
+            &token,
+        )
+        .unwrap();
+
+    // Baseline: task i1 is planned for Notion.
+    let before = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(before.summary.notion.len(), 1);
+
+    // Enable skip_tasks: existing draft tasks are ignored for publishing.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_meeting_skip_tasks(MEETING, true)
+        .unwrap();
+    let skipped = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(
+        skipped.summary.notion.is_empty(),
+        "expected no tasks planned when skip_tasks is true: {:?}",
+        skipped.summary.notion
+    );
+
+    // Undo (disable skip_tasks): tasks are restored in publishing plan without re-extracting.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_meeting_skip_tasks(MEETING, false)
+        .unwrap();
+    let restored = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(restored.summary.notion.len(), 1);
+
+    // Actual publish() with skip_tasks=true refuses with nothing_to_publish (0 Notion tasks).
+    rig.store
+        .lock()
+        .unwrap()
+        .set_meeting_skip_tasks(MEETING, true)
+        .unwrap();
+    let pub_skipped = rig
+        .publishing
+        .publish(MEETING, &["notion".into()])
+        .unwrap_err();
+    assert_eq!(pub_skipped.code, "nothing_to_publish");
+
+    // Undo and publish() again: queues 1 Notion task operation.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_meeting_skip_tasks(MEETING, false)
+        .unwrap();
+    let pub_restored = rig.publishing.publish(MEETING, &["notion".into()]).unwrap();
+    assert_eq!(pub_restored.queued, 1);
+    assert_eq!(pub_restored.plan.summary.notion.len(), 1);
+}

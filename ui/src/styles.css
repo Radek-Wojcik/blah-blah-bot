@@ -1502,6 +1502,18 @@ body.overlay-body::after {
   gap: 12px;
   align-items: flex-start;
 }
+.shot-thumb-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  display: inline-flex;
+  line-height: 0;
+}
+.shot-thumb-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .shot-thumb {
   width: 200px;
   max-width: 100%;
@@ -1509,6 +1521,46 @@ body.overlay-body::after {
   object-fit: cover;
   border: 1px solid var(--line);
   background: var(--panel);
+}
+.lightbox-backdrop {
+  z-index: 80;
+  padding: 1.5rem;
+}
+.lightbox-content {
+  max-width: min(94vw, 1400px);
+  max-height: 92vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.lightbox-title {
+  font-weight: 600;
+}
+.lightbox-img {
+  max-width: 100%;
+  max-height: 78vh;
+  min-height: 0;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  cursor: zoom-out;
+  border: 1px solid var(--line);
+  background: #000;
+}
+.lightbox-caption {
+  margin: 0;
+  font-size: 0.9em;
+  color: var(--muted);
 }
 .shot-desc {
   flex: 1 1 240px;

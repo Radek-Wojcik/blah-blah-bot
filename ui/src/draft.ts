@@ -596,3 +596,45 @@ export function paginateItems<T>(
     total,
   };
 }
+
+export interface FormatSourceSpeakerOptions {
+  /** Optional map of voice/participant IDs to display names. */
+  speakerMap?: Record<string, string>;
+  /** Optional track name used to look up unqualified diarization IDs in `speakerMap`. */
+  track?: string;
+}
+
+/**
+ * Formats a source speaker label for display. Resolves against `speakerMap` when provided,
+ * normalizes raw diarization IDs (`SPEAKER_00` -> `Speaker_00`, `SPEAKER_1` -> `Speaker_01`,
+ * `mic:SPEAKER_00` -> `mic:Speaker_00`) while keeping localized 1-based labels (`Speaker 1`)
+ * and distinct track prefixes (`mic:SPEAKER_00` vs `sys:SPEAKER_00`) separate.
+ */
+export function formatSourceSpeaker(speaker: string, options?: FormatSourceSpeakerOptions): string {
+  const trimmed = speaker.trim();
+  let resolved = trimmed;
+  const map = options?.speakerMap;
+  if (map) {
+    if (trimmed in map) {
+      resolved = map[trimmed];
+    } else if (!trimmed.includes(":") && options?.track) {
+      const qualified = `${options.track}:${trimmed}`;
+      if (qualified in map) {
+        resolved = map[qualified];
+      }
+    }
+  }
+  const clean = resolved.trim();
+  const match =
+    /^(?:([A-Za-z0-9_-]+):\s*)?(speaker|mówca|mowca|participant|uczestnik)([\s_-]+)(\d+)$/i.exec(
+      clean,
+    );
+  if (!match) return clean;
+  const [, trackPrefix, , sep, digits] = match;
+  // Keep 1-based localized space labels (e.g. "Speaker 1") separate from 0-based diarization IDs.
+  if (!trackPrefix && sep.trim() === "" && !digits.startsWith("0")) {
+    return clean;
+  }
+  const padded = String(Number(digits)).padStart(2, "0");
+  return trackPrefix ? `${trackPrefix}:Speaker_${padded}` : `Speaker_${padded}`;
+}

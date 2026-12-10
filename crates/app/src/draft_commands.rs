@@ -4,7 +4,7 @@
 //! never merges anything. The functions work on a meeting folder, the registered repositories
 //! and a `&Store`; the commands at the end are thin wrappers that also emit `draft-changed`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use cycle_store::{
@@ -315,9 +315,250 @@ fn idle(state: &AppState, meeting_id: &str) -> IpcResult<()> {
     })
 }
 
-/// The view with its `locked` flag.
+/// Extracts `(optional_track, numeric_value, zero_padded_digits)` from a raw diarization id
+/// like `mic-2:SPEAKER_00` or `SPEAKER_01`.
+fn parse_raw_diarization_id(raw: &str) -> Option<(Option<&str>, u32, String)> {
+    let trimmed = raw.trim();
+    let (track, suffix) = match trimmed.rsplit_once(':') {
+        Some((t, s)) if !t.is_empty() => (Some(t), s.trim()),
+        _ => (None, trimmed),
+    };
+    let rest = suffix
+        .strip_prefix("SPEAKER_")
+        .or_else(|| suffix.strip_prefix("speaker_"))
+        .or_else(|| suffix.strip_prefix("Speaker_"))
+        .or_else(|| suffix.strip_prefix("SPEAKER-"))
+        .or_else(|| suffix.strip_prefix("speaker-"))
+        .or_else(|| suffix.strip_prefix("Speaker-"))?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = rest.parse::<u32>().ok()?;
+    Some((track, num, format!("{num:02}")))
+}
+
+/// Normalizes a raw diarization id (`mic-2:SPEAKER_00` or `SPEAKER_00`) into `Speaker_00`
+/// (or `mic-2:Speaker_00` when `preserve_track` is true and a track is present).
+fn format_raw_speaker_label(
+    raw: &str,
+    fallback_track: &str,
+    preserve_track: bool,
+) -> Option<String> {
+    let (track, _, padded) = parse_raw_diarization_id(raw)?;
+    if preserve_track {
+        let effective_track =
+            track.or_else(|| (!fallback_track.is_empty()).then_some(fallback_track));
+        if let Some(t) = effective_track {
+            return Some(format!("{t}:Speaker_{padded}"));
+        }
+    }
+    Some(format!("Speaker_{padded}"))
+}
+
+fn colliding_voice_numbers(voices: &[store::VoiceRow]) -> std::collections::HashSet<u32> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for v in voices {
+        if let Some((_, num, _)) =
+            parse_raw_diarization_id(&v.voice_id).or_else(|| parse_raw_diarization_id(&v.label))
+        {
+            *counts.entry(num).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(n, c)| (c > 1).then_some(n))
+        .collect()
+}
+
+fn lookup_by_speaker_or_track<'a>(
+    map: &'a HashMap<String, String>,
+    raw_speaker: &str,
+    track: &str,
+) -> Option<&'a String> {
+    if let Some(val) = map.get(raw_speaker) {
+        return Some(val);
+    }
+    if !raw_speaker.contains(':') && !track.is_empty() {
+        let qualified = format!("{track}:{raw_speaker}");
+        if let Some(val) = map.get(&qualified) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn resolve_source_speaker(
+    raw_speaker: &str,
+    track: &str,
+    voice_display: &HashMap<String, String>,
+    transcript_labels: Option<&HashMap<String, String>>,
+    colliding_nums: &std::collections::HashSet<u32>,
+) -> String {
+    let is_colliding = |candidate: &str| {
+        parse_raw_diarization_id(candidate).is_some_and(|(_, num, _)| colliding_nums.contains(&num))
+    };
+
+    if let Some(name) = lookup_by_speaker_or_track(voice_display, raw_speaker, track) {
+        // Keep resolved participant names and track-distinguished labels intact; only normalize
+        // raw diarization IDs (e.g. SPEAKER_00 -> Speaker_00).
+        if let Some(formatted) =
+            format_raw_speaker_label(name, track, is_colliding(name) || is_colliding(raw_speaker))
+        {
+            return formatted;
+        }
+        return name.clone();
+    }
+    if let Some(labels) = transcript_labels {
+        if let Some(label) = lookup_by_speaker_or_track(labels, raw_speaker, track) {
+            if let Some(formatted) = format_raw_speaker_label(
+                label,
+                track,
+                is_colliding(label) || is_colliding(raw_speaker),
+            ) {
+                return formatted;
+            }
+            return label.clone();
+        }
+    }
+    format_raw_speaker_label(raw_speaker, track, is_colliding(raw_speaker))
+        .unwrap_or_else(|| raw_speaker.to_string())
+}
+
+fn transcript_speaker_labels(meeting_dir: Option<&Path>) -> HashMap<String, String> {
+    meeting_dir
+        .and_then(|dir| queue::transcript::TranscriptFiles::new(dir).load_raw().ok())
+        .map(|raw| raw.speakers.into_iter().map(|s| (s.id, s.label)).collect())
+        .unwrap_or_default()
+}
+
+fn apply_source_speakers_from_voices(
+    view: &mut DraftView,
+    voices: &[store::VoiceRow],
+    store_people: &[ParticipantInfo],
+    meeting_dir: Option<&Path>,
+) {
+    let voice_display = queue::voices::voice_display_names(voices, store_people, meeting_dir);
+    let mut colliding_nums = colliding_voice_numbers(voices);
+    // Also detect collisions directly across draft sources when voices table is empty.
+    let mut source_tracks_by_num: HashMap<u32, std::collections::HashSet<String>> = HashMap::new();
+    for src in view
+        .draft
+        .items
+        .iter()
+        .filter_map(|i| i.source.as_ref())
+        .chain(
+            view.draft
+                .status_proposals
+                .iter()
+                .filter_map(|p| p.source.as_ref()),
+        )
+    {
+        if let Some((track, num, _)) = parse_raw_diarization_id(&src.speaker) {
+            let eff_track = track.unwrap_or(&src.track);
+            if !eff_track.is_empty() {
+                source_tracks_by_num
+                    .entry(num)
+                    .or_default()
+                    .insert(eff_track.to_string());
+            }
+        }
+    }
+    for (num, tracks) in source_tracks_by_num {
+        if tracks.len() > 1 {
+            colliding_nums.insert(num);
+        }
+    }
+
+    // Load raw transcript speaker labels lazily only if some source speaker is missing from voices.
+    let needs_transcript_fallback = view
+        .draft
+        .items
+        .iter()
+        .filter_map(|i| i.source.as_ref())
+        .chain(
+            view.draft
+                .status_proposals
+                .iter()
+                .filter_map(|p| p.source.as_ref()),
+        )
+        .any(|src| lookup_by_speaker_or_track(&voice_display, &src.speaker, &src.track).is_none());
+    let transcript_labels =
+        needs_transcript_fallback.then(|| transcript_speaker_labels(meeting_dir));
+
+    for item in &mut view.draft.items {
+        if let Some(src) = item.source.as_mut() {
+            src.speaker = resolve_source_speaker(
+                &src.speaker,
+                &src.track,
+                &voice_display,
+                transcript_labels.as_ref(),
+                &colliding_nums,
+            );
+        }
+    }
+    for proposal in &mut view.draft.status_proposals {
+        if let Some(src) = proposal.source.as_mut() {
+            src.speaker = resolve_source_speaker(
+                &src.speaker,
+                &src.track,
+                &voice_display,
+                transcript_labels.as_ref(),
+                &colliding_nums,
+            );
+        }
+    }
+}
+
+fn resolve_view_source_speakers_with_store(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: Option<&Path>,
+    store_people: &[ParticipantInfo],
+    view: &mut DraftView,
+) -> IpcResult<()> {
+    let voices = store.list_meeting_voices(meeting_id)?;
+    apply_source_speakers_from_voices(view, &voices, store_people, meeting_dir);
+    Ok(())
+}
+
+/// The view with its `locked` flag, `skip_tasks` filtering, and resolved source speaker names.
 fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResult<DraftView> {
-    view.locked = state.with_store(|s| publishers::flow::is_locked(s, meeting_id))?;
+    let dir = meeting_dir(state, meeting_id).ok();
+    let (locked, skip_tasks, voices, participants) = state.with_store(|s| {
+        let locked = publishers::flow::is_locked(s, meeting_id)?;
+        let skip_tasks = s.meeting_skip_tasks(meeting_id)?;
+        let voices = s.list_meeting_voices(meeting_id)?;
+        let participants = s.list_participants()?;
+        Ok::<_, store::StoreError>((locked, skip_tasks, voices, participants))
+    })?;
+    if skip_tasks
+        && view
+            .draft
+            .items
+            .iter()
+            .any(|i| i.item_type == ItemType::Task)
+    {
+        if let Some(d) = dir.as_deref() {
+            let files = DraftFiles::new(d);
+            if let Ok(mut draft) = files.load() {
+                queue::draft::filter_tasks_from_draft(&mut draft);
+                view = view_of_with_participants(
+                    &state.cycle_repos(),
+                    &participants,
+                    d,
+                    &draft,
+                    &files,
+                )?;
+            }
+        } else {
+            view.draft.items.retain(|i| i.item_type != ItemType::Task);
+            view.draft
+                .warnings
+                .retain(|w| w.code != cycle_store::WarningCode::AssigneeUnknown);
+        }
+    }
+    view.locked = locked;
+    apply_source_speakers_from_voices(&mut view, &voices, &participants, dir.as_deref());
     Ok(view)
 }
 
@@ -556,14 +797,29 @@ pub fn load_view_with_participants(
     view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
 }
 
-/// Same as [`load_view_with_participants`], fetching store participants from `store`.
+/// Same as [`load_view_with_participants`], fetching store participants from `store` and
+/// applying non-destructive `skip_tasks` filtering when enabled on the meeting.
 pub fn load_view_with_store(
     repos: &[CycleRepoSetting],
     store: &Store,
     meeting_dir: &Path,
 ) -> IpcResult<DraftView> {
     let store_people = store.list_participants()?;
-    load_view_with_participants(repos, &store_people, meeting_dir)
+    let files = DraftFiles::new(meeting_dir);
+    let mut draft = files.load().map_err(draft_error)?;
+    let meeting_id = draft.meeting_id.clone();
+    if store.meeting_skip_tasks(&meeting_id)? {
+        queue::draft::filter_tasks_from_draft(&mut draft);
+    }
+    let mut view = view_of_with_participants(repos, &store_people, meeting_dir, &draft, &files)?;
+    resolve_view_source_speakers_with_store(
+        store,
+        &meeting_id,
+        Some(meeting_dir),
+        &store_people,
+        &mut view,
+    )?;
+    Ok(view)
 }
 
 /// Applies `change` to the draft, saves it and returns the new view. Nothing is written
@@ -2327,5 +2583,346 @@ mod tests {
             1,
             "linked participant must not be duplicated in DraftView.participants: {alex_entries:?}"
         );
+    }
+
+    #[test]
+    fn load_view_with_store_resolves_raw_source_speakers_to_names_or_display_labels() {
+        let (lab, dir) = lab_with_draft();
+        let meeting_id = load_view(lab.repos(), &dir).unwrap().draft.meeting_id;
+        let _ = lab.store.create_meeting(&store::Meeting {
+            id: meeting_id.clone(),
+            title: "Sync".into(),
+            started_unix_ms: 1_700_000_000_000,
+            duration_ms: Some(60_000),
+            state: store::MeetingState::Stopped,
+            dir: meeting_id.clone(),
+        });
+        lab.store
+            .create_participant("p-alice", "Alice Named", 1_700_000_000_000)
+            .unwrap();
+        lab.store
+            .put_meeting_voices(
+                &meeting_id,
+                &[
+                    store::VoiceRow {
+                        voice_id: "mic-2:SPEAKER_00".into(),
+                        track: "mic-2".into(),
+                        label: "SPEAKER_00".into(),
+                        speech_ms: 5_000,
+                        decision: store::VoiceDecision::Auto,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: Some("p-alice".into()),
+                        confirmed: true,
+                        auto_confirmed: false,
+                        merged_into: None,
+                        embedding: Vec::new(),
+                    },
+                    store::VoiceRow {
+                        voice_id: "sys:SPEAKER_01".into(),
+                        track: "sys".into(),
+                        label: "SPEAKER_01".into(),
+                        speech_ms: 4_000,
+                        decision: store::VoiceDecision::Unknown,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: None,
+                        confirmed: false,
+                        auto_confirmed: false,
+                        merged_into: None,
+                        embedding: Vec::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.items[0].source = Some(Source {
+                    track: "mic-2".into(),
+                    speaker: "mic-2:SPEAKER_00".into(),
+                    t_start_ms: 1000,
+                    t_end_ms: 2000,
+                    quote: "first quote".into(),
+                    verified: true,
+                    match_score: 1.0,
+                });
+                d.items[1].source = Some(Source {
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_01".into(),
+                    t_start_ms: 3000,
+                    t_end_ms: 4000,
+                    quote: "second quote".into(),
+                    verified: true,
+                    match_score: 1.0,
+                });
+                d.status_proposals.push(StatusProposal {
+                    id: "s001".into(),
+                    target: "#1".into(),
+                    status: ProposedStatus::Done,
+                    reason: "done".into(),
+                    comment: None,
+                    source: Some(Source {
+                        track: "mic-2".into(),
+                        speaker: "mic-2:SPEAKER_00".into(),
+                        t_start_ms: 1000,
+                        t_end_ms: 2000,
+                        quote: "done".into(),
+                        verified: true,
+                        match_score: 1.0,
+                    }),
+                    decision: Decision::Proposed,
+                    edited: false,
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert_eq!(
+            view.draft.items[0].source.as_ref().unwrap().speaker,
+            "Alice Named"
+        );
+        assert_eq!(
+            view.draft.items[1].source.as_ref().unwrap().speaker,
+            "Speaker_01"
+        );
+        assert_eq!(
+            view.draft.status_proposals[0]
+                .source
+                .as_ref()
+                .unwrap()
+                .speaker,
+            "Alice Named"
+        );
+    }
+
+    #[test]
+    fn resolve_source_speaker_uses_track_prefix_merged_voices_and_preserves_collisions() {
+        let (lab, dir) = lab_with_draft();
+        let meeting_id = load_view(lab.repos(), &dir).unwrap().draft.meeting_id;
+        let _ = lab.store.create_meeting(&store::Meeting {
+            id: meeting_id.clone(),
+            title: "Sync".into(),
+            started_unix_ms: 1_700_000_000_000,
+            duration_ms: Some(60_000),
+            state: store::MeetingState::Stopped,
+            dir: meeting_id.clone(),
+        });
+        lab.store
+            .create_participant("p-alice", "Alice Merged", 1_700_000_000_000)
+            .unwrap();
+        lab.store
+            .put_meeting_voices(
+                &meeting_id,
+                &[
+                    store::VoiceRow {
+                        voice_id: "mic-2:SPEAKER_00".into(),
+                        track: "mic-2".into(),
+                        label: "SPEAKER_00".into(),
+                        speech_ms: 10_000,
+                        decision: store::VoiceDecision::Auto,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: Some("p-alice".into()),
+                        confirmed: true,
+                        auto_confirmed: false,
+                        merged_into: None,
+                        embedding: Vec::new(),
+                    },
+                    store::VoiceRow {
+                        voice_id: "mic-2:SPEAKER_02".into(),
+                        track: "mic-2".into(),
+                        label: "SPEAKER_02".into(),
+                        speech_ms: 5_000,
+                        decision: store::VoiceDecision::Unknown,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: None,
+                        confirmed: false,
+                        auto_confirmed: false,
+                        merged_into: Some("mic-2:SPEAKER_00".into()),
+                        embedding: Vec::new(),
+                    },
+                    store::VoiceRow {
+                        voice_id: "sys:SPEAKER_00".into(),
+                        track: "sys".into(),
+                        label: "SPEAKER_00".into(),
+                        speech_ms: 8_000,
+                        decision: store::VoiceDecision::Unknown,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: None,
+                        confirmed: false,
+                        auto_confirmed: false,
+                        merged_into: None,
+                        embedding: Vec::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                // Unprefixed speaker with track="mic-2" should hit mic-2:SPEAKER_00 -> Alice Merged
+                d.items[0].source = Some(Source {
+                    track: "mic-2".into(),
+                    speaker: "SPEAKER_00".into(),
+                    t_start_ms: 1000,
+                    t_end_ms: 2000,
+                    quote: "unprefixed quote".into(),
+                    verified: true,
+                    match_score: 1.0,
+                });
+                // Merged voice should follow merged_into -> Alice Merged
+                d.items[1].source = Some(Source {
+                    track: "mic-2".into(),
+                    speaker: "mic-2:SPEAKER_02".into(),
+                    t_start_ms: 2000,
+                    t_end_ms: 3000,
+                    quote: "merged quote".into(),
+                    verified: true,
+                    match_score: 1.0,
+                });
+                // Colliding unnamed voice on sys track must keep track prefix
+                d.status_proposals.push(StatusProposal {
+                    id: "s002".into(),
+                    target: "#2".into(),
+                    status: ProposedStatus::Open,
+                    reason: "open".into(),
+                    comment: None,
+                    source: Some(Source {
+                        track: "sys".into(),
+                        speaker: "sys:SPEAKER_00".into(),
+                        t_start_ms: 3000,
+                        t_end_ms: 4000,
+                        quote: "sys quote".into(),
+                        verified: true,
+                        match_score: 1.0,
+                    }),
+                    decision: Decision::Proposed,
+                    edited: false,
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert_eq!(
+            view.draft.items[0].source.as_ref().unwrap().speaker,
+            "Alice Merged"
+        );
+        assert_eq!(
+            view.draft.items[1].source.as_ref().unwrap().speaker,
+            "Alice Merged"
+        );
+        assert_eq!(
+            view.draft.status_proposals[0]
+                .source
+                .as_ref()
+                .unwrap()
+                .speaker,
+            "sys:Speaker_00"
+        );
+    }
+
+    #[test]
+    fn resolve_source_speaker_falls_back_to_transcript_labels_without_voices() {
+        let (lab, dir) = lab_with_draft();
+        let meeting_id = load_view(lab.repos(), &dir).unwrap().draft.meeting_id;
+        let _ = lab.store.create_meeting(&store::Meeting {
+            id: meeting_id.clone(),
+            title: "Sync".into(),
+            started_unix_ms: 1_700_000_000_000,
+            duration_ms: Some(60_000),
+            state: store::MeetingState::Stopped,
+            dir: meeting_id.clone(),
+        });
+        let raw_transcript = serde_json::json!({
+            "version": 1,
+            "meeting_id": meeting_id,
+            "duration_ms": 10000,
+            "language": "en",
+            "speakers": [
+                { "id": "sys:SPEAKER_05", "label": "Speaker 6", "kind": "voice", "track": "sys" }
+            ],
+            "segments": []
+        });
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::write(
+            dir.join("work").join("transcript.json"),
+            serde_json::to_string_pretty(&raw_transcript).unwrap(),
+        )
+        .unwrap();
+
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.items[0].source = Some(Source {
+                    track: "sys".into(),
+                    speaker: "sys:SPEAKER_05".into(),
+                    t_start_ms: 1000,
+                    t_end_ms: 2000,
+                    quote: "fallback quote".into(),
+                    verified: true,
+                    match_score: 1.0,
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert_eq!(
+            view.draft.items[0].source.as_ref().unwrap().speaker,
+            "Speaker 6"
+        );
+    }
+
+    #[test]
+    fn load_view_with_store_filters_tasks_non_destructively_when_skip_tasks_is_enabled() {
+        let (lab, dir) = lab_with_draft();
+        let meeting_id = load_view(lab.repos(), &dir).unwrap().draft.meeting_id;
+        let _ = lab.store.create_meeting(&store::Meeting {
+            id: meeting_id.clone(),
+            title: "Sync".into(),
+            started_unix_ms: 1_700_000_000_000,
+            duration_ms: Some(60_000),
+            state: store::MeetingState::Stopped,
+            dir: meeting_id.clone(),
+        });
+
+        // Baseline: tasks are visible.
+        let baseline = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert!(baseline
+            .draft
+            .items
+            .iter()
+            .any(|i| i.item_type == ItemType::Task));
+
+        // Enable skip_tasks: tasks are hidden in view and rendered report, but kept on disk.
+        lab.store.set_meeting_skip_tasks(&meeting_id, true).unwrap();
+        let skipped = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert!(skipped
+            .draft
+            .items
+            .iter()
+            .all(|i| i.item_type != ItemType::Task));
+        assert!(!skipped.draft.items.is_empty());
+        assert!(DraftFiles::new(&dir)
+            .load()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.item_type == ItemType::Task));
+
+        // Disable skip_tasks (undo): tasks reappear without re-extraction.
+        lab.store
+            .set_meeting_skip_tasks(&meeting_id, false)
+            .unwrap();
+        let restored = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert!(restored
+            .draft
+            .items
+            .iter()
+            .any(|i| i.item_type == ItemType::Task));
     }
 }

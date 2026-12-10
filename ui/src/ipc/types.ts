@@ -28,6 +28,10 @@ export interface MeetingSummary {
   needsReprocess?: boolean;
   /** True when this meeting is the newest meeting in its project (eligible for continuation). */
   isLatestInProject?: boolean;
+  /** True when `work/draft.json` exists for this meeting. */
+  hasDraft?: boolean;
+  /** True when "Don't create tasks" is enabled for this recording. */
+  skipTasks?: boolean;
 }
 
 export interface TrackInfo {
