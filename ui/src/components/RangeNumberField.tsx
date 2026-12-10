@@ -5,7 +5,12 @@ export interface RangeNumberFieldProps {
   label: string;
   unit?: string;
   min: number;
-  max: number;
+  /** Upper bound for the numeric input; omit to allow any value >= min. */
+  max?: number;
+  /** Optional slider lower bound; defaults to `min`. */
+  sliderMin?: number;
+  /** Optional slider upper bound; defaults to `max` (or 100 when both are omitted). */
+  sliderMax?: number;
   step?: number;
   value: string;
   onChange: (next: string) => void;
@@ -20,19 +25,42 @@ export function parseFormNumber(text: string): number {
 }
 
 /**
- * Synchronized range slider and compact number input sharing the same validation bounds.
- * While the number field is empty or not a number the slider keeps its last position.
+ * Synchronized range slider and compact number input.
+ * The slider can use a tighter practical range (`sliderMin`..`sliderMax`) while the numeric input
+ * accepts any value within `min`..`max`. While the number field is empty or non-numeric, the
+ * slider rests at `sliderMin`.
  */
 export function RangeNumberField(props: RangeNumberFieldProps) {
-  const { id, label, unit, min, max, step = 1, value, onChange, help, sliderAriaLabel } = props;
+  const {
+    id,
+    label,
+    unit,
+    min,
+    max,
+    sliderMin,
+    sliderMax,
+    step = 1,
+    value,
+    onChange,
+    help,
+    sliderAriaLabel,
+  } = props;
+  const sMin = sliderMin ?? min;
+  const sMax = Math.max(sMin, sliderMax ?? max ?? Math.max(sMin, 100));
   const parsed = parseFormNumber(value);
   const numeric = Number.isFinite(parsed);
-  const sliderValue = numeric ? Math.min(max, Math.max(min, parsed)) : min;
+  const sliderValue = numeric ? Math.min(sMax, Math.max(sMin, parsed)) : sMin;
 
   return (
     <div className="field-block">
       <div className="field-label-row">
         <label htmlFor={id}>{label}</label>
+        {numeric && (
+          <span className="range-number-value">
+            {parsed}
+            {unit ? ` ${unit}` : ""}
+          </span>
+        )}
         {help}
       </div>
       <div className="range-number-row">
@@ -40,8 +68,8 @@ export function RangeNumberField(props: RangeNumberFieldProps) {
           type="range"
           className="range-slider"
           aria-label={sliderAriaLabel ?? `${label} slider`}
-          min={min}
-          max={max}
+          min={sMin}
+          max={sMax}
           step={step}
           value={sliderValue}
           aria-valuetext={numeric ? `${parsed}${unit ? ` ${unit}` : ""}` : "no value"}

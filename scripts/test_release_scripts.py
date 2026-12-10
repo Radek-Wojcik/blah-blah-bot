@@ -293,12 +293,74 @@ class InstallerMetadata(unittest.TestCase):
         self.assertIn('DeleteRegKey /ifempty SHCTX "${MANUPRODUCTKEY}"', hooks)
         self.assertIn('DeleteRegKey /ifempty SHCTX "${MANUKEY}"', hooks)
         self.assertNotIn("HKCU", hooks)
+        # Desktop shortcut must be controlled by the finish-page checkbox in installer.nsi,
+        # never created unconditionally in NSIS_HOOK_POSTINSTALL.
+        self.assertNotIn("CreateShortcut", hooks)
 
         template = (self.APP_DIR / "nsis" / "installer.nsi").read_text(encoding="utf-8")
         self.assertRegex(
             template,
             r"!define\s+MUI_PAGE_CUSTOMFUNCTION_LEAVE\s+VerifyWritableInstDir\s*\r?\n!insertmacro\s+MUI_PAGE_DIRECTORY",
         )
+        self.assertIn("!define MUI_FINISHPAGE_SHOWREADME", template)
+        self.assertIn('!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"', template)
+        self.assertIn(
+            "!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcut",
+            template,
+        )
+        self.assertNotIn("MUI_FINISHPAGE_SHOWREADME_NOTCHECKED", template)
+
+        # Function body for CreateOrUpdateDesktopShortcut must exist and create the exact .lnk name.
+        fn_match = re.search(
+            r"Function\s+CreateOrUpdateDesktopShortcut\b(.*?)FunctionEnd",
+            template,
+            re.S,
+        )
+        self.assertIsNotNone(fn_match, "CreateOrUpdateDesktopShortcut function body must exist")
+        create_body = fn_match.group(1)
+        lnk_match = re.search(r'CreateShortcut\s+"([^"]+)"', create_body)
+        self.assertIsNotNone(lnk_match, "CreateOrUpdateDesktopShortcut must call CreateShortcut")
+        desktop_lnk = lnk_match.group(1)
+        self.assertEqual(desktop_lnk, r"$DESKTOP\${PRODUCTNAME}.lnk")
+
+        # Uninstaller (both template Section Uninstall and hooks.nsh post-uninstall) must delete
+        # the exact same .lnk name, and hooks.nsh must set SetShellVarContext before deleting it.
+        uninst_section = template.split("Section Uninstall", 1)[1].split("SectionEnd", 1)[0]
+        self.assertIn(f'Delete "{desktop_lnk}"', uninst_section)
+        self.assertIn(f'Delete "{desktop_lnk}"', post_uninst)
+        self.assertNotIn('Delete "$DESKTOP\\Blah Blah Bot.lnk"', post_uninst)
+        self.assertRegex(
+            post_uninst,
+            r"(?s)SetShellVarContext\s+current.*?" + re.escape(f'Delete "{desktop_lnk}"'),
+            "hooks.nsh must set SetShellVarContext before deleting the desktop shortcut",
+        )
+        self.assertRegex(
+            post_uninst,
+            r"SetShellVarContext\s+all",
+            "hooks.nsh must also handle perMachine SetShellVarContext all",
+        )
+
+        # Silent install (/S) skips MUI pages: keep/update the shortcut only if it already existed.
+        install_section = template.split("Section Install", 1)[1].split("SectionEnd", 1)[0]
+        self.assertRegex(
+            install_section,
+            r"\$\{If\}\s+\$\{Silent\}\s*\r?\n\s*IfFileExists\s+\""
+            + re.escape(desktop_lnk)
+            + r"\"\s+0\s+\+2\s*\r?\n\s*Call\s+CreateOrUpdateDesktopShortcut",
+            "silent install (/S) must only update an existing desktop shortcut, not create a new one",
+        )
+
+        # On update/reinstall, unticking the finish-page checkbox must remove an existing shortcut.
+        self.assertRegex(
+            template,
+            r"!define\s+MUI_PAGE_CUSTOMFUNCTION_LEAVE\s+FinishPageLeave\s*\r?\n!insertmacro\s+MUI_PAGE_FINISH",
+        )
+        leave_match = re.search(r"Function\s+FinishPageLeave\b(.*?)FunctionEnd", template, re.S)
+        self.assertIsNotNone(leave_match, "FinishPageLeave function body must exist")
+        leave_body = leave_match.group(1)
+        self.assertIn("$mui.FinishPage.ShowReadme", leave_body)
+        self.assertIn("!insertmacro SetContext", leave_body)
+        self.assertIn(f'Delete "{desktop_lnk}"', leave_body)
 
 
 class InstallerContentCheck(unittest.TestCase):

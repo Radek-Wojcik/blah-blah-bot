@@ -3,10 +3,12 @@ import type { SetupProgress } from "../ipc/types";
 import {
   OFFLINE_MESSAGE,
   SETUP_TIME_NOTE,
+  describeSetupProgress,
   formatCancelledMessage,
   formatElapsed,
   formatFailureMessage,
   formatMb,
+  formatModelProgress,
   formatScanProgress,
   formatSetupProgress,
   isBusyError,
@@ -63,8 +65,8 @@ describe("formatMb and formatElapsed", () => {
   });
 });
 
-describe("formatSetupProgress", () => {
-  it("shows percent and MB when totalBytes is known", () => {
+describe("formatSetupProgress and describeSetupProgress", () => {
+  it("shows stage, percent and MB when totalBytes is known", () => {
     expect(
       formatSetupProgress(
         progress({
@@ -75,10 +77,86 @@ describe("formatSetupProgress", () => {
           message: "Downloading llama-server",
         }),
       ),
-    ).toBe("40% (80 MB / 200 MB)");
+    ).toBe("Downloading llama-server 40% (80 MB / 200 MB)");
   });
 
-  it("shows MB downloaded and elapsed time when totalBytes is unknown", () => {
+  it("extracts uv-sync stage, package detail, and real percentage from byte counts or package counts", () => {
+    expect(
+      formatSetupProgress(
+        progress({
+          task: "uv-sync",
+          downloadedBytes: 100 * MB,
+          totalBytes: 200 * MB,
+          elapsedSecs: 9,
+          message: "Downloading torch 100 MiB / 200 MiB",
+        }),
+      ),
+    ).toBe("Downloading packages 50%: torch (100 MB / 200 MB)");
+
+    expect(
+      formatSetupProgress(
+        progress({
+          task: "uv-sync",
+          downloadedBytes: null,
+          totalBytes: null,
+          elapsedSecs: 0,
+          message: "Installing packages (42/100): torch",
+        }),
+      ),
+    ).toBe("Installing packages 42%: torch");
+
+    expect(
+      describeSetupProgress(
+        progress({
+          task: "uv-sync",
+          downloadedBytes: null,
+          totalBytes: null,
+          elapsedSecs: 12,
+          message: "Installing packages (42/100): torch",
+        }),
+      ),
+    ).toEqual({ stage: "Installing packages", detail: "torch", percent: 42 });
+  });
+
+  it("keeps indeterminate progress (null percent) when uv-sync has no real percentage", () => {
+    const resolved = describeSetupProgress(
+      progress({
+        task: "uv-sync",
+        elapsedSecs: 6,
+        message: "Resolved 120 packages in 1.2s",
+      }),
+    );
+    expect(resolved).toEqual({ stage: "Resolving packages", detail: null, percent: null });
+    expect(
+      formatSetupProgress(
+        progress({
+          task: "uv-sync",
+          elapsedSecs: 6,
+          message: "Resolved 120 packages in 1.2s",
+        }),
+      ),
+    ).toBe("Resolving packages · 6s");
+
+    const installedPkg = describeSetupProgress(
+      progress({
+        task: "uv-sync",
+        elapsedSecs: 18,
+        message: "+ torch==2.5.1",
+      }),
+    );
+    expect(installedPkg).toEqual({ stage: "Installing packages", detail: "torch", percent: null });
+    expect(
+      formatSetupProgress(
+        progress({
+          task: "uv-sync",
+          elapsedSecs: 18,
+          message: "+ torch==2.5.1",
+        }),
+      ),
+    ).toBe("Installing packages: torch · 18s");
+  });
+
+  it("shows stage, MB downloaded and elapsed time when totalBytes is unknown", () => {
     expect(
       formatSetupProgress(
         progress({
@@ -89,10 +167,10 @@ describe("formatSetupProgress", () => {
           message: "Downloading packages",
         }),
       ),
-    ).toBe("120 MB downloaded · 1m 14s");
+    ).toBe("Downloading packages · 120 MB downloaded · 1m 14s");
   });
 
-  it("formats verifying, done, cancelled and failed phases", () => {
+  it("formats verifying, done, cancelled and failed phases and never treats retry count as percent", () => {
     expect(formatSetupProgress(progress({ phase: "verifying", message: "Checking SHA256" }))).toBe(
       "Checking SHA256",
     );
@@ -108,18 +186,113 @@ describe("formatSetupProgress", () => {
     expect(formatSetupProgress(progress({ phase: "failed", message: "Disk full" }))).toBe(
       "Disk full",
     );
+    const retryProgress = progress({
+      task: "uv-sync",
+      phase: "progress",
+      downloadedBytes: null,
+      totalBytes: null,
+      elapsedSecs: 15,
+      message: "Network error, retrying (2/3)...",
+    });
+    expect(describeSetupProgress(retryProgress).percent).toBeNull();
+    expect(formatSetupProgress(retryProgress)).toBe("Network error, retrying (2/3)... · 15s");
+  });
+
+  it("handles fractional percents, ignores >100%, invalid ratios, retry/date text, and does not duplicate explicit percent", () => {
+    // Fractional percent is rounded rather than turning "42.5%" into 5%.
+    const frac = progress({
+      task: "speech-models",
+      message: "Downloading Whisper 42.5%",
+      elapsedSecs: 0,
+    });
+    expect(describeSetupProgress(frac)).toEqual({
+      stage: "Downloading Whisper 42.5%",
+      detail: null,
+      percent: 43,
+    });
+    expect(formatSetupProgress(frac)).toBe("Downloading Whisper 42.5%");
+
+    // Explicit percent in non-uv message is not appended twice.
+    const explicitNonUv = progress({
+      task: "speech-models",
+      message: "Downloading Whisper 42%",
+      elapsedSecs: 5,
+    });
+    expect(describeSetupProgress(explicitNonUv).percent).toBe(42);
+    expect(formatSetupProgress(explicitNonUv)).toBe("Downloading Whisper 42% · 5s");
+
+    // >100% is ignored.
     expect(
-      formatSetupProgress(
-        progress({
-          task: "uv-sync",
-          phase: "progress",
-          downloadedBytes: null,
-          totalBytes: null,
-          elapsedSecs: 15,
-          message: "Network error, retrying (2/3)...",
-        }),
+      describeSetupProgress(progress({ task: "speech-models", message: "Downloading 150%" }))
+        .percent,
+    ).toBeNull();
+
+    // Invalid ratios (0/0, 5/3) are ignored.
+    expect(
+      describeSetupProgress(progress({ task: "uv-sync", message: "Installing packages (0/0)" }))
+        .percent,
+    ).toBeNull();
+    expect(
+      describeSetupProgress(progress({ task: "uv-sync", message: "Installing packages (5/3)" }))
+        .percent,
+    ).toBeNull();
+
+    // Retry/attempt/try variants, dates, and non-uv ratios must never fake a percentage.
+    for (const msg of ["Retry 2/3", "Attempt 1/3", "Try 2/5", "Updated 04/12"]) {
+      expect(
+        describeSetupProgress(progress({ task: "uv-sync", message: msg })).percent,
+        msg,
+      ).toBeNull();
+    }
+    expect(
+      describeSetupProgress(
+        progress({ task: "language-model", message: "Downloading model (2/5)" }),
+      ).percent,
+    ).toBeNull();
+  });
+
+  it("extracts package name from 'Building wheel for <pkg>' and ignores generic wheel/distribution words", () => {
+    expect(
+      describeSetupProgress(progress({ task: "uv-sync", message: "Building wheel for torch" })),
+    ).toEqual({ stage: "Building packages", detail: "torch", percent: null });
+
+    expect(
+      describeSetupProgress(
+        progress({ task: "uv-sync", message: "Building source distribution for numpy==1.26.4" }),
       ),
-    ).toBe("Network error, retrying (2/3)... · 15s");
+    ).toEqual({ stage: "Building packages", detail: "numpy", percent: null });
+
+    expect(
+      describeSetupProgress(progress({ task: "uv-sync", message: "Building wheels (2/5)" })),
+    ).toEqual({ stage: "Building packages", detail: null, percent: 40 });
+  });
+});
+
+describe("formatModelProgress", () => {
+  it("uses indeterminate progress when fraction is 0 or missing and shows percent when real", () => {
+    expect(formatModelProgress(0, "Starting")).toEqual({ percent: null, text: "Starting" });
+    expect(formatModelProgress(null, "")).toEqual({ percent: null, text: "Downloading..." });
+    expect(formatModelProgress(-0.2, "Starting")).toEqual({ percent: null, text: "Starting" });
+    expect(formatModelProgress(Number.NaN, "Starting")).toEqual({
+      percent: null,
+      text: "Starting",
+    });
+    expect(formatModelProgress(1.5, "Downloading Whisper")).toEqual({
+      percent: 100,
+      text: "Downloading Whisper 100%",
+    });
+    expect(formatModelProgress(0.001, "Downloading Whisper")).toEqual({
+      percent: 1,
+      text: "Downloading Whisper 1%",
+    });
+    expect(formatModelProgress(0.42, "Downloading Whisper")).toEqual({
+      percent: 42,
+      text: "Downloading Whisper 42%",
+    });
+    expect(formatModelProgress(0.42, "Downloading Whisper (42%)")).toEqual({
+      percent: 42,
+      text: "Downloading Whisper (42%)",
+    });
   });
 });
 

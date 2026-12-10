@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Default local **Default (no context)** project (stable id `inbox`) for one-off meetings whose notes do not link to each other, created at startup when it does not exist yet, also for installations that already have projects. Existing installations with the previous default name `"Inbox"` are migrated automatically while keeping user renames. It cannot be deleted, publishes nowhere, carries no style or memory between meetings, has no "What to discuss next" section and lists only the owner's tasks.
 
+### Fixed
+
+- Windows NSIS installer: removed the unconditional `CreateShortcut` call in `crates/app/nsis/hooks.nsh` so unticking "Create a desktop shortcut" on the finish page (default ticked) is honoured (no shortcut is created on fresh install and any existing shortcut is removed on update/reinstall), silent installs (`/S`) keep and update the desktop shortcut only if one already existed, and the uninstaller deletes `"$DESKTOP\${PRODUCTNAME}.lnk"` under the matching `SetShellVarContext`.
+
 ## [1.0.0] - 2026-12-02
 
 First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, and the fixes and improvements from the last test rounds.

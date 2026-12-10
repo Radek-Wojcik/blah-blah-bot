@@ -32,13 +32,14 @@ import type {
 import { percent } from "../processing";
 import {
   SETUP_TIME_NOTE,
+  describeSetupProgress,
   formatCancelledMessage,
   formatFailureMessage,
+  formatModelProgress,
   formatScanProgress,
   formatSetupProgress,
   isBusyError,
   isTaskActive,
-  progressPercent,
   taskActionForPhase,
 } from "./firstRunProgress";
 import "./first-run.css";
@@ -547,9 +548,10 @@ function SetupTaskPanel(props: {
   const phase = state.latest?.phase ?? (working ? "started" : null);
   const active = isTaskActive(phase);
   const action = taskActionForPhase(phase, ready);
-  const pct = state.latest
-    ? progressPercent(state.latest.downloadedBytes, state.latest.totalBytes)
-    : null;
+  const pct =
+    state.latest && (phase === "started" || phase === "progress")
+      ? describeSetupProgress(state.latest).percent
+      : null;
   const statusText = state.latest
     ? formatSetupProgress(state.latest)
     : working
@@ -694,21 +696,28 @@ function ModelRow(props: { ctx: Ctx; modelKey: string; blockedBy?: string }) {
       {model.cached ? (
         <span className="badge badge-recovered">Downloaded</span>
       ) : progress || working ? (
-        <div className="model-progress">
-          <ProgressBar
-            label={`Download of ${model.label}`}
-            fraction={progress ? progress.fraction : null}
-          />
-          <small>{progress ? progress.message : "Working..."}</small>
-          <button
-            type="button"
-            className="btn btn-ghost btn-small"
-            aria-label={`Cancel download of ${model.label}`}
-            onClick={ctx.setupTasks.cancel}
-          >
-            Cancel
-          </button>
-        </div>
+        (() => {
+          const modelDisplay = progress
+            ? formatModelProgress(progress.fraction, progress.message)
+            : { percent: null, text: "Working..." };
+          return (
+            <div className="model-progress">
+              <ProgressBar
+                label={`Download of ${model.label}`}
+                percentValue={modelDisplay.percent}
+              />
+              <small>{modelDisplay.text}</small>
+              <button
+                type="button"
+                className="btn btn-ghost btn-small"
+                aria-label={`Cancel download of ${model.label}`}
+                onClick={ctx.setupTasks.cancel}
+              >
+                Cancel
+              </button>
+            </div>
+          );
+        })()
       ) : (
         <button
           type="button"

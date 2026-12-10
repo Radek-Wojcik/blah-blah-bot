@@ -729,13 +729,22 @@ describe("QueueView", () => {
     );
     expect(utilSlider).not.toBeNull();
     expect(idleSlider).not.toBeNull();
+    expect(idleSlider.min).toBe("0");
+    expect(idleSlider.max).toBe("60");
+    expect(idleSlider.step).toBe("1");
     expect(numberInputs).toHaveLength(2);
 
     await setInputValue(utilSlider, "75");
     expect(numberInputs[0].value).toBe("75");
 
+    await setInputValue(idleSlider, "10");
+    expect(numberInputs[1].value).toBe("10");
+    expect(idleSlider.value).toBe("10");
+    expect(sidePanel.textContent).toContain("10 s");
+
     await setInputValue(numberInputs[1], "120");
-    expect(idleSlider.value).toBe("120");
+    expect(idleSlider.value).toBe("60");
+    expect(idleSlider.getAttribute("aria-valuetext")).toBe("120 s");
 
     const form = sidePanel.querySelector("form") as HTMLFormElement;
     await act(async () => {
