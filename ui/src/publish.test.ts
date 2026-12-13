@@ -42,17 +42,21 @@ import {
   isDiscordConfigured,
   discordInviteUrl,
   discordMemberLabel,
+  filterConnectNotes,
   issueNumber,
   isCorrectionOp,
+  isUpdateOpKey,
   issueUrl,
   lockedByOps,
   maskBotToken,
   maskNotionToken,
   maskWebhook,
   missingBotPermissions,
+  notConnectedLine,
   notionTokenProblem,
   offlineText,
   opLink,
+  opLocksDraft,
   opStatusLine,
   opsOf,
   planTopicsSummary,
@@ -64,8 +68,10 @@ import {
   planLines,
   proposalEffect,
   publicRepoBlock,
+  publishedByOps,
   referenceKindByName,
   repoWarning,
+  sendingByOps,
   targetKind,
   targetsSent,
   taskCounts,
@@ -77,6 +83,7 @@ import {
   topicDifference,
   topicLine,
   topicsSummary,
+  updateResultSummary,
   waitText,
   webBase,
   safeHttpUrl,
@@ -231,17 +238,25 @@ describe("outbox", () => {
     expect(opsOf(null, "m5")).toEqual([]);
   });
 
-  it("locks the draft only once an external operation is running or done", () => {
+  it("locks draft edits only while an operation is running, and tracks published separately", () => {
     expect(lockedByOps([])).toBe(false);
+    expect(sendingByOps([])).toBe(false);
+    expect(publishedByOps([])).toBe(false);
     expect(lockedByOps([op(1, { state: "cancelled" })])).toBe(false);
     expect(lockedByOps([op(1, { state: "queued" }), op(2, { state: "failed" })])).toBe(false);
     expect(
       lockedByOps([op(1, { kind: "commit_meeting", state: "done", result: { pushed: false } })]),
     ).toBe(false);
-    expect(lockedByOps([op(1, { state: "running" })])).toBe(true);
     expect(
-      lockedByOps([op(1, { kind: "commit_meeting", state: "done", result: { pushed: true } })]),
-    ).toBe(true);
+      publishedByOps([op(1, { kind: "commit_meeting", state: "done", result: { pushed: false } })]),
+    ).toBe(false);
+    expect(opLocksDraft(op(1, { state: "running" }))).toBe(true);
+    expect(lockedByOps([op(1, { state: "running" })])).toBe(true);
+    expect(publishedByOps([op(1, { state: "running" })])).toBe(true);
+    const doneCommit = op(1, { kind: "commit_meeting", state: "done", result: { pushed: true } });
+    expect(opLocksDraft(doneCommit)).toBe(false);
+    expect(lockedByOps([doneCommit])).toBe(false);
+    expect(publishedByOps([doneCommit])).toBe(true);
   });
 
   it("does not count a commit that stayed on this computer as sent", () => {
@@ -1009,5 +1024,104 @@ describe("checkNotionMapping", () => {
         { name: "Key", type: "rich_text" },
       ]),
     ).toEqual([]);
+  });
+});
+
+describe("N-14 and N-15 update and preview helpers", () => {
+  it("distinguishes meeting update ops from correction ops and formats update status lines", () => {
+    const reportUpd = op(1, {
+      kind: "commit_correction",
+      opKey: "report-update:1",
+      state: "done",
+      result: {
+        file: "report-update.md",
+        url: "https://github.com/o/r/blob/main/report-update.md",
+      },
+    });
+    const discordUpd = op(2, {
+      target: "discord",
+      kind: "edit_discord",
+      opKey: "discord-update:1",
+      state: "done",
+      result: { sent_chunks: 1, messages: 1 },
+    });
+    const discordBotUpd = op(3, {
+      target: "discord",
+      kind: "edit_discord",
+      opKey: "discord-update:2",
+      state: "done",
+      result: { edited: true, thread_id: "900" },
+    });
+    const issueUpd = op(4, {
+      target: "issues",
+      kind: "create_issue",
+      opKey: "issue-update:1:i03",
+      state: "done",
+    });
+
+    expect(isUpdateOpKey(reportUpd.opKey)).toBe(true);
+    expect(isUpdateOpKey(discordUpd.opKey)).toBe(true);
+    expect(isUpdateOpKey(issueUpd.opKey)).toBe(true);
+    expect(isUpdateOpKey("correction:c1")).toBe(false);
+
+    expect(isCorrectionOp(reportUpd)).toBe(false);
+    expect(isCorrectionOp(discordUpd)).toBe(false);
+    expect(opStatusLine(discordUpd, 0, false)).toBe("Posted update to Discord.");
+    expect(opStatusLine(discordBotUpd, 0, false)).toBe(
+      "Posted update to Discord and edited the summary message.",
+    );
+    expect(opLink(reportUpd)).toEqual({
+      href: "https://github.com/o/r/blob/main/report-update.md",
+      text: "report-update.md",
+    });
+  });
+
+  it("formats the combined not-connected block and filters redundant connect hints", () => {
+    expect(notConnectedLine([])).toBeNull();
+    expect(notConnectedLine(undefined)).toBeNull();
+    expect(notConnectedLine(["github"])).toBe(
+      "Not connected: GitHub — connect it in Project settings > Integrations.",
+    );
+    expect(notConnectedLine(["github", "notion"])).toBe(
+      "Not connected: GitHub, Notion — connect them in Project settings > Integrations.",
+    );
+    expect(
+      filterConnectNotes(
+        [
+          "connect a GitHub repository first",
+          "configure a Notion database first",
+          "2 done tasks will not get a GitHub issue",
+        ],
+        ["github", "notion"],
+      ),
+    ).toEqual(["2 done tasks will not get a GitHub issue"]);
+    expect(
+      filterConnectNotes(["configure a Discord webhook or bot channel first"], ["github"]),
+    ).toEqual(["configure a Discord webhook or bot channel first"]);
+  });
+
+  it("summarises meeting update results accurately", () => {
+    expect(
+      updateResultSummary({
+        queued: 3,
+        upToDate: false,
+        targets: ["github", "discord"],
+        notes: [],
+      }),
+    ).toBe("Update queued for GitHub, Discord (3 operations).");
+    expect(
+      updateResultSummary({ queued: 1, upToDate: false, targets: ["notion"], notes: [] }),
+    ).toBe("Update queued for Notion (1 operation).");
+    expect(updateResultSummary({ queued: 0, upToDate: true, targets: [], notes: [] })).toBe(
+      "Already up to date.",
+    );
+    expect(
+      updateResultSummary({
+        queued: 0,
+        upToDate: true,
+        targets: [],
+        notes: ["GitHub is off in project settings."],
+      }),
+    ).toBe("GitHub is off in project settings.");
   });
 });

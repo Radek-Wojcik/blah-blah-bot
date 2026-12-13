@@ -348,9 +348,14 @@ describe("DraftEditor report toolbar", () => {
     await act(async () => {
       publishBtn!.click();
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    });
+    for (let i = 0; i < 40; i += 1) {
+      const s = await backend.outboxState();
+      const mine = s.ops.filter((o) => o.meetingId === "m5");
+      if (mine.length > 0 && mine.every((o) => o.state === "done")) break;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    }
     await flush();
 
     const afterHeadings = [...container.querySelectorAll("h3, h4")].map((h) =>
@@ -358,19 +363,20 @@ describe("DraftEditor report toolbar", () => {
     );
     expect(afterHeadings).toContain("What was published");
 
-    const updateBtn = [...container.querySelectorAll("button")].find(
-      (b) => b.textContent?.trim() === "Update published report",
+    const reportSection = container.querySelector('section[aria-label="Report"]')!;
+    const updateBtn = [...reportSection.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Update published...",
     );
     expect(updateBtn).toBeDefined();
 
-    // The published report already has the first text: pressing the button says so and queues nothing.
-    const early = vi.spyOn(backend, "publishReportUpdate");
+    // The published meeting already has the first text: pressing the button says so and queues nothing.
+    const early = vi.spyOn(backend, "publishMeetingUpdate");
     await act(async () => {
       updateBtn!.click();
     });
     await flush();
-    expect(container.textContent).toContain("already has this text");
-    expect((await early.mock.results[0]!.value).queued).toBe(0);
+    expect(container.textContent).toContain("Already up to date.");
+    expect(early).not.toHaveBeenCalled();
     early.mockRestore();
 
     // Edit the report again, now that it is published.
@@ -389,23 +395,34 @@ describe("DraftEditor report toolbar", () => {
     });
 
     const addCorrectionSpy = vi.spyOn(backend, "addCorrection");
-    const updateSpy = vi.spyOn(backend, "publishReportUpdate");
+    const updateSpy = vi.spyOn(backend, "publishMeetingUpdate");
     await act(async () => {
       updateBtn!.click();
     });
     await flush();
-    // The whole report goes out through its own path, not as a correction note.
+    // Clicking opens the confirmation dialog first; nothing is sent yet.
+    expect(updateSpy).not.toHaveBeenCalled();
+    const confirmDialog = document.body.querySelector('[role="dialog"]')!;
+    expect(confirmDialog.textContent).toContain("Update to the meeting from 2026-11-13");
+    await act(async () => {
+      [...confirmDialog.querySelectorAll("button")]
+        .find((b) => b.textContent?.trim() === "Send update")!
+        .click();
+    });
+    await flush();
+    // The update goes out through publishMeetingUpdate, not as a correction note.
     expect(updateSpy).toHaveBeenCalledWith("m5");
     expect(addCorrectionSpy).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Report update queued");
+    expect(container.textContent).toContain("Update queued");
+    expect(container.textContent).not.toContain("goes to the repository as a new file");
 
     // The same text again queues nothing and writes no duplicate.
     await act(async () => {
       updateBtn!.click();
     });
     await flush();
-    expect(container.textContent).toContain("already has this text");
-    expect((await updateSpy.mock.results[1]!.value).queued).toBe(0);
+    expect(container.textContent).toContain("Already up to date.");
+    expect(updateSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -531,31 +548,45 @@ describe("DraftEditor report auto-save and update", () => {
     expect((await backend.getDraft("m5")).reportMarkdown).toBe("unsaved text");
   });
 
-  it("asks to confirm a public repository before updating the published report", async () => {
+  it("asks to confirm a public repository before updating the published meeting", async () => {
     const backend = createMockBackend({ clockRate: 0, jobStepMs: 1 });
     await backend.confirmPublicRepo("NOMAD");
-    await mountPane(backend);
+    const editor = await mountPane(backend);
     const publishBtn = [...container!.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Publish",
     );
     await act(async () => {
       publishBtn!.click();
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    });
+    for (let i = 0; i < 40; i += 1) {
+      const s = await backend.outboxState();
+      const mine = s.ops.filter((o) => o.meetingId === "m5");
+      if (mine.length > 0 && mine.every((o) => o.state === "done")) break;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    }
     await flush();
-    const real = backend.publishReportUpdate.bind(backend);
+    await type(editor, "# Edited report for public repo check\n");
+    const real = backend.publishMeetingUpdate.bind(backend);
     const updateSpy = vi
-      .spyOn(backend, "publishReportUpdate")
+      .spyOn(backend, "publishMeetingUpdate")
       .mockRejectedValueOnce({ code: "public_repo_unconfirmed", message: "public" })
       .mockImplementation(real);
     const confirmSpy = vi.spyOn(backend, "confirmPublicRepo");
-    const updateBtn = [...container!.querySelectorAll("button")].find(
-      (b) => b.textContent?.trim() === "Update published report",
+    const reportSection = container!.querySelector('section[aria-label="Report"]')!;
+    const updateBtn = [...reportSection.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Update published...",
     );
     await act(async () => {
       updateBtn!.click();
+    });
+    await flush();
+    const confirmUpdateDialog = document.body.querySelector('[role="dialog"]')!;
+    await act(async () => {
+      [...confirmUpdateDialog.querySelectorAll("button")]
+        .find((b) => b.textContent?.trim() === "Send update")!
+        .click();
     });
     await flush();
     const dialog = document.body.querySelector('[role="dialog"]');

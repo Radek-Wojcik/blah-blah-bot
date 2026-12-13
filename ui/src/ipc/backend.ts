@@ -39,6 +39,7 @@ import type {
   MeetingDetail,
   MeetingDetails,
   MeetingSummary,
+  MeetingUpdateResult,
   ModelScanProgress,
   ModelStatus,
   ModelsProgress,
@@ -512,6 +513,11 @@ export interface Backend {
    * `nothing_to_publish` (Off).
    */
   publishCorrections(meetingId: string, ids?: string[]): Promise<PublishedCorrections>;
+  /**
+   * Publish unsent edits of an already published meeting across every target where it was
+   * published (GitHub report + issues, Discord update, Notion tasks).
+   */
+  publishMeetingUpdate(meetingId: string): Promise<MeetingUpdateResult>;
   /**
    * Publish the edited report of a published meeting as a new file in its folder (the whole
    * text, no correction note). Same rule and checks as the meeting: rejects with

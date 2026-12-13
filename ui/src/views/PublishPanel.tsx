@@ -4,19 +4,26 @@ import { useBackend } from "../backend-context";
 import { ExternalLink } from "./ExternalLink";
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
-import type { OutboxOp, PublishPlan, PublishTargetName, Topic, TopicsPlan } from "../ipc/types";
+import type {
+  MeetingUpdateResult,
+  OutboxOp,
+  PublishPlan,
+  PublishTargetName,
+  Topic,
+  TopicsPlan,
+  UpdatePreview,
+} from "../ipc/types";
 import {
   OP_STATE_LABELS,
   OP_TARGET_LABELS,
   TARGET_LABELS,
-  UNCONFIGURED_TARGET_HINT,
   canCancel,
   canRetry,
   chosenTargets,
   committedOp,
   conflictRows,
+  filterConnectNotes,
   isCorrectionOp,
-  lockedByOps,
   offlineText,
   opBadgeClass,
   opLink,
@@ -29,15 +36,19 @@ import {
   plannedTopicLine,
   planTopicsSummary,
   publicRepoBlock,
+  publishedByOps,
   repoWarning,
   safeHttpsUrl,
+  sendingByOps,
   targetsSent,
   targetsStarted,
   topicDifference,
   topicLine,
   topicsSummary,
 } from "../publish";
+import { DiscordMessagePreview, NotConnectedBlock } from "./DiscordMessagePreview";
 import { Modal } from "./Modal";
+import { UpdateConfirmDialog, UpdatePublishedSection } from "./UpdatePublishedSection";
 
 /**
  * Publishing a meeting: where it goes and by which rule, what exactly will happen, the Publish
@@ -52,8 +63,10 @@ export function PublishPanel(props: {
   draftVersion: unknown;
   /** A newer draft waits for a decision. */
   hasNewDraft: boolean;
+  /** Notifies the parent editor when the update preview changes (e.g. unsent changes chip). */
+  onUpdatePreviewChange?: (update: UpdatePreview | null) => void;
 }) {
-  const { meetingId, cycleId, draftVersion, hasNewDraft } = props;
+  const { meetingId, cycleId, draftVersion, hasNewDraft, onUpdatePreviewChange } = props;
   const backend = useBackend();
   const outbox = useOutbox();
   const { topics, discordGuildId, reload: reloadFacts } = useCycleFacts(cycleId);
@@ -61,7 +74,9 @@ export function PublishPanel(props: {
   const [planError, setPlanError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<null | "publish" | "update">(null);
+  const [confirmingUpdate, setConfirmingUpdate] = useState(false);
+  const [lastUpdateResult, setLastUpdateResult] = useState<MeetingUpdateResult | null>(null);
   // Where this meeting goes follows the project's settings; the boxes only narrow it down when
   // more than one target is still waiting.
   const [ticked, setTicked] = useState<Record<PublishTargetName, boolean>>({
@@ -71,9 +86,11 @@ export function PublishPanel(props: {
   });
 
   const allOps = useMemo(() => opsOf(outbox, meetingId), [outbox, meetingId]);
-  // The operations of corrections have their own panel; here is the publication of the meeting.
+  // The operations of corrections have their own panel; here is the publication and updates of the meeting.
   const ops = useMemo(() => allOps.filter((o) => !isCorrectionOp(o)), [allOps]);
-  const locked = lockedByOps(allOps);
+  const sending = sendingByOps(allOps);
+  const publishedByOutbox = publishedByOps(allOps);
+  const outboxSig = allOps.map((o) => `${o.id}:${o.state}`).join(",");
 
   const loadPlan = useCallback(() => {
     return backend
@@ -88,10 +105,22 @@ export function PublishPanel(props: {
       });
   }, [backend, meetingId]);
 
-  // The plan follows the draft (approving a status change changes what happens).
+  // The plan follows the draft and outbox transitions (unsent changes, previews).
   useEffect(() => {
     void loadPlan();
-  }, [loadPlan, draftVersion]);
+  }, [loadPlan, draftVersion, outboxSig]);
+
+  // The result of the last update stays until new unsent changes appear. It must not follow
+  // `draftVersion`: the editor reloads its view whenever sending starts or ends, which would
+  // wipe the result right after it was shown.
+  const unsentNow = plan?.update?.unsentChanges === true;
+  useEffect(() => {
+    if (unsentNow) setLastUpdateResult(null);
+  }, [unsentNow]);
+
+  useEffect(() => {
+    onUpdatePreviewChange?.(plan?.update ?? null);
+  }, [onUpdatePreviewChange, plan?.update]);
 
   const publish = (targets: PublishTargetName[]) => {
     setError(null);
@@ -101,7 +130,7 @@ export function PublishPanel(props: {
       .then((r) => setPlan(r.plan))
       .catch((e) => {
         if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
-          void loadPlan().then(() => setConfirming(true));
+          void loadPlan().then(() => setConfirming("publish"));
         } else {
           setError(errorMessage(e));
         }
@@ -119,7 +148,45 @@ export function PublishPanel(props: {
       .catch((e) => setError(errorMessage(e)))
       .finally(() => {
         setBusy(false);
-        setConfirming(false);
+        setConfirming(null);
+      });
+  };
+
+  const sendMeetingUpdate = () => {
+    setError(null);
+    setBusy(true);
+    backend
+      .publishMeetingUpdate(meetingId)
+      .then((r) => {
+        setPlan(r.plan);
+        setLastUpdateResult(r);
+        setConfirmingUpdate(false);
+      })
+      .catch((e) => {
+        setConfirmingUpdate(false);
+        if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
+          void loadPlan().then(() => setConfirming("update"));
+        } else {
+          setError(errorMessage(e));
+        }
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const confirmPublicAndUpdate = () => {
+    setError(null);
+    setBusy(true);
+    backend
+      .confirmPublicRepo(cycleId)
+      .then(() => backend.publishMeetingUpdate(meetingId))
+      .then((r) => {
+        setPlan(r.plan);
+        setLastUpdateResult(r);
+      })
+      .catch((e) => setError(errorMessage(e)))
+      .finally(() => {
+        setBusy(false);
+        setConfirming(null);
       });
   };
 
@@ -149,8 +216,11 @@ export function PublishPanel(props: {
     [plan],
   );
   const publicBlock = publicRepoBlock(plan);
+  const updatePublicBlock =
+    plan?.update?.blocks.find((b) => b.code === "public_repo_unconfirmed") ?? null;
   const blockers = otherBlocks(plan);
   const lines = plan ? planLines(plan, topics) : [];
+  const filteredNotes = plan ? filterConnectNotes(plan.notes, plan.notConnected) : [];
   const offline = offlineText(outbox);
   const pending = pendingStatusNote(plan);
   const waiting = ops.some((o) => canRetry(o));
@@ -164,7 +234,7 @@ export function PublishPanel(props: {
   const needsConfirm = publicBlock !== null && targets.includes("github");
   const allSent = available.length > 0 && available.every((t) => sent.has(t));
   // Something went out (or is going out): a failed or cancelled attempt is still "will be".
-  const published = allSent || sent.size > 0 || locked;
+  const published = allSent || sent.size > 0 || publishedByOutbox || Boolean(plan?.locked);
   const heading = published ? "What was published" : "What will be published";
   const notionAvailable = plan?.targets.some((t) => t.target === "notion" && t.available) ?? false;
   // After a partial publication (GitHub done, Discord newly enabled) the rest can still go out.
@@ -210,8 +280,13 @@ export function PublishPanel(props: {
                   {plan.summary.discordThread ? "Discord bot · thread" : "Discord bot"}
                 </span>
               )}
-              {locked && <span className="chip chip-locked">Draft locked</span>}
+              {published && <span className="chip">Published</span>}
+              {sending && <span className="chip chip-locked">Sending…</span>}
+              {plan.update?.unsentChanges && (
+                <span className="badge badge-job-queued">Unsent changes</span>
+              )}
             </div>
+            <NotConnectedBlock notConnected={plan.notConnected} />
             {lines.length === 0 ? (
               <p className="empty">
                 Nothing: there is nothing to publish with these rules. Turn a target on in the
@@ -224,6 +299,7 @@ export function PublishPanel(props: {
                 ))}
               </ul>
             )}
+            {plan.discordPreview && <DiscordMessagePreview preview={plan.discordPreview} />}
             {/* Once the commit is done the result below shows what it changed. */}
             {!committedOp(ops) && <TopicsPlanView plan={plan.summary.topics ?? null} />}
             {plan.summary.notion.length > 0 && (
@@ -254,24 +330,17 @@ export function PublishPanel(props: {
               </div>
             )}
             {pending && <p className="section-hint">{pending}</p>}
-            {plan.notes.map((n, i) => (
+            {filteredNotes.map((n, i) => (
               <p key={i} className="notice">
                 {n}
               </p>
             ))}
-            {plan.targets
-              .filter((t) => t.mode !== null && t.configured === false)
-              .map((t) => (
-                <p key={t.target} className="notice">
-                  {UNCONFIGURED_TARGET_HINT[t.target]}
-                </p>
-              ))}
             {blockers.map((b) => (
               <p key={b.code} className="error" role="alert">
                 {b.message}
               </p>
             ))}
-            {publicBlock && needsConfirm && !locked && (
+            {publicBlock && needsConfirm && !published && (
               <p className="notice notice-warn">
                 {repoWarning(publicBlock.visibility, plan.repo.github)} You confirm this once, when
                 you press Publish.
@@ -303,22 +372,22 @@ export function PublishPanel(props: {
           </ul>
         )}
 
-        {(showManualPublish || (locked && notionAvailable)) && (
+        {(showManualPublish || (published && notionAvailable)) && (
           <div className="actions publish-actions">
             {showManualPublish && (
               <button
                 className="btn btn-record"
                 disabled={!canPublish}
-                onClick={() => (needsConfirm ? setConfirming(true) : publish(targets))}
+                onClick={() => (needsConfirm ? setConfirming("publish") : publish(targets))}
               >
                 Publish
               </button>
             )}
-            {locked && notionAvailable && (
+            {published && notionAvailable && (
               <button
                 className="btn btn-ghost"
                 type="button"
-                disabled={busy || hasNewDraft}
+                disabled={busy || sending || hasNewDraft}
                 title="Update exported Notion pages with current mapped fields while keeping manual status changes and skipping trashed pages."
                 onClick={reexportNotion}
               >
@@ -326,6 +395,17 @@ export function PublishPanel(props: {
               </button>
             )}
           </div>
+        )}
+
+        {published && plan?.update && (
+          <UpdatePublishedSection
+            preview={plan.update}
+            busy={busy}
+            sending={sending}
+            hasNewDraft={hasNewDraft}
+            lastResult={lastUpdateResult}
+            onRequestUpdate={() => setConfirmingUpdate(true)}
+          />
         )}
 
         {ops.length > 0 && (
@@ -343,13 +423,36 @@ export function PublishPanel(props: {
         <TopicsDiff ops={ops} topics={topics} />
       </div>
 
-      {confirming && plan && (
+      {confirmingUpdate && plan?.update && (
+        <UpdateConfirmDialog
+          preview={plan.update}
+          busy={busy}
+          onCancel={() => setConfirmingUpdate(false)}
+          onConfirm={() => {
+            if (updatePublicBlock) {
+              setConfirmingUpdate(false);
+              setConfirming("update");
+            } else {
+              sendMeetingUpdate();
+            }
+          }}
+        />
+      )}
+
+      {confirming !== null && plan && (
         <PublicRepoDialog
-          visibility={publicBlock?.visibility ?? "public"}
+          visibility={
+            (confirming === "update" ? updatePublicBlock?.visibility : publicBlock?.visibility) ??
+            "public"
+          }
           repo={plan.repo.github}
           busy={busy}
-          onCancel={() => setConfirming(false)}
-          onConfirm={() => confirmAndPublish(targets.length > 0 ? targets : ["github"])}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() =>
+            confirming === "update"
+              ? confirmPublicAndUpdate()
+              : confirmAndPublish(targets.length > 0 ? targets : ["github"])
+          }
         />
       )}
     </section>

@@ -145,12 +145,19 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
     await expect(panel(page).getByRole("list", { name: "What was published" })).toBeVisible();
 
-    // The draft is read-only now.
-    await expect(page.getByText("This draft is locked.")).toBeVisible();
-    await expect(page.getByRole("button", { name: /^Delete:/ })).toHaveCount(0);
+    // The published meeting stays editable for items and report mode, while status decisions stay locked.
+    await expect(page.getByText("This draft is locked.")).toHaveCount(0);
+    await expect(
+      page
+        .getByText(
+          "Saved in the app. Click Update published... to send it where the report was published.",
+        )
+        .first(),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Delete:/ }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve #12" })).toBeDisabled();
-    await expect(page.getByLabel("Report mode", { exact: true })).toBeDisabled();
-    await expect(page.getByRole("button", { name: /^Add item/ })).toHaveCount(0);
+    await expect(page.getByLabel("Report mode", { exact: true })).toBeEnabled();
+    await expect(page.getByRole("button", { name: /^Add item/ }).first()).toBeVisible();
   });
 
   test("last write wins per topic, and the difference stays visible", async ({ page }) => {
@@ -230,7 +237,14 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page).getByText("Published: everything was sent.")).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByText("This draft is locked.")).toBeVisible();
+    await expect(page.getByText("This draft is locked.")).toHaveCount(0);
+    await expect(
+      page
+        .getByText(
+          "Saved in the app. Click Update published... to send it where the report was published.",
+        )
+        .first(),
+    ).toBeVisible();
     await expect(banner).toHaveCount(0);
   });
 
@@ -572,7 +586,8 @@ test.describe("publishing on the mock backend", () => {
       .filter({ hasText: "ORBIT weekly sync" })
       .getByRole("button", { name: "Open" })
       .click();
-    await expect(panel(page)).toContainText("Configure a Discord webhook or bot channel first");
+    await expect(panel(page)).toContainText("Not connected: Discord");
+    await expect(panel(page)).not.toContainText("Configure a Discord webhook or bot channel first");
     await expect(
       panel(page).getByRole("list", { name: "What will be published" }),
     ).not.toContainText("Discord");
@@ -819,7 +834,7 @@ test.describe("corrections to a published meeting", () => {
     await expect(form).toHaveCount(0);
   }
 
-  test("only a published meeting has a place for them, and the draft stays locked", async ({
+  test("only a published meeting has a place for them, and the panel shows Published", async ({
     page,
   }) => {
     await page.goto(DRAFT);
@@ -827,10 +842,11 @@ test.describe("corrections to a published meeting", () => {
     await publishMeeting(page);
     await expect(region(page)).toBeVisible();
     await expect(region(page)).toContainText(
-      "This draft is locked because the meeting was published",
+      "The meeting was published. Changes to items and the report are saved in the app",
     );
     await expect(region(page)).toContainText("GitHub is On approval for this project");
-    await expect(panel(page)).toContainText("Draft locked");
+    await expect(panel(page)).toContainText("Published");
+    await expect(panel(page)).not.toContainText("Draft locked");
   });
 
   test("add one, publish it: a new file next to the meeting and a comment on the issue", async ({
@@ -888,7 +904,7 @@ test.describe("corrections to a published meeting", () => {
     ).toContainText("c1");
   });
 
-  test("Update published report sends the whole edited text as a new file, once", async ({
+  test("Update published... sends the edited meeting across published targets after confirmation", async ({
     page,
   }) => {
     await publishMeeting(page);
@@ -896,9 +912,15 @@ test.describe("corrections to a published meeting", () => {
     const edited = `# Edited report\n\n${"A long line of the report.\n".repeat(300)}`;
     expect(edited.length).toBeGreaterThan(2000);
     await page.getByLabel("Rendered report", { exact: true }).fill(edited);
-    const update = page.getByRole("button", { name: "Update published report" });
+    const reportPane = page.getByRole("region", { name: "Report" });
+    const update = reportPane.getByRole("button", { name: "Update published..." });
     await update.click();
-    await expect(page.getByText("Report update queued")).toBeVisible();
+    const dialog = page.getByRole("dialog", { name: "Update published meeting?" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Update to the meeting from 2026-11-13");
+    await dialog.getByRole("button", { name: "Send update" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText(/Update queued/)).toBeVisible();
     await expect
       .poll(() => hooks(page, (h) => h.correctionFiles().map((f) => f.path.split("/").pop())), {
         timeout: 15_000,
@@ -910,7 +932,7 @@ test.describe("corrections to a published meeting", () => {
     await expect(region(page).getByRole("listitem", { name: /^Correction/ })).toHaveCount(0);
     // The same text again changes nothing.
     await update.click();
-    await expect(page.getByText("already has this text")).toBeVisible();
+    await expect(page.getByText("Already up to date.")).toBeVisible();
     expect(await hooks(page, (h) => h.correctionFiles())).toHaveLength(1);
   });
 
@@ -1287,12 +1309,69 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     await expect(row.getByRole("button", { name: "Open" })).toBeVisible({ timeout: 20_000 });
     await row.getByRole("button", { name: "Open" }).click();
 
-    // Draft is editable (not locked), and the Publishing panel disables GitHub with the hint and queues nothing.
+    // Draft is editable (not locked), and the Publishing panel lists GitHub in the Not connected block and queues nothing.
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     await expect(page.getByLabel("Report mode", { exact: true })).toBeEnabled();
-    await expect(panel(page)).toContainText("Connect a GitHub repository first");
+    await expect(panel(page)).toContainText("Not connected: GitHub");
+    await expect(panel(page)).not.toContainText("Connect a GitHub repository first");
     await expect(panel(page).getByRole("checkbox", { name: /Publish to GitHub/ })).toHaveCount(0);
     await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
     await expect(panel(page).getByRole("list", { name: "Outbox" })).toHaveCount(0);
+  });
+
+  test("N-10/N-14: edit a published meeting assignee, see Unsent changes, confirm and update everywhere", async ({
+    page,
+  }) => {
+    await page.goto(DRAFT);
+    // N-15: preview shows the Discord message and pending report link before publishing.
+    const discordPreview = panel(page).getByLabel("Discord message preview");
+    await expect(discordPreview).toBeVisible();
+    await expect(discordPreview).toContainText("discord.com webhook 0000...0007");
+    await expect(discordPreview).toContainText("Report link added after publishing.");
+    await expect(discordPreview).toContainText("Meeting NOMAD 2026-11-13");
+
+    await publishConfirmed(page);
+    await expect(panel(page).getByText("Published: everything was sent.")).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Change the assignee of a published task.
+    await page
+      .getByRole("button", {
+        name: "Assignee of: Update the ground station schedule for Thursday.",
+      })
+      .click();
+    const picker = page.getByRole("dialog", { name: /Select assignees/ });
+    await picker.getByLabel("Kasia Demo").check();
+    await page.keyboard.press("Escape");
+
+    // Unsent changes indicator appears and nothing was sent automatically.
+    await expect(panel(page)).toContainText("Unsent changes");
+    expect(await hooks(page, (h) => h.discordPosts())).toHaveLength(1);
+
+    // Click Update published... -> confirmation dialog lists title and per-target actions.
+    await panel(page).getByRole("button", { name: "Update published..." }).click();
+    const dialog = page.getByRole("dialog", { name: "Update published meeting?" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Update to the meeting from 2026-11-13");
+    await expect(dialog).toContainText("Update 1 GitHub issue");
+    await expect(dialog).toContainText("Post update message to Discord");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(await hooks(page, (h) => h.discordPosts())).toHaveLength(1);
+
+    // Confirm -> queues update across GitHub report, GitHub issue, and Discord.
+    await panel(page).getByRole("button", { name: "Update published..." }).click();
+    await page
+      .getByRole("dialog", { name: "Update published meeting?" })
+      .getByRole("button", { name: "Send update" })
+      .click();
+    const outbox = panel(page).getByRole("list", { name: "Outbox" });
+    await expect(outbox).toContainText("Add the updated report to the repository");
+    await expect(outbox).toContainText("Update the issue:");
+    await expect(outbox).toContainText("Post the meeting update to Discord");
+    await expect
+      .poll(() => hooks(page, (h) => h.discordPosts().length), { timeout: 15_000 })
+      .toBe(2);
   });
 });

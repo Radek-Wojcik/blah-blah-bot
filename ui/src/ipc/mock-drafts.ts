@@ -52,8 +52,12 @@ export interface MockDrafts {
 export function createMockDrafts(
   cycles: CycleStore,
   hasTranscript: (meetingId: string) => boolean,
-  /** Operations for the meeting are in the outbox: its draft is read-only. */
-  isLocked: (meetingId: string) => boolean = () => false,
+  /** Operations for the meeting have been published (or are sending). */
+  isPublished: (meetingId: string) => boolean = () => false,
+  /** An outbox operation of the meeting is currently running (sending). */
+  isSending: (meetingId: string) => boolean = () => false,
+  /** Item ids present in published snapshots of the meeting (never reused). */
+  reservedItemIds: (meetingId: string) => ReadonlySet<string> = () => new Set(),
 ): MockDrafts {
   const drafts = new Map<string, Held>();
   const listeners = new Set<{ cb: (id: string) => void }>();
@@ -88,12 +92,21 @@ export function createMockDrafts(
     return { text: renderReport(d, people, DEFAULT_TEMPLATE_TEXT, d.language, variant), warning };
   }
 
-  /** Like `ensure_draft_unlocked`: every change of the draft starts with it. */
+  /** Like `ensure_draft_unlocked`: status decisions and new-draft actions stay locked once published. */
   function unlocked(id: string) {
-    if (isLocked(id))
+    if (isPublished(id))
       fail(
         "published",
-        "the meeting is published or queued for publishing: its draft is read-only until the operations are cancelled",
+        "this meeting has been published (or is currently being published), so its draft is read-only",
+      );
+  }
+
+  /** Like `ensure_draft_editable`: item/section/mode edits are refused only while sending. */
+  function editable(id: string) {
+    if (isSending(id))
+      fail(
+        "publishing_now",
+        "this meeting is currently being published; wait until sending finishes before editing the draft",
       );
   }
 
@@ -114,12 +127,24 @@ export function createMockDrafts(
       transcriptPresent: hasTranscript(id),
       reportWarning: warning,
       reportEdited: h.reportOverride != null,
-      locked: isLocked(id),
+      locked: isSending(id),
+      published: isPublished(id),
     };
   }
 
-  /** Applies a change to a copy and stores it only when it did not throw. */
+  /** Applies an editable draft change to a copy and stores it only when it did not throw. */
   function edit(id: string, change: (d: Draft) => void): DraftView {
+    const h = held(id);
+    editable(id);
+    const copy = structuredClone(h.draft);
+    change(copy);
+    h.draft = copy;
+    emit(id);
+    return view(id);
+  }
+
+  /** Applies a publish-locked draft change (status decisions/proposals) to a copy. */
+  function editUnlocked(id: string, change: (d: Draft) => void): DraftView {
     const h = held(id);
     unlocked(id);
     const copy = structuredClone(h.draft);
@@ -174,11 +199,11 @@ export function createMockDrafts(
     deleteDraftItem: async (id, itemId) => edit(id, (d) => ops.deleteItem(d, itemId)),
     addDraftItem: async (id, item) => {
       checkAssignee(id, item.assignee);
-      return edit(id, (d) => void ops.addItem(d, item));
+      return edit(id, (d) => void ops.addItem(d, item, reservedItemIds(id)));
     },
     setDraftSections: async (id, sections) => edit(id, (d) => ops.setSections(d, sections)),
     setReportMode: async (id, mode, template, meetingType) => {
-      unlocked(id);
+      editable(id);
       const draft = held(id).draft;
       const checked = cycles.validateReport({ cycleId: draft.cycle, mode, template, meetingType });
       const cycle = cycles.cycle(draft.cycle);
@@ -229,9 +254,9 @@ export function createMockDrafts(
       return view(id);
     },
     setStatusDecision: async (id, proposalId, decision, comment) =>
-      edit(id, (d) => ops.setStatusDecision(d, proposalId, decision, comment)),
+      editUnlocked(id, (d) => ops.setStatusDecision(d, proposalId, decision, comment)),
     addStatusProposal: async (id, target, status, comment) =>
-      edit(
+      editUnlocked(
         id,
         (d) =>
           void ops.addStatusProposal(

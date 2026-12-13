@@ -405,13 +405,14 @@ export function deleteItem(draft: Draft, id: string): void {
   draft.items.splice(find(draft, id), 1);
 }
 
-export function addItem(draft: Draft, n: NewDraftItem): string {
+export function addItem(draft: Draft, n: NewDraftItem, reserved?: ReadonlySet<string>): string {
   if (n.text.trim() === "") fail("invalid", "the text of an item cannot be empty");
   if (n.due && !isIsoDate(n.due)) fail("invalid", `the due date "${n.due}" is not YYYY-MM-DD`);
   checkSection(draft, n.section);
   let k = 1;
-  while (draft.items.some((i) => i.id === `u${String(k).padStart(3, "0")}`)) k += 1;
-  const id = `u${String(k).padStart(3, "0")}`;
+  const idFor = (num: number) => `u${String(num).padStart(3, "0")}`;
+  while (draft.items.some((i) => i.id === idFor(k)) || reserved?.has(idFor(k))) k += 1;
+  const id = idFor(k);
   const assignEveryone = Boolean(n.assignEveryone);
   const rawList = [...(n.assignees ?? []), ...(n.assignee ? [n.assignee] : [])];
   const assignees: string[] = [];

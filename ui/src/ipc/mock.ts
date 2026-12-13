@@ -441,11 +441,21 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   const dismissedJobs = new Set<string>();
   let gpuOverride: QueueGpuOverride | null = null;
   const transcripts = new Map<string, TranscriptData>([["m5", demoTranscript("m5")]]);
-  const lock: { is: (meetingId: string) => boolean } = { is: () => false };
+  const publishHooks: {
+    isPublished: (meetingId: string) => boolean;
+    isSending: (meetingId: string) => boolean;
+    reservedItemIds: (meetingId: string) => ReadonlySet<string>;
+  } = {
+    isPublished: () => false,
+    isSending: () => false,
+    reservedItemIds: () => new Set(),
+  };
   const drafts = createMockDrafts(
     cycles,
     (id) => transcripts.has(id),
-    (id) => lock.is(id),
+    (id) => publishHooks.isPublished(id),
+    (id) => publishHooks.isSending(id),
+    (id) => publishHooks.reservedItemIds(id),
   );
   const publishing = createMockPublishing({
     cycles,
@@ -479,7 +489,9 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           .reduce((n, c) => n + briefing.issueTicks.forget(c.id), 0),
     },
   });
-  lock.is = publishing.isLocked;
+  publishHooks.isPublished = publishing.isLocked;
+  publishHooks.isSending = publishing.isSending;
+  publishHooks.reservedItemIds = publishing.reservedItemIds;
   if (opts.offline) publishing.hooks.setOffline(true);
   if (opts.noGithubToken) void publishing.methods.clearGithubToken();
   (globalThis as { __bbbMock?: MockHooks }).__bbbMock = publishing.hooks;

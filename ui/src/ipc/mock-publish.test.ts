@@ -355,23 +355,27 @@ describe("the full loop", () => {
     expect(posts[0].content).toContain("Issues: #13, #14, #15, #16");
   });
 
-  it("locks the draft once external operations are sent", async () => {
+  it("keeps items and report mode editable after publication, while locking status decisions and new drafts", async () => {
     const b = fresh();
     await approveAll(b);
     await publishAll(b);
     await settled(b);
     const view = await b.getDraft("m5");
-    expect(view.locked).toBe(true);
+    expect(view.locked).toBe(false);
+    expect(view.published).toBe(true);
     for (const attempt of [
-      b.updateDraftItem("m5", "i01", { text: "changed" }),
-      b.deleteDraftItem("m5", "i01"),
-      b.addDraftItem("m5", { type: "note", text: "late" }),
       b.setStatusDecision("m5", "s1", "rejected"),
       b.addStatusProposal("m5", "#20", "done"),
-      b.setReportMode("m5", "fixed"),
       b.discardNewDraft("m5"),
     ])
       expect(await codeOf(attempt)).toBe("published");
+    // Items, sections, and report mode stay editable after publication.
+    const edited = await b.updateDraftItem("m5", "i01", { text: "changed after publish" });
+    expect(edited.draft.items.find((i) => i.id === "i01")?.text).toBe("changed after publish");
+    const added = await b.addDraftItem("m5", { type: "note", text: "late note" });
+    expect(added.draft.items.some((i) => i.text === "late note")).toBe(true);
+    const modeChanged = await b.setReportMode("m5", "fixed");
+    expect(modeChanged.draft.mode).toBe("fixed");
     expect((await b.publishPlan("m5")).locked).toBe(true);
   });
 
@@ -1051,16 +1055,15 @@ describe("corrections to a published meeting", () => {
     ]);
   });
 
-  it("keeps the corrections out of a locked draft", async () => {
+  it("keeps the corrections out of the published draft", async () => {
     const b = await published();
     const before = await b.getDraft("m5");
     await b.addCorrection("m5", "Moved.");
     const after = await b.getDraft("m5");
     expect(after.draft).toEqual(before.draft);
-    expect(after.locked).toBe(true);
-    expect(await codeOf(b.updateDraftItem("m5", before.draft.items[0].id, { text: "x" }))).toBe(
-      "published",
-    );
+    expect(after.published).toBe(true);
+    expect(after.locked).toBe(false);
+    expect(await codeOf(b.setStatusDecision("m5", "s1", "rejected"))).toBe("published");
   });
 });
 
@@ -1260,5 +1263,95 @@ describe("Stage 7: Notion and Discord bot integrations", () => {
     expect(botMsgs[0].content).toContain("Corrections:");
     expect(botMsgs[0].content).toContain("Delivery moved to Monday.");
     expect(botMsgs.at(-1)?.content).toContain("Correction (2026-11-16): Delivery moved to Monday.");
+  });
+});
+
+describe("W8: unlocked published meetings, update everywhere, and plan preview", () => {
+  it("reports notConnected targets and renders Discord preview with reportLinkPending", async () => {
+    const b = fresh();
+    const initial = await b.publishPlan("m5");
+    expect(initial.notConnected).toEqual([]);
+    expect(initial.discordPreview).not.toBeNull();
+    expect(initial.discordPreview).toMatchObject({
+      mode: "webhook",
+      destination: "discord.com webhook 0000...0007",
+      thread: false,
+      reportLinkPending: true,
+    });
+    expect(initial.discordPreview!.messages.length).toBeGreaterThanOrEqual(1);
+    expect(initial.discordPreview!.messages[0]).toContain("Meeting NOMAD 2026-11-13");
+    expect(initial.update).toBeNull();
+
+    // Clearing the Discord webhook moves Discord into notConnected and removes its preview.
+    await b.clearTargetSecret("cred:discord/nomad");
+    const disconnected = await b.publishPlan("m5");
+    expect(disconnected.notConnected).toEqual(["discord"]);
+    expect(disconnected.discordPreview).toBeNull();
+  });
+
+  it("plans and fans out meeting updates across GitHub report, issues, and Discord without reusing ids", async () => {
+    const b = fresh();
+    await publishAll(b);
+    await settled(b);
+
+    // Nothing edited yet -> no unsent changes.
+    const cleanPlan = await b.publishPlan("m5");
+    expect(cleanPlan.update?.unsentChanges).toBe(false);
+    expect(cleanPlan.update?.title).toBe("Update to the meeting from 2026-11-13");
+
+    // Edit an existing task's assignee and text, add a new task, and delete another published task.
+    await b.updateDraftItem("m5", "i03", {
+      text: "Update the ground station schedule for Friday.",
+      assignee: "kasia",
+    });
+    await b.deleteDraftItem("m5", "i04");
+    const addedView = await b.addDraftItem("m5", {
+      type: "task",
+      text: "Verify valve telemetry",
+      assignee: "alex",
+    });
+    const newTask = addedView.draft.items.find((i) => i.text === "Verify valve telemetry")!;
+    expect(newTask.id).not.toBe("i04");
+
+    const dirtyPlan = await b.publishPlan("m5");
+    expect(dirtyPlan.update?.unsentChanges).toBe(true);
+    expect(dirtyPlan.update?.targets).toEqual(["github", "discord"]);
+    expect(dirtyPlan.update?.lines.map((l) => l.target)).toEqual([
+      "github",
+      "issues",
+      "issues",
+      "discord",
+    ]);
+    expect(dirtyPlan.update?.notes.some((n) => /stays open on GitHub/.test(n))).toBe(true);
+
+    // Send the update across every published target.
+    const res = await b.publishMeetingUpdate("m5");
+    expect(res.upToDate).toBe(false);
+    expect(res.queued).toBe(4);
+    expect(res.targets).toEqual(["github", "discord"]);
+    expect(res.title).toBe("Update to the meeting from 2026-11-13");
+    await settled(b);
+
+    // GitHub report-update file written, issue updated in place, new issue created, Discord updated.
+    const files = hooks().correctionFiles();
+    expect(files.some((f) => f.path.endsWith("/report-update.md"))).toBe(true);
+    const updatedIssue = hooks()
+      .issues()
+      .find((i) => i.meeting === "m5" && i.item === "i03")!;
+    expect(updatedIssue.title).toBe("Update the ground station schedule for Friday.");
+    expect(updatedIssue.assignee).toBe("kasia-demo");
+    const createdIssue = hooks()
+      .issues()
+      .find((i) => i.meeting === "m5" && i.item === newTask.id);
+    expect(createdIssue?.title).toBe("Verify valve telemetry");
+    const posts = hooks().discordPosts();
+    expect(posts).toHaveLength(2);
+    expect(posts[1].content).toContain("**Update to the meeting from 2026-11-13**");
+
+    // Second call with no further edits is up to date and queues nothing.
+    const again = await b.publishMeetingUpdate("m5");
+    expect(again.upToDate).toBe(true);
+    expect(again.queued).toBe(0);
+    expect(again.plan.update?.unsentChanges).toBe(false);
   });
 });

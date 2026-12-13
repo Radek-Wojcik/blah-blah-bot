@@ -310,6 +310,12 @@ export type IpcErrorCode =
   // Stage 5: publishing.
   /** The draft is read-only: operations for the meeting are in the outbox. */
   | "published"
+  /** An outbox operation of the meeting is currently running (sending). */
+  | "publishing_now"
+  /** An update group is already running for this meeting. */
+  | "update_in_progress"
+  /** The initial publication of this meeting is still running or queued. */
+  | "publication_in_progress"
   /** The repository is public (or its visibility is unknown) and the user has not confirmed it. */
   | "public_repo_unconfirmed"
   | "nothing_to_publish"
@@ -1145,8 +1151,10 @@ export interface DraftView {
   reportWarning: string | null;
   /** `reportMarkdown` is the text edited by hand: it no longer follows the items until reset. */
   reportEdited: boolean;
-  /** The draft is read-only: the meeting is published or operations for it are queued. */
+  /** The draft is read-only right now because an outbox operation of the meeting is running. */
   locked: boolean;
+  /** The meeting has been published (or is currently being published). */
+  published?: boolean;
 }
 
 /** Absent fields stay as they are; `null` clears `assignee` and `due`. */
@@ -1532,6 +1540,11 @@ export interface OpResult {
   /** A Discord edit: the summary was edited, and the reply was posted in the thread. */
   edited?: boolean;
   replied?: boolean;
+  /** A Discord update: total messages posted and destination. */
+  messages?: number;
+  dest?: string;
+  deleted?: boolean;
+  summary_chunks?: number;
 }
 
 export interface OutboxState {
@@ -1541,19 +1554,72 @@ export interface OutboxState {
   nowUnixMs: number;
 }
 
+/** Differences between the baseline ("what is out there") and the current draft/report. */
+export interface UpdateDiff {
+  reportChanged: boolean;
+  tasksChanged: string[];
+  tasksAdded: string[];
+  tasksRemoved: string[];
+  otherChanged: boolean;
+  /** Operations of an earlier update that never went out and are carried into the next update. */
+  pendingOps: boolean;
+}
+
+/** One human-readable target summary line for the update preview. */
+export interface UpdateTargetLine {
+  target: OpTarget;
+  line: string;
+}
+
+/** Preview of what `publishMeetingUpdate` would send for an already published meeting. */
+export interface UpdatePreview {
+  unsentChanges: boolean;
+  diff: UpdateDiff;
+  title: string;
+  /** Display targets receiving operations (`github`, `discord`, `notion`). */
+  targets: PublishTargetName[];
+  lines: UpdateTargetLine[];
+  blocks: PlanBlock[];
+  notes: string[];
+  /** Non-null when an update cannot start right now. */
+  busyCode: "update_in_progress" | "publication_in_progress" | "publishing_now" | null;
+  busyMessage: string | null;
+}
+
+/** Preview of the Discord message(s) a publish would send. */
+export interface DiscordPreview {
+  mode: "webhook" | "bot";
+  /** Masked webhook address or `#<channel_id>`. */
+  destination: string;
+  /** The whole message text, messages joined by a blank line. */
+  text: string;
+  /** The messages exactly as a publish would send them. */
+  messages: string[];
+  /** Bot mode: issue links and files go into a thread under the summary. */
+  thread: boolean;
+  /** The report address is not known yet and will be added after publishing. */
+  reportLinkPending: boolean;
+}
+
 export interface PublishPlan {
   meetingId: string;
   cycleId: string;
   targets: PublishTargetView[];
+  /** Enabled targets (mode other than off) that cannot publish yet (not connected/configured). */
+  notConnected?: PublishTargetName[];
+  /** Preview of the Discord message when Discord is configured and enabled. */
+  discordPreview?: DiscordPreview | null;
   summary: PlanSummary;
   blocks: PlanBlock[];
   notes: string[];
   repo: RepoPublishInfo;
-  /** The draft is read-only because operations exist for it. */
+  /** The meeting has been published (or is currently being published). */
   locked: boolean;
   /** A newer draft waits for a decision: publish after choosing one. */
   newDraftPending: boolean;
   ops: OutboxOp[];
+  /** Preview of unsent edits for an already published meeting (`null` before publication). */
+  update?: UpdatePreview | null;
 }
 
 export interface PublishResult {
@@ -1638,6 +1704,20 @@ export interface Corrections {
   /** The rule of the `github` target, which decides when a correction is published. */
   rule: PublishMode;
   corrections: Correction[];
+}
+
+/** What publishing unsent edits of a published meeting across all published targets did. */
+export interface MeetingUpdateResult {
+  /** Operations queued by this call (0 when already up to date). */
+  queued: number;
+  /** Nothing changed compared with the newest live update or the original publication. */
+  upToDate: boolean;
+  /** Targets that received update operations (`github`, `discord`, `notion`). */
+  targets: PublishTargetName[];
+  /** Title of this update group. */
+  title: string;
+  notes: string[];
+  plan: PublishPlan;
 }
 
 /** What publishing the edited report of a published meeting did. */

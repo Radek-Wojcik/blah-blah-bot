@@ -37,6 +37,7 @@ import type {
   RenderVariant,
   ReportDefaults,
   ReportMode,
+  UpdatePreview,
 } from "../ipc/types";
 import {
   lookupProjectName,
@@ -44,7 +45,16 @@ import {
   useSaveNeutralSummary,
   useSaveNote,
 } from "../note-export";
-import { OP_STATE_LABELS, lockedByOps, opsOf, publicRepoBlock } from "../publish";
+import {
+  OP_STATE_LABELS,
+  OP_TARGET_LABELS,
+  isUpdateOpKey,
+  opsOf,
+  publicRepoBlock,
+  publishedByOps,
+  sendingByOps,
+  updateResultSummary,
+} from "../publish";
 import { MODE_HELP, MODE_NAMES, REPORT_MODES } from "../report-gate";
 import { AllItemsPanel } from "./AllItemsPanel";
 import { MarkdownView } from "./MarkdownView";
@@ -52,6 +62,7 @@ import { BuildDraftDialog } from "./ProcessDialogs";
 import { CorrectionsPanel } from "./CorrectionsPanel";
 import { PublicRepoDialog, PublishPanel } from "./PublishPanel";
 import { StatusProposals } from "./StatusProposals";
+import { UpdateConfirmDialog } from "./UpdatePublishedSection";
 
 function splitPersonNames(raw: string): string[] {
   const chunks: string[] = [];
@@ -119,6 +130,7 @@ export function DraftEditor(props: {
   const [sourceOf, setSourceOf] = useState<string | null>(null);
   const [editingSections, setEditingSections] = useState(false);
   const [building, setBuilding] = useState(false);
+  const [updatePreview, setUpdatePreview] = useState<UpdatePreview | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragTarget, setDragTarget] = useState<{
     sectionId: string;
@@ -201,16 +213,18 @@ export function DraftEditor(props: {
     };
   }, [backend, meetingId, load, loadVoices]);
 
-  // Publishing locks the draft and cancelling the operations unlocks it: neither changes the
-  // draft itself, so the view is loaded again when the outbox says the lock changed.
+  // Reload the draft view when sending or published state transitions in the outbox.
   const outbox = useOutbox();
-  const lockedByOutbox = outbox === null ? null : lockedByOps(opsOf(outbox, meetingId));
-  const seenLock = useRef<boolean | null>(null);
+  const meetingOps = outbox === null ? null : opsOf(outbox, meetingId);
+  const sendingByOutbox = meetingOps === null ? null : sendingByOps(meetingOps);
+  const publishedByOutbox = meetingOps === null ? null : publishedByOps(meetingOps);
+  const seenState = useRef<string | null>(null);
   useEffect(() => {
-    if (lockedByOutbox === null) return;
-    if (seenLock.current !== null && seenLock.current !== lockedByOutbox) load();
-    seenLock.current = lockedByOutbox;
-  }, [lockedByOutbox, load]);
+    if (sendingByOutbox === null || publishedByOutbox === null) return;
+    const key = `${sendingByOutbox}:${publishedByOutbox}`;
+    if (seenState.current !== null && seenState.current !== key) load();
+    seenState.current = key;
+  }, [sendingByOutbox, publishedByOutbox, load]);
 
   const cycleId = view?.draft.cycle;
   const { tasks, topics } = useCycleFacts(cycleId);
@@ -507,7 +521,10 @@ export function DraftEditor(props: {
 
   const { draft } = view;
   const people = view.participants;
-  const locked = view.locked || lockedByOutbox === true;
+  const sending = view.locked || sendingByOutbox === true;
+  const published = Boolean(view.published) || publishedByOutbox === true;
+  // Draft editing is locked only while an outbox operation is running (sending).
+  const locked = sending;
   const movable = usesSections(draft);
 
   const changeMode = (mode: ReportMode) => {
@@ -559,14 +576,14 @@ export function DraftEditor(props: {
           <span className="banner-actions">
             <button
               className="btn btn-small btn-record"
-              disabled={locked}
+              disabled={published}
               onClick={() => void apply(backend.acceptNewDraft(meetingId))}
             >
               Accept new draft
             </button>
             <button
               className="btn btn-small btn-ghost"
-              disabled={locked}
+              disabled={published}
               onClick={() => void apply(backend.discardNewDraft(meetingId))}
             >
               Discard new draft
@@ -575,12 +592,23 @@ export function DraftEditor(props: {
         </div>
       )}
       {view.reportWarning && <p className="notice">{view.reportWarning}</p>}
-      {locked && (
+      {sending && (
         <div className="banner banner-locked" role="status">
           <span>
-            <strong>This draft is locked.</strong> The meeting has been published (or is currently
-            being published), so the draft stays as it was sent.
+            <strong>Sending in progress.</strong> Wait until sending finishes before editing the
+            draft.
           </span>
+        </div>
+      )}
+      {!sending && published && (
+        <div className="banner" role="status">
+          <span>
+            <strong>Published.</strong> Saved in the app. Click Update published... to send it where
+            the report was published.
+          </span>
+          {updatePreview?.unsentChanges && (
+            <span className="badge badge-job-queued">Unsent changes</span>
+          )}
         </div>
       )}
 
@@ -824,7 +852,8 @@ export function DraftEditor(props: {
           key={meetingId}
           meetingId={meetingId}
           view={view}
-          locked={locked}
+          published={published}
+          sending={sending}
           reportKind={reportKind}
           onOpenTranscript={() => onOpenTranscript(0)}
           onViewUpdated={setView}
@@ -832,10 +861,10 @@ export function DraftEditor(props: {
         />
       )}
 
-      {(draft.statusProposals?.length ?? 0) > 0 || !locked ? (
+      {(draft.statusProposals?.length ?? 0) > 0 || !published ? (
         <StatusProposals
           proposals={draft.statusProposals ?? []}
-          locked={locked}
+          locked={published}
           tasks={tasks}
           topics={topics}
           speakerMap={speakerMap}
@@ -855,9 +884,10 @@ export function DraftEditor(props: {
         cycleId={draft.cycle}
         draftVersion={view}
         hasNewDraft={view.hasNewDraft}
+        onUpdatePreviewChange={setUpdatePreview}
       />
 
-      {locked && (
+      {published && (
         <CorrectionsPanel meetingId={meetingId} cycleId={draft.cycle} items={draft.items} />
       )}
     </>
@@ -1934,7 +1964,8 @@ const failedReportSaves = new Map<string, { text: string; message: string }>();
 function ReportPane({
   meetingId,
   view,
-  locked,
+  published,
+  sending,
   reportKind,
   onOpenTranscript,
   onViewUpdated,
@@ -1942,7 +1973,8 @@ function ReportPane({
 }: {
   meetingId: string;
   view: DraftView;
-  locked: boolean;
+  published: boolean;
+  sending: boolean;
   reportKind: ReportKind;
   onOpenTranscript: () => void;
   onViewUpdated: (next: DraftView) => void;
@@ -1980,7 +2012,9 @@ function ReportPane({
   );
   const [updatingPublished, setUpdatingPublished] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateNotes, setUpdateNotes] = useState<string[]>([]);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [confirmingUpdate, setConfirmingUpdate] = useState<UpdatePreview | null>(null);
   const [confirmingPublic, setConfirmingPublic] = useState<{
     visibility: string;
     repo: string | null;
@@ -2214,30 +2248,62 @@ function ReportPane({
     await note.save(neutralSummaryFileName(projectName, view.draft.date));
   };
 
-  const publishUpdate = async () => {
-    // The text goes out only after it is saved: a failed save stops here, nothing is cut or
-    // sent half way.
-    await flushPendingSave();
-    if (editedRef.current !== lastSavedRef.current) {
-      throw new Error("The report edit is not saved yet, so it cannot be published.");
-    }
-    const result = await backend.publishReportUpdate(meetingId);
-    setUpdateStatus(
-      result.upToDate
-        ? (result.notes[0] ?? "The published report already has this text.")
-        : "Report update queued: the whole text goes to the repository as a new file.",
-    );
+  const sendMeetingUpdate = async () => {
+    const result = await backend.publishMeetingUpdate(meetingId);
+    const summary = updateResultSummary(result);
+    setUpdateStatus(summary);
+    setUpdateNotes(result.notes.filter((n) => n !== summary));
   };
 
-  const updatePublishedReport = async () => {
+  const requestUpdatePublished = async () => {
     setUpdateStatus(null);
+    setUpdateNotes([]);
     setUpdateError(null);
     setUpdatingPublished(true);
     try {
-      await publishUpdate();
+      // Save edits before previewing so nothing is cut or left behind.
+      await flushPendingSave();
+      if (editedRef.current !== lastSavedRef.current) {
+        throw new Error("The report edit is not saved yet, so it cannot be published.");
+      }
+      const plan = await backend.publishPlan(meetingId);
+      const preview = plan.update ?? null;
+      if (!preview || !preview.unsentChanges) {
+        setUpdateStatus(preview?.busyMessage ?? "Already up to date.");
+        return;
+      }
+      if (preview.busyCode) {
+        setUpdateError(preview.busyMessage ?? "An update cannot start right now.");
+        return;
+      }
+      setConfirmingUpdate(preview);
     } catch (e) {
+      setUpdateError(errorMessage(e));
+    } finally {
+      setUpdatingPublished(false);
+    }
+  };
+
+  const confirmAndSendUpdate = async () => {
+    if (!confirmingUpdate) return;
+    const publicBlock = confirmingUpdate.blocks.find((b) => b.code === "public_repo_unconfirmed");
+    if (publicBlock) {
+      const plan = await backend.publishPlan(meetingId).catch(() => null);
+      setConfirmingUpdate(null);
+      setConfirmingPublic({
+        visibility: publicBlock.visibility ?? "public",
+        repo: plan?.repo.github ?? null,
+      });
+      return;
+    }
+    setUpdatingPublished(true);
+    setUpdateError(null);
+    try {
+      await sendMeetingUpdate();
+      setConfirmingUpdate(null);
+    } catch (e) {
+      setConfirmingUpdate(null);
       if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
-        // The same confirmation as when publishing the meeting; nothing was queued yet.
         const plan = await backend.publishPlan(meetingId).catch(() => null);
         setConfirmingPublic({
           visibility: publicRepoBlock(plan)?.visibility ?? "public",
@@ -2256,7 +2322,7 @@ function ReportPane({
     setUpdateError(null);
     try {
       await backend.confirmPublicRepo(view.draft.cycle);
-      await publishUpdate();
+      await sendMeetingUpdate();
       setConfirmingPublic(null);
     } catch (e) {
       setUpdateError(errorMessage(e));
@@ -2280,14 +2346,16 @@ function ReportPane({
     }
   };
 
-  // The newest update of the published report, from the outbox: where it stands and a retry.
-  const updateOp = useMemo(() => {
+  // The newest update operations of this meeting, per target, from the outbox.
+  const updateOps = useMemo(() => {
     const mine = outbox ? opsOf(outbox, meetingId) : [];
-    return (
-      mine
-        .filter((o) => o.opKey.startsWith("report-update:") && o.state !== "cancelled")
-        .sort((a, b) => b.id - a.id)[0] ?? null
-    );
+    const byTarget = new Map<string, (typeof mine)[number]>();
+    for (const op of mine) {
+      if (op.state === "cancelled" || !isUpdateOpKey(op.opKey)) continue;
+      const prev = byTarget.get(op.target);
+      if (!prev || op.id > prev.id) byTarget.set(op.target, op);
+    }
+    return [...byTarget.values()].sort((a, b) => a.id - b.id);
   }, [outbox, meetingId]);
 
   const activeSave = reportKind === "neutral" ? neutralSummary : note;
@@ -2343,15 +2411,15 @@ function ReportPane({
           <button type="button" className="btn btn-small" onClick={copy}>
             Copy
           </button>
-          {reportKind === "classic" && locked && (
+          {reportKind === "classic" && published && (
             <button
               type="button"
               className="btn btn-small"
-              disabled={updatingPublished}
-              title="Publish the edited report to the repository as a new file next to the published one"
-              onClick={() => void updatePublishedReport()}
+              disabled={updatingPublished || sending}
+              title="Review and send your edits to every target where this meeting was published"
+              onClick={() => void requestUpdatePublished()}
             >
-              {updatingPublished ? "Updating…" : "Update published report"}
+              {updatingPublished ? "Updating…" : "Update published..."}
             </button>
           )}
           <button
@@ -2415,8 +2483,9 @@ function ReportPane({
         saveError ||
         renderError ||
         updateStatus ||
+        updateNotes.length > 0 ||
         updateError ||
-        updateOp) && (
+        updateOps.length > 0) && (
         <div className="report-status">
           {saveState === "saving" && <span role="status">Saving…</span>}
           {saveState === "saved" && <span role="status">Saved</span>}
@@ -2435,18 +2504,25 @@ function ReportPane({
               {updateStatus}
             </span>
           )}
+          {updateNotes.map((noteText, idx) => (
+            <span key={idx} className="notice" role="status">
+              {noteText}
+            </span>
+          ))}
           {updateError && (
             <span className="error" role="alert">
               {updateError}
             </span>
           )}
-          {updateOp && (
+          {updateOps.map((updateOp) => (
             <span
+              key={updateOp.id}
               className={updateOp.state === "failed" ? "error" : "valid-note"}
               role="status"
-              aria-label="Report update status"
+              aria-label={`Update status (${OP_TARGET_LABELS[updateOp.target]})`}
             >
-              Report update: {OP_STATE_LABELS[updateOp.state].toLowerCase()}
+              {OP_TARGET_LABELS[updateOp.target]} update:{" "}
+              {OP_STATE_LABELS[updateOp.state].toLowerCase()}
               {updateOp.state === "failed" && updateOp.lastError ? ` (${updateOp.lastError})` : ""}
               {(updateOp.state === "failed" || updateOp.state === "queued") &&
                 updateOp.attempts > 0 && (
@@ -2466,7 +2542,7 @@ function ReportPane({
                   </>
                 )}
             </span>
-          )}
+          ))}
           {copied && <span role="status">{copied}</span>}
           {activeSave.savedPath && (
             <span className="valid-note" role="status">
@@ -2511,6 +2587,14 @@ function ReportPane({
         >
           {text}
         </pre>
+      )}
+      {confirmingUpdate && (
+        <UpdateConfirmDialog
+          preview={confirmingUpdate}
+          busy={updatingPublished}
+          onCancel={() => setConfirmingUpdate(null)}
+          onConfirm={() => void confirmAndSendUpdate()}
+        />
       )}
       {confirmingPublic && (
         <PublicRepoDialog

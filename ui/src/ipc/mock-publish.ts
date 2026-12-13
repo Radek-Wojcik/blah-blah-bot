@@ -30,6 +30,7 @@ import {
   maskWebhook,
   notionTokenProblem,
   opLocksDraft,
+  opMarksPublished,
   parseWebhook,
   referenceKindByName,
   resolvePublishRule,
@@ -44,9 +45,12 @@ import type {
   CycleTask,
   CycleTasks,
   DiscordBotTarget,
+  DiscordPreview,
   Draft,
+  DraftItem,
   DraftView,
   GithubDevicePoll,
+  MeetingUpdateResult,
   OpKind,
   OpResult,
   OpState,
@@ -71,6 +75,9 @@ import type {
   TopicConflictDetail,
   TopicDelta,
   TopicsPlan,
+  UpdateDiff,
+  UpdatePreview,
+  UpdateTargetLine,
 } from "./types";
 
 type PublishMethods = Pick<
@@ -107,6 +114,7 @@ type PublishMethods = Pick<
   | "listCorrections"
   | "addCorrection"
   | "publishCorrections"
+  | "publishMeetingUpdate"
   | "publishReportUpdate"
   | "deleteCorrection"
   | "onOutboxChanged"
@@ -168,8 +176,12 @@ export interface MockHooks extends IntegrationHooks {
 export interface MockPublishing {
   methods: PublishMethods;
   hooks: MockHooks;
-  /** Operations of the meeting exist that are not cancelled: its draft is read-only. */
+  /** The meeting has been published (or is currently sending). Mirrors backend `flow::is_locked`. */
   isLocked(meetingId: string): boolean;
+  /** An outbox operation of the meeting is currently running (sending). Mirrors `flow::is_sending`. */
+  isSending(meetingId: string): boolean;
+  /** Item ids present in any published snapshot of the meeting (never reused). */
+  reservedItemIds(meetingId: string): ReadonlySet<string>;
   /** The pull of a repository also reads the issues again. */
   refreshIssues(repoId: string): void;
 }
@@ -268,17 +280,34 @@ interface StoredCorrection {
 type Payload =
   | { kind: "commit" }
   | { kind: "correction"; correction: StoredCorrection; meetingDate: string }
-  | { kind: "report-update"; seq: number; markdown: string }
+  | {
+      kind: "report-update";
+      seq: number;
+      markdown: string;
+      title?: string;
+      meetingLine?: string;
+      snapshot?: string;
+    }
   | {
       kind: "issue";
       itemId: string;
       title: string;
       assignee: string | null;
       due: string | null;
+      snapshot?: string;
     }
   | { kind: "status"; proposalId: string; number: number; open: boolean; comment: string | null }
   | { kind: "discord"; reference: string; bot: DiscordBotTarget | null }
-  | { kind: "notion"; itemId: string; task: NotionTask };
+  | {
+      kind: "discord-update";
+      seq: number;
+      snapshot: string;
+      title: string;
+      meetingLine: string;
+      reference: string;
+      bot: DiscordBotTarget | null;
+    }
+  | { kind: "notion"; itemId: string; task: NotionTask; snapshot?: string };
 
 interface Snapshot {
   draft: Draft;
@@ -358,6 +387,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
   const ops: OutboxOp[] = [];
   const payloads = new Map<number, Payload>();
   const snapshots = new Map<string, Snapshot>();
+  const updateSnapshots = new Map<string, Snapshot>();
   const offlineGroups = new Set<OfflineGroup>();
   let nextId = 1;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -372,7 +402,19 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
   });
   const emit = () => listeners.forEach((l) => l.cb(state()));
   const opsOfMeeting = (meetingId: string) => ops.filter((o) => o.meetingId === meetingId);
-  const isLocked = (meetingId: string) => opsOfMeeting(meetingId).some(opLocksDraft);
+  const isLocked = (meetingId: string) => opsOfMeeting(meetingId).some(opMarksPublished);
+  const isSending = (meetingId: string) => opsOfMeeting(meetingId).some(opLocksDraft);
+  const reservedItemIds = (meetingId: string): ReadonlySet<string> => {
+    const ids = new Set<string>();
+    const orig = snapshots.get(meetingId);
+    if (orig) for (const it of orig.draft.items) ids.add(it.id);
+    for (const [key, snap] of updateSnapshots) {
+      if (key.startsWith(`update:${meetingId}:`)) {
+        for (const it of snap.draft.items) ids.add(it.id);
+      }
+    }
+    return ids;
+  };
 
   function pump() {
     if (timer !== null) return;
@@ -497,6 +539,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         return payload.bot !== null
           ? postBot(op, snap, payload.bot)
           : post(op, snap, payload.reference);
+      case "discord-update":
+        return postDiscordUpdate(op, snap, payload);
       case "report-update":
         return reportUpdateFile(op, snap, payload);
       case "correction":
@@ -656,9 +700,17 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       return refuse(
         `No GitHub token is stored for ${apiHost(snap.api ?? DEFAULT_API)}: add it in the publishing settings, then retry.`,
       );
-    // The marker scan: an issue made from this item exists already (a retry after a lost answer).
+    // The marker scan: an issue made from this item exists already (retry or update in place).
     const existing = world.issues.find((i) => i.meeting === op.meetingId && i.item === p.itemId);
-    const issue: FakeIssue = existing ?? {
+    if (existing) {
+      if (p.snapshot || op.opKey.startsWith("issue-update:")) {
+        existing.title = p.title;
+        existing.assignee = p.assignee;
+        existing.due = p.due;
+      }
+      return { number: existing.number, url: issueUrl(snap.github!, existing.number, snap.api) };
+    }
+    const issue: FakeIssue = {
       number: world.nextIssue++,
       title: p.title,
       assignee: p.assignee,
@@ -667,7 +719,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       item: p.itemId,
       due: p.due,
     };
-    if (!existing) world.issues.push(issue);
+    world.issues.push(issue);
     return { number: issue.number, url: issueUrl(snap.github!, issue.number, snap.api) };
   }
 
@@ -817,6 +869,57 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       return { edited: true, replied: true, thread_id: stored.threadId };
     }
     return { edited: true, replied: false };
+  }
+
+  function postDiscordUpdate(
+    op: OutboxOp,
+    snap: Snapshot,
+    p: Extract<Payload, { kind: "discord-update" }>,
+  ): OpResult {
+    const updateSnap = updateSnapshots.get(p.snapshot) ?? snap;
+    const reportUpdateOp = ops.find(
+      (o) =>
+        o.meetingId === op.meetingId && o.opKey === `report-update:${p.seq}` && o.state === "done",
+    );
+    const commitOp = ops.find(
+      (o) => o.meetingId === op.meetingId && o.kind === "commit_meeting" && o.state === "done",
+    );
+    const link = reportUpdateOp?.result?.url ?? commitOp?.result?.report_url ?? null;
+    const lines = [`**${p.title}**`, p.meetingLine, "", updateSnap.chat.trimEnd()];
+    if (link) lines.push("", `Full report: ${link}`);
+    const content = lines.join("\n");
+    if (p.bot !== null) {
+      const refused = integrations.bot.refusal(p.bot);
+      if (refused) return refuse(refused);
+      const stored = discordPosts.get(op.meetingId);
+      const channelId = stored?.channelId ?? p.bot.channel;
+      const threadId = stored?.threadId ?? null;
+      const posted = integrations.bot.post(channelId, content, threadId);
+      let edited = false;
+      let deleted = false;
+      if (p.bot.editOnCorrection && stored && stored.messageIds.length > 0) {
+        const summaryLines = [updateSnap.chat.trimEnd()];
+        if (link) summaryLines.push("", `Full report: ${link}`);
+        const ok = integrations.bot.edit(stored.messageIds[0], summaryLines.join("\n"));
+        if (ok) edited = true;
+        else deleted = true;
+      }
+      return {
+        sent_chunks: 1,
+        messages: 1,
+        dest: threadId ?? channelId,
+        thread_id: threadId,
+        edited,
+        deleted,
+        message_ids: [posted.id],
+      };
+    }
+    if (!targetSecrets.has(p.reference))
+      return refuse(
+        "No Discord webhook is stored for this project: add it in the publishing settings.",
+      );
+    world.discord.push({ reference: p.reference, content });
+    return { sent_chunks: 1, messages: 1 };
   }
 
   function correctionFile(
@@ -1151,10 +1254,23 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         message: "There is nothing to publish with the rules of this project.",
         visibility: null,
       });
+    const mine = opsOfMeeting(meetingId);
+    const botTokenMissing = Boolean(
+      cycle?.targets.discord?.bot && !targetSecrets.has(cycle.targets.discord.bot.token),
+    );
+    const notConnected: PublishTargetName[] = targets
+      .filter((t) => t.mode === "auto" || t.mode === "on-approval")
+      .filter((t) => !t.configured || (t.target === "discord" && botTokenMissing))
+      .map((t) => t.target);
+    const discordPreview = await buildDiscordPreview(meetingId, summary, info, mine);
+    const locked = isLocked(meetingId);
+    const update = locked ? buildUpdatePlan(meetingId, view).preview : null;
     return {
       meetingId,
       cycleId,
       targets,
+      notConnected,
+      discordPreview,
       summary,
       blocks,
       notes,
@@ -1165,9 +1281,761 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         visibility: info.visibility,
         confirmed: info.confirmed,
       },
-      locked: isLocked(meetingId),
+      locked,
       newDraftPending: view.hasNewDraft,
-      ops: structuredClone(opsOfMeeting(meetingId)),
+      ops: structuredClone(mine),
+      update,
+    };
+  }
+
+  async function buildDiscordPreview(
+    meetingId: string,
+    summary: PlanSummary,
+    info: ReturnType<typeof repoInfo>,
+    mine: OutboxOp[],
+  ): Promise<DiscordPreview | null> {
+    if (
+      !summary.discord ||
+      mine.some((o) => o.kind === "post_discord" && o.state !== "failed" && o.state !== "cancelled")
+    ) {
+      return null;
+    }
+    const view = await drafts.methods.getDraft(meetingId);
+    const cycleId = view.draft.cycle;
+    const cycle = cycles.cycle(cycleId);
+    const discord = cycle?.targets.discord;
+    if (!discord) return null;
+    let mode: "webhook" | "bot";
+    let destination: string;
+    let thread = false;
+    if (discord.bot) {
+      if (!targetSecrets.has(discord.bot.token)) return null;
+      mode = "bot";
+      destination = `#${discord.bot.channel.trim().replace(/^#/, "")}`;
+      thread = discord.bot.thread;
+    } else if (discord.webhook?.trim()) {
+      const masked = targetSecrets.get(discord.webhook.trim());
+      if (!masked) return null;
+      mode = "webhook";
+      destination = masked;
+    } else {
+      return null;
+    }
+    const commitOp = mine.find(
+      (o) => o.kind === "commit_meeting" && o.state === "done" && o.result?.pushed !== false,
+    );
+    const existingReportUrl = commitOp?.result?.report_url ?? "";
+    const reportLinkPending =
+      !existingReportUrl && summary.commit && summary.pushes && Boolean(info.github);
+    const meetingsPath = cycle?.targets.github?.path ?? "meetings";
+    const reportLink =
+      existingReportUrl ||
+      (reportLinkPending && info.github
+        ? `${webBase(info.api)}/${info.github}/blob/<branch>/${meetingsPath}/${cycleId}/<folder>/report.md`
+        : "");
+    const chat = await drafts.methods.renderReport(meetingId, "chat");
+    const links = mine
+      .filter((o) => o.kind === "create_issue" && o.state === "done" && o.result?.number)
+      .map((o) => `#${o.result!.number}`);
+    const summaryLines = [chat.trimEnd()];
+    if (reportLink) summaryLines.push("", `Full report: ${reportLink}`);
+    if (!thread && links.length > 0) summaryLines.push(`Issues: ${links.join(", ")}`);
+    const messages = [summaryLines.join("\n")];
+    if (thread) {
+      const details: string[] = [];
+      if (links.length > 0) details.push(`Issues: ${links.join(", ")}`);
+      const shots = deps.screenshotCount(meetingId);
+      if (shots > 0)
+        details.push(shots === 1 ? "1 screenshot attached." : `${shots} screenshots attached.`);
+      if (details.length > 0) messages.push(details.join("\n"));
+    }
+    return {
+      mode,
+      destination,
+      text: messages.join("\n\n"),
+      messages,
+      thread,
+      reportLinkPending,
+    };
+  }
+
+  // ----- meeting updates (N-14) -----
+  const itemSignature = (item: DraftItem) =>
+    JSON.stringify({
+      type: item.type,
+      text: item.text,
+      assignees: item.assignEveryone
+        ? []
+        : item.assignees && item.assignees.length > 0
+          ? item.assignees
+          : item.assignee
+            ? [item.assignee]
+            : [],
+      assignEveryone: Boolean(item.assignEveryone),
+      assigneeName: item.assignEveryone ? null : (item.assigneeName ?? null),
+      due: item.due ?? null,
+      section: item.section ?? null,
+    });
+
+  function isUpdateOpRecord(op: OutboxOp): boolean {
+    if (
+      op.opKey.startsWith("report-update:") ||
+      op.opKey.startsWith("discord-update:") ||
+      op.opKey.startsWith("issue-update:")
+    ) {
+      return true;
+    }
+    const p = payloads.get(op.id);
+    return (
+      (op.kind === "create_issue" || op.kind === "export_notion") &&
+      Boolean(p && "snapshot" in p && p.snapshot)
+    );
+  }
+
+  function isOriginalPubOp(op: OutboxOp): boolean {
+    if (isUpdateOpRecord(op)) return false;
+    if (op.opKey.startsWith("notion:") && /:r\d+$/.test(op.opKey)) return false;
+    return (
+      op.opKey === "commit" ||
+      op.opKey === "discord" ||
+      op.opKey.startsWith("issue:") ||
+      op.opKey.startsWith("status:") ||
+      op.opKey.startsWith("notion:")
+    );
+  }
+
+  function updateSeqOfKey(key: string): number {
+    for (const prefix of ["report-update:", "discord-update:", "issue-update:"]) {
+      if (key.startsWith(prefix)) {
+        const rest = key.slice(prefix.length);
+        const n = Number(rest.split(":")[0]);
+        return Number.isFinite(n) ? n : 0;
+      }
+    }
+    return 0;
+  }
+
+  function checkUpdateBusy(mine: OutboxOp[]): {
+    code: "update_in_progress" | "publication_in_progress" | "publishing_now";
+    message: string;
+  } | null {
+    if (mine.some((o) => o.state === "running" && isUpdateOpRecord(o))) {
+      return {
+        code: "update_in_progress",
+        message: "an update is already being sent; wait for it to finish",
+      };
+    }
+    if (mine.some((o) => o.state === "running" && isOriginalPubOp(o))) {
+      return {
+        code: "publication_in_progress",
+        message: "the meeting is still being published; wait for it to finish",
+      };
+    }
+    if (mine.some((o) => o.state === "running")) {
+      return {
+        code: "publishing_now",
+        message: "something is being sent for this meeting; wait for it to finish",
+      };
+    }
+    if (mine.some((o) => o.state === "queued" && isOriginalPubOp(o))) {
+      return {
+        code: "publication_in_progress",
+        message: "the meeting is still being published; wait for it to finish",
+      };
+    }
+    return null;
+  }
+
+  interface PlannedUpdateOp {
+    kind: OpKind;
+    target: OpTarget;
+    opKey: string;
+    label: string;
+    payload: Payload;
+    afterReport?: boolean;
+  }
+
+  function buildUpdatePlan(
+    meetingId: string,
+    view: DraftView,
+  ): {
+    preview: UpdatePreview | null;
+    seq: number;
+    meetingLine: string;
+    plannedOps: PlannedUpdateOp[];
+    cancelIds: number[];
+  } {
+    const origSnap = snapshots.get(meetingId);
+    if (!origSnap) {
+      return { preview: null, seq: 1, meetingLine: "", plannedOps: [], cancelIds: [] };
+    }
+    const mine = opsOfMeeting(meetingId);
+    const liveSnapOp = mine
+      .filter(
+        (o) =>
+          isUpdateOpRecord(o) &&
+          (o.state === "queued" || o.state === "running" || o.state === "done"),
+      )
+      .filter((o) => {
+        const p = payloads.get(o.id);
+        return Boolean(p && "snapshot" in p && p.snapshot);
+      })
+      .sort((a, b) => b.id - a.id)[0];
+    const liveSnapPayload = liveSnapOp ? payloads.get(liveSnapOp.id) : undefined;
+    const baseSnapKey =
+      liveSnapPayload && "snapshot" in liveSnapPayload ? liveSnapPayload.snapshot : undefined;
+    const baselineSnap = (baseSnapKey ? updateSnapshots.get(baseSnapKey) : undefined) ?? origSnap;
+
+    // Also account for legacy report-only updates (no snapshot field).
+    const legacyReportOp = mine
+      .filter(
+        (o) =>
+          o.opKey.startsWith("report-update:") &&
+          (o.state === "queued" || o.state === "running" || o.state === "done"),
+      )
+      .sort((a, b) => updateSeqOfKey(b.opKey) - updateSeqOfKey(a.opKey))[0];
+    const legacyPayload = legacyReportOp ? payloads.get(legacyReportOp.id) : undefined;
+    const baselineReport =
+      legacyReportOp &&
+      legacyPayload?.kind === "report-update" &&
+      !legacyPayload.snapshot &&
+      (!liveSnapOp || legacyReportOp.id > liveSnapOp.id)
+        ? legacyPayload.markdown
+        : baselineSnap.markdown;
+
+    const currentDraft = view.draft;
+    const baseDraft = baselineSnap.draft;
+    const baseTasks = new Map(
+      baseDraft.items.filter((i) => i.type === "task").map((i) => [i.id, itemSignature(i)]),
+    );
+    const currTasks = new Map(
+      currentDraft.items.filter((i) => i.type === "task").map((i) => [i.id, itemSignature(i)]),
+    );
+    const tasksAdded: string[] = [];
+    const tasksChanged: string[] = [];
+    for (const item of currentDraft.items.filter((i) => i.type === "task")) {
+      const prev = baseTasks.get(item.id);
+      if (prev === undefined) tasksAdded.push(item.id);
+      else if (prev !== currTasks.get(item.id)) tasksChanged.push(item.id);
+    }
+    const tasksRemoved: string[] = [];
+    for (const item of baseDraft.items.filter((i) => i.type === "task")) {
+      if (!currTasks.has(item.id)) tasksRemoved.push(item.id);
+    }
+    const baseOther = baseDraft.items
+      .filter((i) => i.type !== "task")
+      .map((i) => `${i.id}:${itemSignature(i)}`);
+    const currOther = currentDraft.items
+      .filter((i) => i.type !== "task")
+      .map((i) => `${i.id}:${itemSignature(i)}`);
+    const otherChanged =
+      baseDraft.date !== currentDraft.date ||
+      baseDraft.summary !== currentDraft.summary ||
+      JSON.stringify(baseDraft.sections) !== JSON.stringify(currentDraft.sections) ||
+      baseDraft.mode !== currentDraft.mode ||
+      JSON.stringify(baseOther) !== JSON.stringify(currOther);
+    const reportChanged = view.reportEdited && baselineReport !== view.reportMarkdown;
+
+    const differs =
+      reportChanged ||
+      tasksChanged.length > 0 ||
+      tasksAdded.length > 0 ||
+      tasksRemoved.length > 0 ||
+      otherChanged;
+
+    const superseded = mine.filter(
+      (o) => isUpdateOpRecord(o) && (o.state === "queued" || o.state === "failed"),
+    );
+    const carry = differs || superseded.some((o) => o.state === "failed");
+    const carried = {
+      report: false,
+      discord: false,
+      issuesUpdated: [] as string[],
+      issuesCreated: [] as string[],
+      notion: [] as string[],
+    };
+    if (carry) {
+      for (const o of superseded) {
+        if (o.opKey.startsWith("report-update:")) carried.report = true;
+        else if (o.opKey.startsWith("discord-update:")) carried.discord = true;
+        else if (o.opKey.startsWith("issue-update:")) {
+          const itemId = o.opKey.split(":")[2];
+          if (itemId && currTasks.has(itemId) && !carried.issuesUpdated.includes(itemId))
+            carried.issuesUpdated.push(itemId);
+        } else if (o.kind === "create_issue") {
+          const itemId = o.opKey.slice("issue:".length);
+          if (itemId && currTasks.has(itemId) && !carried.issuesCreated.includes(itemId))
+            carried.issuesCreated.push(itemId);
+        } else if (o.kind === "export_notion") {
+          const itemId = o.opKey.slice("notion:".length).split(":")[0];
+          if (itemId && currTasks.has(itemId) && !carried.notion.includes(itemId))
+            carried.notion.push(itemId);
+        }
+      }
+    }
+    const pendingOps =
+      carried.report ||
+      carried.discord ||
+      carried.issuesUpdated.length > 0 ||
+      carried.issuesCreated.length > 0 ||
+      carried.notion.length > 0;
+    const diff: UpdateDiff = {
+      reportChanged,
+      tasksChanged,
+      tasksAdded,
+      tasksRemoved,
+      otherChanged,
+      pendingOps,
+    };
+
+    const seq = Math.max(0, ...mine.map((o) => updateSeqOfKey(o.opKey))) + 1;
+    const baseTitle =
+      currentDraft.language === "pl"
+        ? `Aktualizacja spotkania z ${currentDraft.date}`
+        : `Update to the meeting from ${currentDraft.date}`;
+    const origDate = origSnap.draft.date;
+    const title =
+      origDate && origDate !== currentDraft.date
+        ? `${baseTitle} (published as ${origDate})`
+        : baseTitle;
+    const cycleId = currentDraft.cycle;
+    const cycle = cycles.cycle(cycleId);
+    const word = currentDraft.language === "pl" ? "Spotkanie" : "Meeting";
+    const mline = `${cycle?.name ?? cycleId} - ${word} ${cycleId} ${currentDraft.date}`;
+    const busy = checkUpdateBusy(mine);
+
+    const plannedOps: PlannedUpdateOp[] = [];
+    const lines: UpdateTargetLine[] = [];
+    const targetsOut: PublishTargetName[] = [];
+    const notes: string[] = [];
+    const blocks: PlanBlock[] = [];
+    const pushTarget = (t: PublishTargetName) => {
+      if (!targetsOut.includes(t)) targetsOut.push(t);
+    };
+
+    const hasChanges = differs || pendingOps;
+    if (!hasChanges) {
+      return {
+        preview: {
+          unsentChanges: false,
+          diff,
+          title,
+          targets: [],
+          lines: [],
+          blocks: [],
+          notes: [],
+          busyCode: busy?.code ?? null,
+          busyMessage: busy?.message ?? null,
+        },
+        seq,
+        meetingLine: mline,
+        plannedOps: [],
+        cancelIds: [],
+      };
+    }
+
+    const info = repoInfo(cycleId);
+    const tViews = targetViews(cycleId);
+    const targetView = (t: PublishTargetName) => tViews.find((x) => x.target === t)!;
+    const commitDone = mine.some(
+      (o) => o.opKey === "commit" && o.state === "done" && o.result?.pushed !== false,
+    );
+    const commitFailed = mine.some((o) => o.opKey === "commit" && o.state === "failed");
+    const anyIssueDone = mine.some((o) => o.kind === "create_issue" && o.state === "done");
+    const discordDone = mine.some((o) => o.opKey === "discord" && o.state === "done");
+    const discordFailed = mine.some((o) => o.opKey === "discord" && o.state === "failed");
+    const notionDone =
+      mine.some((o) => o.kind === "export_notion" && o.state === "done") ||
+      [...notionRefs.keys()].some((k) => k.startsWith(`${meetingId}:`));
+    const notionFailed =
+      !notionDone && mine.some((o) => o.kind === "export_notion" && o.state === "failed");
+
+    const tasksAffected =
+      tasksChanged.length > 0 || tasksAdded.length > 0 || tasksRemoved.length > 0;
+    const snapKey = `update:${meetingId}:${seq}`;
+
+    // GitHub report
+    const ghView = targetView("github");
+    if (commitFailed) {
+      notes.push(
+        "GitHub was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
+      );
+    } else if (commitDone && (reportChanged || tasksAffected || otherChanged || carried.report)) {
+      if (!ghView.available) {
+        notes.push(
+          ghView.configured
+            ? "github is off in project settings: the updated report stays on this computer"
+            : "connect a GitHub repository first: the updated report stays on this computer",
+        );
+      } else {
+        const stem = seq === 1 ? "report-update" : `report-update-${seq}`;
+        plannedOps.push({
+          kind: "commit_correction",
+          target: "github",
+          opKey: `report-update:${seq}`,
+          label: "Add the updated report to the repository",
+          payload: {
+            kind: "report-update",
+            seq,
+            markdown: view.reportMarkdown,
+            title,
+            meetingLine: mline,
+            snapshot: snapKey,
+          },
+        });
+        pushTarget("github");
+        lines.push({
+          target: "github",
+          line: `Add ${stem}.md to the repository${info.repo.remote !== null ? " and push" : ""}`,
+        });
+      }
+    }
+
+    // GitHub issues
+    const issuesOn = cycle?.targets.github?.issues !== false;
+    const issuesEligible =
+      (commitDone || anyIssueDone) && ghView.available && issuesOn && Boolean(info.github);
+    if (
+      issuesEligible &&
+      (tasksAffected || carried.issuesUpdated.length > 0 || carried.issuesCreated.length > 0)
+    ) {
+      const updatedTitles: string[] = [];
+      const createdTitles: string[] = [];
+      const people = cycle?.participants ?? [];
+      for (const item of currentDraft.items.filter((i) => i.type === "task")) {
+        const isChanged = tasksChanged.includes(item.id) || carried.issuesUpdated.includes(item.id);
+        const isAdded = tasksAdded.includes(item.id) || carried.issuesCreated.includes(item.id);
+        if (!isChanged && !isAdded) continue;
+        const origKey = `issue:${item.id}`;
+        const origOp = mine.find((o) => o.opKey === origKey);
+        const origDone = origOp?.state === "done";
+        const login = people.find((p) => p.id === item.assignee)?.github ?? null;
+        if (origDone && isChanged) {
+          updatedTitles.push(item.text);
+          plannedOps.push({
+            kind: "create_issue",
+            target: "issues",
+            opKey: `issue-update:${seq}:${item.id}`,
+            label: `Update the issue: ${item.text}`,
+            payload: {
+              kind: "issue",
+              itemId: item.id,
+              title: item.text,
+              assignee: login,
+              due: item.due,
+              snapshot: snapKey,
+            },
+            afterReport: true,
+          });
+        } else if (
+          !origDone &&
+          (isAdded || carried.issuesCreated.includes(item.id)) &&
+          commitDone
+        ) {
+          createdTitles.push(item.text);
+          plannedOps.push({
+            kind: "create_issue",
+            target: "issues",
+            opKey: origKey,
+            label: `Create the issue: ${item.text}`,
+            payload: {
+              kind: "issue",
+              itemId: item.id,
+              title: item.text,
+              assignee: login,
+              due: item.due,
+              snapshot: snapKey,
+            },
+            afterReport: true,
+          });
+        }
+      }
+      if (updatedTitles.length > 0) {
+        pushTarget("github");
+        lines.push({
+          target: "issues",
+          line:
+            updatedTitles.length === 1
+              ? `Update 1 GitHub issue: ${updatedTitles[0]}`
+              : `Update ${updatedTitles.length} GitHub issues`,
+        });
+      }
+      if (createdTitles.length > 0) {
+        pushTarget("github");
+        lines.push({
+          target: "issues",
+          line:
+            createdTitles.length === 1
+              ? `Create 1 GitHub issue: ${createdTitles[0]}`
+              : `Create ${createdTitles.length} GitHub issues`,
+        });
+      }
+    }
+    if (commitDone || anyIssueDone) {
+      for (const removedId of tasksRemoved) {
+        const doneOp = mine
+          .filter(
+            (o) =>
+              o.kind === "create_issue" &&
+              o.state === "done" &&
+              (o.opKey === `issue:${removedId}` || o.opKey.endsWith(`:${removedId}`)),
+          )
+          .sort((a, b) => b.id - a.id)[0];
+        const num = doneOp?.result?.number;
+        if (num) notes.push(`issue #${num} stays open on GitHub`);
+      }
+    }
+
+    // Notion
+    const notionView = targetView("notion");
+    if (notionFailed) {
+      notes.push(
+        "Notion was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
+      );
+    } else if (notionDone && (tasksAffected || carried.notion.length > 0)) {
+      const notion = cycle?.targets.notion;
+      if (!notionView.available || !notion) {
+        notes.push(
+          notionView.configured
+            ? "notion is off in project settings: Notion is not updated"
+            : "configure a Notion database first: Notion is not updated",
+        );
+      } else if (!targetSecrets.has(notion.token)) {
+        blocks.push({
+          code: "notion_token_missing",
+          message:
+            "No Notion integration token is stored for this project: add it in the publishing settings.",
+          visibility: null,
+        });
+      } else {
+        let updated = 0;
+        let added = 0;
+        const tempSnap: Snapshot = { ...origSnap, draft: currentDraft };
+        for (const item of currentDraft.items.filter((i) => i.type === "task")) {
+          const isChanged = tasksChanged.includes(item.id) || carried.notion.includes(item.id);
+          const isAdded = tasksAdded.includes(item.id);
+          if (!isChanged && !isAdded) continue;
+          const task = buildNotionTask(tempSnap, item.id);
+          if (!task) continue;
+          const baseKey = `notion:${item.id}`;
+          let opKey = baseKey;
+          if (mine.some((o) => o.opKey === baseKey)) {
+            let run = 2;
+            while (mine.some((o) => o.opKey === `${baseKey}:r${run}`)) run += 1;
+            opKey = `${baseKey}:r${run}`;
+          }
+          plannedOps.push({
+            kind: "export_notion",
+            target: "notion",
+            opKey,
+            label: isChanged
+              ? `Update the task in Notion: ${item.text}`
+              : `Export the task to Notion: ${item.text}`,
+            payload: { kind: "notion", itemId: item.id, task, snapshot: snapKey },
+          });
+          if (isChanged) updated += 1;
+          else added += 1;
+        }
+        if (updated + added > 0) {
+          pushTarget("notion");
+          const total = updated + added;
+          const line =
+            added === 0
+              ? `Update ${updated} ${updated === 1 ? "task" : "tasks"} in Notion`
+              : updated === 0
+                ? `Export ${added} new ${added === 1 ? "task" : "tasks"} to Notion`
+                : `Update ${total} tasks in Notion`;
+          lines.push({ target: "notion", line });
+        }
+        for (const removedId of tasksRemoved) {
+          notes.push(`Notion page for removed task ${removedId} stays in Notion`);
+        }
+      }
+    }
+
+    // Discord
+    const discordView = targetView("discord");
+    if (discordFailed) {
+      notes.push(
+        "Discord was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
+      );
+    } else if (discordDone && (differs || carried.discord)) {
+      const discord = cycle?.targets.discord;
+      if (!discordView.available || !discord) {
+        notes.push(
+          discordView.configured
+            ? "discord is off in project settings: Discord is not updated"
+            : "configure a Discord webhook or bot channel first: Discord is not updated",
+        );
+      } else if (discord.bot) {
+        if (!targetSecrets.has(discord.bot.token)) {
+          blocks.push({
+            code: "discord_bot_token_missing",
+            message:
+              "No Discord bot token is stored for this project: add it in the publishing settings.",
+            visibility: null,
+          });
+        } else {
+          plannedOps.push({
+            kind: "edit_discord",
+            target: "discord",
+            opKey: `discord-update:${seq}`,
+            label: "Post the meeting update to Discord",
+            payload: {
+              kind: "discord-update",
+              seq,
+              snapshot: snapKey,
+              title,
+              meetingLine: mline,
+              reference: "",
+              bot: structuredClone(discord.bot),
+            },
+            afterReport: true,
+          });
+          pushTarget("discord");
+          lines.push({
+            target: "discord",
+            line: discord.bot.editOnCorrection
+              ? "Post update to Discord and edit the summary message"
+              : "Post update message to Discord",
+          });
+        }
+      } else if (discord.webhook && targetSecrets.has(discord.webhook.trim())) {
+        plannedOps.push({
+          kind: "edit_discord",
+          target: "discord",
+          opKey: `discord-update:${seq}`,
+          label: "Post the meeting update to Discord",
+          payload: {
+            kind: "discord-update",
+            seq,
+            snapshot: snapKey,
+            title,
+            meetingLine: mline,
+            reference: discord.webhook.trim(),
+            bot: null,
+          },
+          afterReport: true,
+        });
+        pushTarget("discord");
+        lines.push({ target: "discord", line: "Post update message to Discord" });
+      }
+    }
+
+    // Public-repo gate
+    const toRepo = plannedOps.some((o) => o.target === "github" || o.target === "issues");
+    if (toRepo && info.repo.remote !== null && !info.confirmed && info.visibility !== "private") {
+      blocks.push({
+        code: "public_repo_unconfirmed",
+        message: `The repository is ${info.visibility}, so what is published is visible to everybody: confirm publishing to it first.`,
+        visibility: info.visibility,
+      });
+    }
+
+    const cancelIds = superseded.map((o) => o.id);
+    return {
+      preview: {
+        unsentChanges: hasChanges && plannedOps.length > 0,
+        diff,
+        title,
+        targets: targetsOut,
+        lines,
+        blocks,
+        notes,
+        busyCode: busy?.code ?? null,
+        busyMessage: busy?.message ?? null,
+      },
+      seq,
+      meetingLine: mline,
+      plannedOps,
+      cancelIds,
+    };
+  }
+
+  async function publishMeetingUpdate(meetingId: string): Promise<MeetingUpdateResult> {
+    const view = await drafts.methods.getDraft(meetingId);
+    const cycleId = view.draft.cycle;
+    if (cycleId === "_inbox")
+      fail("inbox", "Meetings of the Inbox stay on this computer and are not published.");
+    if (!isLocked(meetingId))
+      fail("not_published", "The meeting is not published yet: publish it first.");
+    const built = buildUpdatePlan(meetingId, view);
+    const preview = built.preview;
+    if (!preview) fail("not_published", "The meeting is not published yet: publish it first.");
+    if (preview!.busyCode) fail(preview!.busyCode, preview!.busyMessage ?? "Busy.");
+    if (preview!.blocks.length > 0) fail(preview!.blocks[0].code, preview!.blocks[0].message);
+    if (built.plannedOps.length === 0) {
+      return {
+        queued: 0,
+        upToDate: true,
+        targets: [],
+        title: preview!.title,
+        notes: preview!.notes,
+        plan: await plan(meetingId),
+      };
+    }
+    const info = repoInfo(cycleId);
+    const snapKey = `update:${meetingId}:${built.seq}`;
+    updateSnapshots.set(snapKey, {
+      draft: structuredClone(view.draft),
+      cycleId,
+      github: info.github,
+      api: info.api,
+      markdown: view.reportMarkdown,
+      chat: await drafts.methods.renderReport(meetingId, "chat"),
+      screenshots: 0,
+    });
+    const now = deps.now();
+    for (const id of built.cancelIds) {
+      const o = ops.find((x) => x.id === id);
+      if (o && (o.state === "queued" || o.state === "failed")) {
+        o.state = "cancelled";
+        o.nextAttemptUnixMs = null;
+        o.updatedUnixMs = now;
+      }
+    }
+    const mine = opsOfMeeting(meetingId);
+    const commitId =
+      mine.find((o) => o.kind === "commit_meeting" && o.state !== "cancelled")?.id ?? null;
+    const prevReportId =
+      mine
+        .filter(
+          (o) =>
+            o.opKey.startsWith("report-update:") && (o.state === "running" || o.state === "done"),
+        )
+        .sort((a, b) => updateSeqOfKey(b.opKey) - updateSeqOfKey(a.opKey))[0]?.id ?? null;
+
+    let reportOpId: number | null = null;
+    let queued = 0;
+    for (const planned of built.plannedOps) {
+      const afterId = planned.opKey.startsWith("report-update:")
+        ? (prevReportId ?? commitId)
+        : planned.afterReport
+          ? reportOpId
+          : null;
+      const res = queue(
+        meetingId,
+        planned.kind,
+        planned.target,
+        planned.opKey,
+        planned.label,
+        planned.payload,
+        afterId,
+      );
+      if (planned.opKey.startsWith("report-update:")) reportOpId = res.op.id;
+      if (res.created) queued += 1;
+    }
+    if (queued > 0) {
+      pump();
+      emit();
+    }
+    return {
+      queued,
+      upToDate: queued === 0,
+      targets: preview!.targets,
+      title: preview!.title,
+      notes: preview!.notes,
+      plan: await plan(meetingId),
     };
   }
 
@@ -2047,6 +2915,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     listCorrections,
     addCorrection,
     publishCorrections,
+    publishMeetingUpdate,
     publishReportUpdate,
     deleteCorrection,
     onOutboxChanged: (cb): Promise<Unsubscribe> => {
@@ -2112,5 +2981,5 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     },
   };
 
-  return { methods, hooks, isLocked, refreshIssues };
+  return { methods, hooks, isLocked, isSending, reservedItemIds, refreshIssues };
 }
