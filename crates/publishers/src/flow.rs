@@ -36,6 +36,7 @@ use crate::plan::{
     DISCORD_KEY, DISCORD_POST_REF_KEY,
 };
 use crate::rules::{PublishTarget, TargetRules, Trigger};
+use crate::update::{self, BusyReason, UpdatePlan, UpdatePlanInput};
 
 /// Folder of the snapshots below the meeting folder.
 pub const SNAPSHOT_DIR: &str = "work/publish";
@@ -89,11 +90,22 @@ fn is_key(key: &[String], name: &str) -> bool {
 pub fn freeze(meeting_dir: &Path, input: &SnapshotInput<'_>) -> io::Result<Frozen> {
     let base = meeting_dir.join(SNAPSHOT_DIR);
     fs::create_dir_all(&base)?;
-    let mut n = 1;
-    while base.join(n.to_string()).exists() {
-        n += 1;
-    }
-    let dir = base.join(n.to_string());
+    // The folder is claimed with `create_dir`, which fails when the folder exists, and its number
+    // is above every folder on disk: a snapshot never lands in a folder another one used.
+    let highest = fs::read_dir(&base)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        .max()
+        .unwrap_or(0);
+    let mut n = highest + 1;
+    let dir = loop {
+        let candidate = base.join(n.to_string());
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
     let result = (|| -> io::Result<()> {
         let mut json =
             serde_json::to_vec_pretty(&input.draft.to_value()).map_err(io::Error::other)?;
@@ -838,65 +850,6 @@ pub fn publish_correction(
     Ok(CorrectionOutcome { plan, ops })
 }
 
-/// What the application knows when the edited report of a published meeting is published.
-pub struct PreparedReportUpdate<'a> {
-    pub meeting_id: &'a str,
-    pub meeting_rel: &'a str,
-    pub meeting_date: &'a str,
-    pub ctx: &'a RepoContext,
-    pub report_markdown: &'a str,
-}
-
-/// What publishing the edited report would do, without queueing anything.
-pub fn preview_report_update(
-    env: &dyn Env,
-    store: &Store,
-    p: &PreparedReportUpdate<'_>,
-) -> Result<CorrectionPlan, StoreError> {
-    let facts = repo_facts(env, store, p.ctx)?;
-    let existing = store.list_ops(Some(p.meeting_id))?;
-    let in_repository = meeting_in_repository(store, p.meeting_id, &existing)?;
-    let out_dir = correction_out_dir(p.meeting_rel);
-    Ok(correction::build_report_update(
-        &correction::ReportUpdateInput {
-            meeting_id: p.meeting_id,
-            meeting_date: p.meeting_date,
-            cycle: &p.ctx.cycle,
-            global_rules: env.global_publish_rules(),
-            repo: &facts,
-            existing: &existing,
-            out_dir: &out_dir,
-            in_repository,
-            report_markdown: p.report_markdown,
-        },
-    ))
-}
-
-/// Plans and queues the report update. A refused plan queues nothing; the same report twice
-/// queues one operation.
-pub fn publish_report_update(
-    env: &dyn Env,
-    store: &Store,
-    p: &PreparedReportUpdate<'_>,
-) -> Result<CorrectionOutcome, StartError> {
-    let plan = preview_report_update(env, store, p)?;
-    if plan.is_blocked() {
-        return Err(StartError::Blocked(plan.blocks.clone()));
-    }
-    let mut ops = Vec::new();
-    if !plan.ops.is_empty() {
-        // The new update is the whole report: older ones that did not go out are not needed.
-        let existing = store.list_ops(Some(p.meeting_id))?;
-        for id in correction::superseded_updates(&existing) {
-            store.cancel_op_releasing_dependents(id, env.now_ms())?;
-        }
-    }
-    for op in &plan.ops {
-        ops.push(store.enqueue_op(op, env.now_ms())?);
-    }
-    Ok(CorrectionOutcome { plan, ops })
-}
-
 /// Records that the user confirmed publishing to the repository, with the visibility it has
 /// now, and lets the operations the check had refused run again. Returns the visibility and
 /// the number of operations that were released.
@@ -923,6 +876,315 @@ pub fn confirm_public_repo(
         }
     }
     Ok((facts.visibility, released))
+}
+
+// ----- meeting updates (N-14) ----------------------------------------------------------------
+
+/// What the application knows when updating an already published meeting across its targets.
+pub struct PreparedMeetingUpdate<'a> {
+    pub meeting_id: &'a str,
+    /// The meeting folder, relative to the snapshot root of the environment.
+    pub meeting_rel: &'a str,
+    pub draft: &'a Draft,
+    pub ctx: &'a RepoContext,
+    /// The current rendered GitHub report (override or generated).
+    pub report_md: &'a str,
+    /// Anchor in the published transcript, by item id.
+    pub anchors: &'a BTreeMap<String, String>,
+    /// The report is a hand edit (the report override exists).
+    pub report_edited: bool,
+    /// Update the report file only (the older "update published report" command).
+    pub report_only: bool,
+}
+
+/// What a queued meeting update did.
+pub struct UpdateOutcome {
+    pub plan: UpdatePlan,
+    /// Each operation and whether it is new.
+    pub ops: Vec<(OutboxOp, bool)>,
+    /// Light snapshot frozen for this update group, when operations were queued.
+    pub snapshot_dir: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("an update is already being sent; wait for it to finish")]
+    UpdateInProgress,
+    #[error("the meeting is still being published; wait for it to finish")]
+    PublicationInProgress,
+    #[error("something is being sent for this meeting; wait for it to finish")]
+    Sending,
+    #[error(transparent)]
+    Start(#[from] StartError),
+}
+
+struct UpdateBaseline {
+    draft: Draft,
+    report: String,
+    original_date: String,
+}
+
+fn load_update_baseline(
+    env: &dyn Env,
+    store: &Store,
+    meeting_id: &str,
+    existing: &[OutboxOp],
+) -> Result<Option<UpdateBaseline>, StoreError> {
+    let Some(pub_row) = store.get_publication(meeting_id)? else {
+        return Ok(None);
+    };
+    let root = env.snapshot_root();
+    let orig_dir = root.join(&pub_row.snapshot_dir);
+    let Ok(orig_draft_text) = fs::read_to_string(orig_dir.join("meeting.json")) else {
+        return Ok(None);
+    };
+    let Ok(orig_draft) = Draft::from_json_str(&orig_draft_text) else {
+        return Ok(None);
+    };
+    let orig_report = fs::read_to_string(orig_dir.join("report.md")).unwrap_or_default();
+    let original_date = orig_draft.date.clone();
+
+    let legacy = update::legacy_report_baseline_op(existing);
+    if let Some((snap_id, snap_rel)) = update::baseline_snapshot_op(existing) {
+        let snap_dir = root.join(&snap_rel);
+        let draft = fs::read_to_string(snap_dir.join("meeting.json"))
+            .ok()
+            .and_then(|t| Draft::from_json_str(&t).ok())
+            .unwrap_or(orig_draft);
+        let mut report = fs::read_to_string(snap_dir.join("report.md")).unwrap_or(orig_report);
+        // A report-only update newer than that group is what the repository holds as the report.
+        if let Some((legacy_id, text)) = legacy {
+            if legacy_id > snap_id {
+                report = text;
+            }
+        }
+        return Ok(Some(UpdateBaseline {
+            draft,
+            report,
+            original_date,
+        }));
+    }
+
+    let report = legacy.map(|(_, r)| r).unwrap_or(orig_report);
+    Ok(Some(UpdateBaseline {
+        draft: orig_draft,
+        report,
+        original_date,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_update_plan(
+    env: &dyn Env,
+    p: &PreparedMeetingUpdate<'_>,
+    facts: &RepoFacts,
+    existing: &[OutboxOp],
+    existing_refs: &[ExternalRef],
+    baseline: &UpdateBaseline,
+    in_repository: bool,
+    locally_done: &[String],
+    snapshot_dir: &str,
+) -> UpdatePlan {
+    let discord_mode = p.ctx.cycle.targets.discord.as_ref().and_then(|d| d.mode());
+    let discord_webhook_set =
+        matches!(discord_mode, Some(DiscordMode::Webhook(r)) if env.webhook(r).is_some());
+    let discord_bot_token_set = matches!(
+        discord_mode,
+        Some(DiscordMode::Bot(b)) if env.discord_bot_token(&b.token).is_some()
+    );
+    let notion_token_set = p
+        .ctx
+        .cycle
+        .targets
+        .notion
+        .as_ref()
+        .is_some_and(|n| env.notion_token(&n.token).is_some());
+    let out_dir = correction_out_dir(p.meeting_rel);
+    update::build(&UpdatePlanInput {
+        meeting_id: p.meeting_id,
+        cycle: &p.ctx.cycle,
+        global_rules: env.global_publish_rules(),
+        repo: facts,
+        discord_webhook_set,
+        discord_bot_token_set,
+        notion_token_set,
+        existing,
+        existing_refs,
+        baseline_draft: &baseline.draft,
+        baseline_report: &baseline.report,
+        original_date: Some(&baseline.original_date),
+        current_draft: p.draft,
+        current_report: p.report_md,
+        snapshot_dir,
+        out_dir: &out_dir,
+        in_repository,
+        anchors: p.anchors,
+        locally_done,
+        report_edited: p.report_edited,
+        report_only: p.report_only,
+    })
+}
+
+/// What updating a published meeting would do, reusing pre-fetched repository facts.
+/// Returns `Ok(None)` when no publication snapshot exists on disk.
+pub fn preview_meeting_update_with_facts(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedMeetingUpdate<'_>,
+    facts: &RepoFacts,
+) -> Result<Option<UpdatePlan>, StoreError> {
+    let existing = store.list_ops(Some(p.meeting_id))?;
+    let Some(baseline) = load_update_baseline(env, store, p.meeting_id, &existing)? else {
+        return Ok(None);
+    };
+    let existing_refs = store.list_external_refs(p.meeting_id)?;
+    let in_repository = meeting_in_repository(store, p.meeting_id, &existing)?;
+    let locally_done = locally_done_items(store, &p.ctx.cycle.id, p.meeting_id)?;
+    Ok(Some(build_update_plan(
+        env,
+        p,
+        facts,
+        &existing,
+        &existing_refs,
+        &baseline,
+        in_repository,
+        &locally_done,
+        "",
+    )))
+}
+
+/// What updating a published meeting would do, without freezing or queueing anything.
+pub fn preview_meeting_update(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedMeetingUpdate<'_>,
+) -> Result<Option<UpdatePlan>, StoreError> {
+    let facts = repo_facts(env, store, p.ctx)?;
+    preview_meeting_update_with_facts(env, store, p, &facts)
+}
+
+/// Freezes a light snapshot (`images: &[]`, `transcript_md: None`), supersedes any queued or
+/// failed operations of earlier update groups, and enqueues the planned update operations.
+/// Leaves the `publication` row unchanged; cleans up the frozen snapshot on error.
+pub fn publish_meeting_update(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedMeetingUpdate<'_>,
+) -> Result<UpdateOutcome, UpdateError> {
+    let existing = store
+        .list_ops(Some(p.meeting_id))
+        .map_err(StartError::Store)?;
+    match update::check_busy(&existing) {
+        Ok(()) => {}
+        Err(BusyReason::UpdateInProgress) => return Err(UpdateError::UpdateInProgress),
+        Err(BusyReason::PublicationInProgress) => return Err(UpdateError::PublicationInProgress),
+        Err(BusyReason::Sending) => return Err(UpdateError::Sending),
+    }
+    let baseline = load_update_baseline(env, store, p.meeting_id, &existing)
+        .map_err(StartError::Store)?
+        .ok_or_else(|| {
+            StartError::Files("the publication snapshot of the meeting is missing".into())
+        })?;
+    let facts = repo_facts(env, store, p.ctx).map_err(StartError::Store)?;
+    let existing_refs = store
+        .list_external_refs(p.meeting_id)
+        .map_err(StartError::Store)?;
+    let in_repository =
+        meeting_in_repository(store, p.meeting_id, &existing).map_err(StartError::Store)?;
+    let locally_done =
+        locally_done_items(store, &p.ctx.cycle.id, p.meeting_id).map_err(StartError::Store)?;
+
+    let preview = build_update_plan(
+        env,
+        p,
+        &facts,
+        &existing,
+        &existing_refs,
+        &baseline,
+        in_repository,
+        &locally_done,
+        "",
+    );
+    if !preview.diff.has_changes() {
+        return Ok(UpdateOutcome {
+            plan: preview,
+            ops: Vec::new(),
+            snapshot_dir: None,
+        });
+    }
+    if preview.is_blocked() {
+        return Err(StartError::Blocked(preview.blocks).into());
+    }
+    if preview.ops.is_empty() {
+        return Ok(UpdateOutcome {
+            plan: preview,
+            ops: Vec::new(),
+            snapshot_dir: None,
+        });
+    }
+
+    // Freeze a light snapshot (no transcript, no screenshots) for this update group. A
+    // report-only update has none: it is not a version of the tasks, so it must not become the
+    // baseline the tasks are compared with.
+    let (plan, frozen_dir, snapshot_rel) = if p.report_only {
+        (preview, None, String::new())
+    } else {
+        let frozen = freeze(
+            &env.snapshot_root().join(p.meeting_rel),
+            &SnapshotInput {
+                draft: p.draft,
+                report_md: p.report_md,
+                transcript_md: None,
+                images: &[],
+            },
+        )
+        .map_err(|e| StartError::Files(e.to_string()))?;
+        let snapshot_rel = format!(
+            "{}/{SNAPSHOT_DIR}/{}",
+            p.meeting_rel.trim_end_matches('/'),
+            frozen.n
+        );
+        let plan = build_update_plan(
+            env,
+            p,
+            &facts,
+            &existing,
+            &existing_refs,
+            &baseline,
+            in_repository,
+            &locally_done,
+            &snapshot_rel,
+        );
+        (plan, Some(frozen.dir), snapshot_rel)
+    };
+    let discard_snapshot = |dir: &Option<PathBuf>| {
+        if let Some(dir) = dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    };
+    if plan.is_blocked() {
+        discard_snapshot(&frozen_dir);
+        return Err(StartError::Blocked(plan.blocks).into());
+    }
+
+    // Cancelling the earlier operations whose work moved into this group and queueing it is a
+    // single transaction: a failure leaves the outbox as it was. Only then is the frozen folder
+    // removed, because no operation can point to it; once the operations are queued it is never
+    // deleted. Superseded work this group did not re-plan stays queued or failed.
+    let now = env.now_ms();
+    let ops = match store.enqueue_ops_superseding(&plan.cancel_ids, &plan.ops, now) {
+        Ok(ops) => ops,
+        Err(e) => {
+            discard_snapshot(&frozen_dir);
+            return Err(StartError::Store(e).into());
+        }
+    };
+
+    Ok(UpdateOutcome {
+        plan,
+        ops,
+        snapshot_dir: (!snapshot_rel.is_empty()).then_some(snapshot_rel),
+    })
 }
 
 #[cfg(test)]

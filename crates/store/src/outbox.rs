@@ -289,6 +289,64 @@ fn checked(tx: &Transaction<'_>, id: i64, to: OpState) -> Result<OutboxOp> {
     Ok(op)
 }
 
+/// [`Store::enqueue_op`] inside a transaction the caller owns and commits.
+fn enqueue_in(tx: &Transaction<'_>, new: &NewOp, now_ms: i64) -> Result<(OutboxOp, bool)> {
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM outbox WHERE meeting_id = ?1 AND op_key = ?2",
+            params![new.meeting_id, new.op_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let after_id = match &new.after_op_key {
+        None => None,
+        Some(key) => Some(
+            tx.query_row(
+                "SELECT id FROM outbox WHERE meeting_id = ?1 AND op_key = ?2",
+                params![new.meeting_id, key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::Invalid(format!("operation {key} to wait for does not exist"))
+            })?,
+        ),
+    };
+    if let Some(id) = existing {
+        let op = fetch(tx, id)?;
+        if op.state != OpState::Cancelled {
+            return Ok((op, false));
+        }
+        tx.execute(
+            "UPDATE outbox SET state = 'queued', payload = ?2, after_id = ?3, attempts = 0,
+                next_attempt_unix_ms = NULL, last_error = NULL,
+                result = CASE WHEN kind = 'create_issue' AND result LIKE '%\"issue_number\"%'
+                              THEN result ELSE NULL END,
+                updated_unix_ms = ?4 WHERE id = ?1",
+            params![id, new.payload, after_id, now_ms],
+        )?;
+        let op = fetch(tx, id)?;
+        return Ok((op, true));
+    }
+    tx.execute(
+        "INSERT INTO outbox (meeting_id, target, kind, op_key, payload, state, after_id,
+                             created_unix_ms, updated_unix_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?7)",
+        params![
+            new.meeting_id,
+            new.target.as_str(),
+            new.kind.as_str(),
+            new.op_key,
+            new.payload,
+            after_id,
+            now_ms
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    let op = fetch(tx, id)?;
+    Ok((op, true))
+}
+
 impl Store {
     /// Add an operation. When the meeting already has one with the same `op_key` nothing
     /// changes and the existing row is returned with `false`: enqueueing twice is safe. The
@@ -296,60 +354,41 @@ impl Store {
     /// (queued, no attempts, the new payload) and is returned with `true`.
     pub fn enqueue_op(&self, new: &NewOp, now_ms: i64) -> Result<(OutboxOp, bool)> {
         let tx = self.conn.unchecked_transaction()?;
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM outbox WHERE meeting_id = ?1 AND op_key = ?2",
-                params![new.meeting_id, new.op_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let after_id = match &new.after_op_key {
-            None => None,
-            Some(key) => Some(
-                tx.query_row(
-                    "SELECT id FROM outbox WHERE meeting_id = ?1 AND op_key = ?2",
-                    params![new.meeting_id, key],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    StoreError::Invalid(format!("operation {key} to wait for does not exist"))
-                })?,
-            ),
-        };
-        if let Some(id) = existing {
-            let op = fetch(&tx, id)?;
-            if op.state != OpState::Cancelled {
-                return Ok((op, false));
-            }
-            tx.execute(
-                "UPDATE outbox SET state = 'queued', payload = ?2, after_id = ?3, attempts = 0,
-                    next_attempt_unix_ms = NULL, last_error = NULL, result = NULL,
-                    updated_unix_ms = ?4 WHERE id = ?1",
-                params![id, new.payload, after_id, now_ms],
-            )?;
-            let op = fetch(&tx, id)?;
-            tx.commit()?;
-            return Ok((op, true));
-        }
-        tx.execute(
-            "INSERT INTO outbox (meeting_id, target, kind, op_key, payload, state, after_id,
-                                 created_unix_ms, updated_unix_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?7)",
-            params![
-                new.meeting_id,
-                new.target.as_str(),
-                new.kind.as_str(),
-                new.op_key,
-                new.payload,
-                after_id,
-                now_ms
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        let op = fetch(&tx, id)?;
+        let out = enqueue_in(&tx, new, now_ms)?;
         tx.commit()?;
-        Ok((op, true))
+        Ok(out)
+    }
+
+    /// Cancels `cancel_ids` (queued or failed operations; their dependents are released as in
+    /// [`Self::cancel_op_releasing_dependents`]) and enqueues `ops`, all in one transaction: either
+    /// everything happens or nothing does. Operations are enqueued in order, so a later one can
+    /// wait for an earlier one of the same call.
+    pub fn enqueue_ops_superseding(
+        &self,
+        cancel_ids: &[i64],
+        ops: &[NewOp],
+        now_ms: i64,
+    ) -> Result<Vec<(OutboxOp, bool)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in cancel_ids {
+            checked(&tx, id, OpState::Cancelled)?;
+            tx.execute(
+                "UPDATE outbox SET state = 'cancelled', next_attempt_unix_ms = NULL,
+                    updated_unix_ms = ?2 WHERE id = ?1",
+                params![id, now_ms],
+            )?;
+            tx.execute(
+                "UPDATE outbox SET after_id = NULL, updated_unix_ms = ?2
+                 WHERE after_id = ?1 AND state IN ('queued', 'failed')",
+                params![id, now_ms],
+            )?;
+        }
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            out.push(enqueue_in(&tx, op, now_ms)?);
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn get_op(&self, id: i64) -> Result<Option<OutboxOp>> {
@@ -392,9 +431,11 @@ impl Store {
     /// Operations for a target in `skip` stay queued (a host that just refused to connect).
     /// The oldest due operation goes first.
     ///
-    /// A Discord post (`post_discord` only, not an edit of it) also waits while an issue
-    /// operation of the same meeting is queued or running, so that the message can link the
-    /// issues that were created; an issue that failed for good or was cancelled does not
+    /// A Discord post (`post_discord`, and the `discord-update:<n>` message of a meeting update,
+    /// but not a correction edit) also waits while a `create_issue` operation of the same meeting
+    /// is running, or queued with a predecessor that did not fail or get cancelled (one that
+    /// cannot run does not hold it back), so that the message can link the issues that were
+    /// created; an issue that failed for good or was cancelled does not
     /// hold it back.
     pub fn claim_next_op(&self, now_ms: i64, skip: &[OutboxTarget]) -> Result<Option<OutboxOp>> {
         let tx = self.conn.unchecked_transaction()?;
@@ -405,10 +446,15 @@ impl Store {
                    AND (o.next_attempt_unix_ms IS NULL OR o.next_attempt_unix_ms <= ?1)
                    AND (o.after_id IS NULL
                         OR EXISTS (SELECT 1 FROM outbox a WHERE a.id = o.after_id AND a.state = 'done'))
-                   AND (o.kind <> 'post_discord'
+                   AND ((o.kind <> 'post_discord'
+                         AND NOT (o.kind = 'edit_discord' AND o.op_key LIKE 'discord-update:%'))
                         OR NOT EXISTS (SELECT 1 FROM outbox i
-                                       WHERE i.meeting_id = o.meeting_id AND i.target = 'issues'
-                                         AND i.state IN ('queued', 'running')))
+                                       WHERE i.meeting_id = o.meeting_id AND i.kind = 'create_issue'
+                                         AND (i.state = 'running'
+                                              OR (i.state = 'queued'
+                                                  AND NOT EXISTS (SELECT 1 FROM outbox p
+                                                                  WHERE p.id = i.after_id
+                                                                    AND p.state IN ('failed', 'cancelled'))))))
                  ORDER BY o.id",
             )?;
             let rows = stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1217,6 +1263,165 @@ mod tests {
         let post_op = s.claim_next_op(20, &[]).unwrap().unwrap();
         assert_eq!(post_op.op_key, "discord");
         assert_eq!(post_op.meeting_id, "m1");
+    }
+
+    #[test]
+    fn a_discord_update_waits_for_the_issues_but_a_correction_edit_does_not() {
+        let s = store();
+        let issue = new_op(
+            "m1",
+            OutboxTarget::Issues,
+            OutboxKind::CreateIssue,
+            "issue-update:1:i1",
+        );
+        let update = new_op(
+            "m1",
+            OutboxTarget::Discord,
+            OutboxKind::EditDiscord,
+            "discord-update:1",
+        );
+        let correction = new_op(
+            "m1",
+            OutboxTarget::Discord,
+            OutboxKind::EditDiscord,
+            "discord-edit:c1",
+        );
+        let (issue_op, _) = s.enqueue_op(&issue, 1).unwrap();
+        s.enqueue_op(&update, 1).unwrap();
+        s.enqueue_op(&correction, 1).unwrap();
+        // The correction edit is not held back; the update message is, until the issue is done.
+        let first = s.claim_next_op(10, &[]).unwrap().unwrap();
+        assert_eq!(first.id, issue_op.id);
+        let second = s.claim_next_op(10, &[]).unwrap().unwrap();
+        assert_eq!(second.op_key, "discord-edit:c1");
+        assert!(s.claim_next_op(10, &[]).unwrap().is_none());
+        s.complete_op(first.id, "{}", 11).unwrap();
+        let third = s.claim_next_op(12, &[]).unwrap().unwrap();
+        assert_eq!(third.op_key, "discord-update:1");
+    }
+
+    #[test]
+    fn a_discord_update_is_not_held_by_an_issue_op_that_can_never_run() {
+        let s = store();
+        let (failed, _) = s
+            .enqueue_op(
+                &new_op(
+                    "m1",
+                    OutboxTarget::Issues,
+                    OutboxKind::CreateIssue,
+                    "issue:i1",
+                ),
+                1,
+            )
+            .unwrap();
+        // A task-status operation chained behind the failed one stays queued for good.
+        let mut status = new_op(
+            "m1",
+            OutboxTarget::Issues,
+            OutboxKind::SetIssueState,
+            "task-status:1:1:close",
+        );
+        status.after_op_key = Some("issue:i1".into());
+        s.enqueue_op(&status, 1).unwrap();
+        s.enqueue_op(
+            &new_op(
+                "m1",
+                OutboxTarget::Discord,
+                OutboxKind::EditDiscord,
+                "discord-update:1",
+            ),
+            1,
+        )
+        .unwrap();
+        let first = s.claim_next_op(10, &[]).unwrap().unwrap();
+        assert_eq!(first.id, failed.id);
+        s.fail_op(first.id, Failure::Permanent, "no", 10).unwrap();
+        let next = s.claim_next_op(10, &[]).unwrap().unwrap();
+        assert_eq!(next.op_key, "discord-update:1");
+    }
+
+    #[test]
+    fn reviving_a_cancelled_issue_keeps_the_issue_number_it_had_found() {
+        let s = store();
+        let new = new_op(
+            "m1",
+            OutboxTarget::Issues,
+            OutboxKind::CreateIssue,
+            "issue:i1",
+        );
+        let (op, _) = s.enqueue_op(&new, 1).unwrap();
+        let claimed = s.claim_next_op(2, &[]).unwrap().unwrap();
+        s.set_op_progress(claimed.id, r#"{"issue_number":7}"#, 3)
+            .unwrap();
+        s.fail_op(claimed.id, transient(), "later", 3).unwrap();
+        s.cancel_op(op.id, 4).unwrap();
+        let (revived, created) = s.enqueue_op(&new, 5).unwrap();
+        assert!(created);
+        assert_eq!(revived.result.as_deref(), Some(r#"{"issue_number":7}"#));
+        // Any other cancelled operation starts over without a result.
+        let other = new_op(
+            "m1",
+            OutboxTarget::Github,
+            OutboxKind::CommitMeeting,
+            "commit",
+        );
+        let (c, _) = s.enqueue_op(&other, 1).unwrap();
+        s.cancel_op(c.id, 2).unwrap();
+        assert!(s.enqueue_op(&other, 3).unwrap().0.result.is_none());
+    }
+
+    #[test]
+    fn superseding_cancels_and_enqueues_in_one_transaction() {
+        let s = store();
+        let (old, _) = s
+            .enqueue_op(
+                &new_op(
+                    "m1",
+                    OutboxTarget::Github,
+                    OutboxKind::CommitCorrection,
+                    "report-update:1",
+                ),
+                1,
+            )
+            .unwrap();
+        let fresh = new_op(
+            "m1",
+            OutboxTarget::Github,
+            OutboxKind::CommitCorrection,
+            "report-update:2",
+        );
+        let mut broken = new_op(
+            "m1",
+            OutboxTarget::Issues,
+            OutboxKind::CreateIssue,
+            "issue-update:2:i1",
+        );
+        broken.after_op_key = Some("does-not-exist".into());
+
+        // The second operation is refused: nothing changes, the old one is still queued.
+        assert!(s
+            .enqueue_ops_superseding(&[old.id], &[fresh.clone(), broken], 5)
+            .is_err());
+        let ops = s.list_ops(Some("m1")).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, OpState::Queued);
+
+        // Without the broken one it goes through, in order, and the old one is cancelled.
+        let mut follower = new_op(
+            "m1",
+            OutboxTarget::Issues,
+            OutboxKind::CreateIssue,
+            "issue-update:2:i1",
+        );
+        follower.after_op_key = Some("report-update:2".into());
+        let out = s
+            .enqueue_ops_superseding(&[old.id], &[fresh, follower], 5)
+            .unwrap();
+        assert!(out.iter().all(|(_, created)| *created));
+        let state_of = |key: &str| s.get_op_by_key("m1", key).unwrap().unwrap().state;
+        assert_eq!(state_of("report-update:1"), OpState::Cancelled);
+        assert_eq!(state_of("report-update:2"), OpState::Queued);
+        assert_eq!(state_of("issue-update:2:i1"), OpState::Queued);
     }
 
     #[test]

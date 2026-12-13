@@ -270,6 +270,23 @@ pub struct RepoPublishDto {
     pub confirmed: bool,
 }
 
+/// Preview of what `publish_meeting_update` would send for an already published meeting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreviewDto {
+    pub unsent_changes: bool,
+    pub diff: publishers::update::UpdateDiff,
+    pub title: String,
+    /// Display targets receiving operations (`github`, `discord`, `notion`).
+    pub targets: Vec<&'static str>,
+    pub lines: Vec<publishers::update::UpdateTargetLine>,
+    pub blocks: Vec<BlockDto>,
+    pub notes: Vec<String>,
+    /// Non-null when an update cannot start right now (`update_in_progress` or `publication_in_progress`).
+    pub busy_code: Option<&'static str>,
+    pub busy_message: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanDto {
@@ -286,6 +303,8 @@ pub struct PlanDto {
     pub new_draft_pending: bool,
     /// The outbox operations of the meeting, in order.
     pub ops: Vec<OutboxOpDto>,
+    /// Preview of unsent edits for an already published meeting (`None` before publication).
+    pub update: Option<UpdatePreviewDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -367,6 +386,9 @@ fn label_of(op: &OutboxOp) -> String {
     let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default();
     match op.kind {
         OutboxKind::CommitMeeting => "Add the report and transcript to the repository".to_string(),
+        OutboxKind::CreateIssue if publishers::correction::is_issue_update_key(&op.op_key) => {
+            format!("Update the issue: {}", text("title"))
+        }
         OutboxKind::CreateIssue => format!("Create the issue: {}", text("title")),
         OutboxKind::SetIssueState => {
             let verb = if payload.get("open").and_then(Value::as_bool) == Some(true) {
@@ -391,7 +413,13 @@ fn label_of(op: &OutboxOp) -> String {
             format!("Add the correction {id} to the repository")
         }
         OutboxKind::CommentCorrection => "Comment the correction on its issue".to_string(),
+        OutboxKind::ExportNotion if publishers::correction::is_notion_reexport_key(&op.op_key) => {
+            format!("Update the task in Notion: {}", text("title"))
+        }
         OutboxKind::ExportNotion => format!("Export the task to Notion: {}", text("title")),
+        OutboxKind::EditDiscord if publishers::correction::is_discord_update_key(&op.op_key) => {
+            "Post the meeting update to Discord".to_string()
+        }
         OutboxKind::EditDiscord => {
             let id = payload
                 .pointer("/correction/id")
@@ -864,6 +892,11 @@ impl Publishing {
         let meeting_id = loaded.draft.meeting_id.clone();
         let ops = self.with_store(|s| s.list_ops(Some(&meeting_id)))?;
         let locked = flow::ops_lock_draft(&ops);
+        let update = if locked {
+            self.build_update_preview(loaded, &facts, &ops)
+        } else {
+            None
+        };
         Ok(PlanDto {
             meeting_id,
             cycle_id: loaded.ctx.cycle.id.clone(),
@@ -881,6 +914,66 @@ impl Publishing {
             locked,
             new_draft_pending: loaded.new_draft_pending,
             ops: ops.iter().map(Into::into).collect(),
+            update,
+        })
+    }
+
+    fn build_update_preview(
+        &self,
+        loaded: &Loaded,
+        facts: &publishers::plan::RepoFacts,
+        ops: &[OutboxOp],
+    ) -> Option<UpdatePreviewDto> {
+        let material = match self.material(loaded) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e.message, "the update preview of a published meeting was not built");
+                return None;
+            }
+        };
+        let prepared = flow::PreparedMeetingUpdate {
+            meeting_id: &loaded.draft.meeting_id,
+            meeting_rel: &loaded.meeting_rel,
+            draft: &loaded.draft,
+            ctx: &loaded.ctx,
+            report_md: &material.report_md,
+            anchors: &material.anchors,
+            report_edited: crate::draft_commands::load_report_override(&loaded.dir)
+                .map(|o| o.is_some())
+                .unwrap_or(false),
+            report_only: false,
+        };
+        let plan = match self.with_store(|s| {
+            flow::preview_meeting_update_with_facts(self.env.as_ref(), s, &prepared, facts)
+        }) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                tracing::warn!(
+                    "the update preview of a published meeting has no publication snapshot"
+                );
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e.message, "the update preview of a published meeting was not built");
+                return None;
+            }
+        };
+        let (busy_code, busy_message) = match publishers::update::check_busy(ops) {
+            Ok(()) => (None, None),
+            Err(reason) => (Some(reason.code()), Some(reason.message().to_string())),
+        };
+        Some(UpdatePreviewDto {
+            // Only what can be sent counts: changes for targets that are off or not connected
+            // are explained by the notes and do not keep the "unsent" mark on.
+            unsent_changes: plan.diff.has_changes() && !plan.ops.is_empty(),
+            diff: plan.diff,
+            title: plan.title,
+            targets: plan.targets,
+            lines: plan.lines,
+            blocks: plan.blocks.iter().map(block_dto).collect(),
+            notes: plan.notes,
+            busy_code,
+            busy_message,
         })
     }
 
@@ -1507,7 +1600,7 @@ pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
 }
 
 mod corrections;
-pub use corrections::{CorrectionsDto, PublishCorrectionsDto, ReportUpdateDto};
+pub use corrections::{CorrectionsDto, MeetingUpdateDto, PublishCorrectionsDto, ReportUpdateDto};
 
 #[cfg(test)]
 mod tests;

@@ -1404,20 +1404,25 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     if (!newest && !view.reportEdited) return { queued: 0, upToDate: true, notes: [] };
     if (!newest && snapshots.get(meetingId)?.markdown === report)
       return { queued: 0, upToDate: true, notes: [] };
+    // The real command sends nothing and says why when the repository cannot take the file.
     const rule = githubRule(cycleId);
     if (rule === "off" || !isGithubConfigured(cycleId))
-      fail(
-        "nothing_to_publish",
-        rule === "off"
-          ? "GitHub is off in project settings: the updated report stays on this computer."
-          : "This meeting was not published to a repository: the updated report stays on this computer.",
-      );
+      return {
+        queued: 0,
+        upToDate: true,
+        notes: [
+          rule === "off"
+            ? "GitHub is off in project settings: the updated report stays on this computer."
+            : "This meeting was not published to a repository: the updated report stays on this computer.",
+        ],
+      };
     const commit = mine.find((o) => o.kind === "commit_meeting" && o.state !== "cancelled");
     if (!commit)
-      fail(
-        "not_in_repository",
-        "The meeting is not in the repository: publish it to GitHub first.",
-      );
+      return {
+        queued: 0,
+        upToDate: true,
+        notes: ["The meeting is not in the repository: publish it to GitHub first."],
+      };
     const lastPayload = newest ? payloads.get(newest.id) : undefined;
     if (
       newest &&

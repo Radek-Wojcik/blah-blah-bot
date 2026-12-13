@@ -13,8 +13,8 @@ use crate::publish_secrets::{
     NotionSchemaDto, PublishingSecretsDto, WebhookCheckDto,
 };
 use crate::publishing::{
-    ConfirmDto, CorrectionsDto, CycleTasksDto, OutboxStateDto, PlanDto, PublishCorrectionsDto,
-    PublishResultDto, ReportUpdateDto,
+    ConfirmDto, CorrectionsDto, CycleTasksDto, MeetingUpdateDto, OutboxStateDto, PlanDto,
+    PublishCorrectionsDto, PublishResultDto, ReportUpdateDto,
 };
 use crate::secrets::Credentials;
 use crate::state::AppState;
@@ -433,6 +433,19 @@ pub async fn publish_corrections(
     })
     .await
     .map_err(join_error)?
+}
+
+/// Publishes unsent edits of an already published meeting across every target that was
+/// published (GitHub report update + issues, Discord update, Notion task updates).
+#[tauri::command]
+pub async fn publish_meeting_update(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<MeetingUpdateDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.publish_meeting_update(&meeting_id))
+        .await
+        .map_err(join_error)?
 }
 
 /// Publishes the edited report of a published meeting as a new file in the meeting's folder

@@ -485,12 +485,145 @@ impl PublishPlan {
 // ----- building -----------------------------------------------------------------------------
 
 /// The spoken assignee outside the project people, trimmed; `None` when it is blank.
-fn outside_assignee(item: &cycle_store::Item) -> Option<String> {
+pub(crate) fn outside_assignee(item: &cycle_store::Item) -> Option<String> {
     item.assignee_name
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .map(str::to_string)
+}
+
+/// The payload of the GitHub issue of one task. Shared by publishing and by meeting updates, so
+/// assignee rules and titles cannot drift apart. `verb` ("created" or "updated") only words the
+/// note about an assignee outside the project people.
+pub(crate) fn issue_payload(
+    cycle: &Cycle,
+    draft: &Draft,
+    item: &cycle_store::Item,
+    anchor: Option<String>,
+    verb: &str,
+    notes: &mut Vec<String>,
+) -> IssuePayload {
+    let mut github_logins: Vec<String> = Vec::new();
+    if item.assign_everyone {
+        for p in &cycle.participants {
+            if let Some(gh) = p.github.as_ref() {
+                if !github_logins.contains(gh) {
+                    github_logins.push(gh.clone());
+                }
+            }
+        }
+    } else {
+        for id in item.effective_assignees() {
+            if let Some(gh) = cycle.participant(id).and_then(|p| p.github.as_ref()) {
+                if !github_logins.contains(gh) {
+                    github_logins.push(gh.clone());
+                }
+            }
+        }
+    }
+    let assignee = github_logins.first().cloned();
+    let assignees = if github_logins.len() > 1 {
+        github_logins
+    } else {
+        Vec::new()
+    };
+    let outside = if item.assign_everyone {
+        None
+    } else {
+        outside_assignee(item)
+    };
+    if let Some(name) = outside.as_deref() {
+        if assignee.is_none() {
+            notes.push(format!(
+                "task {} is assigned to \"{name}\" (not in project people): the GitHub issue will be {verb} unassigned",
+                item.id
+            ));
+        }
+    }
+    // GitHub can only assign real accounts, so a person outside the project people
+    // is named in the issue title (mentions are defused when the issue is written).
+    let title = match outside.as_deref() {
+        Some(name) => format!("{} (@{name})", item.text),
+        None => item.text.clone(),
+    };
+    let source = item.source.as_ref();
+    IssuePayload {
+        cycle: cycle.id.clone(),
+        date: draft.date.clone(),
+        item_id: item.id.clone(),
+        title,
+        assignee,
+        assignees,
+        due: item.due.clone(),
+        time_ms: source.map(|s| s.t_start_ms),
+        quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
+        anchor,
+    }
+}
+
+/// The payload of the Notion page of one task. Shared by publishing, the re-export and meeting
+/// updates.
+pub(crate) fn notion_payload(
+    cycle: &Cycle,
+    draft: &Draft,
+    item: &cycle_store::Item,
+    target: &cycle_store::NotionTarget,
+    anchor: Option<String>,
+) -> NotionPayload {
+    let (assignee_id, assignee_name, assignee_names) = if item.assign_everyone {
+        (
+            None,
+            Some("Everyone".to_string()),
+            vec!["Everyone".to_string()],
+        )
+    } else {
+        let ids = item.effective_assignees();
+        let outside = outside_assignee(item);
+        if ids.is_empty() {
+            let names: Vec<String> = outside.into_iter().collect();
+            let combined = (!names.is_empty()).then(|| names.join(", "));
+            (None, combined, names)
+        } else {
+            let resolved: Vec<(&str, String)> = ids
+                .iter()
+                .filter_map(|id| {
+                    cycle
+                        .participant(id)
+                        .map(|p| (p.id.as_str(), p.name.clone()))
+                })
+                .collect();
+            let primary_id = resolved.first().map(|(id, _)| (*id).to_string());
+            let mut names: Vec<String> = resolved.into_iter().map(|(_, name)| name).collect();
+            // A person outside the project people stays next to the participants.
+            if let Some(name) = outside {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+            let combined_name = (!names.is_empty()).then(|| names.join(", "));
+            (primary_id, combined_name, names)
+        }
+    };
+    let source = item.source.as_ref();
+    NotionPayload {
+        cycle: cycle.id.clone(),
+        cycle_name: cycle.name.clone(),
+        date: draft.date.clone(),
+        item_id: item.id.clone(),
+        title: item.text.clone(),
+        assignee_id,
+        assignee_name,
+        assignee_names,
+        assign_everyone: item.assign_everyone,
+        due: item.due.clone(),
+        time_ms: source.map(|s| s.t_start_ms),
+        quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
+        anchor,
+        token_ref: target.token.clone(),
+        database: target.database.clone(),
+        data_source: target.data_source.clone(),
+    }
 }
 
 fn normalized(text: &str) -> String {
@@ -670,67 +803,16 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 if input.locally_done.contains(&item.id) {
                     continue;
                 }
-                let github_logins: Vec<String> = if item.assign_everyone {
-                    let mut logins = Vec::new();
-                    for p in &input.cycle.participants {
-                        if let Some(gh) = p.github.as_ref() {
-                            if !logins.contains(gh) {
-                                logins.push(gh.clone());
-                            }
-                        }
-                    }
-                    logins
-                } else {
-                    let mut logins = Vec::new();
-                    for id in item.effective_assignees() {
-                        if let Some(gh) =
-                            input.cycle.participant(id).and_then(|p| p.github.as_ref())
-                        {
-                            if !logins.contains(gh) {
-                                logins.push(gh.clone());
-                            }
-                        }
-                    }
-                    logins
-                };
-                let assignee = github_logins.first().cloned();
-                let assignees = if github_logins.len() > 1 {
-                    github_logins
-                } else {
-                    Vec::new()
-                };
-                let outside = if item.assign_everyone {
-                    None
-                } else {
-                    outside_assignee(item)
-                };
-                if let Some(name) = outside.as_deref() {
-                    if assignee.is_none() {
-                        plan.notes.push(format!(
-                            "task {} is assigned to \"{name}\" (not in project people): the GitHub issue will be created unassigned",
-                            item.id
-                        ));
-                    }
-                }
-                // GitHub can only assign real accounts, so a person outside the project people
-                // is named in the issue title (mentions are defused when the issue is written).
-                let title = match outside.as_deref() {
-                    Some(name) => format!("{} (@{name})", item.text),
-                    None => item.text.clone(),
-                };
-                let source = item.source.as_ref();
-                let payload = IssuePayload {
-                    cycle: cycle_id.clone(),
-                    date: date.clone(),
-                    item_id: item.id.clone(),
-                    title: title.clone(),
-                    assignee: assignee.clone(),
-                    assignees,
-                    due: item.due.clone(),
-                    time_ms: source.map(|s| s.t_start_ms),
-                    quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
-                    anchor: anchor(&item.id),
-                };
+                let payload = issue_payload(
+                    input.cycle,
+                    draft,
+                    item,
+                    anchor(&item.id),
+                    "created",
+                    &mut plan.notes,
+                );
+                let title = payload.title.clone();
+                let assignee = payload.assignee.clone();
                 plan.summary.issues.push(PlannedIssue {
                     item_id: item.id.clone(),
                     title,
@@ -794,67 +876,14 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             Some(target) if input.notion_token_set => {
                 let mut exported = 0usize;
                 for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
-                    let (assignee_id, assignee_name, assignee_names) = if item.assign_everyone {
-                        (
-                            None,
-                            Some("Everyone".to_string()),
-                            vec!["Everyone".to_string()],
-                        )
-                    } else {
-                        let ids = item.effective_assignees();
-                        let outside = outside_assignee(item);
-                        if ids.is_empty() {
-                            let names: Vec<String> = outside.into_iter().collect();
-                            let combined = (!names.is_empty()).then(|| names.join(", "));
-                            (None, combined, names)
-                        } else {
-                            let resolved: Vec<(&str, String)> = ids
-                                .iter()
-                                .filter_map(|id| {
-                                    input
-                                        .cycle
-                                        .participant(id)
-                                        .map(|p| (p.id.as_str(), p.name.clone()))
-                                })
-                                .collect();
-                            let primary_id = resolved.first().map(|(id, _)| (*id).to_string());
-                            let mut names: Vec<String> =
-                                resolved.into_iter().map(|(_, name)| name).collect();
-                            // A person outside the project people stays next to the participants.
-                            if let Some(name) = outside {
-                                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                                    names.push(name);
-                                }
-                            }
-                            let combined_name = (!names.is_empty()).then(|| names.join(", "));
-                            (primary_id, combined_name, names)
-                        }
-                    };
-                    let source = item.source.as_ref();
                     let ref_key = notion_ref_key(&item.id);
                     let existing_url = input
                         .existing_refs
                         .iter()
                         .find(|r| r.target == RefTarget::Notion && r.ref_key == ref_key)
                         .and_then(|r| r.url.clone());
-                    let payload = NotionPayload {
-                        cycle: cycle_id.clone(),
-                        cycle_name: input.cycle.name.clone(),
-                        date: date.clone(),
-                        item_id: item.id.clone(),
-                        title: item.text.clone(),
-                        assignee_id,
-                        assignee_name,
-                        assignee_names,
-                        assign_everyone: item.assign_everyone,
-                        due: item.due.clone(),
-                        time_ms: source.map(|s| s.t_start_ms),
-                        quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
-                        anchor: anchor(&item.id),
-                        token_ref: target.token.clone(),
-                        database: target.database.clone(),
-                        data_source: target.data_source.clone(),
-                    };
+                    let payload =
+                        notion_payload(input.cycle, draft, item, target, anchor(&item.id));
                     plan.summary.notion.push(PlannedNotionPage {
                         item_id: item.id.clone(),
                         title: item.text.clone(),

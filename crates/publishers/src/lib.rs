@@ -17,6 +17,7 @@ pub mod notion;
 pub mod outbox;
 pub mod plan;
 pub mod rules;
+pub mod update;
 pub mod webhook;
 
 #[cfg(any(test, feature = "test-support"))]

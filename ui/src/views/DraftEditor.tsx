@@ -2224,7 +2224,7 @@ function ReportPane({
     const result = await backend.publishReportUpdate(meetingId);
     setUpdateStatus(
       result.upToDate
-        ? "The published report already has this text."
+        ? (result.notes[0] ?? "The published report already has this text.")
         : "Report update queued: the whole text goes to the repository as a new file.",
     );
   };
