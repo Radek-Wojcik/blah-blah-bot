@@ -5,3 +5,5 @@ c1913c5cf1535b027364e57b231fe669d06cebf1:benchmarks/src/bbb_bench/proto/p7_proto
 24c29733a73164b9c180345885e88fcaac4c5397:ui/src/ipc/mock-demo.ts:generic-api-key:248
 # False positive: a placeholder string in a test that checks the key is never printed.
 6f80a2bf6121922b33219414fab3e40a0e345831:crates/queue/src/worker.rs:generic-api-key:770
+# False positive: a fake webhook path segment in a test that checks the preview never leaks it.
+e6f12ca360a813edc44d049daba1627d2b3e2703:crates/app/src/publishing/tests.rs:generic-api-key:2794
