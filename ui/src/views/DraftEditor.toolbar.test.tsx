@@ -190,9 +190,12 @@ describe("DraftEditor report toolbar", () => {
     // Switch back to classic report: BUG-35 "Download note (.md)" uses Summary-<Project>-<Date>.md,
     // and BUG-42 Draft header has no duplicate Transcript button.
     const saveNoteSpy = vi.spyOn(backend, "saveMeetingNoteAs");
+    const classicBtn = [...(kindGroup?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent?.trim() === "Classic report",
+    );
+    expect(classicBtn).toBeDefined();
     await act(async () => {
-      kindSelect!.value = "classic";
-      kindSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+      classicBtn!.click();
     });
     await flush();
 
