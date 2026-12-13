@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
-import { dueLabel, sourceLabel } from "../briefing";
-import { isSafeHttpUrl } from "../components/BriefingPanels";
 import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
 import {
   type DraftColumn,
@@ -10,33 +8,18 @@ import {
   ITEM_TYPE_LABELS,
   MODE_LABELS,
   SECTION_ITEM_LIMIT,
-  SHOW_ALL_PERSON_ALL,
-  SHOW_ALL_PERSON_EVERYONE,
-  SHOW_ALL_PERSON_UNASSIGNED,
-  type ShowAllSort,
-  type ShowAllStatusFilter,
   addSection,
-  briefingTaskKeyForItem,
   buildColumns,
-  buildDraftExportXlsx,
   certaintyMark,
-  collectPersonOptions,
-  collectProjectPersonOptions,
-  doneItemIdsFromBriefing,
   dropBefore,
-  exportFileName,
-  filterAndSortProjectTasks,
-  filterAndSortSectionItems,
   formatClock,
   formatSourceSpeaker,
   isIsoDate,
   isUnverified,
-  itemIdForMeetingTask,
   matchPercent,
   moveSection,
   moveTargets,
   orphanedItems,
-  paginateItems,
   removeSection,
   renameSection,
   reorderTarget,
@@ -46,8 +29,6 @@ import {
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type {
-  Briefing,
-  BriefingTask,
   DraftItem,
   DraftSection,
   DraftView,
@@ -66,9 +47,8 @@ import {
 } from "../note-export";
 import { OP_STATE_LABELS, lockedByOps, opsOf, publicRepoBlock } from "../publish";
 import { MODE_HELP, MODE_NAMES, REPORT_MODES } from "../report-gate";
-import { ExternalLink } from "./ExternalLink";
+import { AllItemsPanel } from "./AllItemsPanel";
 import { MarkdownView } from "./MarkdownView";
-import { Modal } from "./Modal";
 import { BuildDraftDialog } from "./ProcessDialogs";
 import { CorrectionsPanel } from "./CorrectionsPanel";
 import { PublicRepoDialog, PublishPanel } from "./PublishPanel";
@@ -114,7 +94,7 @@ function assigneePatch(ids: string[]): { assignee: string | null } | { assignees
   return ids.length > 1 ? { assignees: ids } : { assignee: ids[0] ?? null };
 }
 
-type Pane = "items" | "report";
+type Pane = "items" | "browse" | "report";
 type ReportKind = "classic" | "neutral";
 
 /**
@@ -148,31 +128,6 @@ export function DraftEditor(props: {
     placement: "before" | "after" | null;
   } | null>(null);
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
-  const [expandedColumnKey, setExpandedColumnKey] = useState<string | null>(null);
-  const [showAllQuery, setShowAllQuery] = useState("");
-  const [showAllSort, setShowAllSort] = useState<ShowAllSort>("default");
-  const [showAllPage, setShowAllPage] = useState(1);
-  const [showAllTags, setShowAllTags] = useState<ItemType[]>([]);
-  const [showAllPerson, setShowAllPerson] = useState<string>(SHOW_ALL_PERSON_ALL);
-  const [showAllStatus, setShowAllStatus] = useState<ShowAllStatusFilter>("all");
-  const [showAllScope, setShowAllScope] = useState<"meeting" | "project">("meeting");
-  const [showAllBriefing, setShowAllBriefing] = useState<Briefing | null>(null);
-  const [showAllBriefingLoading, setShowAllBriefingLoading] = useState(false);
-  const [showAllBriefingError, setShowAllBriefingError] = useState<string | null>(null);
-  // Task keys whose done/open change is in flight (buttons are disabled; clicks are ignored).
-  const [pendingTaskKeys, setPendingTaskKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const inFlightTaskKeysRef = useRef<Set<string>>(new Set());
-  // Newest local done/open state per project task key, until the briefing agrees with it.
-  const [projectDoneOverrides, setProjectDoneOverrides] = useState<Record<string, boolean>>({});
-  // Monotonic id of the newest briefing request; older answers are dropped.
-  const briefingRequestRef = useRef(0);
-  const [doneItemIds, setDoneItemIds] = useState<Set<string>>(() => new Set());
-  const [exportOpen, setExportOpen] = useState(false);
-  const [exportKeys, setExportKeys] = useState<string[]>([]);
-  const [exportApplyFilters, setExportApplyFilters] = useState(true);
-  const [exporting, setExporting] = useState(false);
-  const [exportSavedPath, setExportSavedPath] = useState<string | null>(null);
-  const [exportError, setExportError] = useState<string | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const latestColumnsRef = useRef<DraftColumn[]>([]);
   const latestDraftRef = useRef<DraftView["draft"] | null>(null);
@@ -311,314 +266,6 @@ export function DraftEditor(props: {
     latestColumnsRef.current = columns;
     latestDraftRef.current = view?.draft ?? null;
   }, [columns, view]);
-  const expandedColumn = useMemo(
-    () => columns.find((c) => c.key === expandedColumnKey) ?? null,
-    [columns, expandedColumnKey],
-  );
-  // Load project briefing (done-task state + all project tasks) while the Show all modal is open.
-  const draftDate = view?.draft.date ?? "";
-  /**
-   * Reloads the project briefing. Only the newest request may store its answer. `syncDone`
-   * also rebuilds the done set of this meeting's items from the answer.
-   */
-  const refreshShowAllBriefing = useCallback(
-    async (syncDone: boolean): Promise<boolean> => {
-      if (!cycleId) return false;
-      const requestId = ++briefingRequestRef.current;
-      setShowAllBriefingLoading(true);
-      try {
-        const b = await backend.getBriefing(cycleId, false);
-        if (requestId !== briefingRequestRef.current) return false;
-        setShowAllBriefing(b);
-        setShowAllBriefingError(null);
-        if (syncDone) setDoneItemIds(doneItemIdsFromBriefing(b, meetingId, draftDate));
-        // An override the briefing now agrees with is no longer needed.
-        setProjectDoneOverrides((prev) => {
-          const doneNow = new Set(b.done.map((t) => t.id));
-          const kept: Record<string, boolean> = {};
-          for (const [key, value] of Object.entries(prev)) {
-            if (doneNow.has(key) !== value) kept[key] = value;
-          }
-          return Object.keys(kept).length === Object.keys(prev).length ? prev : kept;
-        });
-        return true;
-      } catch (e) {
-        if (requestId === briefingRequestRef.current) setShowAllBriefingError(errorMessage(e));
-        return false;
-      } finally {
-        if (requestId === briefingRequestRef.current) setShowAllBriefingLoading(false);
-      }
-    },
-    [backend, cycleId, meetingId, draftDate],
-  );
-
-  useEffect(() => {
-    if (!expandedColumnKey || !cycleId) return;
-    // Deferred so that the loading flag is not set synchronously inside the effect.
-    const timer = setTimeout(() => void refreshShowAllBriefing(true), 0);
-    return () => {
-      clearTimeout(timer);
-      // A answer that arrives after the dialog closed is dropped.
-      briefingRequestRef.current += 1;
-    };
-  }, [expandedColumnKey, cycleId, refreshShowAllBriefing]);
-
-  const setTaskPending = useCallback((key: string, pending: boolean) => {
-    if (pending) inFlightTaskKeysRef.current.add(key);
-    else inFlightTaskKeysRef.current.delete(key);
-    setPendingTaskKeys(new Set(inFlightTaskKeysRef.current));
-  }, []);
-
-  const toggleTaskDone = useCallback(
-    async (itemId: string, nextDone: boolean) => {
-      const pendingKey = `item:${itemId}`;
-      if (inFlightTaskKeysRef.current.has(pendingKey)) return;
-      setTaskPending(pendingKey, true);
-      setDoneItemIds((prev) => {
-        const next = new Set(prev);
-        if (nextDone) next.add(itemId);
-        else next.delete(itemId);
-        return next;
-      });
-      try {
-        if (!cycleId) return;
-        // A draft key reaches no GitHub issue, so the briefing must be known to pick the key
-        // of the issue or published task: read it first when the dialog has not loaded it yet.
-        let known = showAllBriefing;
-        if (!known) {
-          try {
-            known = await backend.getBriefing(cycleId, false);
-          } catch {
-            known = null;
-          }
-        }
-        const taskKey = briefingTaskKeyForItem(known, meetingId, itemId, draftDate);
-        try {
-          await backend.setTaskDone(cycleId, taskKey, nextDone);
-        } catch (e) {
-          setError(errorMessage(e));
-          // The change may be saved locally even though the GitHub sync failed: show what the
-          // store holds, and only when it cannot be read take the optimistic change back.
-          const reloaded = await refreshShowAllBriefing(true);
-          if (!reloaded) {
-            setDoneItemIds((prev) => {
-              const reverted = new Set(prev);
-              if (nextDone) reverted.delete(itemId);
-              else reverted.add(itemId);
-              return reverted;
-            });
-          }
-          return;
-        }
-        // Keep the optimistic state if the refresh fails.
-        await refreshShowAllBriefing(false);
-      } finally {
-        setTaskPending(pendingKey, false);
-      }
-    },
-    [
-      backend,
-      cycleId,
-      meetingId,
-      draftDate,
-      showAllBriefing,
-      refreshShowAllBriefing,
-      setTaskPending,
-    ],
-  );
-
-  const toggleProjectTaskDone = useCallback(
-    async (task: BriefingTask, nextDone: boolean) => {
-      if (!cycleId) return;
-      const pendingKey = `task:${task.id}`;
-      if (inFlightTaskKeysRef.current.has(pendingKey)) return;
-      setTaskPending(pendingKey, true);
-      setError(null);
-      const itemId = itemIdForMeetingTask(task, meetingId, draftDate);
-      try {
-        await backend.setTaskDone(cycleId, task.id, nextDone);
-        // The change is saved. A reopened issue stays closed in the briefing until its
-        // synchronisation ran, so the click is remembered until the briefing agrees.
-        setProjectDoneOverrides((prev) => ({ ...prev, [task.id]: nextDone }));
-        if (itemId) {
-          setDoneItemIds((prev) => {
-            const next = new Set(prev);
-            if (nextDone) next.add(itemId);
-            else next.delete(itemId);
-            return next;
-          });
-        }
-      } catch (e) {
-        setError(errorMessage(e));
-      } finally {
-        await refreshShowAllBriefing(false);
-        setTaskPending(pendingKey, false);
-      }
-    },
-    [backend, cycleId, meetingId, draftDate, refreshShowAllBriefing, setTaskPending],
-  );
-
-  const isTasksShowAll = Boolean(
-    cycleId &&
-    expandedColumn &&
-    (expandedColumn.type === "task" ||
-      expandedColumn.items.some((i) => i.type === "task") ||
-      expandedColumn.title.toLowerCase().includes("task")),
-  );
-  const projectScopeActive = isTasksShowAll && showAllScope === "project";
-
-  // Filters, search, and sort run over all items of the section; only then is the result paged.
-  const showAllPeople = view?.participants;
-  const showAllMeetingPersonOptions = useMemo(
-    () => collectPersonOptions(expandedColumn?.items ?? [], showAllPeople ?? []),
-    [expandedColumn, showAllPeople],
-  );
-  const showAllProjectPersonOptions = useMemo(
-    () => collectProjectPersonOptions(showAllBriefing),
-    [showAllBriefing],
-  );
-  const showAllPersonOptions = projectScopeActive
-    ? showAllProjectPersonOptions
-    : showAllMeetingPersonOptions;
-  const showAllSlice = useMemo(() => {
-    if (!expandedColumn || !view) return null;
-    const matched = filterAndSortSectionItems(expandedColumn.items, {
-      query: showAllQuery,
-      sortBy: showAllSort,
-      draftDate: view.draft.date,
-      meetingId: view.draft.meetingId,
-      people: showAllPeople ?? [],
-      tags: showAllTags,
-      person: showAllPerson,
-      status: showAllStatus,
-      doneItemIds,
-    });
-    return paginateItems(matched, showAllPage);
-  }, [
-    expandedColumn,
-    view,
-    showAllQuery,
-    showAllSort,
-    showAllPage,
-    showAllPeople,
-    showAllTags,
-    showAllPerson,
-    showAllStatus,
-    doneItemIds,
-  ]);
-  const showAllProjectSlice = useMemo(() => {
-    if (!projectScopeActive) return null;
-    const matched = filterAndSortProjectTasks(showAllBriefing, {
-      query: showAllQuery,
-      sortBy: showAllSort,
-      person: showAllPerson,
-      status: showAllStatus,
-      doneOverrides: projectDoneOverrides,
-    });
-    return paginateItems(matched, showAllPage);
-  }, [
-    projectScopeActive,
-    showAllBriefing,
-    projectDoneOverrides,
-    showAllQuery,
-    showAllSort,
-    showAllPerson,
-    showAllStatus,
-    showAllPage,
-  ]);
-  const activeShowAllPager = projectScopeActive ? showAllProjectSlice : showAllSlice;
-  const hasActiveFilters =
-    showAllQuery.trim() !== "" ||
-    (!projectScopeActive && showAllTags.length > 0) ||
-    showAllPerson !== SHOW_ALL_PERSON_ALL ||
-    showAllStatus !== "all";
-  const canReorder = !hasActiveFilters && showAllSort === "default";
-  const closeShowAll = useCallback(() => {
-    setSourceOf(null);
-    setExpandedColumnKey(null);
-    setShowAllQuery("");
-    setShowAllSort("default");
-    setShowAllPage(1);
-    setShowAllTags([]);
-    setShowAllPerson(SHOW_ALL_PERSON_ALL);
-    setShowAllStatus("all");
-    setShowAllScope("meeting");
-    setShowAllBriefing(null);
-    setShowAllBriefingError(null);
-    setProjectDoneOverrides({});
-    setExportOpen(false);
-    setExportKeys([]);
-    setExportApplyFilters(true);
-    setExportSavedPath(null);
-    setExportError(null);
-  }, []);
-
-  const toggleShowAllTag = useCallback((tag: ItemType) => {
-    setShowAllTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
-    setShowAllPage(1);
-  }, []);
-
-  const runExcelExport = useCallback(async () => {
-    if (!view || !expandedColumn) return;
-    const selectedColumns = columns.filter((c) => exportKeys.includes(c.key));
-    if (selectedColumns.length === 0) {
-      setExportError("Select at least one section to export.");
-      return;
-    }
-    setExportError(null);
-    setExportSavedPath(null);
-    setExporting(true);
-    try {
-      const bytes = buildDraftExportXlsx({
-        columns: selectedColumns,
-        meetingTitle: title,
-        draftDate: view.draft.date,
-        meetingId: view.draft.meetingId,
-        people: view.participants,
-        doneItemIds,
-        filter: exportApplyFilters
-          ? {
-              query: showAllQuery,
-              tags: showAllTags,
-              person: showAllPerson,
-              status: showAllStatus,
-              sortBy: showAllSort,
-            }
-          : undefined,
-      });
-      // Read now: the name of another meeting's project must never reach the file name.
-      const defaultName = exportFileName(
-        await lookupProjectName(backend, view.draft.cycle),
-        view.draft.date,
-      );
-      const dest = await backend.saveFileAs({
-        defaultName,
-        extension: "xlsx",
-        title: "Export items to Excel",
-      });
-      if (dest === null) return;
-      const saved = await backend.saveExportFile(dest, Array.from(bytes));
-      setExportSavedPath(saved);
-    } catch (e) {
-      setExportError(errorMessage(e));
-    } finally {
-      setExporting(false);
-    }
-  }, [
-    backend,
-    columns,
-    doneItemIds,
-    expandedColumn,
-    exportApplyFilters,
-    exportKeys,
-    showAllPerson,
-    showAllQuery,
-    showAllSort,
-    showAllStatus,
-    showAllTags,
-    title,
-    view,
-  ]);
 
   const hitTestDrop = useCallback((itemId: string, clientX: number, clientY: number) => {
     const curDraft = latestDraftRef.current;
@@ -1033,6 +680,7 @@ export function DraftEditor(props: {
 
       <div className="pane-toggle" role="group" aria-label="View">
         <button
+          type="button"
           className={pane === "items" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
           aria-pressed={pane === "items"}
           onClick={() => setPane("items")}
@@ -1040,25 +688,48 @@ export function DraftEditor(props: {
           Items
         </button>
         <button
+          type="button"
+          className={pane === "browse" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
+          aria-pressed={pane === "browse"}
+          onClick={() => setPane("browse")}
+        >
+          Browse all items
+        </button>
+        <button
+          type="button"
           className={pane === "report" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
           aria-pressed={pane === "report"}
           onClick={() => setPane("report")}
         >
           Rendered report
         </button>
-        <select
-          aria-label="Report type"
-          value={reportKind}
-          onChange={(e) => {
-            setReportKind(e.target.value as ReportKind);
-            setPane("report");
-          }}
-        >
-          <option value="classic">Classic report</option>
-          <option value="neutral">Neutral summary</option>
-        </select>
+        {pane === "report" && (
+          <div className="report-kind-switch" role="group" aria-label="Report type">
+            <button
+              type="button"
+              className={
+                reportKind === "classic" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"
+              }
+              aria-pressed={reportKind === "classic"}
+              onClick={() => setReportKind("classic")}
+            >
+              Classic report
+            </button>
+            <button
+              type="button"
+              className={
+                reportKind === "neutral" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"
+              }
+              aria-pressed={reportKind === "neutral"}
+              onClick={() => setReportKind("neutral")}
+            >
+              Neutral summary
+            </button>
+          </div>
+        )}
         {pane === "items" && draft.mode !== "fixed" && !locked && (
           <button
+            type="button"
             className="btn btn-small"
             aria-expanded={editingSections}
             onClick={() => setEditingSections((v) => !v)}
@@ -1111,14 +782,6 @@ export function DraftEditor(props: {
                 onToggleSource={(id) => setSourceOf((cur) => (cur === id ? null : id))}
                 onJump={(ms) => onOpenTranscript(ms)}
                 onDragPointerDown={startPointerDrag}
-                onShowAll={() => {
-                  setSourceOf(null);
-                  setExpandedColumnKey(col.key);
-                  setExportKeys([col.key]);
-                  setExportOpen(false);
-                  setExportSavedPath(null);
-                  setExportError(null);
-                }}
                 onError={setError}
               />
             ))}
@@ -1139,466 +802,6 @@ export function DraftEditor(props: {
                 document.body,
               );
             })()}
-          {expandedColumn &&
-            createPortal(
-              <Modal
-                title={
-                  projectScopeActive
-                    ? `${expandedColumn.title} — All project meetings (${showAllProjectSlice?.total ?? 0})`
-                    : `${expandedColumn.title} (${expandedColumn.items.length})`
-                }
-                fullscreen
-                onClose={closeShowAll}
-                footer={
-                  <div className="actions">
-                    {activeShowAllPager && activeShowAllPager.total > 0 && (
-                      <nav className="pager" aria-label="Pages">
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          disabled={activeShowAllPager.page <= 1}
-                          onClick={() => setShowAllPage(activeShowAllPager.page - 1)}
-                        >
-                          Previous page
-                        </button>
-                        <span className="pager-info" aria-live="polite">
-                          {activeShowAllPager.start}-{activeShowAllPager.end} of{" "}
-                          {activeShowAllPager.total} (page {activeShowAllPager.page} of{" "}
-                          {activeShowAllPager.totalPages})
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          disabled={activeShowAllPager.page >= activeShowAllPager.totalPages}
-                          onClick={() => setShowAllPage(activeShowAllPager.page + 1)}
-                        >
-                          Next page
-                        </button>
-                      </nav>
-                    )}
-                    <button type="button" className="btn btn-ghost" onClick={closeShowAll}>
-                      Close
-                    </button>
-                  </div>
-                }
-              >
-                {expandedColumn.description && !projectScopeActive && (
-                  <p className="column-desc">{expandedColumn.description}</p>
-                )}
-                {!locked && !projectScopeActive && (
-                  <AddItemForm
-                    label={`Add item to ${expandedColumn.title}`}
-                    types={expandedColumn.type ? [expandedColumn.type] : ITEM_TYPES}
-                    people={people}
-                    onAdd={(type, text, assignment) =>
-                      addItem(type, text, expandedColumn.id, assignment)
-                    }
-                    compact
-                  />
-                )}
-                <div className="show-all-controls">
-                  <div className="actions show-all-tools">
-                    <input
-                      type="search"
-                      className="input show-all-search"
-                      aria-label="Search items"
-                      placeholder="Search items..."
-                      value={showAllQuery}
-                      onChange={(e) => {
-                        setShowAllQuery(e.target.value);
-                        setShowAllPage(1);
-                      }}
-                    />
-                    <label className="field-inline">
-                      Person{" "}
-                      <select
-                        aria-label="Filter by person"
-                        value={showAllPerson}
-                        onChange={(e) => {
-                          setShowAllPerson(e.target.value);
-                          setShowAllPage(1);
-                        }}
-                      >
-                        <option value={SHOW_ALL_PERSON_ALL}>All people</option>
-                        {showAllPersonOptions.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                        {!projectScopeActive && (
-                          <option value={SHOW_ALL_PERSON_EVERYONE}>Everyone</option>
-                        )}
-                        <option value={SHOW_ALL_PERSON_UNASSIGNED}>Unassigned</option>
-                      </select>
-                    </label>
-                    <label className="field-inline">
-                      Sort by{" "}
-                      <select
-                        aria-label="Sort items"
-                        value={showAllSort}
-                        onChange={(e) => {
-                          setShowAllSort(e.target.value as ShowAllSort);
-                          setShowAllPage(1);
-                        }}
-                      >
-                        <option value="default">Section order</option>
-                        {!projectScopeActive && <option value="tag">Tag</option>}
-                        <option value="date">Date</option>
-                        <option value="meeting">Meeting</option>
-                      </select>
-                    </label>
-                    {!projectScopeActive && (
-                      <button
-                        type="button"
-                        className="btn btn-small btn-ghost"
-                        aria-expanded={exportOpen}
-                        onClick={() => {
-                          setExportOpen((v) => !v);
-                          setExportError(null);
-                        }}
-                      >
-                        Export (.xlsx)
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="show-all-filter-row">
-                    {isTasksShowAll && (
-                      <div className="show-all-chip-group" role="group" aria-label="Task scope">
-                        <span className="show-all-filter-label">Scope</span>
-                        <button
-                          type="button"
-                          className={
-                            showAllScope === "meeting"
-                              ? "filter-chip filter-chip-active"
-                              : "filter-chip"
-                          }
-                          aria-pressed={showAllScope === "meeting"}
-                          onClick={() => {
-                            setShowAllScope("meeting");
-                            setShowAllPerson(SHOW_ALL_PERSON_ALL);
-                            setExportOpen(false);
-                            setShowAllPage(1);
-                          }}
-                        >
-                          This meeting
-                        </button>
-                        <button
-                          type="button"
-                          className={
-                            showAllScope === "project"
-                              ? "filter-chip filter-chip-active"
-                              : "filter-chip"
-                          }
-                          aria-pressed={showAllScope === "project"}
-                          onClick={() => {
-                            setShowAllScope("project");
-                            setShowAllPerson(SHOW_ALL_PERSON_ALL);
-                            setShowAllTags([]);
-                            if (showAllSort === "tag") setShowAllSort("default");
-                            setExportOpen(false);
-                            setShowAllPage(1);
-                          }}
-                        >
-                          All project meetings
-                        </button>
-                      </div>
-                    )}
-
-                    {!projectScopeActive && (
-                      <div className="show-all-chip-group" role="group" aria-label="Filter by tag">
-                        <span className="show-all-filter-label">Tags</span>
-                        {ITEM_TYPES.map((tag) => {
-                          const active = showAllTags.includes(tag);
-                          return (
-                            <button
-                              key={tag}
-                              type="button"
-                              className={
-                                active
-                                  ? `filter-chip filter-chip-active badge-type-${tag}`
-                                  : `filter-chip badge-type-${tag}`
-                              }
-                              aria-pressed={active}
-                              onClick={() => toggleShowAllTag(tag)}
-                            >
-                              {ITEM_TYPE_LABELS[tag]}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <div
-                      className="show-all-chip-group"
-                      role="group"
-                      aria-label="Filter by task status"
-                    >
-                      <span className="show-all-filter-label">Tasks</span>
-                      {(
-                        [
-                          { value: "all", label: "All" },
-                          { value: "open", label: "Open" },
-                          { value: "done", label: "Done" },
-                        ] as const
-                      ).map((opt) => {
-                        const active = showAllStatus === opt.value;
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            className={active ? "filter-chip filter-chip-active" : "filter-chip"}
-                            aria-pressed={active}
-                            onClick={() => {
-                              setShowAllStatus(opt.value);
-                              setShowAllPage(1);
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {hasActiveFilters && (
-                      <button
-                        type="button"
-                        className="btn btn-small btn-ghost"
-                        onClick={() => {
-                          setShowAllQuery("");
-                          setShowAllTags([]);
-                          setShowAllPerson(SHOW_ALL_PERSON_ALL);
-                          setShowAllStatus("all");
-                          setShowAllPage(1);
-                        }}
-                      >
-                        Clear filters
-                      </button>
-                    )}
-                  </div>
-
-                  {exportOpen && (
-                    <div className="show-all-export" role="region" aria-label="Export to Excel">
-                      <div className="show-all-export-sections">
-                        <span className="show-all-filter-label">Sections</span>
-                        {columns.map((col) => {
-                          const checked = exportKeys.includes(col.key);
-                          return (
-                            <label key={col.key} className="check show-all-export-check">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(e) => {
-                                  const next = e.target.checked
-                                    ? [...exportKeys, col.key]
-                                    : exportKeys.filter((k) => k !== col.key);
-                                  setExportKeys(next);
-                                  setExportError(null);
-                                }}
-                              />
-                              <span>
-                                {col.title} ({col.items.length})
-                              </span>
-                            </label>
-                          );
-                        })}
-                        <button
-                          type="button"
-                          className="btn btn-small btn-ghost"
-                          onClick={() => {
-                            const allKeys = columns.map((c) => c.key);
-                            setExportKeys(
-                              exportKeys.length === allKeys.length ? [expandedColumn.key] : allKeys,
-                            );
-                            setExportError(null);
-                          }}
-                        >
-                          {exportKeys.length === columns.length ? "Current only" : "All sections"}
-                        </button>
-                      </div>
-                      <div className="show-all-export-actions">
-                        <label className="check show-all-export-check">
-                          <input
-                            type="checkbox"
-                            checked={exportApplyFilters}
-                            onChange={(e) => setExportApplyFilters(e.target.checked)}
-                          />
-                          <span>Apply current filters</span>
-                        </label>
-                        <button
-                          type="button"
-                          className="btn btn-small"
-                          disabled={exporting || exportKeys.length === 0}
-                          onClick={() => void runExcelExport()}
-                        >
-                          {exporting ? "Exporting..." : "Save Excel (.xlsx)"}
-                        </button>
-                      </div>
-                      {exportSavedPath && (
-                        <p className="show-all-export-status" role="status">
-                          Saved to {exportSavedPath}
-                        </p>
-                      )}
-                      {exportError && (
-                        <p className="show-all-export-error" role="alert">
-                          {exportError}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-                {projectScopeActive ? (
-                  <>
-                    {showAllBriefingLoading && !showAllBriefing && (
-                      <p className="empty">Loading project tasks…</p>
-                    )}
-                    {!showAllBriefingLoading && !showAllBriefing && showAllBriefingError && (
-                      <p className="empty" role="alert">
-                        Could not load project tasks: {showAllBriefingError}
-                      </p>
-                    )}
-                    {showAllBriefing && showAllProjectSlice && showAllProjectSlice.total === 0 && (
-                      <p className="empty">No project tasks match the current filters.</p>
-                    )}
-                    {showAllProjectSlice && showAllProjectSlice.pageItems.length > 0 && (
-                      <ul className="cycle-rows" aria-label="All project tasks">
-                        {showAllProjectSlice.pageItems.map(({ task, assignee, done }) => {
-                          const safeUrl = isSafeHttpUrl(task.url) ? task.url : null;
-                          const today = showAllBriefing?.today ?? draft.date;
-                          const closedText =
-                            done && task.closedByMeeting
-                              ? `Closed by meeting ${task.closedByMeeting}`
-                              : null;
-                          return (
-                            <li
-                              key={task.id}
-                              className={
-                                task.overdue && !done ? "cycle-row brief-overdue" : "cycle-row"
-                              }
-                            >
-                              <div className="cycle-main">
-                                <span className="cycle-name task-name-row">
-                                  <span
-                                    className={
-                                      done ? "badge badge-job-done" : "badge badge-job-running"
-                                    }
-                                  >
-                                    {done ? "Done" : "Open"}
-                                  </span>
-                                  {task.issue !== null &&
-                                    (safeUrl ? (
-                                      <ExternalLink className="task-issue-num" href={safeUrl}>
-                                        #{task.issue}
-                                      </ExternalLink>
-                                    ) : (
-                                      <span className="task-issue-num">#{task.issue}</span>
-                                    ))}
-                                  <span className={done ? "brief-done-text" : undefined}>
-                                    {task.text}
-                                  </span>
-                                </span>
-                                <span className="person-meta">
-                                  {assignee}
-                                  {" · "}
-                                  {done
-                                    ? sourceLabel(task)
-                                    : `${dueLabel(task, today)} · ${sourceLabel(task)}`}
-                                  {closedText && ` · ${closedText}`}
-                                </span>
-                              </div>
-                              <div className="task-row-actions">
-                                {safeUrl && (
-                                  <ExternalLink className="btn btn-small btn-ghost" href={safeUrl}>
-                                    Issue
-                                  </ExternalLink>
-                                )}
-                                <button
-                                  type="button"
-                                  className={done ? "btn btn-small btn-ghost" : "btn btn-small"}
-                                  aria-label={
-                                    done
-                                      ? `Mark "${task.text}" as open`
-                                      : `Mark "${task.text}" as done`
-                                  }
-                                  disabled={pendingTaskKeys.has(`task:${task.id}`)}
-                                  onClick={() => void toggleProjectTaskDone(task, !done)}
-                                >
-                                  {done ? "Reopen" : "Mark done"}
-                                </button>
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {showAllSlice && showAllSlice.total === 0 && (
-                      <p className="empty">No items match the current filters.</p>
-                    )}
-                    <ul
-                      className="items"
-                      aria-label={`All items of ${expandedColumn.title}`}
-                      data-drop-section={
-                        movable && !locked && expandedColumn.id !== null
-                          ? expandedColumn.id
-                          : undefined
-                      }
-                    >
-                      {(showAllSlice?.pageItems ?? []).map(({ item, originalIndex: idx }) => (
-                        <ItemCard
-                          key={item.id}
-                          item={item}
-                          draft={draft}
-                          people={people}
-                          speakerMap={speakerMap}
-                          movable={movable && !locked}
-                          locked={locked}
-                          dragging={dragId === item.id}
-                          dropPlacement={
-                            dragTarget?.sectionId === expandedColumn.id &&
-                            dragTarget?.overItemId === item.id
-                              ? dragTarget.placement
-                              : null
-                          }
-                          canMoveUp={canReorder && idx > 0}
-                          canMoveDown={canReorder && idx < expandedColumn.items.length - 1}
-                          sectionId={movable && !locked ? expandedColumn.id : null}
-                          sourceOpen={sourceOf === `modal:${item.id}`}
-                          transcriptPresent={view.transcriptPresent}
-                          taskDone={item.type === "task" ? doneItemIds.has(item.id) : undefined}
-                          taskPending={pendingTaskKeys.has(`item:${item.id}`)}
-                          onToggleTaskDone={
-                            item.type === "task"
-                              ? (nextDone) => void toggleTaskDone(item.id, nextDone)
-                              : undefined
-                          }
-                          onUpdate={(patch) =>
-                            apply(backend.updateDraftItem(meetingId, item.id, patch))
-                          }
-                          onDelete={() => void apply(backend.deleteDraftItem(meetingId, item.id))}
-                          onMove={(sectionId) =>
-                            void apply(backend.moveDraftItem(meetingId, item.id, sectionId))
-                          }
-                          onMoveUp={() => reorderItem(expandedColumn, idx, -1)}
-                          onMoveDown={() => reorderItem(expandedColumn, idx, 1)}
-                          onToggleSource={() =>
-                            setSourceOf((cur) =>
-                              cur === `modal:${item.id}` ? null : `modal:${item.id}`,
-                            )
-                          }
-                          onJump={(ms) => onOpenTranscript(ms)}
-                          onDragPointerDown={(x, y) => startPointerDrag(item.id, x, y)}
-                          onError={setError}
-                        />
-                      ))}
-                    </ul>
-                  </>
-                )}
-              </Modal>,
-              document.body,
-            )}
           {!movable && !locked && (
             <AddItemForm
               label="Add an item"
@@ -1608,6 +811,18 @@ export function DraftEditor(props: {
             />
           )}
         </>
+      )}
+
+      {pane === "browse" && (
+        <AllItemsPanel
+          key={meetingId}
+          meetingId={meetingId}
+          meetingTitle={title}
+          view={view}
+          speakerMap={speakerMap}
+          onOpenTranscript={onOpenTranscript}
+          onError={setError}
+        />
       )}
 
       {pane === "report" && (
@@ -1693,7 +908,6 @@ function SectionColumn(props: {
   onToggleSource: (id: string) => void;
   onJump: (ms: number) => void;
   onDragPointerDown: (itemId: string, clientX: number, clientY: number) => void;
-  onShowAll: () => void;
   onError: (message: string | null) => void;
 }) {
   const { column, draft, movable, locked, dragId, dragTarget } = props;
@@ -1712,9 +926,6 @@ function SectionColumn(props: {
         <h3>{column.title}</h3>
         <div className="column-head-actions">
           <span className="chip">{total}</span>
-          <button type="button" className="btn btn-small btn-ghost" onClick={props.onShowAll}>
-            Show all ({total})
-          </button>
         </div>
       </header>
       {column.description && <p className="column-desc">{column.description}</p>}
@@ -3165,8 +2376,8 @@ function ReportPane({
       </div>
       {reportKind === "classic" && view.reportEdited && (
         <p className="section-hint report-edited-note">
-          This report was edited by hand, so changes to items, sections, the report mode or "Don't
-          create tasks" no longer update it.{" "}
+          You edited this report by hand, so it no longer updates automatically when you change
+          items or sections. Use "Reset to generated report" to go back to the automatic version.{" "}
           {confirmingReset ? (
             <>
               Discard your edits?{" "}

@@ -492,7 +492,7 @@ test.describe("draft editor on the mock backend", () => {
     ).toBeVisible();
   });
 
-  test("sections cap at 5 items and Show all opens a full-screen modal over the page", async ({
+  test("sections cap at 5 items and Browse all items opens the combined search/filter panel", async ({
     page,
   }) => {
     await page.goto(DRAFT);
@@ -506,52 +506,40 @@ test.describe("draft editor on the mock backend", () => {
 
     const list = followUps.getByRole("list", { name: "Items of Follow-ups" });
     await expect(list.locator("li.item")).toHaveCount(5);
-    const showAll = followUps.getByRole("button", { name: /Show all \(/ });
-    await expect(showAll).toBeVisible();
-    await showAll.click();
+    await expect(followUps.getByRole("button", { name: /Show all \(/ })).toHaveCount(0);
 
-    const dialog = page.getByRole("dialog");
-    await expect(dialog).toBeVisible();
-    await expect(dialog.locator("li.item")).toHaveCount(8);
+    const browseBtn = page
+      .getByRole("group", { name: "View" })
+      .getByRole("button", { name: "Browse all items", exact: true });
+    await expect(browseBtn).toBeVisible();
+    await browseBtn.click();
 
-    // Reorder inside the Show all modal using pointer drag and Move up/down.
-    const modalItems = dialog.locator("li.item");
-    const firstModalText = (await modalItems.nth(0).locator(".item-text").textContent())!.trim();
-    const secondModalText = (await modalItems.nth(1).locator(".item-text").textContent())!.trim();
-    const mHandle = await modalItems.nth(0).locator(".drag-handle").boundingBox();
-    const mSecond = await modalItems.nth(1).boundingBox();
-    expect(mHandle && mSecond).toBeTruthy();
-    await page.mouse.move(mHandle!.x + mHandle!.width / 2, mHandle!.y + mHandle!.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(mSecond!.x + mSecond!.width / 2, mSecond!.y + mSecond!.height * 0.75, {
-      steps: 8,
-    });
-    await expect(modalItems.nth(1)).toHaveClass(/item-drop-after/);
-    await page.mouse.up();
-    await expect(modalItems.nth(0).locator(".item-text")).toHaveText(secondModalText);
-    await expect(modalItems.nth(1).locator(".item-text")).toHaveText(firstModalText);
-    await modalItems
-      .nth(1)
-      .getByRole("button", { name: `Move up: ${firstModalText}` })
+    const panel = page.getByRole("region", { name: "Browse all items" });
+    await expect(panel).toBeVisible();
+
+    // Narrow to Follow-ups via the section picker -> all 8 items are listed.
+    await panel
+      .getByRole("group", { name: "Filter by section" })
+      .getByRole("button", { name: /Follow-ups/ })
       .click();
-    await expect(modalItems.nth(0).locator(".item-text")).toHaveText(firstModalText);
+    await expect(panel.locator("li.item")).toHaveCount(8);
 
-    // Tab focus trap keeps focus inside the modal.
-    const closeBtn = dialog.getByRole("button", { name: "Close", exact: true });
-    await closeBtn.focus();
-    await page.keyboard.press("Tab");
-    const activeInside = await dialog.evaluate((el) => el.contains(document.activeElement));
-    expect(activeInside).toBe(true);
+    // Search narrows across all items and Export (.xlsx) opens the vertical export form.
+    await panel.getByLabel("Search items").fill("Extra follow-up 5");
+    await expect(panel.locator("li.item")).toHaveCount(1);
+    await panel.getByLabel("Search items").fill("");
 
-    // Escape in AddItemForm inside the modal closes only the form, not the modal.
-    await dialog.getByRole("button", { name: "Add item to Follow-ups" }).click();
-    await expect(dialog.getByRole("form", { name: "Add item to Follow-ups" })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(dialog.getByRole("form", { name: "Add item to Follow-ups" })).toHaveCount(0);
-    await expect(dialog).toBeVisible();
+    await panel.getByRole("button", { name: "Export (.xlsx)", exact: true }).click();
+    const exportBox = panel.getByRole("region", { name: "Export to Excel" });
+    await expect(exportBox).toBeVisible();
+    await expect(exportBox.getByRole("button", { name: "Save Excel (.xlsx)" })).toBeVisible();
 
-    await page.keyboard.press("Escape");
-    await expect(dialog).toHaveCount(0);
+    // Return to Items view.
+    await page
+      .getByRole("group", { name: "View" })
+      .getByRole("button", { name: "Items", exact: true })
+      .click();
+    await expect(followUps).toBeVisible();
   });
 
   test("the source popover shows quote, speaker, time and match, and jumps to the transcript", async ({
