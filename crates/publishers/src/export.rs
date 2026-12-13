@@ -157,7 +157,13 @@ impl TaskRecord {
             assignee,
             assignees,
             assign_everyone: item.assign_everyone,
-            due: item.due.clone(),
+            // A blank or "?" placeholder is no date: leave it out of every service.
+            due: item
+                .due
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty() && *d != "?")
+                .map(str::to_string),
             meeting_date: draft.date.clone(),
             cycle_name: cycle.name.clone(),
             report_url: None,

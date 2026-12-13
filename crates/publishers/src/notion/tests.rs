@@ -426,6 +426,18 @@ mod mapping {
         assert!(!keys.contains(&"Assignee") && !keys.contains(&"Due"));
         assert!(keys.contains(&"Cycle") && keys.contains(&"Status"));
     }
+
+    #[test]
+    fn a_question_mark_due_date_is_not_written_to_the_page() {
+        let c = cycle(None, None);
+        let mut it = item("i9", ItemType::Task, "Plain");
+        it.due = Some("?".into());
+        let d = draft(MEETING, vec![it.clone()], vec![]);
+        let r = TaskRecord::from_item(&c, &d, &it, MEETING);
+        let got = values(&full_map(), &default_schema(), &r, true);
+        assert!(!got.to_string().contains('?'), "{got}");
+        assert!(!got.as_object().unwrap().contains_key("Due"));
+    }
 }
 
 // ===== the API base and the headers ======================================================

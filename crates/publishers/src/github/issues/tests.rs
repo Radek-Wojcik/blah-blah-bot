@@ -89,6 +89,7 @@ fn the_body_has_the_due_line_the_origin_the_quote_and_the_marker() {
         body,
         "From meeting 2026-11-13\n\n<!-- bbb:v1 cycle=NOMAD meeting=20261113-140501 item=i3 -->\n"
     );
+    assert!(!body.contains("Due:") && !body.contains('?'), "{body}");
     // A marker is always there and always parses back.
     let parsed = ItemMarker::parse(&issue_body(&spec("i9"), true).unwrap()).unwrap();
     assert_eq!((parsed.item.as_str(), parsed.t_ms), ("i9", Some(745_000)));
