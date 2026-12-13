@@ -100,14 +100,25 @@ export function jobNeedsAbortPrompt(job: MeetingSummary["job"]): boolean {
   return job === "running" || job === "waiting";
 }
 
-/** Whether a meeting is eligible to show the Continue button (newest in project, has a recording, not recording, not awaiting crash recovery). */
+/** Whether a meeting has been published (or locked by an active/completed publication). */
+export function isMeetingPublished(
+  meeting: Pick<MeetingSummary, "reportUrl" | "publishLocked">,
+): boolean {
+  return Boolean(meeting.reportUrl) || meeting.publishLocked === true;
+}
+
+/** Whether a meeting is eligible to show the Continue button (newest in project, not published, has a recording, not recording, not awaiting crash recovery). */
 export function canShowContinueButton(
-  meeting: Pick<MeetingSummary, "trackCount" | "state" | "isLatestInProject">,
+  meeting: Pick<
+    MeetingSummary,
+    "trackCount" | "state" | "isLatestInProject" | "reportUrl" | "publishLocked"
+  >,
   isNewestInProject: boolean,
 ): boolean {
   const isLatest = meeting.isLatestInProject ?? isNewestInProject;
   return (
     isLatest &&
+    !isMeetingPublished(meeting) &&
     meeting.trackCount > 0 &&
     meeting.state !== "recording" &&
     meeting.state !== "recoverable"

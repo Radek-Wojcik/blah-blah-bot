@@ -793,6 +793,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     ...m,
     job: jobs.find((j) => j.meetingId === m.id)?.state ?? null,
     cycleId: m.cycleId !== undefined ? m.cycleId : cycleOf(m.id),
+    publishLocked: Boolean(m.publishLocked) || publishing.isLocked(m.id),
     isLatestInProject: isLatestInProject(m),
     hasDraft: m.hasDraft ?? drafts.has(m.id),
     ...(opts.audioWarning && m.id === "m5"
@@ -1131,6 +1132,13 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       if (state.status === "recording") fail("already_recording", "Already recording");
       const target = meetings.find((m) => m.id === req.meetingId);
       if (!target) fail("not_found", "Meeting not found");
+      if (
+        Boolean(target.reportUrl) ||
+        Boolean(target.publishLocked) ||
+        publishing.isLocked(target.id)
+      ) {
+        fail("already_published", "Cannot continue recording after the meeting has been published");
+      }
       if (target.trackCount <= 0) fail("no_recording", "This meeting has no recording to continue");
       if (!isLatestInProject(target)) {
         fail("not_latest", "Only the newest meeting in a project can be continued");

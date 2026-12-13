@@ -913,7 +913,7 @@ test.describe("project integrations and reprocess UX", () => {
     await unlockedReprocess.click();
 
     const reprocessDialog = page.getByRole("dialog", { name: "Reprocess meeting?" });
-    await expect(reprocessDialog).toContainText("overwrite the existing draft");
+    await expect(reprocessDialog).toContainText("regenerates the report");
     await reprocessDialog.getByRole("button", { name: "Cancel" }).click();
     await expect(reprocessDialog).toHaveCount(0);
   });

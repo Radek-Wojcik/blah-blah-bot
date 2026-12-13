@@ -26,6 +26,7 @@ use crate::settings::CycleRepoSetting;
 use crate::setup;
 
 type RepoList = Arc<dyn Fn() -> Vec<CycleRepoSetting> + Send + Sync>;
+type MeetingRootFn = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
 pub const EVENT_QUEUE: &str = "queue-changed";
 pub const EVENT_MODELS_PROGRESS: &str = "models-progress";
@@ -569,6 +570,60 @@ impl ProcessingHooks for NoopProcessingHooks {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptState {
+    Missing,
+    /// The file exists but is not JSON or has no segments.
+    Invalid,
+    Ok,
+}
+
+struct ReprocessProbe {
+    /// Segment files the store knows about.
+    total: usize,
+    /// How many of them are still on disk.
+    present: usize,
+    transcript: TranscriptState,
+}
+
+impl ReprocessProbe {
+    fn all_audio(&self) -> bool {
+        self.total > 0 && self.present == self.total
+    }
+}
+
+fn probe_reprocess_inputs(meeting_dir: &Path, segment_files: &[String]) -> ReprocessProbe {
+    let files: Vec<&String> = segment_files.iter().filter(|f| !f.is_empty()).collect();
+    let present = files
+        .iter()
+        .filter(|f| meeting_dir.join(f.as_str()).is_file())
+        .count();
+    let path = meeting_dir.join("work").join("transcript.json");
+    let transcript = if !path.is_file() {
+        TranscriptState::Missing
+    } else {
+        let usable = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("segments")
+                    .and_then(|s| s.as_array())
+                    .map(|a| !a.is_empty())
+            })
+            .unwrap_or(false);
+        if usable {
+            TranscriptState::Ok
+        } else {
+            TranscriptState::Invalid
+        }
+    };
+    ReprocessProbe {
+        total: files.len(),
+        present,
+        transcript,
+    }
+}
+
 pub struct Processing {
     hooks: Arc<dyn ProcessingHooks>,
     store: Arc<Mutex<Store>>,
@@ -587,6 +642,7 @@ pub struct Processing {
     live: Arc<Mutex<HashMap<String, Live>>>,
     /// Which attempt of which job already pulled its cycle repository.
     pulls: PullLedger,
+    meeting_root: MeetingRootFn,
     cycle_repos: RepoList,
     last_event: Mutex<Instant>,
     /// The last queue state sent to the UI, as JSON; unchanged states are not sent again.
@@ -654,6 +710,7 @@ impl Processing {
         let env_dir = worker_env_dir(local_data_dir);
         let uv_cache_dir = uv_cache_dir_for(local_data_dir);
         let live: Arc<Mutex<HashMap<String, Live>>> = Arc::default();
+        let meeting_root: MeetingRootFn = Arc::new(meeting_root);
         let cycle_repos: RepoList = Arc::new(cycle_repos);
 
         let runner_settings = {
@@ -661,6 +718,7 @@ impl Processing {
             let env_dir = env_dir.clone();
             let uv_cache_dir = uv_cache_dir.clone();
             let resource_dir = resource_dir.clone();
+            let meeting_root = meeting_root.clone();
             move || {
                 let s = settings.lock().map(|s| s.clone()).unwrap_or_default();
                 RunnerSettings {
@@ -749,6 +807,7 @@ impl Processing {
             resource_dir,
             live,
             pulls: PullLedger::default(),
+            meeting_root,
             cycle_repos,
             last_event: Mutex::new(
                 Instant::now()
@@ -806,6 +865,7 @@ impl Processing {
         let settings = Arc::new(Mutex::new(ProcessingSettings::default()));
         let gpu_override: Arc<Mutex<Option<QueueGpuOverrideDto>>> = Arc::default();
         let supervisor = Arc::new(Supervisor::new(store.clone(), runner, gate, MAX_CRASHES));
+        let root_buf = dir.to_path_buf();
         let this = Arc::new(Self {
             hooks: Arc::new(NoopProcessingHooks),
             store,
@@ -822,6 +882,7 @@ impl Processing {
             resource_dir: None,
             live: Arc::default(),
             pulls: PullLedger::default(),
+            meeting_root: Arc::new(move || root_buf.clone()),
             cycle_repos,
             last_event: Mutex::new(
                 Instant::now()
@@ -1233,13 +1294,20 @@ impl Processing {
 
     pub fn process(self: &Arc<Self>, meeting_id: &str, mut options: JobOptions) -> IpcResult<()> {
         let llm_settings = self.llm_settings()?;
-        let state = {
+        let (state, meeting_dir_rel, segment_files, needs_reprocess) = {
             let store = self.store.lock().map_err(poisoned)?;
             let details = store
                 .get_meeting(meeting_id)?
                 .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
             apply_project_prefs_to_job_options(&store, meeting_id, &llm_settings, &mut options)?;
-            details.meeting.state
+            let needs_reprocess = store.meeting_needs_reprocess(meeting_id).unwrap_or(false);
+            let segs: Vec<String> = details.segments.into_iter().map(|s| s.file).collect();
+            (
+                details.meeting.state,
+                details.meeting.dir,
+                segs,
+                needs_reprocess,
+            )
         };
         if !matches!(
             state,
@@ -1253,27 +1321,99 @@ impl Processing {
         let mut options = options;
         options.skip_vision = should_skip_vision(&self.settings_snapshot());
         let json = serde_json::to_string(&options).unwrap_or_else(|_| "{}".into());
-        // If an already-processed meeting received a continuation recording (`needs_reprocess`),
-        // replace the completed job so the full pipeline runs on the combined audio.
+        // File-system and settings reads happen before the store lock is taken.
+        let meeting_dir = (self.meeting_root)().join(&meeting_dir_rel);
+        let probe = probe_reprocess_inputs(&meeting_dir, &segment_files);
+        // When (re)processing a meeting that already has results:
+        // - All source audio on disk, or a continuation was recorded: replace the completed job so
+        //   the full pipeline runs on the audio (a continuation needs the part-1 audio too, or the
+        //   new transcript would lose the first part, so that case is refused).
+        // - Audio gone or only partly there, but a usable `work/transcript.json`: keep the audio
+        //   stages done and re-run vision/extract/reduce on the kept transcript.
+        let mut reprocessed_from_transcript = false;
+        if needs_reprocess && probe.transcript != TranscriptState::Missing && !probe.all_audio() {
+            return Err(IpcError::new(
+                "audio_incomplete",
+                "The audio of the earlier recording is no longer on disk, so the meeting cannot be \
+                 transcribed again together with the continuation",
+            ));
+        }
+        if !needs_reprocess
+            && probe.transcript == TranscriptState::Invalid
+            && probe.present == 0
+            && probe.total > 0
+        {
+            return Err(IpcError::new(
+                "transcript_invalid",
+                "The saved transcript is damaged and the audio was deleted, so the meeting cannot be processed again",
+            ));
+        }
+        let keep_transcript =
+            !needs_reprocess && probe.transcript == TranscriptState::Ok && !probe.all_audio();
         {
             let store = self.store.lock().map_err(poisoned)?;
-            if store.meeting_needs_reprocess(meeting_id).unwrap_or(false) {
-                if let Some(existing) = store.get_job(meeting_id)? {
+            match store.get_job(meeting_id)? {
+                Some(existing) => {
                     let all_done = existing
                         .stages
                         .iter()
                         .all(|s| s.status == StageStatus::Done);
                     if all_done {
-                        store.delete_job(meeting_id)?;
+                        if keep_transcript {
+                            let now = queue::now_ms();
+                            store.set_job_options(meeting_id, &json, now)?;
+                            store.set_job_dismissed(meeting_id, false)?;
+                            store.set_job_paused(meeting_id, false, now)?;
+                            for st in [Stage::Vision, Stage::Extract, Stage::Reduce] {
+                                store.set_stage_status(
+                                    meeting_id,
+                                    st.as_str(),
+                                    StageStatus::Pending,
+                                    None,
+                                    now,
+                                )?;
+                            }
+                            reprocessed_from_transcript = true;
+                        } else {
+                            store.delete_job(meeting_id)?;
+                        }
                     }
                 }
+                None if keep_transcript && probe.present == 0 => {
+                    // The job row was purged and the audio deleted: rebuild a job whose audio
+                    // stages are already done so only the report stages run.
+                    let names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+                    let now = queue::now_ms();
+                    if store.create_job(meeting_id, &names, &json, now)? {
+                        for st in [
+                            Stage::Asr,
+                            Stage::Diarize,
+                            Stage::Merge,
+                            Stage::SpeakerId,
+                            Stage::Clips,
+                            Stage::AudioCleanup,
+                        ] {
+                            store.mark_stage_skipped(
+                                meeting_id,
+                                st.as_str(),
+                                "kept from the previous run (audio deleted)",
+                                now,
+                            )?;
+                        }
+                    }
+                    reprocessed_from_transcript = true;
+                }
+                None => {}
             }
         }
-        let created = self
-            .supervisor
-            .enqueue(meeting_id, &json)
-            .map_err(|e| IpcError::new("internal", e.to_string()))?;
-        if !created {
+        let created = if reprocessed_from_transcript {
+            false
+        } else {
+            self.supervisor
+                .enqueue(meeting_id, &json)
+                .map_err(|e| IpcError::new("internal", e.to_string()))?
+        };
+        if !created && !reprocessed_from_transcript {
             let never_started = {
                 let store = self.store.lock().map_err(poisoned)?;
                 let never = store
@@ -5834,5 +5974,286 @@ mod tests {
         assert_eq!(name_of("m_unknown").as_deref(), Some("UNKNOWN-CYCLE"));
         assert_eq!(name_of("m_blank"), None);
         assert_eq!(name_of("m_none"), None);
+    }
+
+    const GOOD_TRANSCRIPT: &str = r#"{"version":1,"segments":[{"id":0,"track":"mic","start_ms":0,"end_ms":900,"text":"Hi"}]}"#;
+
+    struct ReprocessRig {
+        dir: test_tmp::TestDir,
+        store: Arc<Mutex<Store>>,
+        proc: Arc<Processing>,
+    }
+
+    /// A stopped meeting `id` with two mic segments and, optionally, a finished job.
+    /// `audio` is how many of the two segment files exist on disk; `transcript` is the content of
+    /// `work/transcript.json` when it should exist.
+    fn reprocess_rig(
+        id: &str,
+        audio: usize,
+        transcript: Option<&str>,
+        done_job: bool,
+        gate: Arc<dyn GpuGate>,
+    ) -> ReprocessRig {
+        let dir = test_tmp::TestDir::new("proc-reprocess");
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let stage_names: Vec<&str> = STAGES.iter().map(|s| s.as_str()).collect();
+        let mdir = dir.path().join(id);
+        std::fs::create_dir_all(mdir.join("mic")).unwrap();
+        for (i, f) in ["mic/000000.wav", "mic/000001.wav"].iter().enumerate() {
+            if i < audio {
+                std::fs::write(mdir.join(f), b"RIFF").unwrap();
+            }
+        }
+        if let Some(t) = transcript {
+            std::fs::create_dir_all(mdir.join("work")).unwrap();
+            std::fs::write(mdir.join("work").join("transcript.json"), t).unwrap();
+        }
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: id.into(),
+                title: id.into(),
+                started_unix_ms: 100,
+                duration_ms: Some(1_000),
+                state: store::MeetingState::Stopped,
+                dir: id.into(),
+            })
+            .unwrap();
+            for (n, f) in ["mic/000000.wav", "mic/000001.wav"].iter().enumerate() {
+                s.add_segment(
+                    id,
+                    &store::Segment {
+                        track: "mic".into(),
+                        segment: n as u32,
+                        file: (*f).into(),
+                        offset_ms: 0.0,
+                        samples: 16_000,
+                    },
+                )
+                .unwrap();
+            }
+            if done_job {
+                s.create_job(id, &stage_names, "{}", 100).unwrap();
+                for st in &stage_names {
+                    s.set_stage_status(id, st, StageStatus::Running, None, 150)
+                        .unwrap();
+                    s.set_stage_status(id, st, StageStatus::Done, None, 200)
+                        .unwrap();
+                }
+            }
+        }
+        let proc = Processing::new_for_test(store.clone(), dir.path(), Arc::new(FastRunner), gate);
+        ReprocessRig { dir, store, proc }
+    }
+
+    fn stage_statuses(rig: &ReprocessRig, id: &str) -> Vec<(String, StageStatus)> {
+        let job = rig.store.lock().unwrap().get_job(id).unwrap().unwrap();
+        job.stages
+            .into_iter()
+            .map(|s| (s.stage, s.status))
+            .collect()
+    }
+
+    fn assert_only_report_stages_pending(rig: &ReprocessRig, id: &str) {
+        for (st, status) in stage_statuses(rig, id) {
+            let expected = if matches!(st.as_str(), "vision" | "extract" | "reduce") {
+                StageStatus::Pending
+            } else {
+                StageStatus::Done
+            };
+            assert_eq!(status, expected, "unexpected status for stage {st}");
+        }
+    }
+
+    #[test]
+    fn reprocess_with_all_audio_on_disk_runs_the_full_pipeline() {
+        let rig = reprocess_rig(
+            "m",
+            2,
+            Some(GOOD_TRANSCRIPT),
+            true,
+            Arc::new(AlwaysBusyGate),
+        );
+        rig.proc.process("m", JobOptions::default()).unwrap();
+        assert!(stage_statuses(&rig, "m")
+            .iter()
+            .all(|(_, s)| *s == StageStatus::Pending));
+        let _ = &rig.dir;
+    }
+
+    #[test]
+    fn reprocess_with_audio_deleted_keeps_the_transcript_and_reruns_report_stages() {
+        let rig = reprocess_rig(
+            "m",
+            0,
+            Some(GOOD_TRANSCRIPT),
+            true,
+            Arc::new(AlwaysBusyGate),
+        );
+        {
+            let s = rig.store.lock().unwrap();
+            s.set_job_dismissed("m", true).unwrap();
+            s.set_job_paused("m", true, 300).unwrap();
+        }
+        let opts = JobOptions {
+            language: "pl".into(),
+            ..JobOptions::default()
+        };
+        rig.proc.process("m", opts).unwrap();
+        assert_only_report_stages_pending(&rig, "m");
+        let job = rig.store.lock().unwrap().get_job("m").unwrap().unwrap();
+        assert!(!job.dismissed);
+        assert!(!job.paused);
+        assert_ne!(job.options, "{}");
+        assert!(job.options.contains("\"pl\""), "options: {}", job.options);
+    }
+
+    #[test]
+    fn reprocess_with_partly_missing_audio_keeps_the_transcript() {
+        let rig = reprocess_rig(
+            "m",
+            1,
+            Some(GOOD_TRANSCRIPT),
+            true,
+            Arc::new(AlwaysBusyGate),
+        );
+        rig.proc.process("m", JobOptions::default()).unwrap();
+        assert_only_report_stages_pending(&rig, "m");
+        let kept = std::fs::read_to_string(
+            rig.dir
+                .path()
+                .join("m")
+                .join("work")
+                .join("transcript.json"),
+        )
+        .unwrap();
+        assert_eq!(kept, GOOD_TRANSCRIPT);
+    }
+
+    #[test]
+    fn reprocess_without_transcript_and_audio_takes_the_full_path() {
+        let rig = reprocess_rig("m", 0, None, true, Arc::new(AlwaysBusyGate));
+        rig.proc.process("m", JobOptions::default()).unwrap();
+        assert!(stage_statuses(&rig, "m")
+            .iter()
+            .all(|(_, s)| *s == StageStatus::Pending));
+    }
+
+    #[test]
+    fn reprocess_with_empty_transcript_segments_does_not_use_the_partial_path() {
+        let rig = reprocess_rig(
+            "m",
+            1,
+            Some(r#"{"segments":[]}"#),
+            true,
+            Arc::new(AlwaysBusyGate),
+        );
+        rig.proc.process("m", JobOptions::default()).unwrap();
+        assert!(stage_statuses(&rig, "m")
+            .iter()
+            .all(|(_, s)| *s == StageStatus::Pending));
+        // Corrupt transcript and no audio at all: refuse instead of failing deep in the worker.
+        let rig = reprocess_rig("m", 0, Some("{bad"), true, Arc::new(AlwaysBusyGate));
+        let err = rig.proc.process("m", JobOptions::default()).unwrap_err();
+        assert_eq!(err.code, "transcript_invalid");
+        assert!(stage_statuses(&rig, "m")
+            .iter()
+            .all(|(_, s)| *s == StageStatus::Done));
+    }
+
+    #[test]
+    fn reprocess_after_continuation_with_audio_deleted_is_refused_and_changes_nothing() {
+        let rig = reprocess_rig(
+            "m",
+            1,
+            Some(GOOD_TRANSCRIPT),
+            true,
+            Arc::new(AlwaysBusyGate),
+        );
+        rig.store
+            .lock()
+            .unwrap()
+            .set_meeting_needs_reprocess("m", true)
+            .unwrap();
+        let err = rig.proc.process("m", JobOptions::default()).unwrap_err();
+        assert_eq!(err.code, "audio_incomplete");
+        assert!(stage_statuses(&rig, "m")
+            .iter()
+            .all(|(_, s)| *s == StageStatus::Done));
+        // With every segment present the full re-run is allowed.
+        let rig = reprocess_rig(
+            "m",
+            2,
+            Some(GOOD_TRANSCRIPT),
+            true,
+            Arc::new(AlwaysBusyGate),
+        );
+        rig.store
+            .lock()
+            .unwrap()
+            .set_meeting_needs_reprocess("m", true)
+            .unwrap();
+        rig.proc.process("m", JobOptions::default()).unwrap();
+        assert!(stage_statuses(&rig, "m")
+            .iter()
+            .all(|(_, s)| *s == StageStatus::Pending));
+    }
+
+    #[test]
+    fn reprocess_without_job_after_purge_and_audio_deletion_builds_a_report_only_job() {
+        let rig = reprocess_rig(
+            "m",
+            0,
+            Some(GOOD_TRANSCRIPT),
+            false,
+            Arc::new(AlwaysBusyGate),
+        );
+        assert!(rig.store.lock().unwrap().get_job("m").unwrap().is_none());
+        rig.proc.process("m", JobOptions::default()).unwrap();
+        assert_only_report_stages_pending(&rig, "m");
+    }
+
+    #[test]
+    fn partial_reprocess_job_runs_to_done_without_audio_stages() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct RecordingRunner(Arc<Mutex<Vec<Stage>>>);
+        impl queue::StageRunner for RecordingRunner {
+            fn run(&self, _meeting_id: &str, stage: Stage) -> Result<(), queue::RunError> {
+                self.0.lock().unwrap().push(stage);
+                Ok(())
+            }
+        }
+        let rig = reprocess_rig("m", 0, Some(GOOD_TRANSCRIPT), false, Arc::new(AllowGate));
+        let ran: Arc<Mutex<Vec<Stage>>> = Arc::default();
+        let proc = Processing::new_for_test(
+            rig.store.clone(),
+            rig.dir.path(),
+            Arc::new(RecordingRunner(ran.clone())),
+            Arc::new(AllowGate),
+        );
+        proc.process("m", JobOptions::default()).unwrap();
+        for _ in 0..200 {
+            let q = proc.queue_state().unwrap();
+            if q.jobs.iter().any(|j| j.state == JobState::Done)
+                && !proc.driver_running.load(Ordering::SeqCst)
+            {
+                let ran = ran.lock().unwrap().clone();
+                assert!(!ran.is_empty());
+                for st in &ran {
+                    assert!(
+                        matches!(st, Stage::Vision | Stage::Extract | Stage::Reduce),
+                        "stage {st:?} must not be re-run"
+                    );
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("partial reprocess job did not reach Done");
     }
 }

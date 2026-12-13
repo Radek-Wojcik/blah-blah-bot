@@ -186,6 +186,40 @@ describe("DraftEditor report toolbar", () => {
       "m5",
       "C:\\Notes\\Summary-Nomad-rover-2026-11-13.md",
     );
+
+    // Switch back to classic report: BUG-35 "Download note (.md)" uses Summary-<Project>-<Date>.md,
+    // and BUG-42 Draft header has no duplicate Transcript button.
+    const saveNoteSpy = vi.spyOn(backend, "saveMeetingNoteAs");
+    const classicBtn = [...(kindGroup?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent?.trim() === "Classic report",
+    );
+    expect(classicBtn).toBeDefined();
+    await act(async () => {
+      classicBtn!.click();
+    });
+    await flush();
+
+    const transcriptHeaderButtons = [...container.querySelectorAll("button")].filter(
+      (b) => b.textContent?.trim() === "Transcript",
+    );
+    expect(transcriptHeaderButtons).toHaveLength(0);
+
+    const downloadNoteBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Download note (.md)",
+    );
+    expect(downloadNoteBtn).toBeDefined();
+    await act(async () => {
+      downloadNoteBtn!.click();
+    });
+    await flush();
+
+    expect(saveFileAsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        defaultName: "Summary-Nomad-rover-2026-11-13.md",
+        extension: "md",
+      }),
+    );
+    expect(saveNoteSpy).toHaveBeenCalledWith("m5", "C:\\Notes\\Summary-Nomad-rover-2026-11-13.md");
   });
 
   it("N-16: shows plain edited-by-hand notice and keeps Reset to generated report", async () => {

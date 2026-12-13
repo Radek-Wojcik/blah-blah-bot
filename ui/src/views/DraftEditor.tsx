@@ -41,7 +41,6 @@ import type {
 import {
   lookupProjectName,
   neutralSummaryFileName,
-  noteFileName,
   useSaveNeutralSummary,
   useSaveNote,
 } from "../note-export";
@@ -454,11 +453,6 @@ export function DraftEditor(props: {
           Draft
         </span>
       </h2>
-      <span className="head-actions">
-        <button className="btn btn-small" onClick={() => onOpenTranscript(0)}>
-          Transcript
-        </button>
-      </span>
     </div>
   );
 
@@ -2217,7 +2211,7 @@ function ReportPane({
       return;
     }
     await flushPendingSave();
-    await note.save(noteFileName(projectName, view.draft.date));
+    await note.save(neutralSummaryFileName(projectName, view.draft.date));
   };
 
   const publishUpdate = async () => {

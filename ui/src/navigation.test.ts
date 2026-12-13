@@ -4,6 +4,7 @@ import {
   canGoForward,
   createHistory,
   pushRoute,
+  replaceRoute,
   routesEqual,
   stepBack,
   stepForward,
@@ -43,5 +44,22 @@ describe("navigation history", () => {
     h = pushRoute(h, r4);
     expect(h.entries).toEqual([r1, r2, r4]);
     expect(canGoForward(h)).toBe(false);
+  });
+});
+
+describe("replaceRoute", () => {
+  it("replaces the current entry without adding one, so Back skips the replaced route", () => {
+    const r1 = { page: "projects" as const, meetingId: null };
+    const cont = {
+      page: "record" as const,
+      meetingId: null,
+      continueTarget: { meetingId: "m1", title: "T", cycleId: "C", abortProcessing: false },
+    };
+    const plain = { page: "record" as const, meetingId: null };
+    let h = pushRoute(createHistory(r1), cont);
+    h = replaceRoute(h, plain);
+    expect(h.entries).toEqual([r1, plain]);
+    expect(h.index).toBe(1);
+    expect(stepBack(h).entries[stepBack(h).index]).toEqual(r1);
   });
 });

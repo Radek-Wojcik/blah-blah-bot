@@ -6,6 +6,7 @@ import { RecorderPanel } from "../components/RecorderPanel";
 import type { Backend } from "../ipc/backend";
 import { createMockBackend } from "../ipc/mock";
 import type { MeetingSummary } from "../ipc/types";
+import { MeetingDetailView } from "./MeetingDetail";
 import { ProjectDetailView } from "./ProjectDetail";
 import { TranscriptView } from "./Transcript";
 
@@ -281,6 +282,11 @@ describe("Continue recording (N-37)", () => {
     const continueSpy = vi.fn(async () => {});
     const backend: Backend = {
       ...base,
+      getMeeting: async (id) => ({
+        summary: makeMeeting({ id, title: "ORBIT weekly sync", isLatestInProject: true }),
+        tracks: [],
+        screenshots: [],
+      }),
       continueRecording: continueSpy,
     };
     const onClearContinue = vi.fn();
@@ -418,5 +424,151 @@ describe("Continue recording (N-37)", () => {
     const divider = host.querySelector(".continuation-divider");
     expect(divider).not.toBeNull();
     expect(divider!.textContent).toContain("Recording continued at 0:10");
+  });
+
+  it("N-9: hides Continue in ProjectDetail and MeetingDetail once a meeting is published", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const publishedMeeting = makeMeeting({
+      id: "m-pub",
+      title: "Published sync",
+      job: "done",
+      isLatestInProject: true,
+      publishLocked: true,
+      reportUrl: "https://github.com/org/repo/blob/main/report.md",
+    });
+    const backend: Backend = {
+      ...base,
+      listMeetings: async () => [publishedMeeting],
+      getMeeting: async () => ({
+        summary: publishedMeeting,
+        tracks: [],
+        screenshots: [],
+      }),
+    };
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView
+            cycleId="NOMAD"
+            onBack={() => {}}
+            onOpenMeeting={() => {}}
+            onContinueMeeting={() => {}}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(
+      host.querySelectorAll('button[title="Continue recording into this meeting"]'),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <MeetingDetailView
+            meetingId="m-pub"
+            onBack={() => {}}
+            onOpenQueue={() => {}}
+            onContinueMeeting={() => {}}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(
+      host.querySelectorAll('button[title="Continue recording into this meeting"]'),
+    ).toHaveLength(0);
+  });
+
+  it("N-9: RecorderPanel clears continuation mode automatically when the target meeting is published", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const publishedSummary = makeMeeting({
+      id: "m-pub",
+      title: "Published sync",
+      job: "done",
+      isLatestInProject: true,
+      publishLocked: true,
+    });
+    const backend: Backend = {
+      ...base,
+      getMeeting: async () => ({
+        summary: publishedSummary,
+        tracks: [],
+        screenshots: [],
+      }),
+    };
+    const onClearContinue = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <RecorderPanel
+            compact={false}
+            cycleId="NOMAD"
+            continueTarget={{
+              meetingId: "m-pub",
+              title: "Published sync",
+              cycleId: "NOMAD",
+              abortProcessing: false,
+            }}
+            onClearContinue={onClearContinue}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    expect(onClearContinue).toHaveBeenCalledTimes(1);
+    expect(host.textContent).not.toContain("Continuing recording into Published sync");
+  });
+
+  it("N-9: the published check does not re-subscribe when the callback identity changes and shows a notice", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const publishedSummary = makeMeeting({
+      id: "m-pub2",
+      title: "Published sync",
+      job: "done",
+      isLatestInProject: true,
+      publishLocked: true,
+    });
+    const getMeeting = vi.fn(async () => ({
+      summary: publishedSummary,
+      tracks: [],
+      screenshots: [],
+    }));
+    const backend: Backend = { ...base, getMeeting };
+    const target = {
+      meetingId: "m-pub2",
+      title: "Published sync",
+      cycleId: "NOMAD",
+      abortProcessing: false,
+    };
+    const renderPanel = (cb: () => void) => (
+      <BackendProvider value={backend}>
+        <RecorderPanel
+          compact={false}
+          cycleId="NOMAD"
+          continueTarget={target}
+          onClearContinue={cb}
+        />
+      </BackendProvider>
+    );
+    const first = vi.fn();
+    await act(async () => {
+      root.render(renderPanel(first));
+    });
+    await flush();
+    const calls = getMeeting.mock.calls.length;
+    const second = vi.fn();
+    await act(async () => {
+      root.render(renderPanel(second));
+    });
+    await flush();
+    expect(getMeeting.mock.calls.length).toBe(calls);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain(
+      "This meeting was published; continuing it is no longer possible.",
+    );
   });
 });
