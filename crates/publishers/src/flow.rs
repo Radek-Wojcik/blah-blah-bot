@@ -158,6 +158,16 @@ pub fn ops_lock_draft(ops: &[OutboxOp]) -> bool {
     ops.iter().any(op_locks_draft)
 }
 
+/// Whether a single outbox operation is currently in flight (`Running`).
+pub fn op_is_sending(op: &OutboxOp) -> bool {
+    op.state == OpState::Running
+}
+
+/// Whether any of the given operations is currently in flight (`Running`).
+pub fn ops_are_sending(ops: &[OutboxOp]) -> bool {
+    ops.iter().any(op_is_sending)
+}
+
 /// Whether the secret of the Discord webhook reference of `cycle` is stored.
 pub fn discord_webhook_secret_set(env: &dyn Env, cycle: &Cycle) -> bool {
     matches!(
@@ -187,6 +197,19 @@ pub fn lock_reason(store: &Store, meeting_id: &str) -> Result<Option<String>, St
 /// Whether the draft of a meeting is read-only.
 pub fn is_locked(store: &Store, meeting_id: &str) -> Result<bool, StoreError> {
     Ok(lock_reason(store, meeting_id)?.is_some())
+}
+
+/// Why the draft of a meeting cannot be edited right now: an outbox operation is running.
+pub fn sending_reason(store: &Store, meeting_id: &str) -> Result<Option<String>, StoreError> {
+    let ops = store.list_ops(Some(meeting_id))?;
+    Ok(ops_are_sending(&ops).then(|| {
+        "this meeting is currently being published; wait until sending finishes before editing the draft".to_string()
+    }))
+}
+
+/// Whether any outbox operation of the meeting is currently running (sending).
+pub fn is_sending(store: &Store, meeting_id: &str) -> Result<bool, StoreError> {
+    Ok(sending_reason(store, meeting_id)?.is_some())
 }
 
 // ----- starting -------------------------------------------------------------------------------

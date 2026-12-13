@@ -239,6 +239,76 @@ fn done_local_only_commit_without_push_does_not_lock_draft() {
 }
 
 #[test]
+fn is_sending_is_true_only_while_an_op_is_running() {
+    let s = store();
+    // No ops.
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+
+    // Queued ops: not sending.
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+
+    // Claimed (Running): sending!
+    let commit = s.claim_next_op(11, &[]).unwrap().unwrap();
+    assert!(is_sending(&s, MEETING).unwrap());
+    let reason = sending_reason(&s, MEETING).unwrap().unwrap();
+    assert!(reason.contains("wait until sending finishes"), "{reason}");
+
+    // Completed (Done, pushed: true): no longer sending, though still published (`is_locked`).
+    s.complete_op(commit.id, r#"{"pushed":true}"#, 12).unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+    assert!(is_locked(&s, MEETING).unwrap());
+
+    // Second op (issue) claimed while first is Done: sending again.
+    let issue = s.claim_next_op(13, &[]).unwrap().unwrap();
+    assert!(is_sending(&s, MEETING).unwrap());
+
+    // Failed op: not sending.
+    s.fail_op(issue.id, store::Failure::Permanent, "boom", 14)
+        .unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+
+    // Cancelled op: not sending.
+    s.cancel_op(issue.id, 15).unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert!(is_locked(&s, MEETING).unwrap());
+}
+
+#[test]
+fn a_running_op_of_another_meeting_does_not_mean_sending() {
+    let s = store();
+    s.create_meeting(&Meeting {
+        id: "other".into(),
+        title: "Other".into(),
+        started_unix_ms: 1,
+        duration_ms: None,
+        state: MeetingState::Stopped,
+        dir: "other".into(),
+    })
+    .unwrap();
+    s.enqueue_op(
+        &store::NewOp {
+            meeting_id: "other".into(),
+            target: store::OutboxTarget::Discord,
+            kind: store::OutboxKind::PostDiscord,
+            op_key: "discord".into(),
+            payload: "{}".into(),
+            after_op_key: None,
+        },
+        1,
+    )
+    .unwrap();
+    s.claim_next_op(2, &[]).unwrap().unwrap();
+    assert!(is_sending(&s, "other").unwrap());
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+}
+
+#[test]
 fn a_blocked_plan_queues_nothing_and_records_nothing() {
     let s = store();
     let plan = plan_for(RepoVisibility::Public, false, "m/work/publish/1");
