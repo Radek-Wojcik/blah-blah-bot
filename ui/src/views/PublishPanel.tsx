@@ -114,9 +114,7 @@ export function PublishPanel(props: {
   // `draftVersion`: the editor reloads its view whenever sending starts or ends, which would
   // wipe the result right after it was shown.
   const unsentNow = plan?.update?.unsentChanges === true;
-  useEffect(() => {
-    if (unsentNow) setLastUpdateResult(null);
-  }, [unsentNow]);
+  const shownUpdateResult = unsentNow ? null : lastUpdateResult;
 
   useEffect(() => {
     onUpdatePreviewChange?.(plan?.update ?? null);
@@ -403,7 +401,7 @@ export function PublishPanel(props: {
             busy={busy}
             sending={sending}
             hasNewDraft={hasNewDraft}
-            lastResult={lastUpdateResult}
+            lastResult={shownUpdateResult}
             onRequestUpdate={() => setConfirmingUpdate(true)}
           />
         )}
