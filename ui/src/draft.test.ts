@@ -775,3 +775,36 @@ describe("Excel (.xlsx) export builder", () => {
     expect(collectProjectPersonOptions(briefing)).toEqual([{ value: "alice", label: "Alice" }]);
   });
 });
+
+describe("archived done tasks", () => {
+  const base = {
+    due: null,
+    overdue: false,
+    source: "draft" as const,
+    issue: null,
+    url: null,
+    meeting: "2026-12-10",
+    closedByMeeting: null,
+  };
+  const briefing = {
+    groups: [],
+    done: [
+      { ...base, id: "draft:m1/i1", text: "Old done", keys: [], archived: true },
+      { ...base, id: "draft:m2/i1", text: "Fresh done", keys: [] },
+    ],
+  };
+
+  it("doneItemIdsFromBriefing still counts archived tasks", () => {
+    expect([...doneItemIdsFromBriefing(briefing, "m1", "2026-12-10")]).toEqual(["i1"]);
+    expect([...doneItemIdsFromBriefing(briefing, "m2", "2026-12-10")]).toEqual(["i1"]);
+  });
+
+  it("filterAndSortProjectTasks lists archived tasks under the done filter", () => {
+    const done = filterAndSortProjectTasks(briefing, {
+      query: "",
+      sortBy: "default",
+      status: "done",
+    });
+    expect(done.map((e) => e.task.id).sort()).toEqual(["draft:m1/i1", "draft:m2/i1"]);
+  });
+});

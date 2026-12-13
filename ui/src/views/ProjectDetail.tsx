@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useBackend } from "../backend-context";
-import { plural, statusLine } from "../briefing";
+import { plural, recentDone, statusLine } from "../briefing";
 import { BackButton } from "../components/BackButton";
 import {
   BriefingTaskRow,
@@ -479,7 +479,7 @@ export function ProjectDetailView({
   const extraTasks = sortedTasks.slice(TASKS_INITIAL_LIMIT);
 
   const visibleDoneBriefingTasks = useMemo(
-    () => (briefing ? briefing.done.filter((t) => !dismissedTasks.has(taskDismissKey(t))) : []),
+    () => recentDone(briefing, dismissedTasks),
     [briefing, dismissedTasks],
   );
 

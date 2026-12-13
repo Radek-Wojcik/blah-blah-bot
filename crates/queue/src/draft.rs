@@ -117,6 +117,15 @@ impl DraftFiles {
         write_draft(&self.path(), draft)
     }
 
+    /// The draft, `None` when there is no `draft.json` yet; a file that cannot be read or does
+    /// not validate is an error, never "no draft".
+    pub fn load_if_present(&self) -> Result<Option<Draft>, DraftError> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        self.load().map(Some)
+    }
+
     /// Validates and writes `draft.new.json` (same atomic write as [`Self::save`]).
     pub fn save_new(&self, draft: &Draft) -> Result<(), DraftError> {
         write_draft(&self.new_path(), draft)
@@ -905,6 +914,121 @@ pub fn filter_tasks_from_draft(draft: &mut Draft) {
     draft
         .warnings
         .retain(|w| w.code != cycle_store::WarningCode::AssigneeUnknown);
+}
+
+/// How far apart (ms) the quotes of two items may start to still count as the same statement.
+const REDRAFT_SOURCE_WINDOW_MS: u64 = 3000;
+
+fn normalized(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// What makes a task item the same task: the normalised text and its owner (the participant, or
+/// the normalised spoken name).
+fn task_signature(item: &Item) -> (String, String) {
+    let owner = item
+        .assignee
+        .clone()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            item.assignee_name
+                .as_deref()
+                .map(normalized)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_default();
+    (normalized(&item.text), owner)
+}
+
+/// Pairs the task items of a draft with the ones of a newer draft of the same meeting (a
+/// re-run numbers its items from `i001` again): `(old id, new id)`, one to one. First by equal
+/// signature (text and owner; of several equal ones the pair whose quotes are closest in time
+/// goes first), then, among the items still free, by quotes that start within three seconds of
+/// each other and whose owners do not differ (the same owner goes first, then the smaller gap).
+/// Each round assigns the best candidate pairs first over all items, not in list order. Items of
+/// other types are ignored. Used to carry the done state of a task over to its new id.
+pub fn match_redrafted_tasks(old: &Draft, new: &Draft) -> Vec<(String, String)> {
+    let tasks = |d: &Draft| -> Vec<usize> {
+        d.items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.item_type == ItemType::Task)
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let old_tasks = tasks(old);
+    let new_tasks = tasks(new);
+    let mut old_taken = vec![false; old.items.len()];
+    let mut new_taken = vec![false; new.items.len()];
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let gap = |o: usize, n: usize| -> Option<u64> {
+        let a = old.items[o].source.as_ref()?.t_start_ms;
+        let b = new.items[n].source.as_ref()?.t_start_ms;
+        Some(a.abs_diff(b))
+    };
+
+    // Round 1: equal signature.
+    let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+    for &n in &new_tasks {
+        let sig = task_signature(&new.items[n]);
+        for &o in &old_tasks {
+            if task_signature(&old.items[o]) == sig {
+                candidates.push((gap(o, n).unwrap_or(u64::MAX), o, n));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, o, n) in candidates {
+        if !old_taken[o] && !new_taken[n] {
+            old_taken[o] = true;
+            new_taken[n] = true;
+            pairs.push((o, n));
+        }
+    }
+
+    // Round 2: the same statement, said about the same time, by compatible owners.
+    let mut candidates: Vec<(u8, u64, usize, usize)> = Vec::new();
+    for &n in &new_tasks {
+        if new_taken[n] {
+            continue;
+        }
+        for &o in &old_tasks {
+            if old_taken[o] {
+                continue;
+            }
+            let Some(gap) = gap(o, n).filter(|g| *g <= REDRAFT_SOURCE_WINDOW_MS) else {
+                continue;
+            };
+            let (old_owner, new_owner) = (
+                task_signature(&old.items[o]).1,
+                task_signature(&new.items[n]).1,
+            );
+            let rank = if old_owner == new_owner {
+                0
+            } else if old_owner.is_empty() || new_owner.is_empty() {
+                1
+            } else {
+                continue;
+            };
+            candidates.push((rank, gap, o, n));
+        }
+    }
+    candidates.sort_unstable();
+    for (_, _, o, n) in candidates {
+        if !old_taken[o] && !new_taken[n] {
+            old_taken[o] = true;
+            new_taken[n] = true;
+            pairs.push((o, n));
+        }
+    }
+    pairs.sort_by_key(|&(_, n)| n);
+    pairs
+        .into_iter()
+        .map(|(o, n)| (old.items[o].id.clone(), new.items[n].id.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1877,5 +2001,134 @@ mod tests {
             .iter()
             .all(|w| w.code != cycle_store::WarningCode::AssigneeUnknown));
         assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+    }
+
+    #[test]
+    fn redrafted_tasks_match_by_signature_then_by_source_time() {
+        let task = |id: &str, text: &str, who: Option<&str>, at: Option<u64>| {
+            let mut i = draft().items[1].clone();
+            i.id = id.into();
+            i.item_type = ItemType::Task;
+            i.text = text.into();
+            i.assignee = who.map(String::from);
+            i.assignee_name = None;
+            i.source = at.map(|t| Source {
+                track: "t".into(),
+                speaker: "s".into(),
+                t_start_ms: t,
+                t_end_ms: t + 1000,
+                quote: "q".into(),
+                verified: true,
+                match_score: 1.0,
+            });
+            i
+        };
+        let mut note = task("i009", "A note", None, Some(500));
+        note.item_type = ItemType::Note;
+        let mut old = draft();
+        old.items = vec![
+            task("i001", "Order the cable", Some("alex"), Some(10_000)),
+            task("i002", "Draw the diagram", Some("bob"), Some(20_000)),
+            task("i003", "Call the vendor", None, Some(30_000)),
+            task("i004", "Gone later", None, Some(90_000)),
+            note,
+        ];
+        let mut new = draft();
+        new.items = vec![
+            // A new task, matched by nothing.
+            task("i001", "Brand new", None, Some(50_000)),
+            // The ids are swapped; the text differs only in case and spacing.
+            task("i002", " draw  the DIAGRAM ", Some("bob"), Some(21_000)),
+            task("i003", "Order the cable", Some("alex"), Some(10_000)),
+            // Rephrased, with the quote at about the same time.
+            task("i004", "Phone the vendor", None, Some(31_500)),
+            // The same text and quote time as the old note: a note is not a task.
+            task("i005", "A note", None, Some(500)),
+        ];
+        new.items[4].item_type = ItemType::Note;
+
+        let pairs = match_redrafted_tasks(&old, &new);
+        assert_eq!(
+            pairs,
+            [
+                ("i002".to_string(), "i002".to_string()),
+                ("i001".to_string(), "i003".to_string()),
+                ("i003".to_string(), "i004".to_string()),
+            ]
+        );
+        // One to one: no id repeats on either side.
+        let mut olds: Vec<_> = pairs.iter().map(|p| p.0.clone()).collect();
+        olds.sort();
+        olds.dedup();
+        assert_eq!(olds.len(), pairs.len());
+    }
+
+    #[test]
+    fn redraft_matching_is_global_and_respects_owners() {
+        let task = |id: &str, text: &str, who: Option<&str>, at: u64| {
+            let mut i = draft().items[1].clone();
+            i.id = id.into();
+            i.item_type = ItemType::Task;
+            i.text = text.into();
+            i.assignee = who.map(String::from);
+            i.assignee_name = None;
+            i.source = Some(Source {
+                track: "t".into(),
+                speaker: "s".into(),
+                t_start_ms: at,
+                t_end_ms: at + 1000,
+                quote: "q".into(),
+                verified: true,
+                match_score: 1.0,
+            });
+            i
+        };
+        let with = |items: Vec<Item>| {
+            let mut d = draft();
+            d.items = items;
+            d
+        };
+        // An earlier new item (2500 ms away) must not take the old task that a later one
+        // matches at 0 ms.
+        let old = with(vec![task("i001", "Old words", None, 10_000)]);
+        let new = with(vec![
+            task("i001", "Other words", None, 12_500),
+            task("i002", "Rephrased", None, 10_000),
+        ]);
+        assert_eq!(
+            match_redrafted_tasks(&old, &new),
+            [("i001".to_string(), "i002".to_string())]
+        );
+
+        // The window is inclusive at 3000 ms and closed at 3001 ms.
+        let new = with(vec![task("i001", "Rephrased", None, 13_000)]);
+        assert_eq!(match_redrafted_tasks(&old, &new).len(), 1);
+        let new = with(vec![task("i001", "Rephrased", None, 13_001)]);
+        assert!(match_redrafted_tasks(&old, &new).is_empty());
+
+        // Two different owners within three seconds never cross-match.
+        let old = with(vec![task("i001", "Order it", Some("alex"), 10_000)]);
+        let new = with(vec![task("i001", "Buy it", Some("sam"), 10_500)]);
+        assert!(match_redrafted_tasks(&old, &new).is_empty());
+
+        // Of two equal signatures the one with the closest quote time is taken.
+        let old = with(vec![
+            task("i001", "Same", None, 1_000),
+            task("i002", "Same", None, 50_000),
+        ]);
+        let new = with(vec![task("i001", "Same", None, 50_200)]);
+        assert_eq!(
+            match_redrafted_tasks(&old, &new),
+            [("i002".to_string(), "i001".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_missing_draft_is_none_but_an_unreadable_one_is_an_error() {
+        let dir = tmp();
+        let files = DraftFiles::new(dir.path());
+        assert!(files.load_if_present().unwrap().is_none());
+        fs::write(dir.path().join("work").join(DRAFT_FILE), "not json").unwrap();
+        assert!(files.load_if_present().is_err());
     }
 }

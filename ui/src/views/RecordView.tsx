@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
-import { statusLine } from "../briefing";
+import { recentDone, statusLine } from "../briefing";
 import {
   BriefingTaskRow,
   CollapsibleDoneList,
@@ -151,10 +151,7 @@ export function RecordView(props: RecordViewProps = {}) {
         : [],
     [briefing, dismissedTasks],
   );
-  const doneTasks = useMemo(
-    () => (briefing ? briefing.done.filter((t) => !dismissedTasks.has(taskDismissKey(t))) : []),
-    [briefing, dismissedTasks],
-  );
+  const doneTasks = useMemo(() => recentDone(briefing, dismissedTasks), [briefing, dismissedTasks]);
   const overdueTasksCount = useMemo(
     () => sortedTasks.filter((item) => item.task.overdue).length,
     [sortedTasks],

@@ -224,6 +224,10 @@ pub struct BriefingTask {
     /// was published since); left out when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
+    /// Done before the newest processed meeting of the project: still done (the state is kept),
+    /// but not listed as recently done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 impl From<&TaskEntry> for BriefingTask {
@@ -243,6 +247,7 @@ impl From<&TaskEntry> for BriefingTask {
             meeting: t.meeting.clone(),
             closed_by_meeting: None,
             keys: t.aliases.clone(),
+            archived: false,
         }
     }
 }
@@ -614,8 +619,14 @@ pub fn build_briefing_scoped(
 }
 
 /// Applies local `task_completions` records to a built briefing: moves ticked open tasks into
-/// `done` and attaches `closed_by_meeting` where present.
-pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::TaskCompletion]) {
+/// `done` and attaches `closed_by_meeting` where present. A done task whose deciding row is older
+/// than `boundary_ms` (see `latest_processed_start_ms`) is marked `archived`; tasks without a row
+/// have no known date and are never archived.
+pub fn apply_task_completions(
+    briefing: &mut Briefing,
+    completions: &[store::TaskCompletion],
+    boundary_ms: Option<i64>,
+) {
     if completions.is_empty() {
         return;
     }
@@ -637,11 +648,15 @@ pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::Tas
             .filter(|c| c.done)
     };
 
+    let is_archived =
+        |c: &store::TaskCompletion| boundary_ms.is_some_and(|b| c.updated_unix_ms < b);
+
     for task in &mut briefing.done {
         if let Some(c) = tick(task) {
             if task.closed_by_meeting.is_none() {
                 task.closed_by_meeting = c.closed_by_meeting.clone();
             }
+            task.archived = is_archived(c);
         }
     }
 
@@ -650,6 +665,7 @@ pub fn apply_task_completions(briefing: &mut Briefing, completions: &[store::Tas
         for mut task in std::mem::take(&mut group.tasks) {
             if let Some(c) = tick(&task) {
                 task.closed_by_meeting = c.closed_by_meeting.clone();
+                task.archived = is_archived(c);
                 briefing.done.push(task);
             } else {
                 remaining.push(task);
@@ -868,6 +884,18 @@ pub struct LocalDraftFile {
     pub file: PathBuf,
     /// The meeting has "Don't create tasks" on: its draft tasks are not listed.
     pub skip_tasks: bool,
+    /// When the meeting started (unix ms).
+    pub started_unix_ms: i64,
+}
+
+/// The start of the newest processed meeting among `files` (one whose `work/draft.json` exists):
+/// done tasks older than it are archived. `None` when no meeting was processed.
+pub fn latest_processed_start_ms(files: &[LocalDraftFile]) -> Option<i64> {
+    files
+        .iter()
+        .filter(|f| f.file.is_file())
+        .map(|f| f.started_unix_ms)
+        .max()
 }
 
 /// Fills `skip_tasks` of `files` from the store.
@@ -896,6 +924,7 @@ pub fn local_draft_files(
                 .join("work")
                 .join(queue::draft::DRAFT_FILE),
             skip_tasks: false,
+            started_unix_ms: m.started_unix_ms,
         })
         .collect()
 }
@@ -952,11 +981,14 @@ pub async fn get_briefing(
     } else {
         None
     };
-    let mut result = tauri::async_runtime::spawn_blocking(move || {
+    let (mut result, boundary_ms) = tauri::async_runtime::spawn_blocking(move || {
         let scope = match &owner {
             Some(o) => TaskScope::Owner(o.as_deref()),
             None => TaskScope::All,
         };
+        // A meeting dated in the future (a wrong clock) must not archive what is ticked now.
+        let boundary_ms = latest_processed_start_ms(&draft_files)
+            .map(|b| b.min(i64::try_from(now_unix_ms()).unwrap_or(i64::MAX)));
         build_briefing_scoped(
             source.as_ref(),
             &repos,
@@ -966,11 +998,12 @@ pub async fn get_briefing(
             LocalDrafts::Files(&draft_files),
             scope,
         )
+        .map(|b| (b, boundary_ms))
     })
     .await
     .map_err(|e| crate::ipc::background_task_error(&e))??;
     if let Ok(completions) = state.with_store(|s| s.list_task_completion_rows(&cycle_id)) {
-        apply_task_completions(&mut result, &completions);
+        apply_task_completions(&mut result, &completions, boundary_ms);
     }
     if result.pull == Some("updated") {
         // New commits may have changed the participants.
@@ -1506,6 +1539,7 @@ mod tests {
                 closed_by_meeting: Some("2026-11-12".into()),
                 updated_unix_ms: 1000,
             }],
+            None,
         );
         assert_eq!(b.open_count, 0);
         assert_eq!(b.overdue_count, 0);
@@ -1513,6 +1547,108 @@ mod tests {
         assert_eq!(b.done.len(), 1);
         assert_eq!(b.done[0].id, task_id);
         assert_eq!(b.done[0].closed_by_meeting.as_deref(), Some("2026-11-12"));
+        // Without a processed meeting nothing is archived.
+        assert!(!b.done[0].archived);
+    }
+
+    #[test]
+    fn done_tasks_older_than_the_boundary_are_archived_but_entries_without_a_row_are_not() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let base = build_briefing(&FixedSource, lab.repos(), "NOMAD", false, NOW_MS).unwrap();
+        let task_id = base.groups[0].tasks[0].id.clone();
+        let row = |at: i64| store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: task_id.clone(),
+            done: true,
+            closed_by_meeting: None,
+            updated_unix_ms: at,
+        };
+
+        let mut b = base.clone();
+        apply_task_completions(&mut b, &[row(1000)], Some(2000));
+        assert_eq!(b.done.len(), 1);
+        assert!(b.done[0].archived);
+
+        // Ticked at or after the boundary: still listed as recently done.
+        let mut b = base.clone();
+        apply_task_completions(&mut b, &[row(2000)], Some(2000));
+        assert!(!b.done[0].archived);
+
+        // An entry that is done without a local row has no date and is never archived.
+        let mut b = base;
+        let mut orphan = b.groups[0].tasks[0].clone();
+        orphan.id = "#99".into();
+        orphan.keys.clear();
+        b.done.push(orphan);
+        apply_task_completions(&mut b, &[row(1000)], Some(2000));
+        let archived: Vec<(&str, bool)> =
+            b.done.iter().map(|t| (t.id.as_str(), t.archived)).collect();
+        assert!(archived.contains(&("#99", false)), "{archived:?}");
+        assert!(archived.contains(&(task_id.as_str(), true)), "{archived:?}");
+    }
+
+    #[test]
+    fn a_task_already_done_is_archived_by_its_row_and_a_later_retick_shows_it_again() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let base = build_briefing(&FixedSource, lab.repos(), "NOMAD", false, NOW_MS).unwrap();
+        let mut done_task = base.groups[0].tasks[0].clone();
+        let key = done_task.id.clone();
+        done_task.keys = vec!["draft:m1/i001".into()];
+        let row = |key: &str, done: bool, at: i64| store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: key.into(),
+            done,
+            closed_by_meeting: None,
+            updated_unix_ms: at,
+        };
+        let archived_after = |rows: &[store::TaskCompletion]| {
+            let mut b = base.clone();
+            b.groups.clear();
+            b.done = vec![done_task.clone()];
+            apply_task_completions(&mut b, rows, Some(2000));
+            b.done[0].archived
+        };
+        // A task that is in `done` already (closed by its row under an alias).
+        assert!(archived_after(&[row("draft:m1/i001", true, 1000)]));
+        // Done before the boundary, unticked, ticked again after it: listed as recent.
+        assert!(!archived_after(&[
+            row("draft:m1/i001", true, 1000),
+            row(&key, false, 1500),
+            row(&key, true, 2500),
+        ]));
+    }
+
+    #[test]
+    fn latest_processed_start_ignores_recording_and_unprocessed_meetings() {
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = |id: &str, state: store::MeetingState, started: i64, draft: bool| {
+            if draft {
+                let work = dir.path().join(id).join("work");
+                std::fs::create_dir_all(&work).unwrap();
+                std::fs::write(work.join(queue::draft::DRAFT_FILE), "{}").unwrap();
+            }
+            store::Meeting {
+                id: id.into(),
+                title: id.into(),
+                started_unix_ms: started,
+                duration_ms: None,
+                state,
+                dir: id.into(),
+            }
+        };
+        let meetings = [
+            meeting("old", store::MeetingState::Stopped, 100, true),
+            meeting("rec", store::MeetingState::Recording, 900, true),
+            meeting("unprocessed", store::MeetingState::Stopped, 800, false),
+            meeting("new", store::MeetingState::Stopped, 300, true),
+        ];
+        let files = local_draft_files(dir.path(), &meetings);
+        assert_eq!(latest_processed_start_ms(&files), Some(300));
+        assert_eq!(latest_processed_start_ms(&files[..0]), None);
     }
 
     #[test]
@@ -1598,6 +1734,93 @@ mod tests {
     }
 
     #[test]
+    fn done_before_rec2_stays_archived_after_reprocessing_rec2() {
+        const T2: i64 = 1_800_000_000_000;
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let rec1 = local_draft(
+            "m1",
+            "2026-12-13",
+            vec![
+                fx::task("i001", "Task A", Some("alex"), None),
+                fx::task("i002", "Task B", Some("sam"), None),
+            ],
+            vec![],
+        );
+        let rec2 = local_draft(
+            "m2",
+            "2026-12-14",
+            vec![fx::task("i001", "Task C", Some("alex"), None)],
+            vec![],
+        );
+        for (key, at) in [("draft:m1/i001", T2 - 1000), ("draft:m2/i001", T2 + 5000)] {
+            lab.store
+                .set_task_done("NOMAD", key, true, None, at)
+                .unwrap();
+        }
+        let build = |drafts: &[Draft]| {
+            let mut b = with_local(lab.repos(), drafts);
+            let rows = lab.store.list_task_completion_rows("NOMAD").unwrap();
+            apply_task_completions(&mut b, &rows, Some(T2));
+            b
+        };
+        let done = |b: &Briefing| -> Vec<(String, bool)> {
+            let mut d: Vec<_> = b.done.iter().map(|t| (t.id.clone(), t.archived)).collect();
+            d.sort();
+            d
+        };
+        let open = |b: &Briefing| -> Vec<String> {
+            let mut o: Vec<_> = all_tasks(b).iter().map(|t| t.id.clone()).collect();
+            o.sort();
+            o
+        };
+
+        let b = build(&[rec1.clone(), rec2.clone()]);
+        assert_eq!(
+            done(&b),
+            [
+                ("draft:m1/i001".to_string(), true),
+                ("draft:m2/i001".to_string(), false)
+            ]
+        );
+        assert_eq!(open(&b), ["draft:m1/i002"]);
+        assert_eq!(b.open_count, 1);
+
+        // Reprocess rec 2: the items are numbered anew (C is i002, a new D is i001) and the
+        // ticks follow their tasks.
+        let rec2_again = local_draft(
+            "m2",
+            "2026-12-14",
+            vec![
+                fx::task("i001", "Task D", Some("sam"), None),
+                fx::task("i002", "Task C", Some("alex"), None),
+            ],
+            vec![],
+        );
+        crate::draft_commands::remap_unpublished_draft_ticks(
+            lab.repos(),
+            Some(&rec2),
+            &rec2_again,
+            |c, p, m| {
+                lab.store
+                    .remap_task_completions(c, p, m)
+                    .map_err(Into::into)
+            },
+        );
+        let b = build(&[rec1, rec2_again]);
+        assert_eq!(
+            done(&b),
+            [
+                ("draft:m1/i001".to_string(), true),
+                ("draft:m2/i002".to_string(), false)
+            ]
+        );
+        assert_eq!(open(&b), ["draft:m1/i002", "draft:m2/i001"]);
+        assert_eq!(b.open_count, 2);
+    }
+
+    #[test]
     fn a_local_project_shows_the_tasks_and_topics_of_unpublished_drafts() {
         let lab = Lab::new();
         lab.make_cycle("NOMAD");
@@ -1679,7 +1902,7 @@ mod tests {
 
         // Before publishing: the task is done under its draft key.
         let mut before = with_local(lab.repos(), &drafts);
-        apply_task_completions(&mut before, std::slice::from_ref(&tick));
+        apply_task_completions(&mut before, std::slice::from_ref(&tick), None);
         assert_eq!(before.open_count, 1);
         assert_eq!(before.done.len(), 1);
         assert_eq!(before.done[0].id, "draft:m-2026-11-06/i1");
@@ -1691,7 +1914,7 @@ mod tests {
             &[("i1", "Design the mount", Some("alex"), None, None)],
         );
         let mut published = with_local(lab.repos(), &drafts);
-        apply_task_completions(&mut published, std::slice::from_ref(&tick));
+        apply_task_completions(&mut published, std::slice::from_ref(&tick), None);
         assert_eq!(published.open_count, 1);
         assert_eq!(published.done.len(), 1);
         assert_eq!(published.done[0].id, "2026-11-06/i1");
@@ -1720,7 +1943,7 @@ mod tests {
         .unwrap();
         let mut issue = with_local(lab.repos(), &drafts);
         assert!(all_tasks(&issue).iter().any(|t| t.id == "#12"));
-        apply_task_completions(&mut issue, &[tick]);
+        apply_task_completions(&mut issue, &[tick], None);
         assert_eq!(issue.open_count, 1);
         assert_eq!(issue.done.len(), 1);
         assert_eq!(issue.done[0].id, "#12");
@@ -1899,7 +2122,7 @@ mod tests {
             untick("2026-11-06/i1", 20),
         ];
         let mut b = with_local(lab.repos(), &drafts);
-        apply_task_completions(&mut b, &rows);
+        apply_task_completions(&mut b, &rows, None);
         assert_eq!((b.open_count, b.done.len()), (2, 0), "{:?}", b.done);
 
         // The newest row decides: ticked again later it is done.
@@ -1909,7 +2132,7 @@ mod tests {
             tick("2026-11-06/i1", 30),
         ];
         let mut b = with_local(lab.repos(), &drafts);
-        apply_task_completions(&mut b, &rows);
+        apply_task_completions(&mut b, &rows, None);
         assert_eq!((b.open_count, b.done.len()), (1, 1));
 
         // Published as issue #12: unticked under `#12`, the issue is open.
@@ -1921,7 +2144,7 @@ mod tests {
         save_issue_12(&repo);
         let rows = [tick("draft:m-2026-11-06/i1", 10), untick("#12", 20)];
         let mut b = with_local(lab.repos(), &drafts);
-        apply_task_completions(&mut b, &rows);
+        apply_task_completions(&mut b, &rows, None);
         assert!(b.done.is_empty(), "{:?}", b.done);
         assert!(all_tasks(&b).iter().any(|t| t.id == "#12"));
     }
@@ -2177,13 +2400,13 @@ mod tests {
             updated_unix_ms: ts,
         };
         let mut b = base.clone();
-        apply_task_completions(&mut b, &[row(true, 10)]);
+        apply_task_completions(&mut b, &[row(true, 10)], None);
         assert_eq!(
             b.topics.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             ["t2"]
         );
         let mut b = base;
-        apply_task_completions(&mut b, &[row(true, 10), row(false, 20)]);
+        apply_task_completions(&mut b, &[row(true, 10), row(false, 20)], None);
         assert_eq!(b.topics.len(), 2);
     }
 
@@ -2281,24 +2504,24 @@ mod tests {
 
         // Equal timestamps: task.id (open) beats alias (done), regardless of slice order.
         let mut b1 = base.clone();
-        apply_task_completions(&mut b1, &[row(task_id, false), row(alias, true)]);
+        apply_task_completions(&mut b1, &[row(task_id, false), row(alias, true)], None);
         assert_eq!(b1.open_count, 1);
         assert!(b1.done.is_empty());
 
         let mut b2 = base.clone();
-        apply_task_completions(&mut b2, &[row(alias, true), row(task_id, false)]);
+        apply_task_completions(&mut b2, &[row(alias, true), row(task_id, false)], None);
         assert_eq!(b2.open_count, 1);
         assert!(b2.done.is_empty());
 
         // Equal timestamps: task.id (done) beats alias (open), regardless of slice order.
         let mut b3 = base.clone();
-        apply_task_completions(&mut b3, &[row(alias, false), row(task_id, true)]);
+        apply_task_completions(&mut b3, &[row(alias, false), row(task_id, true)], None);
         assert_eq!(b3.open_count, 0);
         assert_eq!(b3.done.len(), 1);
         assert_eq!(b3.done[0].id, task_id);
 
         let mut b4 = base;
-        apply_task_completions(&mut b4, &[row(task_id, true), row(alias, false)]);
+        apply_task_completions(&mut b4, &[row(task_id, true), row(alias, false)], None);
         assert_eq!(b4.open_count, 0);
         assert_eq!(b4.done.len(), 1);
         assert_eq!(b4.done[0].id, task_id);

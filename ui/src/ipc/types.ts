@@ -1179,6 +1179,11 @@ export interface BriefingTask {
   closedByMeeting?: string | null;
   /** Other keys a local tick of this task may be stored under; absent when there are none. */
   keys?: string[];
+  /**
+   * Done before the newest processed meeting of the project. Still done (the state is kept), but
+   * not listed as recently done; absent when false.
+   */
+  archived?: boolean;
 }
 
 export type BriefingGroupKind = "participant" | "other" | "unassigned";

@@ -648,6 +648,84 @@ impl Store {
         )?)
     }
 
+    /// Re-keys the completion rows of `cycle_id` under `prefix` in one transaction: every row
+    /// whose key is the first of a `map` pair moves to the second one, keeping `done`,
+    /// `closed_by_meeting` and `updated_unix_ms`; the other rows under `prefix` are deleted (the
+    /// tasks behind them are gone). Rows outside `prefix` or of other projects are untouched.
+    /// Used when a meeting is drafted again and its item ids are numbered anew. Returns how many
+    /// rows were moved. Pairs whose old key has no row are ignored; the map is read before any
+    /// row is changed, so ids that swap places are handled.
+    pub fn remap_task_completions(
+        &self,
+        cycle_id: &str,
+        prefix: &str,
+        map: &[(String, String)],
+    ) -> Result<usize> {
+        if prefix.is_empty() {
+            return Err(StoreError::Invalid("the key prefix cannot be empty".into()));
+        }
+        let mut targets: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (old, new) in map {
+            if !old.starts_with(prefix) || !new.starts_with(prefix) || new.trim().is_empty() {
+                return Err(StoreError::Invalid(
+                    "a task key to move is outside the key prefix".into(),
+                ));
+            }
+            if !targets.insert(new.as_str()) {
+                return Err(StoreError::Invalid(
+                    "two task keys cannot move to the same key".into(),
+                ));
+            }
+        }
+        // The read and the delete use one predicate, in one write transaction.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let rows: Vec<TaskCompletion> = {
+            let mut stmt = tx.prepare(
+                "SELECT cycle_id, task_key, done, closed_by_meeting, updated_unix_ms
+                 FROM task_completions
+                 WHERE cycle_id = ?1 AND substr(task_key, 1, length(?2)) = ?2",
+            )?;
+            let rows = stmt.query_map(params![cycle_id, prefix], |r| {
+                Ok(TaskCompletion {
+                    cycle_id: r.get(0)?,
+                    task_key: r.get(1)?,
+                    done: r.get::<_, i64>(2)? != 0,
+                    closed_by_meeting: r.get(3)?,
+                    updated_unix_ms: r.get(4)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute(
+            "DELETE FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, length(?2)) = ?2",
+            params![cycle_id, prefix],
+        )?;
+        let mut moved = 0;
+        for (old, new) in map {
+            let Some(row) = rows.iter().find(|c| &c.task_key == old) else {
+                continue;
+            };
+            moved += tx.execute(
+                "INSERT INTO task_completions
+                    (cycle_id, task_key, done, closed_by_meeting, updated_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    cycle_id,
+                    new,
+                    i64::from(row.done),
+                    row.closed_by_meeting,
+                    row.updated_unix_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// Removes the local completions of GitHub issues (keys `#<number>`) of one project and
     /// returns how many rows went. Other keys (`<folder>/<item>`, `draft:...`) stay. Used when
     /// the project is moved to another repository, where `#12` would be a different issue.
@@ -1417,6 +1495,87 @@ mod tests {
         assert_eq!(keys, ["#12", "draft:m10/i1", "draft:m1_/i1"]);
         assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
         assert!(s.delete_task_completions_with_prefix("NOMAD", "").is_err());
+    }
+
+    #[test]
+    fn remap_task_completions_moves_rows_atomically_and_keeps_times() {
+        let s = store();
+        s.set_task_done("NOMAD", "draft:m1/i001", true, Some("2026-11-12"), 111)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m1/i002", true, None, 222)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m1/i003", false, None, 333)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m1/i004", true, None, 444)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m10/i001", true, None, 555)
+            .unwrap();
+        s.set_task_done("NOMAD", "#12", true, None, 666).unwrap();
+        s.set_task_done("OTHER", "draft:m1/i001", true, None, 777)
+            .unwrap();
+
+        // i001 and i002 swap places; i003 moves; i004 is not mapped and goes.
+        let map = [
+            ("draft:m1/i001".to_string(), "draft:m1/i002".to_string()),
+            ("draft:m1/i002".to_string(), "draft:m1/i001".to_string()),
+            ("draft:m1/i003".to_string(), "draft:m1/i009".to_string()),
+        ];
+        assert_eq!(
+            s.remap_task_completions("NOMAD", "draft:m1/", &map)
+                .unwrap(),
+            3
+        );
+        let rows = s.list_task_completion_rows("NOMAD").unwrap();
+        let get = |k: &str| rows.iter().find(|c| c.task_key == k);
+        let swapped = get("draft:m1/i002").unwrap();
+        assert!(swapped.done);
+        assert_eq!(swapped.updated_unix_ms, 111);
+        assert_eq!(swapped.closed_by_meeting.as_deref(), Some("2026-11-12"));
+        assert_eq!(get("draft:m1/i001").unwrap().updated_unix_ms, 222);
+        let moved = get("draft:m1/i009").unwrap();
+        assert!(!moved.done);
+        assert_eq!(moved.updated_unix_ms, 333);
+        assert!(get("draft:m1/i003").is_none());
+        assert!(get("draft:m1/i004").is_none());
+        assert!(get("draft:m10/i001").is_some());
+        assert!(get("#12").is_some());
+        assert_eq!(rows.len(), 5);
+        assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
+        assert!(s.remap_task_completions("NOMAD", "", &map).is_err());
+
+        // An empty map drops every remaining row under the prefix.
+        assert_eq!(
+            s.remap_task_completions("NOMAD", "draft:m1/", &[]).unwrap(),
+            0
+        );
+        assert_eq!(s.list_task_completion_rows("NOMAD").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remap_task_completions_rejects_keys_outside_the_prefix_and_duplicate_targets() {
+        let s = store();
+        s.set_task_done("NOMAD", "draft:m1/i001", true, None, 1)
+            .unwrap();
+        s.set_task_done("NOMAD", "#12", true, None, 2).unwrap();
+        let p = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert!(s
+            .remap_task_completions("NOMAD", "draft:m1/", &[p("draft:m1/i001", "#12")])
+            .is_err());
+        assert!(s
+            .remap_task_completions("NOMAD", "draft:m1/", &[p("#12", "draft:m1/i009")])
+            .is_err());
+        assert!(s
+            .remap_task_completions(
+                "NOMAD",
+                "draft:m1/",
+                &[
+                    p("draft:m1/i001", "draft:m1/i005"),
+                    p("draft:m1/i002", "draft:m1/i005")
+                ]
+            )
+            .is_err());
+        // Nothing changed.
+        assert_eq!(s.list_task_completion_rows("NOMAD").unwrap().len(), 2);
     }
 
     #[test]

@@ -35,6 +35,27 @@ export function sourceLabel(task: Pick<BriefingTask, "source" | "issue" | "meeti
   return task.issue === null ? meeting : `${meeting} · issue #${task.issue}`;
 }
 
+/** Stable key used to hide/dismiss a task across Urgent briefing and All tasks views. */
+export function taskDismissKey(task: Pick<BriefingTask, "id" | "issue">): string {
+  return task.issue !== null ? `#${task.issue}` : task.id;
+}
+
+/**
+ * The done tasks to list as recently done: `done` without the ones archived (done before the
+ * newest processed meeting) and the dismissed ones. The full `done` list stays the source of
+ * the done state of draft items.
+ */
+export function recentDone(
+  b: Pick<Briefing, "done"> | null,
+  dismissed: ReadonlySet<string>,
+): BriefingTask[] {
+  if (!b) return [];
+  // The dismiss key is the one of `taskDismissKey` (BriefingPanels), which imports this module.
+  return b.done.filter(
+    (t) => !t.archived && !dismissed.has(t.issue !== null ? `#${t.issue}` : t.id),
+  );
+}
+
 /** `7 open tasks, 2 overdue · 3 open topics` */
 export function summaryLine(b: Pick<Briefing, "openCount" | "overdueCount" | "topics">): string {
   const tasks = plural(b.openCount, "open task", "open tasks");

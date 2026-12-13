@@ -2374,7 +2374,7 @@ fn locally_ticked_draft_task_skips_issue_creation_on_publish_and_stays_done_in_b
         .unwrap()
         .list_task_completion_rows("NOMAD")
         .unwrap();
-    crate::briefing::apply_task_completions(&mut briefing, &completions);
+    crate::briefing::apply_task_completions(&mut briefing, &completions, None);
 
     // i1 comes from meeting.json as <folder>/i1 and stays done via its draft:<mid>/i1 alias.
     assert_eq!(briefing.done.len(), 1, "done={:?}", briefing.done);

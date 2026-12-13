@@ -39,7 +39,9 @@ function findButton(text: string): HTMLButtonElement | undefined {
 }
 
 /** A local project (no GitHub) whose briefing holds the tasks and topics of unpublished drafts. */
-async function localProject(): Promise<{ backend: Backend; setDone: ReturnType<typeof vi.fn> }> {
+async function localProject(
+  doneExtra: { archived?: boolean } = {},
+): Promise<{ backend: Backend; setDone: ReturnType<typeof vi.fn> }> {
   const base = createMockBackend({ clockRate: 0 });
   const empty = await base.getBriefing("SANDBOX", false);
   const briefing: Briefing = {
@@ -76,6 +78,7 @@ async function localProject(): Promise<{ backend: Backend; setDone: ReturnType<t
         issue: null,
         url: null,
         meeting: "2026-11-06",
+        ...doneExtra,
       },
     ],
     topics: [
@@ -142,6 +145,13 @@ describe("a project without a repository", () => {
     });
     await flush();
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it("the Tasks panel does not list tasks done before the latest meeting", async () => {
+    const { backend } = await localProject({ archived: true });
+    await render(backend);
+    expect(host.querySelector('[aria-label="Done tasks"]')).toBeNull();
+    expect(host.textContent).not.toContain("Buy the cable");
   });
 
   it("does not flash Sync GitHub issues while tasks are still loading", async () => {

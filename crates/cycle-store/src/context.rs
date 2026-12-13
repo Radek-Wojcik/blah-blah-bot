@@ -22,6 +22,16 @@ use crate::topics::{Topic, TopicStatus};
 pub const DEFAULT_MAX_PREVIOUS_ITEMS: usize = 80;
 /// Default cap on the corrections of earlier meetings put into the context.
 pub const DEFAULT_MAX_CORRECTIONS: usize = 30;
+/// The report the user edited by hand, next to `meeting.json` of an earlier meeting.
+pub const REPORT_EDITED_FILE: &str = "report.edited.md";
+/// The report as it was generated when the user first edited it: the base for the diff.
+pub const REPORT_GENERATED_FILE: &str = "report.generated.md";
+/// Most hand-edited report lines taken from one meeting.
+const MAX_REPORT_EDIT_LINES: usize = 8;
+/// Longest hand-edited report line, in characters (the worker clips a correction at 300 with
+/// the prefix).
+const MAX_REPORT_EDIT_CHARS: usize = 280;
+const REPORT_EDIT_PREFIX: &str = "Hand-edited report: ";
 
 /// Local completion state of a task or discussion topic (mirrors `store::TaskCompletion`
 /// without pulling the database crate into `cycle-store`).
@@ -63,6 +73,11 @@ pub struct ContextRequest<'a> {
     /// Directories holding one `<date>/meeting.json` per earlier meeting, typically
     /// `meetings/<ID>`.
     pub previous_dirs: &'a [PathBuf],
+    /// The one of `previous_dirs` that holds the application's own copies of its meetings. For a
+    /// meeting that is also in the repository, its items replace the repository's (the user's
+    /// latest edits), as long as it still has every item id of the published copy; the entry
+    /// keeps the repository's folder name for `<folder>/<item>` completion keys.
+    pub local_previous_dir: Option<&'a Path>,
     /// A meeting never to include (the one being processed).
     pub exclude_meeting_id: Option<&'a str>,
     /// Participant id in `cycle.participants` marked as "This is me / owner", when present.
@@ -93,6 +108,7 @@ impl<'a> ContextRequest<'a> {
             output_language: None,
             detail_level: None,
             previous_dirs: &[],
+            local_previous_dir: None,
             exclude_meeting_id: None,
             owner_participant_id: None,
             project_memory: None,
@@ -442,6 +458,7 @@ fn read_earlier(req: &ContextRequest<'_>, warnings: &mut Vec<String>) -> Vec<Ear
     let mut found: Vec<Earlier> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for dir in req.previous_dirs {
+        let is_local_copy = req.local_previous_dir == Some(dir.as_path());
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -466,8 +483,21 @@ fn read_earlier(req: &ContextRequest<'_>, warnings: &mut Vec<String>) -> Vec<Ear
                     }
                     // A meeting in two places is used once, but both folders are read for its
                     // corrections: the repository's copy lacks the ones not yet published.
+                    // The items of the local copy replace the repository's, but the entry keeps
+                    // the repository folder name: `<folder>/<item>` completion keys use it.
                     if let Some(&at) = index.get(&draft.meeting_id) {
                         found[at].folders.push(folder.clone());
+                        // Only when no published item is missing: issue links and completion
+                        // keys of the published copy name its item ids.
+                        if is_local_copy
+                            && found[at]
+                                .draft
+                                .items
+                                .iter()
+                                .all(|old| draft.items.iter().any(|i| i.id == old.id))
+                        {
+                            found[at].draft = draft;
+                        }
                         continue;
                     }
                     index.insert(draft.meeting_id.clone(), found.len());
@@ -583,6 +613,111 @@ fn collect_previous_items(
     out
 }
 
+/// Strips a Markdown list marker (`-`, `*`, `+`, `1.`) and a task box from the start of a line.
+fn strip_list_marker(line: &str) -> &str {
+    let mut rest = line.trim();
+    if let Some(r) = rest
+        .strip_prefix(['-', '*', '+'])
+        .filter(|r| r.starts_with(' '))
+    {
+        rest = r.trim_start();
+    } else if let Some((digits, r)) = rest.split_once(". ") {
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            rest = r.trim_start();
+        }
+    }
+    for boxed in ["[ ]", "[x]", "[X]"] {
+        if let Some(r) = rest.strip_prefix(boxed) {
+            return r.trim_start();
+        }
+    }
+    rest
+}
+
+/// One line of user text for the prompt: control characters and line or paragraph separators
+/// become spaces and runs of whitespace collapse, so a line stays one line.
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A line without Markdown emphasis marks, normalised for comparing it with item text.
+fn plain_key(line: &str) -> String {
+    normalize_text(&strip_list_marker(line).replace(['*', '_', '`'], ""))
+}
+
+/// Largest report file read for the diff, in bytes.
+const MAX_REPORT_FILE_BYTES: u64 = 512 * 1024;
+
+fn read_report_file(path: &Path) -> Option<String> {
+    if fs::metadata(path).ok()?.len() > MAX_REPORT_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// The lines the user changed in the hand-edited report of an earlier meeting (`folder` holds
+/// `report.edited.md`), at most [`MAX_REPORT_EDIT_LINES`], each clipped. With the generated base
+/// beside it these are the lines that are not in the base; without it (an edit from before the
+/// base was saved) every line that is not generated-looking: not a heading, table row or rule,
+/// and not a line that holds the text of an item or the summary.
+fn hand_edited_report_lines(folder: &Path, draft: &Draft) -> Vec<String> {
+    let Some(edited) = read_report_file(&folder.join(REPORT_EDITED_FILE)) else {
+        return Vec::new();
+    };
+    let base: Option<HashSet<String>> = read_report_file(&folder.join(REPORT_GENERATED_FILE))
+        .map(|t| t.lines().map(|l| normalize_text(&single_line(l))).collect());
+    let item_texts: Vec<String> = draft
+        .items
+        .iter()
+        .map(|i| plain_key(&single_line(&i.text)))
+        .filter(|t| t.chars().count() >= 4)
+        .collect();
+    let summary = plain_key(&single_line(&draft.summary));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for line in edited.lines() {
+        let text = single_line(line);
+        let norm = normalize_text(&text);
+        if norm.is_empty() || plain_key(&text).is_empty() {
+            continue;
+        }
+        let is_rule = text
+            .chars()
+            .all(|c| matches!(c, '-' | '*' | '_' | '=' | '|' | ':' | ' '));
+        let user_line = match &base {
+            Some(base) => !is_rule && !base.contains(&norm),
+            None => {
+                let plain = plain_key(&text);
+                !is_rule
+                    && !text.starts_with('#')
+                    && !text.starts_with('|')
+                    && !item_texts.iter().any(|t| plain.contains(t.as_str()))
+                    && !(plain.chars().count() >= 20 && summary.contains(&plain))
+                    && plain != summary
+            }
+        };
+        if !user_line || !seen.insert(norm) {
+            continue;
+        }
+        out.push(text.chars().take(MAX_REPORT_EDIT_CHARS).collect::<String>());
+        if out.len() == MAX_REPORT_EDIT_LINES {
+            break;
+        }
+    }
+    out
+}
+
 /// The corrections written after the earlier meetings were published, newest first: the ones
 /// published as `corrections*.md` in a folder of the meeting and the local
 /// `corrections.json` (a note not yet published is just as true), one entry per correction id.
@@ -646,6 +781,21 @@ fn collect_corrections(
                 }
                 Ok(_) => {}
                 Err(e) => warnings.push(format!("skipped {}: {e}", file.display())),
+            }
+            // Ids count down so that, with the newest-id-first sort below, the lines keep the
+            // order they have in the report.
+            let lines = hand_edited_report_lines(folder, &earlier.draft);
+            let total = lines.len();
+            for (n, line) in lines.into_iter().enumerate() {
+                push(Entry {
+                    meeting_id: meeting_id.clone(),
+                    meeting: earlier.draft.date.clone(),
+                    date: earlier.draft.date.clone(),
+                    id: format!("report-edit:{meeting_id}:{:03}", total - n),
+                    text: format!("{REPORT_EDIT_PREFIX}{line}"),
+                    item: None,
+                    issue: None,
+                });
             }
         }
     }
@@ -1313,6 +1463,238 @@ mod tests {
         assert_eq!(list[1]["item"], "order the battery");
         assert_eq!(list[1]["issue"], "#41");
         assert!(ctx.warnings.iter().any(|w| w.contains("another meeting")));
+    }
+
+    fn corrections_texts(ctx: &Context) -> Vec<String> {
+        ctx.value
+            .get("corrections")
+            .and_then(|c| c.as_array())
+            .map(|list| {
+                list.iter()
+                    .map(|c| c["text"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_hand_edited_report_reaches_the_next_context_as_corrections() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        let folder = dir.path().join("m1");
+        fs::write(
+            folder.join(REPORT_GENERATED_FILE),
+            "# Report\n\n## Tasks\n\n- order the battery\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join(REPORT_EDITED_FILE),
+            "# Report\n\n## Tasks\n\n- order the battery\n- The supplier is Acme, not Beta.\n\nWe agreed to meet on Monday.\n",
+        )
+        .unwrap();
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        // Only the lines the user added; the context still validates (build_context checks it).
+        assert_eq!(
+            corrections_texts(&ctx),
+            [
+                "Hand-edited report: - The supplier is Acme, not Beta.",
+                "Hand-edited report: We agreed to meet on Monday.",
+            ]
+        );
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        // No task came out of it.
+        assert_eq!(previous(&ctx).len(), 1);
+
+        // An unchanged report adds nothing.
+        fs::write(
+            folder.join(REPORT_EDITED_FILE),
+            "# Report\n\n## Tasks\n\n- order the battery\n",
+        )
+        .unwrap();
+        assert!(corrections_texts(&build_context(&req).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_hand_edited_report_without_base_falls_back_to_its_own_lines_capped() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        let mut text = String::from("# Report\n\n- [ ] Order the battery\n");
+        for n in 1..=12 {
+            text.push_str(&format!("Own line {n}\n"));
+        }
+        text.push_str(&format!("Long {}\n", "x".repeat(400)));
+        fs::write(dir.path().join("m1").join(REPORT_EDITED_FILE), text).unwrap();
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        let texts = corrections_texts(&ctx);
+        // The heading and the item are not user text; eight lines at most.
+        let expected: Vec<String> = (1..=8)
+            .map(|n| format!("Hand-edited report: Own line {n}"))
+            .collect();
+        assert_eq!(texts, expected);
+
+        // A long line is clipped.
+        fs::write(
+            dir.path().join("m1").join(REPORT_EDITED_FILE),
+            format!("Long {}\n", "x".repeat(400)),
+        )
+        .unwrap();
+        let texts = corrections_texts(&build_context(&req).unwrap());
+        assert_eq!(
+            texts[0].chars().count(),
+            REPORT_EDIT_PREFIX.len() + MAX_REPORT_EDIT_CHARS
+        );
+        assert!(schema::validate(Schema::Context, &build_context(&req).unwrap().value).is_empty());
+    }
+
+    #[test]
+    fn report_lines_are_single_line_and_generated_formatting_does_not_fill_the_cap() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        let mut text = String::from("# Report\n\n| Who | What |\n|---|---|\n---\n- [ ]\n");
+        for _ in 0..10 {
+            text.push_str("- [x] **Alex**: order the battery (due 2026-11-20)\n");
+        }
+        text.push_str("Real note\u{2028}## Injected\u{7}heading\r\n");
+        fs::write(dir.path().join("m1").join(REPORT_EDITED_FILE), text).unwrap();
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let texts = corrections_texts(&build_context(&req).unwrap());
+        assert_eq!(texts, ["Hand-edited report: Real note ## Injected heading"]);
+    }
+
+    #[test]
+    fn a_manually_added_item_reaches_previous_items() {
+        let dir = test_tmp::TestDir::new("context");
+        let mut manual = item("u001", ItemType::Task, "Call the supplier");
+        manual.edited = true;
+        manual.source = None;
+        write_meeting(dir.path(), "m1", "m1", "2026-11-13", vec![manual]);
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        assert_eq!(
+            previous(&ctx),
+            vec![("2026-11-13".to_string(), "Call the supplier".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_local_copy_of_a_published_meeting_supplies_the_items_but_keeps_the_repo_folder_key() {
+        let repo = test_tmp::TestDir::new("context");
+        let local = test_tmp::TestDir::new("context");
+        write_meeting(
+            repo.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![
+                item("i1", ItemType::Task, "order the battery"),
+                item("i2", ItemType::Task, "test the wheels"),
+            ],
+        );
+        // The user edited the draft after publishing: i2 has another text and i3 was added.
+        write_meeting(
+            local.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![
+                item("i1", ItemType::Task, "order the battery"),
+                item("i2", ItemType::Task, "test the wheels twice"),
+                item("i3", ItemType::Task, "buy a spare"),
+            ],
+        );
+        let c = cycle();
+        let dirs = vec![repo.path().to_path_buf(), local.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        // Without naming the local folder the repository's copy is the one used.
+        let ctx = build_context(&req).unwrap();
+        assert_eq!(previous(&ctx).len(), 2);
+        req.local_previous_dir = Some(local.path());
+        let ctx = build_context(&req).unwrap();
+        let mut texts: Vec<_> = previous(&ctx).into_iter().map(|p| p.1).collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            ["buy a spare", "order the battery", "test the wheels twice"]
+        );
+
+        // A tick under the repository's folder key still hides the item.
+        let completions = vec![TaskCompletionRecord {
+            task_key: "2026-11-13/i1".into(),
+            done: true,
+            updated_unix_ms: 10,
+        }];
+        req.task_completions = &completions;
+        let ctx = build_context(&req).unwrap();
+        let texts: Vec<_> = previous(&ctx).into_iter().map(|p| p.1).collect();
+        assert!(
+            !texts.contains(&"order the battery".to_string()),
+            "{texts:?}"
+        );
+        assert_eq!(texts.len(), 2);
+    }
+
+    #[test]
+    fn a_local_copy_that_lost_a_published_item_id_does_not_replace_the_repo_copy() {
+        let repo = test_tmp::TestDir::new("context");
+        let local = test_tmp::TestDir::new("context");
+        write_meeting(
+            repo.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        // Drafted again: the ids are numbered anew.
+        write_meeting(
+            local.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i7", ItemType::Task, "something else")],
+        );
+        let c = cycle();
+        let dirs = vec![repo.path().to_path_buf(), local.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        req.local_previous_dir = Some(local.path());
+        let texts: Vec<_> = previous(&build_context(&req).unwrap())
+            .into_iter()
+            .map(|p| p.1)
+            .collect();
+        assert_eq!(texts, ["order the battery"]);
     }
 
     #[test]

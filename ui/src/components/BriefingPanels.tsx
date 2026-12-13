@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { dueLabel, plural, sourceLabel } from "../briefing";
+import { dueLabel, plural, sourceLabel, taskDismissKey } from "../briefing";
 import type { Briefing, BriefingTask, CycleTask } from "../ipc/types";
 
 import { ExternalLink } from "../views/ExternalLink";
@@ -52,10 +52,7 @@ export function tasksSummaryLine(openCount: number, overdueCount: number): strin
   return `${tasks}${overdue}`;
 }
 
-/** Stable key used to hide/dismiss a task across Urgent briefing and All tasks views. */
-export function taskDismissKey(task: Pick<BriefingTask, "id" | "issue">): string {
-  return task.issue !== null ? `#${task.issue}` : task.id;
-}
+export { taskDismissKey };
 
 function dismissedStorageKey(cycleId: string): string {
   return `bbb.dismissedTasks.${cycleId}`;

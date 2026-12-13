@@ -38,6 +38,7 @@ pub use briefing::{
 };
 pub use context::{
     build_context, Context, ContextRequest, TaskCompletionRecord, DEFAULT_MAX_PREVIOUS_ITEMS,
+    REPORT_EDITED_FILE, REPORT_GENERATED_FILE,
 };
 pub use corrections::{Correction, CorrectionMarker, CorrectionsFile};
 pub use cycle::normalize_notion_id;
