@@ -2752,3 +2752,379 @@ fn apply_local_completions_matches_draft_and_folder_aliases() {
     assert_eq!(open_nums, [3]);
     assert_eq!(done_nums, [1, 2]);
 }
+
+#[test]
+fn plan_dto_lists_not_connected_targets_with_a_mode() {
+    let cycle = fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    );
+    let (rig, _lab) = Rig::local(Some(cycle));
+    rig.save_draft(&draft());
+
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(plan.not_connected, vec!["github", "discord"]);
+    assert!(plan.discord_preview.is_none());
+
+    // Storing the webhook secret connects Discord.
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            "http://127.0.0.1:9/api/webhooks/123456789012345678/abcDEF_123-xyz",
+        )
+        .unwrap();
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(plan.not_connected, vec!["github"]);
+
+    // Targets that have no mode at all (absent from cycle) are not listed as not_connected.
+    let (rig_remote, _lab_remote) =
+        Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::OnApproval), None)));
+    rig_remote.save_draft(&draft());
+    let plan_remote = rig_remote.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan_remote.not_connected.is_empty());
+}
+
+#[test]
+fn plan_dto_renders_discord_preview_for_webhook_and_bot() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    )));
+    rig.save_draft(&draft());
+    let secret_token = "abcDEF_123-xyz";
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            &format!("http://127.0.0.1:9/api/webhooks/123456789012345678/{secret_token}"),
+        )
+        .unwrap();
+
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let preview = plan
+        .discord_preview
+        .as_ref()
+        .expect("webhook preview should render");
+    assert_eq!(preview.mode, "webhook");
+    assert_eq!(preview.destination, "127.0.0.1 webhook 1234...5678");
+    assert!(!preview.destination.contains(secret_token));
+    assert!(!preview.text.contains(secret_token));
+    assert!(preview.text.contains("Design the mount"));
+    assert!(preview.text.contains("Use six wheels"));
+    assert!(preview
+        .text
+        .contains(publishers::discord::REPORT_ATTACHED_NOTE));
+
+    // Serialized JSON uses camelCase field names expected by the UI.
+    let json = serde_json::to_value(&plan).unwrap();
+    assert!(json.get("notConnected").is_some());
+    assert_eq!(json["discordPreview"]["mode"], "webhook");
+
+    // When a publication already has a report URL, the preview links to it.
+    rig.store
+        .lock()
+        .unwrap()
+        .put_publication(&store::Publication {
+            meeting_id: MEETING.into(),
+            cycle_id: "NOMAD".into(),
+            folder: Some("2026-11-13".into()),
+            repo_key: None,
+            commit_sha: None,
+            report_url: Some("https://github.com/org/repo/blob/main/report.md".into()),
+            snapshot_dir: format!("{MEETING}/work/publish/1"),
+            published_unix_ms: Some(1),
+        })
+        .unwrap();
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let preview = plan.discord_preview.as_ref().unwrap();
+    assert!(preview
+        .text
+        .contains("https://github.com/org/repo/blob/main/report.md"));
+    assert!(!preview
+        .text
+        .contains(publishers::discord::REPORT_ATTACHED_NOTE));
+
+    // When Discord is off, no preview is returned.
+    let (rig_off, _lab_off) = Rig::with_local_remote(Some(fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::Off)),
+    )));
+    rig_off.save_draft(&draft());
+    rig_off
+        .secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            &format!("http://127.0.0.1:9/api/webhooks/123456789012345678/{secret_token}"),
+        )
+        .unwrap();
+    let off_plan = rig_off.publishing.plan(MEETING, &[]).unwrap();
+    assert!(off_plan.discord_preview.is_none());
+}
+
+#[test]
+fn plan_dto_degrades_gracefully_when_discord_template_cannot_be_read() {
+    let mut cycle = fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    );
+    cycle.targets.discord.as_mut().unwrap().template = Some("missing-template".into());
+    let (rig, _lab) = Rig::with_local_remote(Some(cycle));
+    rig.save_draft(&draft());
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            "http://127.0.0.1:9/api/webhooks/123456789012345678/abcDEF_123-xyz",
+        )
+        .unwrap();
+
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.discord_preview.is_none());
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("the Discord template cannot be read")),
+        "expected a note about the unreadable template, got: {:?}",
+        plan.notes
+    );
+}
+
+const HOOK: &str = "http://127.0.0.1:9/api/webhooks/123456789012345678/abcDEF_123-xyz";
+
+fn bot_cycle(thread: bool, mode: PublishMode) -> Cycle {
+    let mut cycle = fixture_cycle(Some(PublishMode::OnApproval), None);
+    cycle.targets.discord = Some(cycle_store::DiscordTarget {
+        webhook: None,
+        bot: Some(cycle_store::DiscordBot {
+            token: "cred:discord-bot/nomad".into(),
+            guild: "111111111111111111".into(),
+            channel: "987654321098765432".into(),
+            thread,
+            edit_on_correction: true,
+        }),
+        publish: Some(mode),
+        template: None,
+    });
+    cycle
+}
+
+fn set_hook(rig: &Rig) {
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            HOOK,
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_unconfigured_bot_has_no_preview_and_is_not_connected_until_its_token_is_stored() {
+    let (rig, _lab) = Rig::with_local_remote(Some(bot_cycle(true, PublishMode::OnApproval)));
+    rig.save_draft(&draft());
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.discord_preview.is_none());
+    assert_eq!(plan.not_connected, vec!["discord"]);
+
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord-bot/nomad").unwrap(),
+            "bot-token-value",
+        )
+        .unwrap();
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.not_connected.is_empty());
+    let preview = plan.discord_preview.as_ref().expect("bot preview");
+    assert_eq!(preview.mode, "bot");
+    assert_eq!(preview.destination, "#987654321098765432");
+    assert!(preview.thread);
+    assert!(preview.text.contains("Design the mount"));
+    assert!(!preview.text.contains("bot-token-value"));
+}
+
+#[test]
+fn a_target_that_is_off_is_not_reported_as_not_connected() {
+    // Discord off without a secret, GitHub off without a remote.
+    let cycle = fixture_cycle(
+        Some(PublishMode::Off),
+        Some(("cred:discord/nomad", PublishMode::Off)),
+    );
+    let (rig, _lab) = Rig::local(Some(cycle));
+    rig.save_draft(&draft());
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.not_connected.is_empty(), "{:?}", plan.not_connected);
+    assert!(plan.discord_preview.is_none());
+}
+
+#[test]
+fn the_preview_follows_the_plan_target_filter_and_hides_an_already_posted_message() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    )));
+    rig.save_draft(&draft());
+    set_hook(&rig);
+    assert!(rig
+        .publishing
+        .plan(MEETING, &["discord".into()])
+        .unwrap()
+        .discord_preview
+        .is_some());
+    assert!(rig
+        .publishing
+        .plan(MEETING, &github_only())
+        .unwrap()
+        .discord_preview
+        .is_none());
+
+    rig.publishing
+        .publish(MEETING, &["discord".to_string()])
+        .unwrap();
+    let plan = rig.publishing.plan(MEETING, &["discord".into()]).unwrap();
+    assert!(
+        plan.discord_preview.is_none(),
+        "a queued message is not sent twice"
+    );
+}
+
+#[test]
+fn a_malformed_webhook_gives_a_note_without_the_secret() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    )));
+    rig.save_draft(&draft());
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            "not-a-url-secret-token-123",
+        )
+        .unwrap();
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.discord_preview.is_none());
+    assert!(plan.notes.iter().any(|n| n.contains("not usable")));
+    assert!(!format!("{plan:?}").contains("secret-token-123"));
+}
+
+#[test]
+fn the_preview_uses_the_real_message_builder_with_issue_links_and_a_pending_report_link() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    )));
+    rig.save_draft(&draft());
+    set_hook(&rig);
+    // The cycle is linked to a GitHub repository: the commit that comes first in a publish
+    // provides the report address, so the preview has no "attached" note.
+    {
+        let mut repos = rig.repos.lock().unwrap();
+        repos[0].github_repo = Some("org/repo".into());
+        repos[0].github_api = Some("http://127.0.0.1:1".into());
+    }
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let preview = plan.discord_preview.as_ref().expect("preview");
+    assert!(preview.report_link_pending);
+    assert!(preview.text.contains("/org/repo/blob/"), "{}", preview.text);
+    assert!(!preview
+        .text
+        .contains(publishers::discord::REPORT_ATTACHED_NOTE));
+
+    // GitHub only filtered out of the plan: the message is posted without an address.
+    let plan = rig.publishing.plan(MEETING, &["discord".into()]).unwrap();
+    let preview = plan.discord_preview.as_ref().expect("preview");
+    assert!(!preview.report_link_pending);
+    assert!(preview
+        .text
+        .contains(publishers::discord::REPORT_ATTACHED_NOTE));
+
+    // Exactly what the shared builder gives for the same inputs.
+    let d = draft();
+    let participants = fixture_cycle(None, None).participants;
+    let expected = publishers::discord::meeting_messages(
+        &publishers::discord::TextSpec {
+            draft: &d,
+            participants: &participants,
+            template_body: None,
+            title: &publishers::discord::meeting_title(&d),
+            report_link: "",
+            issue_links: "",
+            report_attached: true,
+        },
+        false,
+        Vec::new(),
+    )
+    .unwrap()
+    .0
+    .into_iter()
+    .map(|m| m.content)
+    .collect::<Vec<_>>();
+    assert_eq!(preview.messages, expected);
+
+    // Issue links that already exist are part of the message.
+    {
+        let s = rig.store.lock().unwrap();
+        let (op, _) = s
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: MEETING.into(),
+                    target: OutboxTarget::Issues,
+                    kind: OutboxKind::CreateIssue,
+                    op_key: "issue:i1".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                1,
+            )
+            .unwrap();
+        let _ = s.claim_next_op(2, &[]).unwrap();
+        s.complete_op(
+            op.id,
+            r#"{"number":7,"url":"https://example.org/7","title":"Mount"}"#,
+            3,
+        )
+        .unwrap();
+    }
+    let plan = rig.publishing.plan(MEETING, &["discord".into()]).unwrap();
+    let preview = plan.discord_preview.as_ref().expect("preview");
+    assert!(
+        preview.text.contains("[#7 Mount](https://example.org/7)"),
+        "{}",
+        preview.text
+    );
+}
+
+#[test]
+fn a_long_message_is_split_like_the_real_post() {
+    let mut cycle = fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    );
+    cycle.targets.discord.as_mut().unwrap().template = Some("long".into());
+    let (rig, lab) = Rig::with_local_remote(Some(cycle));
+    let long_body = format!(
+        "{}\n",
+        "A line of the template text that repeats.\n".repeat(120)
+    );
+    lab.repo()
+        .write_template(
+            "NOMAD",
+            &cycle_store::Template {
+                name: "long".into(),
+                sections: Vec::new(),
+                body: long_body,
+            },
+        )
+        .unwrap();
+    rig.save_draft(&draft());
+    set_hook(&rig);
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let preview = plan.discord_preview.as_ref().expect("preview");
+    assert!(preview.messages.len() > 1, "{}", preview.messages.len());
+    assert!(preview
+        .messages
+        .iter()
+        .all(|m| publishers::discord::content_units(m) <= publishers::discord::MAX_CONTENT_UNITS));
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(
+        json["discordPreview"]["messages"].as_array().unwrap().len(),
+        preview.messages.len()
+    );
+    assert_eq!(json["discordPreview"]["reportLinkPending"], false);
+}

@@ -272,10 +272,34 @@ pub struct RepoPublishDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DiscordPreviewDto {
+    /// `webhook` or `bot`.
+    pub mode: &'static str,
+    /// Masked webhook address or `#<channel_id>`.
+    pub destination: String,
+    /// The whole message text, the messages joined by a blank line.
+    pub text: String,
+    /// The messages exactly as a publish would send them (each within the Discord limit); in
+    /// thread mode the first is the summary and the rest go into the thread.
+    pub messages: Vec<String>,
+    /// Bot mode: the issue links and files go into a thread under the summary.
+    pub thread: bool,
+    /// The report address in the message is not known yet: the commit that a publish makes
+    /// first provides it, so the text shows a placeholder address.
+    pub report_link_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlanDto {
     pub meeting_id: String,
     pub cycle_id: String,
     pub targets: Vec<TargetDto>,
+    /// Enabled targets (mode other than off) that cannot publish yet: not configured, or a Discord
+    /// bot without a stored token.
+    pub not_connected: Vec<&'static str>,
+    /// Preview of the Discord message when Discord is configured and enabled.
+    pub discord_preview: Option<DiscordPreviewDto>,
     pub summary: PlanSummary,
     pub blocks: Vec<BlockDto>,
     pub notes: Vec<String>,
@@ -859,18 +883,155 @@ impl Publishing {
         .collect()
     }
 
+    /// The Discord message(s) a publish of `plan` would send now. `None` unless the plan
+    /// itself posts to Discord (so a target filter, an off rule, a missing secret or an
+    /// already queued or posted message all give no preview). The ordering of the real flow is
+    /// mirrored: the commit comes before the post, so when it will provide the report address
+    /// the text carries a placeholder address and no "attached" note.
+    fn discord_preview(
+        &self,
+        loaded: &Loaded,
+        plan: &PublishPlan,
+        ops: &[OutboxOp],
+        report_url: &str,
+        notes: &mut Vec<String>,
+    ) -> Option<DiscordPreviewDto> {
+        if !plan.summary.discord
+            || ops.iter().any(|o| {
+                o.kind == OutboxKind::PostDiscord
+                    && !matches!(o.state, OpState::Failed | OpState::Cancelled)
+            })
+        {
+            return None;
+        }
+        let target = loaded.ctx.cycle.targets.discord.as_ref()?;
+        let mode = target.mode()?;
+        let (mode_name, destination, thread) = match mode {
+            cycle_store::DiscordMode::Webhook(webhook_ref) => {
+                let raw = self.env.webhook(webhook_ref)?;
+                match publishers::webhook::Webhook::parse(&raw) {
+                    Ok(hook) => ("webhook", hook.masked(), false),
+                    Err(_) => {
+                        notes.push("the stored Discord webhook is not usable".into());
+                        return None;
+                    }
+                }
+            }
+            cycle_store::DiscordMode::Bot(bot) => {
+                self.env.discord_bot_token(&bot.token)?;
+                let channel = bot.channel.trim().trim_start_matches('#');
+                ("bot", format!("#{channel}"), bot.thread)
+            }
+        };
+        let template_body = match target.template.as_deref() {
+            Some(name) => match loaded.ctx.repo.read_template(&loaded.ctx.cycle.id, name) {
+                Ok(t) => Some(t.body),
+                Err(_) => {
+                    notes.push("the Discord template cannot be read".into());
+                    return None;
+                }
+            },
+            None => None,
+        };
+        let placeholder;
+        let mut report_link = report_url;
+        let mut report_link_pending = false;
+        if !publishers::discord::is_absolute_http_url(report_link) && plan.summary.commit {
+            if let (Some(g), true) = (loaded.ctx.github.as_ref(), plan.summary.pushes) {
+                placeholder = publishers::addr::report_url(
+                    &publishers::addr::web_base(&g.api),
+                    &g.repo.full_name(),
+                    "<branch>",
+                    loaded
+                        .ctx
+                        .cycle
+                        .targets
+                        .github
+                        .as_ref()
+                        .map_or(cycle_store::cycle::DEFAULT_MEETINGS_PATH, |t| {
+                            t.path.as_str()
+                        }),
+                    &loaded.ctx.cycle.id,
+                    "<folder>",
+                );
+                report_link = &placeholder;
+                report_link_pending = true;
+            }
+        }
+        let title = publishers::discord::meeting_title(&loaded.draft);
+        let issue_links = publishers::outbox::issue_links_text(ops);
+        let spec = publishers::discord::TextSpec {
+            draft: &loaded.draft,
+            participants: &loaded.ctx.cycle.participants,
+            template_body: template_body.as_deref(),
+            title: &title,
+            report_link,
+            issue_links: &issue_links,
+            // Same rule as the real post: report.md is attached when there is no address.
+            report_attached: !publishers::discord::is_absolute_http_url(report_link),
+        };
+        let messages = match publishers::discord::meeting_messages(&spec, thread, Vec::new()) {
+            Ok((messages, _)) => messages
+                .into_iter()
+                .map(|m| m.content)
+                .collect::<Vec<String>>(),
+            Err(issues) => {
+                let why = issues
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                notes.push(if why.is_empty() {
+                    "the Discord preview cannot be rendered".into()
+                } else {
+                    format!("the Discord preview cannot be rendered: {why}")
+                });
+                return None;
+            }
+        };
+        Some(DiscordPreviewDto {
+            mode: mode_name,
+            destination,
+            text: messages.join("\n\n"),
+            messages,
+            thread,
+            report_link_pending,
+        })
+    }
+
     fn plan_dto(&self, loaded: &Loaded, plan: &PublishPlan) -> IpcResult<PlanDto> {
         let facts = self.with_store(|s| flow::repo_facts(self.env.as_ref(), s, &loaded.ctx))?;
         let meeting_id = loaded.draft.meeting_id.clone();
-        let ops = self.with_store(|s| s.list_ops(Some(&meeting_id)))?;
+        let (ops, publication) = self.with_store(|s| {
+            Ok((
+                s.list_ops(Some(&meeting_id))?,
+                s.get_publication(&meeting_id)?,
+            ))
+        })?;
         let locked = flow::ops_lock_draft(&ops);
+        let targets = Self::targets_dto(plan, &self.env.global_publish_rules());
+        let bot_token_missing = matches!(
+            loaded.ctx.cycle.targets.discord.as_ref().and_then(|d| d.mode()),
+            Some(cycle_store::DiscordMode::Bot(b)) if self.env.discord_bot_token(&b.token).is_none()
+        );
+        let not_connected = targets
+            .iter()
+            .filter(|t| matches!(t.mode, Some("auto" | "on-approval")))
+            .filter(|t| !t.configured || (t.target == "discord" && bot_token_missing))
+            .map(|t| t.target)
+            .collect();
+        let report_url = publication.and_then(|p| p.report_url).unwrap_or_default();
+        let mut notes = plan.notes.clone();
+        let discord_preview = self.discord_preview(loaded, plan, &ops, &report_url, &mut notes);
         Ok(PlanDto {
             meeting_id,
             cycle_id: loaded.ctx.cycle.id.clone(),
-            targets: Self::targets_dto(plan, &self.env.global_publish_rules()),
+            targets,
+            not_connected,
+            discord_preview,
             summary: plan.summary.clone(),
             blocks: plan.blocks.iter().map(block_dto).collect(),
-            notes: plan.notes.clone(),
+            notes,
             repo: RepoPublishDto {
                 key: loaded.ctx.repo_key(),
                 github: loaded.ctx.github.as_ref().map(|g| g.repo.full_name()),

@@ -532,6 +532,56 @@ impl OutMessage {
     }
 }
 
+/// The title of the Discord message of a meeting: `Spotkanie <cycle> <date>` or
+/// `Meeting <cycle> <date>`, by the language of the draft.
+pub fn meeting_title(draft: &Draft) -> String {
+    let word = match draft.language {
+        cycle_store::Language::Pl => "Spotkanie",
+        cycle_store::Language::En => "Meeting",
+    };
+    format!("{word} {} {}", draft.cycle, draft.date)
+}
+
+/// The messages that a post of the meeting consists of, shared by the real post and the
+/// preview so both show the same thing. Without `thread` (a webhook, or a bot without a
+/// thread) the text, with the issue links after it, is split into messages and the files
+/// follow. With `thread` (a bot) the summary comes first without the issue links, and the
+/// issue links and the files follow in the thread. The second value is the number of files
+/// that were left out.
+pub fn meeting_messages(
+    spec: &TextSpec<'_>,
+    thread: bool,
+    files: Vec<Attachment>,
+) -> Result<(Vec<OutMessage>, usize), Vec<ValidationIssue>> {
+    if !thread {
+        let text = render_text(spec)?;
+        let plan = build_plan(&text, Vec::new(), files, spec.participants);
+        return Ok((plan.messages, plan.skipped.len()));
+    }
+    let summary_text = render_text(&TextSpec {
+        draft: spec.draft,
+        participants: spec.participants,
+        template_body: spec.template_body,
+        title: spec.title,
+        report_link: spec.report_link,
+        issue_links: "",
+        report_attached: spec.report_attached,
+    })?;
+    let summary_plan = build_plan(&summary_text, Vec::new(), Vec::new(), spec.participants);
+    let thread_plan = build_plan(spec.issue_links, Vec::new(), files, spec.participants);
+    let mut messages = summary_plan.messages;
+    if messages.is_empty() {
+        messages.push(OutMessage {
+            content: spec.title.to_string(),
+            allowed_mentions: json!({"parse": []}),
+            embeds: Vec::new(),
+            files: Vec::new(),
+        });
+    }
+    messages.extend(thread_plan.messages);
+    Ok((messages, thread_plan.skipped.len()))
+}
+
 /// Everything to post for a meeting, in order, and the files that were left out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
