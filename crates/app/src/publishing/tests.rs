@@ -2791,11 +2791,11 @@ fn plan_dto_renders_discord_preview_for_webhook_and_bot() {
         Some(("cred:discord/nomad", PublishMode::OnApproval)),
     )));
     rig.save_draft(&draft());
-    let hook_secret_part = "abcDEF_123-xyz";
+    let hook_part = "abcDEF_123-xyz";
     rig.secrets
         .set(
             &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
-            &format!("http://127.0.0.1:9/api/webhooks/123456789012345678/{hook_secret_part}"),
+            &format!("http://127.0.0.1:9/api/webhooks/123456789012345678/{hook_part}"),
         )
         .unwrap();
 
@@ -2806,8 +2806,8 @@ fn plan_dto_renders_discord_preview_for_webhook_and_bot() {
         .expect("webhook preview should render");
     assert_eq!(preview.mode, "webhook");
     assert_eq!(preview.destination, "127.0.0.1 webhook 1234...5678");
-    assert!(!preview.destination.contains(hook_secret_part));
-    assert!(!preview.text.contains(hook_secret_part));
+    assert!(!preview.destination.contains(hook_part));
+    assert!(!preview.text.contains(hook_part));
     assert!(preview.text.contains("Design the mount"));
     assert!(preview.text.contains("Use six wheels"));
     assert!(preview
@@ -2853,7 +2853,7 @@ fn plan_dto_renders_discord_preview_for_webhook_and_bot() {
         .secrets
         .set(
             &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
-            &format!("http://127.0.0.1:9/api/webhooks/123456789012345678/{hook_secret_part}"),
+            &format!("http://127.0.0.1:9/api/webhooks/123456789012345678/{hook_part}"),
         )
         .unwrap();
     let off_plan = rig_off.publishing.plan(MEETING, &[]).unwrap();
