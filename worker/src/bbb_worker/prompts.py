@@ -52,7 +52,13 @@ do not count days yourself.
 - `assignee_name` is the spoken name of a named person who is NOT in `Participants (id: name)` \
 (e.g. `assignee = null, assignee_name = "Marek"`), or null when `assignee` is set or no named \
 person owns the item. Never put generic labels ("Speaker 2", "You", "Unknown", "participant", \
-"uczestnik", "speaker", "mówca") in `assignee_name`.
+"uczestnik", "speaker", "mówca") or group/collective words ("guys", "team", "everyone else", \
+"chłopaki", "chłopcy", "dziewczyny", "zespół", "ekipa", "wszyscy", "reszta") in `assignee`, `assignees` or \
+`assignee_name`. Tasks may only be assigned to concrete participant names or `assign_everyone: true` \
+when the whole group is meant; if context makes the concrete people clear (for example, 5 men \
+and 1 woman at the meeting and someone addresses "chłopaki"), expand to those concrete participant \
+ids in `assignees` (or concrete names in `assignee_name`), otherwise use `assign_everyone: true` \
+for whole-group terms or leave unassigned.
 - `certainty.assignee` and `certainty.due`: "stated" only if it was said literally in the \
 line, "inferred" if you deduced it from context, "unknown" when the value is null (for \
 `certainty.assignee`, "stated" or "inferred" when either `assignee` or `assignee_name` is set, \

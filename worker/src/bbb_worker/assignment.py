@@ -17,6 +17,7 @@ Applies deterministic assignment rules on top of model extraction output:
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -399,13 +400,278 @@ _NON_NAME_WORDS = frozenset(
         "yes",
         "zespol",
         "ludzie",
+        "chlopaki",
+        "chlopcy",
+        "dziewczyny",
+        "panowie",
+        "panie",
+        "ekipa",
+        "grupa",
+        "reszta",
+        "pozostali",
+        "pozostale",
+        "inni",
+        "inne",
+        "boys",
+        "girls",
+        "ladies",
+        "people",
+        "others",
+        "crew",
+        "gang",
+        "rest",
+    }
+)
+
+# Collective / group words that denote the whole meeting group -> map to `assign_everyone = True`.
+# Stored folded (lowercase, diacritics stripped, whitespace collapsed).
+_COLLECTIVE_EVERYONE_TERMS = frozenset(
+    {
+        # English
+        "everyone",
+        "everybody",
+        "all",
+        "all of us",
+        "all of you",
+        "all of them",
+        "all hands",
+        "we all",
+        "each of us",
+        "everyone here",
+        "everyone on the call",
+        "team",
+        "the team",
+        "whole team",
+        "the whole team",
+        "entire team",
+        "the entire team",
+        "group",
+        "the group",
+        "whole group",
+        "the whole group",
+        "crew",
+        "the crew",
+        "gang",
+        "the gang",
+        # Polish (nominative + common inflections)
+        "wszyscy",
+        "wszystkie",
+        "wszystkich",
+        "wszystkim",
+        "kazdy",
+        "kazda",
+        "kazdego",
+        "kazdy z nas",
+        "my wszyscy",
+        "wy wszyscy",
+        "zespol",
+        "zespolu",
+        "zespolowi",
+        "caly zespol",
+        "calego zespolu",
+        "calemu zespolowi",
+        "grupa",
+        "grupy",
+        "grupie",
+        "cala grupa",
+        "calej grupy",
+        "calej grupie",
+        "ekipa",
+        "ekipy",
+        "ekipie",
+        "cala ekipa",
+        "calej ekipy",
+        "calej ekipie",
+        "caly team",
+        "calego teamu",
+        "teamu",
+        "teamowi",
+        "zespolem",
+        "calym zespolem",
+        "wszystkimi",
+        "kazdym",
+        "kazdej",
+        "kazdemu",
+    }
+)
+
+# Collective / subgroup / vague group words that must NEVER become a concrete `@assignee`
+# and do not unambiguously mean the whole group -> drop the assignee (unassigned).
+_COLLECTIVE_DROP_TERMS = frozenset(
+    {
+        # English
+        "guys",
+        "the guys",
+        "boys",
+        "the boys",
+        "girls",
+        "the girls",
+        "ladies",
+        "gentlemen",
+        "men",
+        "women",
+        "folks",
+        "people",
+        "everyone else",
+        "everybody else",
+        "anyone",
+        "anybody",
+        "someone",
+        "somebody",
+        "nobody",
+        "no one",
+        "rest",
+        "the rest",
+        "rest of us",
+        "the rest of us",
+        "rest of the team",
+        "the rest of the team",
+        "others",
+        "the others",
+        "devs",
+        "developers",
+        "the devs",
+        "the developers",
+        "engineers",
+        "designers",
+        "frontend",
+        "backend",
+        "qa",
+        "marketing",
+        "sales",
+        "management",
+        "clients",
+        "client",
+        "customers",
+        "customer",
+        # Polish (nominative + common inflections)
+        "chlopaki",
+        "chlopakow",
+        "chlopakom",
+        "chlopakami",
+        "chlopcy",
+        "chlopcow",
+        "chlopcom",
+        "dziewczyny",
+        "dziewczyn",
+        "dziewczynom",
+        "dziewczynami",
+        "panowie",
+        "panow",
+        "panom",
+        "panie",
+        "paniom",
+        "ludzie",
+        "ludzi",
+        "ludziom",
+        "reszta",
+        "reszty",
+        "reszcie",
+        "reszta zespolu",
+        "pozostali",
+        "pozostale",
+        "pozostalych",
+        "pozostalym",
+        "inni",
+        "inne",
+        "innych",
+        "innym",
+        "ktos",
+        "ktokolwiek",
+        "nikt",
+        "programisci",
+        "programistow",
+        "deweloperzy",
+        "graficy",
+        "zarzad",
+        "zarzadu",
+        "klienci",
+        "klientow",
+        "faceci",
+        "facetow",
+        "kobiety",
+        "kobiet",
+        "mezczyzni",
+        "mezczyzn",
+        "deweloperow",
+        "programistom",
+    }
+)
+
+# Last words that make "<role or department> <word>" a subgroup ("dev team", "design group").
+_COLLECTIVE_SUFFIXES = frozenset(
+    {
+        "team",
+        "teams",
+        "devs",
+        "developers",
+        "group",
+        "members",
+        "crew",
+        "zespol",
+        "zespolu",
+        "zespolem",
+        "grupa",
+        "grupy",
+        "ekipa",
+        "ekipy",
     }
 )
 
 
 def fold_polish(text: str) -> str:
-    """Lowercase and fold Polish diacritics to ASCII."""
-    return text.strip().casefold().translate(_POLISH_FOLD)
+    """Lowercase and fold Polish and general Latin diacritics to ASCII."""
+    folded = text.strip().casefold().translate(_POLISH_FOLD)
+    decomposed = unicodedata.normalize("NFKD", folded)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def classify_collective_assignee(name: str | None) -> str | None:
+    """Classify a raw assignee token as a collective term:
+
+    - `"everyone"`: whole-group term (maps to `assign_everyone = True`).
+    - `"drop"`: subgroup or vague collective term (dropped / unassigned).
+    - `None`: not a collective term.
+    """
+    if not name or not isinstance(name, str):
+        return None
+    cleaned = name.strip().lstrip("@").strip(" .,;:!?\"'()[]")
+    normalized = " ".join(fold_polish(cleaned).split())
+    if not normalized:
+        return None
+    if normalized in _COLLECTIVE_EVERYONE_TERMS:
+        return "everyone"
+    if normalized in _COLLECTIVE_DROP_TERMS:
+        return "drop"
+    words = normalized.split()
+    is_compound = re.search(r"[,;/+&]", normalized) or {"i", "and", "oraz"} & set(words)
+    if len(words) > 1 and words[-1] in _COLLECTIVE_SUFFIXES and not is_compound:
+        return "drop"
+    return None
+
+
+def _is_participant_token(token: str, participants: Sequence[dict[str, str]]) -> bool:
+    """True when `token` is the id, full name, given name or surname of a participant, so a
+    person who happens to be called like a collective word ("Team", "Pan") is never dropped."""
+    wanted = fold_polish(token.strip().lstrip("@").strip(" .,;:!?\"'()[]"))
+    if not wanted:
+        return False
+    for p in participants:
+        name = fold_polish(str(p.get("name") or ""))
+        words = name.split()
+        known = {fold_polish(str(p.get("id") or "")), name}
+        if words:
+            known.update((words[0], words[-1]))
+        if wanted in known:
+            return True
+    return False
+
+
+def collective_kind_for(token: str, participants: Sequence[dict[str, str]]) -> str | None:
+    """`classify_collective_assignee`, except that a concrete participant is never collective."""
+    if _is_participant_token(token, participants):
+        return None
+    return classify_collective_assignee(token)
 
 
 def _strip_fleeting_e(stem: str) -> str | None:
@@ -972,9 +1238,15 @@ def _kept_certainty(item: dict[str, Any]) -> str:
     return cert if cert in ("stated", "inferred") else "inferred"
 
 
-def _collect_raw_names(item: dict[str, Any]) -> tuple[list[str], bool]:
+def _collect_raw_names(
+    item: dict[str, Any], participants: Sequence[dict[str, str]] = ()
+) -> tuple[list[str], bool, str | None]:
     """Collect candidate assignee names/ids from `assignee`, `assignees`, and `assignee_name`,
-    splitting compound strings like 'Aleks i Paulina'. Returns (cleaned_names, had_generic_only)."""
+    splitting compound strings like 'Aleks i Paulina'.
+
+    Returns `(cleaned_names, had_generic_only, collective_kind)` where `collective_kind` is
+    `"everyone"`, `"drop"`, or `None` when any collective token was seen.
+    """
     raw_entries: list[str] = []
     asked_id = item.get("assignee")
     if isinstance(asked_id, str) and asked_id.strip():
@@ -989,14 +1261,45 @@ def _collect_raw_names(item: dict[str, Any]) -> tuple[list[str], bool]:
 
     names: list[str] = []
     seen: set[str] = set()
+    saw_everyone = False
+    saw_drop = False
+
+    def note(kind: str | None) -> bool:
+        nonlocal saw_everyone, saw_drop
+        if kind == "everyone":
+            saw_everyone = True
+        elif kind == "drop":
+            saw_drop = True
+        return kind is not None
+
     for entry in raw_entries:
-        for part in split_compound_names(entry):
-            key = fold_polish(part)
-            if key not in seen:
-                seen.add(key)
-                names.append(part)
-    had_generic_only = bool(raw_entries) and not names
-    return names, had_generic_only
+        # Check the whole entry first (e.g. "everyone else", "all of us", "cały zespół").
+        if note(collective_kind_for(entry, participants)):
+            continue
+        raw_parts = re.split(
+            r"\s+(?:i|oraz|and|&)\s+|\s*[,;/+]\s*", entry.strip(), flags=re.IGNORECASE
+        )
+        for raw_part in raw_parts:
+            if note(collective_kind_for(raw_part, participants)):
+                continue
+            cleaned_part = raw_part.strip().lstrip("@")
+            if _is_participant_token(cleaned_part, participants):
+                # A concrete participant wins even when the name is a collective word.
+                key = fold_polish(cleaned_part)
+                if key not in seen:
+                    seen.add(key)
+                    names.append(cleaned_part)
+                continue
+            for part in split_compound_names(cleaned_part):
+                if note(collective_kind_for(part, participants)):
+                    continue
+                key = fold_polish(part)
+                if key not in seen:
+                    seen.add(key)
+                    names.append(part)
+    collective_kind = "everyone" if saw_everyone else ("drop" if saw_drop else None)
+    had_generic_only = bool(raw_entries) and not names and collective_kind is None
+    return names, had_generic_only, collective_kind
 
 
 def _collect_placeholders(item: dict[str, Any]) -> list[str]:
@@ -1036,8 +1339,18 @@ def normalize_item_assignees(
         _set_everyone(item, cert if cert in ("stated", "inferred") else "stated")
         return warnings
 
-    names, had_generic_only = _collect_raw_names(item)
+    names, had_generic_only, collective_kind = _collect_raw_names(item, participants)
     placeholders = _collect_placeholders(item)
+    if not names and collective_kind is not None:
+        if placeholders:
+            _set_unassigned(item)
+            item["assignee_name"] = ", ".join(placeholders)
+            return warnings
+        if collective_kind == "everyone":
+            _set_everyone(item, _kept_certainty(item))
+        else:
+            _set_unassigned(item)
+        return warnings
     if had_generic_only:
         if placeholders:
             _set_unassigned(item)
@@ -1107,6 +1420,9 @@ EXTRACT_ASSIGNMENT_PROMPT_RULES = (
     '(3) Third-person and direct-address commitments ("X zleci / zrobi", "Aleks, you do X") '
     "assign X (match Polish inflections and diminutives to Participants; if not in Participants, "
     "put the spoken name in `assignee_name`, or comma-separated names if multiple outsiders). "
-    '(4) "everyone" / "wszyscy" sets `assign_everyone: true`. '
+    '(4) Never assign tasks to group/collective words ("guys", "team", "everyone else", '
+    '"chłopaki", "wszyscy", "zespół", etc.): if context makes the concrete participants clear, '
+    "expand to their ids in `assignees`; when the whole group is meant, set `assign_everyone: true`; "
+    "otherwise leave unassigned. "
     '(5) Never guess when the owner is unclear — leave unassigned with `certainty.assignee = "unknown"`.'
 )

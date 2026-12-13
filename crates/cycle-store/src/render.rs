@@ -5,9 +5,8 @@
 //!
 //! * Every item is a bullet `- text`. Tasks are `- [ ] text (@Assignee, due 2026-11-20)`
 //!   (the [`Variant::Chat`] variant drops the `[ ]` box, which Discord and Notion do not
-//!   render).
-//! * A trailing `?` marks a field the model inferred (`@Alex?`, `due 2026-11-20?`); a
-//!   missing or unknown assignee or due date is `@?` and `due ?`.
+//!   render). Missing assignees or due dates are omitted rather than rendered with `?`
+//!   markers: `- [ ] text (@Assignee)`, `- [ ] text (due 2026-11-20)`, or `- [ ] text`.
 //! * `(unverified quote)` is appended when the item's quote was not found in the
 //!   transcript (`source.verified` is false). Items added by hand have no source and no
 //!   marker.
@@ -16,8 +15,10 @@
 //! * The words `due` and `unverified quote` are the same in every report language: item
 //!   lines stay machine-friendly. Only the built-in headings are localised.
 
+use std::collections::HashMap;
+
 use crate::cycle::Participant;
-use crate::draft::{CertaintyLevel, Draft, Item, ItemType, Language, ReportMode};
+use crate::draft::{Draft, Item, ItemType, Language, ReportMode};
 use crate::error::ValidationIssue;
 use crate::style::ProjectStyle;
 use crate::template::{tokenize, Placeholder, Token};
@@ -172,11 +173,16 @@ pub fn item_line_with(item: &Item, participants: &[Participant], opts: &RenderOp
             line.push_str("[ ] ");
         }
         line.push_str(&text);
-        line.push_str(&format!(
-            " ({}, {})",
-            assignee_label(item, participants, opts.discord_mentions),
-            due_label(item)
-        ));
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(who) = assignee_label(item, participants, opts.discord_mentions) {
+            meta.push(who);
+        }
+        if let Some(due) = due_label(item) {
+            meta.push(due);
+        }
+        if !meta.is_empty() {
+            line.push_str(&format!(" ({})", meta.join(", ")));
+        }
     } else {
         line.push_str(&text);
     }
@@ -207,14 +213,9 @@ fn discord_mention(person: &Participant) -> Option<String> {
     }
 }
 
-fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> String {
-    let mark = if item.certainty.assignee == CertaintyLevel::Stated {
-        ""
-    } else {
-        "?"
-    };
+fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> Option<String> {
     if item.assign_everyone {
-        return format!("Everyone{mark}");
+        return Some("Everyone".to_string());
     }
     let effective = item.effective_assignees();
     let outside = item
@@ -243,23 +244,85 @@ fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> S
         labels.push(format!("@{safe_name}"));
     }
     if labels.is_empty() {
-        return "@?".to_string();
+        return None;
     }
-    format!("{}{mark}", labels.join(", "))
+    Some(labels.join(", "))
 }
 
-fn due_label(item: &Item) -> String {
-    match &item.due {
-        None => "due ?".to_string(),
-        Some(due) => {
-            let mark = if item.certainty.due == CertaintyLevel::Stated {
-                ""
-            } else {
-                "?"
-            };
-            format!("due {due}{mark}")
+fn due_label(item: &Item) -> Option<String> {
+    item.due
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != "?")
+        .map(|due| format!("due {due}"))
+}
+
+/// Folds a participant name for comparison: whitespace collapsed, lowercase, Polish
+/// diacritics reduced to ASCII.
+fn participant_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{105}' => 'a',
+            '\u{107}' => 'c',
+            '\u{119}' => 'e',
+            '\u{142}' => 'l',
+            '\u{144}' => 'n',
+            '\u{f3}' => 'o',
+            '\u{15b}' => 's',
+            '\u{17a}' | '\u{17c}' => 'z',
+            other => other,
+        })
+        .collect()
+}
+
+/// How well a spelling is written: Title Case beats mixed case, which beats ALL CAPS, which
+/// beats all lowercase; a spelling with diacritics wins a tie.
+fn spelling_rank(name: &str) -> (u8, bool) {
+    let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).collect();
+    let all_lower = letters.iter().all(|c| c.is_lowercase());
+    let all_upper = letters.len() > 1 && letters.iter().all(|c| c.is_uppercase());
+    let title = name
+        .split_whitespace()
+        .all(|w| w.chars().next().is_some_and(char::is_uppercase));
+    let class = if all_lower {
+        0
+    } else if all_upper {
+        1
+    } else if title {
+        3
+    } else {
+        2
+    };
+    (class, !name.is_ascii())
+}
+
+/// Deduplicates display names case-insensitively (and across Polish diacritics), keeping
+/// first-seen order and the best spelling seen.
+fn dedupe_participant_names(names: Vec<String>) -> Vec<String> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        match index.get(&participant_key(&collapsed)) {
+            Some(&i) => {
+                if spelling_rank(&collapsed) > spelling_rank(&out[i]) {
+                    out[i] = collapsed;
+                }
+            }
+            None => {
+                index.insert(participant_key(&collapsed), out.len());
+                out.push(collapsed);
+            }
         }
     }
+    out
 }
 
 struct Renderer<'a> {
@@ -446,12 +509,13 @@ impl Renderer<'_> {
         match p {
             Placeholder::Title => self.plain(&self.opts.title),
             Placeholder::Date => self.draft.date.clone(),
-            Placeholder::Participants => self
-                .participants
-                .iter()
-                .map(|p| self.plain(&p.name))
-                .collect::<Vec<_>>()
-                .join(", "),
+            Placeholder::Participants => dedupe_participant_names(
+                self.participants
+                    .iter()
+                    .map(|p| self.plain(&p.name))
+                    .collect(),
+            )
+            .join(", "),
             Placeholder::Summary => self.plain(self.draft.summary.trim()),
             Placeholder::SummarySection => self.summary_section(),
             Placeholder::Sections => self.sections_block(),
@@ -641,7 +705,7 @@ fn tidy(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::draft::fixtures::*;
-    use crate::draft::{Certainty, Section};
+    use crate::draft::{Certainty, CertaintyLevel, Section};
     use crate::template::DEFAULT_TEMPLATE_TEXT;
 
     fn people() -> Vec<Participant> {
@@ -713,18 +777,27 @@ mod tests {
         );
         assert_eq!(
             item_line(&inferred, &p, Variant::Markdown),
-            "- [ ] Order parts (@Sam Sample?, due 2026-11-27?)"
+            "- [ ] Order parts (@Sam Sample, due 2026-11-27)"
         );
         let unknown = task("3", "Check the wiring", None, None, Unknown, Unknown);
         assert_eq!(
             item_line(&unknown, &p, Variant::Markdown),
-            "- [ ] Check the wiring (@?, due ?)"
+            "- [ ] Check the wiring"
+        );
+        let due_only = task(
+            "3b",
+            "Check the wiring",
+            None,
+            Some("2026-11-25"),
+            Unknown,
+            Inferred,
+        );
+        assert_eq!(
+            item_line(&due_only, &p, Variant::Markdown),
+            "- [ ] Check the wiring (due 2026-11-25)"
         );
         let stranger = task("4", "Ping", Some("zed"), None, Stated, Unknown);
-        assert_eq!(
-            item_line(&stranger, &p, Variant::Chat),
-            "- Ping (@zed, due ?)"
-        );
+        assert_eq!(item_line(&stranger, &p, Variant::Chat), "- Ping (@zed)");
     }
 
     #[test]
@@ -734,21 +807,21 @@ mod tests {
         named.assignee_name = Some("Marta Outside".into());
         assert_eq!(
             item_line(&named, &p, Variant::Markdown),
-            "- [ ] Ping (@Marta Outside?, due ?)"
+            "- [ ] Ping (@Marta Outside)"
         );
         named.certainty.assignee = Stated;
         assert_eq!(
             item_line(&named, &p, Variant::Chat),
-            "- Ping (@Marta Outside, due ?)"
+            "- Ping (@Marta Outside)"
         );
         named.assignee_name = Some("   ".into());
-        assert_eq!(item_line(&named, &p, Variant::Chat), "- Ping (@?, due ?)");
+        assert_eq!(item_line(&named, &p, Variant::Chat), "- Ping");
         // A mixed assignment shows the participant and the outside name.
         named.assignee = Some("alex".into());
         named.assignee_name = Some("Marta Outside".into());
         assert_eq!(
             item_line(&named, &p, Variant::Chat),
-            "- Ping (@Alex Example, @Marta Outside, due ?)"
+            "- Ping (@Alex Example, @Marta Outside)"
         );
     }
 
@@ -768,7 +841,7 @@ mod tests {
         t.source = Some(source(false));
         assert_eq!(
             item_line(&t, &p, Variant::Markdown),
-            "- [ ] Do it (@Alex Example, due ?) (unverified quote)"
+            "- [ ] Do it (@Alex Example) (unverified quote)"
         );
     }
 
@@ -1019,7 +1092,7 @@ mod tests {
         let md = render(&template_draft(), &people(), "{sections}", &opts()).unwrap();
         assert_eq!(
             md,
-            "## Progress\n\n- Chassis done\n\n## Blockers\n\n- [ ] Fix the motor driver (@Sam Sample, due ?)\n\n## Other\n\n- No section given\n- Unknown section id\n"
+            "## Progress\n\n- Chassis done\n\n## Blockers\n\n- [ ] Fix the motor driver (@Sam Sample)\n\n## Other\n\n- No section given\n- Unknown section id\n"
         );
     }
 
@@ -1078,25 +1151,25 @@ mod tests {
         let user = task("1", "Design", Some("alex"), None, Stated, Unknown);
         assert_eq!(
             item_line_with(&user, &p, &o),
-            "- Design (<@111111111111111111>, due ?)"
+            "- Design (<@111111111111111111>)"
         );
         let role = task("2", "Order", Some("sam"), None, Inferred, Unknown);
         assert_eq!(
             item_line_with(&role, &p, &o),
-            "- Order (<@&222222222222222222>?, due ?)"
+            "- Order (<@&222222222222222222>)"
         );
         // Not a participant, or a participant without a Discord id: the name, no mention.
         let stranger = task("3", "Ping", Some("zed"), None, Stated, Unknown);
-        assert_eq!(item_line_with(&stranger, &p, &o), "- Ping (@zed, due ?)");
+        assert_eq!(item_line_with(&stranger, &p, &o), "- Ping (@zed)");
         let plain = task("4", "Ping", Some("alex"), None, Stated, Unknown);
         assert_eq!(
             item_line_with(&plain, &people(), &o),
-            "- Ping (@Alex Example, due ?)"
+            "- Ping (@Alex Example)"
         );
         // Without the option the name is used even when an id exists.
         assert_eq!(
             item_line(&user, &p, Variant::Chat),
-            "- Design (@Alex Example, due ?)"
+            "- Design (@Alex Example)"
         );
     }
 
@@ -1110,7 +1183,7 @@ mod tests {
         });
         let t = task("1", "Do", Some("alex"), None, Stated, Unknown);
         let line = item_line_with(&t, &p, &discord_opts());
-        assert_eq!(line, "- Do (@Alex Example, due ?)");
+        assert_eq!(line, "- Do (@Alex Example)");
         assert!(!is_discord_id(""));
         assert!(!is_discord_id("12a"));
         assert!(is_discord_id("123456789012345678"));
@@ -1313,7 +1386,8 @@ mod tests {
         });
         let md = render(&d, &participants, "{tasks}", &opts()).unwrap();
         assert!(md.contains("@Alex Example, @Sam Sample"), "{md}");
-        assert!(md.contains("(Everyone, due ?)"), "{md}");
+        assert!(md.contains("(Everyone)"), "{md}");
+        assert!(!md.contains("due ?"), "{md}");
 
         let discord_opts = RenderOptions {
             variant: Variant::Chat,
@@ -1325,7 +1399,8 @@ mod tests {
             chat.contains("<@111111111111111111>, @Sam Sample"),
             "{chat}"
         );
-        assert!(chat.contains("(Everyone, due ?)"), "{chat}");
+        assert!(chat.contains("(Everyone)"), "{chat}");
+        assert!(!chat.contains("due ?"), "{chat}");
         assert!(!chat.contains("@everyone"), "{chat}");
     }
 
@@ -1526,5 +1601,89 @@ mod tests {
         assert!(!md.contains("## Risks"), "{md}");
         // Empty manual section with render_empty=true is rendered with placeholder.
         assert!(md.contains("## Blockers\n\n_None._"), "{md}");
+    }
+
+    #[test]
+    fn participants_placeholder_dedupes_case_insensitively_and_prefers_capitalised() {
+        let mk = |id: &str, name: &str| Participant {
+            id: id.into(),
+            name: name.into(),
+            github: None,
+            discord: None,
+        };
+        // Exact BUG-37 scenario: cycle entries followed by store-id aliases in mixed case.
+        let list = vec![
+            mk("radek", "Radek"),
+            mk("krystian", "krystian"),
+            mk("patryk", "patryk"),
+            mk("adam", "adam"),
+            mk("bartek", "bartek"),
+            mk("s-adam", "adam"),
+            mk("s-bartek", "bartek"),
+            mk("s-krystian", "krystian"),
+            mk("s-patryk", "patryk"),
+            mk("s-radek", "Radek"),
+        ];
+        let out = render(&draft(vec![]), &list, "{participants}", &opts()).unwrap();
+        assert_eq!(out, "Radek, krystian, patryk, adam, bartek\n");
+
+        // When a later duplicate has a capitalised/profile spelling, upgrade while keeping order.
+        let mixed = vec![
+            mk("p1", "krystian"),
+            mk("p2", "łukasz"),
+            mk("p3", "Radek"),
+            mk("s1", "Krystian"),
+            mk("s2", "Łukasz"),
+            mk("s3", "radek"),
+        ];
+        let out2 = render(&draft(vec![]), &mixed, "{participants}", &opts()).unwrap();
+        assert_eq!(out2, "Krystian, Łukasz, Radek\n");
+
+        // Diacritics, ALL CAPS and extra whitespace do not create duplicates.
+        let noisy = vec![
+            mk("a", "lukasz"),
+            mk("b", "RADEK"),
+            mk("c", "Alex  Smith"),
+            mk("d", "Łukasz"),
+            mk("e", "Radek"),
+            mk("f", "Alex Smith"),
+        ];
+        let out3 = render(&draft(vec![]), &noisy, "{participants}", &opts()).unwrap();
+        assert_eq!(out3, "Łukasz, Radek, Alex Smith\n");
+    }
+
+    #[test]
+    fn report_and_chat_snapshots_never_emit_question_markers() {
+        let p = people();
+        let mut outside = task("t3", "Call vendor", None, None, Inferred, Unknown);
+        outside.assignee_name = Some("bartek".into());
+        let d = draft(vec![
+            task(
+                "t1",
+                "Design the mount",
+                Some("alex"),
+                Some("2026-11-20"),
+                Inferred,
+                Inferred,
+            ),
+            task("t2", "Order parts", Some("sam"), None, Inferred, Unknown),
+            outside,
+            task(
+                "t4",
+                "Check wiring",
+                None,
+                Some("2026-11-25"),
+                Unknown,
+                Inferred,
+            ),
+            task("t5", "Clean bench", None, None, Unknown, Unknown),
+        ]);
+
+        let md = render(&d, &p, DEFAULT_TEMPLATE_TEXT, &opts()).unwrap();
+        assert_eq!(
+            md,
+            "# Weekly sync\n\n2026-11-13 \u{b7} Alex Example, Sam Sample\n\n## Summary\n\nWe agreed on the mount.\n\n## Tasks\n\n- [ ] Design the mount (@Alex Example, due 2026-11-20)\n- [ ] Order parts (@Sam Sample)\n- [ ] Call vendor (@bartek)\n- [ ] Check wiring (due 2026-11-25)\n- [ ] Clean bench\n\n---\n[Full transcript](transcript.md)\n"
+        );
+        assert!(!md.contains('?'), "{md}");
     }
 }

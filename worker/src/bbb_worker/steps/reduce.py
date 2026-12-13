@@ -178,7 +178,7 @@ _GENERIC_ASSIGNEE_RE = re.compile(
 _GENERIC_ASSIGNEE_LABELS = frozenset({"you", "unknown", "ty", "ja", "none", "null", "n/a"})
 
 
-def _clean_assignee_token(token: str) -> str | None:
+def _clean_assignee_token(token: str, participants: Sequence[dict[str, str]] = ()) -> str | None:
     cleaned = " ".join(token.split())
     if not cleaned:
         return None
@@ -187,16 +187,20 @@ def _clean_assignee_token(token: str) -> str | None:
         return placeholder
     if cleaned.casefold() in _GENERIC_ASSIGNEE_LABELS or _GENERIC_ASSIGNEE_RE.fullmatch(cleaned):
         return None
+    # Subgroup words ("chłopaki") are never an assignee; whole-group words were already mapped
+    # to `assign_everyone` by `normalize_item_assignees`. A participant keeps their name.
+    if assignment.collective_kind_for(cleaned, participants) == "drop":
+        return None
     return cleaned
 
 
-def _clean_assignee_name(value: Any) -> str | None:
+def _clean_assignee_name(value: Any, participants: Sequence[dict[str, str]] = ()) -> str | None:
     if not isinstance(value, str):
         return None
     parts: list[str] = []
     seen: set[str] = set()
     for raw_token in value.split(","):
-        cleaned = _clean_assignee_token(raw_token)
+        cleaned = _clean_assignee_token(raw_token, participants)
         if cleaned is not None and cleaned.casefold() not in seen:
             seen.add(cleaned.casefold())
             parts.append(cleaned)
@@ -242,7 +246,9 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
             if it.get("assign_everyone"):
                 it["assignee_name"] = None
             else:
-                it["assignee_name"] = _clean_assignee_name(it.get("assignee_name"))
+                it["assignee_name"] = _clean_assignee_name(
+                    it.get("assignee_name"), context["participants"]
+                )
             if it["due"] is not None and not valid_due(it["due"], context["meeting_date"]):
                 it["due"] = None
             if it["due"] is None:
@@ -251,7 +257,7 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
                 it["relates_to"] = None
             continue
         asked = it["assignee"]
-        asked_name = _clean_assignee_name(it.get("assignee_name"))
+        asked_name = _clean_assignee_name(it.get("assignee_name"), context["participants"])
         it["assignee"] = resolve_assignee(asked, context["participants"])
         if it["assignee"] is None and asked_name is not None:
             it["assignee"] = resolve_assignee(asked_name, context["participants"])
