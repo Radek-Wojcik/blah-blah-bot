@@ -23,6 +23,7 @@ use crate::setup::{
     SetupItem, SetupPhase, SetupProgressEvent, SetupStatus, SetupTask, UvSyncOutcome,
 };
 use crate::state::AppState;
+use crate::uv_progress::UvStage;
 
 /// Collects the facts about this machine. `probe_llama` also runs `llama-server --version`.
 /// Asking the worker which models are cached starts a Python process, so call this off the
@@ -384,7 +385,9 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                 downloaded_bytes: None,
                 total_bytes: None,
                 elapsed_secs: 0,
-                message: "Starting environment setup".to_string(),
+                message: "Checking what needs to be installed".to_string(),
+                stage: Some(UvStage::Planning),
+                ..Default::default()
             });
             let result = setup::run_uv_sync(
                 &uv,
@@ -396,10 +399,15 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                     processing.emit_setup_event(SetupProgressEvent {
                         task: SetupTask::UvSync,
                         phase: SetupPhase::Progress,
-                        downloaded_bytes: update.downloaded_bytes,
-                        total_bytes: update.total_bytes,
+                        downloaded_bytes: None,
+                        total_bytes: None,
                         elapsed_secs: update.elapsed_secs,
                         message: update.message,
+                        stage: update.stage,
+                        percent: update.percent,
+                        items_done: update.items_done,
+                        items_total: update.items_total,
+                        detail: update.detail,
                     });
                 },
             );
@@ -415,6 +423,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: None,
                         elapsed_secs,
                         message: "The processing environment is ready".to_string(),
+                        ..Default::default()
                     });
                 }
                 Ok(UvSyncOutcome::Cancelled) => {
@@ -426,6 +435,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                         elapsed_secs,
                         message: "Environment preparation was cancelled; you can resume later"
                             .to_string(),
+                        ..Default::default()
                     });
                 }
                 Err(e) => {
@@ -437,6 +447,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: None,
                         elapsed_secs,
                         message: e,
+                        ..Default::default()
                     });
                 }
             }
@@ -492,6 +503,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                 total_bytes: Some(total_bytes),
                 elapsed_secs: 0,
                 message: "Starting llama-server download".to_string(),
+                ..Default::default()
             });
 
             let pins = [
@@ -527,6 +539,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: Some(total_bytes),
                         elapsed_secs: started.elapsed().as_secs(),
                         message,
+                        ..Default::default()
                     });
                 });
                 match res {
@@ -549,6 +562,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: Some(total_bytes),
                         elapsed_secs: started.elapsed().as_secs(),
                         message: "Extracting llama-server archives".to_string(),
+                        ..Default::default()
                     });
                     outcome = downloads::extract_archives_atomic(
                         &archive_paths,
@@ -589,6 +603,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: Some(total_bytes),
                         elapsed_secs,
                         message: "llama-server is ready".to_string(),
+                        ..Default::default()
                     });
                 }
                 Err(DownloadError::Cancelled) => {
@@ -600,6 +615,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                         elapsed_secs,
                         message: "llama-server download was cancelled; you can resume later"
                             .to_string(),
+                        ..Default::default()
                     });
                 }
                 Err(DownloadError::Failed(msg)) => {
@@ -611,6 +627,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: Some(total_bytes),
                         elapsed_secs,
                         message: msg,
+                        ..Default::default()
                     });
                 }
             }
@@ -652,6 +669,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                 total_bytes: Some(total_bytes),
                 elapsed_secs: 0,
                 message: "Starting language model download".to_string(),
+                ..Default::default()
             });
 
             let mut last_emit = Instant::now()
@@ -678,6 +696,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                     total_bytes: p.total_bytes,
                     elapsed_secs: p.elapsed_secs,
                     message,
+                    ..Default::default()
                 });
             });
 
@@ -705,6 +724,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: Some(total_bytes),
                         elapsed_secs,
                         message: "Language model downloaded and configured".to_string(),
+                        ..Default::default()
                     });
                 }
                 Err(DownloadError::Cancelled) => {
@@ -716,6 +736,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                         elapsed_secs,
                         message: "Language model download was cancelled; you can resume later"
                             .to_string(),
+                        ..Default::default()
                     });
                 }
                 Err(DownloadError::Failed(msg)) => {
@@ -727,6 +748,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                         total_bytes: Some(total_bytes),
                         elapsed_secs,
                         message: msg,
+                        ..Default::default()
                     });
                 }
             }

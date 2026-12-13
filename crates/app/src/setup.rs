@@ -25,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use store::LlmKind;
 
 use crate::processing::ProcessingSettings;
+#[cfg(test)]
+use crate::uv_progress::NoSampler;
+use crate::uv_progress::{
+    parse_uv_dry_run, FsSampler, UvPlan, UvProgressModel, UvSampler, UvSnapshot, UvStage,
+};
 
 // ----- item keys and codes ---------------------------------------------------------------------
 
@@ -2136,8 +2141,9 @@ fn env_files_present(env_dir: &Path) -> bool {
 }
 
 /// Task identifier in the `setup-progress` Tauri event contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum SetupTask {
+    #[default]
     #[serde(rename = "uv-sync")]
     UvSync,
     #[serde(rename = "llama-server")]
@@ -2149,9 +2155,10 @@ pub enum SetupTask {
 }
 
 /// Lifecycle phase in the `setup-progress` Tauri event contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SetupPhase {
+    #[default]
     Started,
     Progress,
     Verifying,
@@ -2160,8 +2167,10 @@ pub enum SetupPhase {
     Cancelled,
 }
 
-/// Payload emitted on the `setup-progress` Tauri event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Payload emitted on the `setup-progress` Tauri event. The structured fields (`stage`, `percent`,
+/// `items_done`, `items_total`, `detail`) are optional and `null` for tasks that do not report them.
+/// Build literals with `..Default::default()` so new optional fields need no edits elsewhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupProgressEvent {
     pub task: SetupTask,
@@ -2170,15 +2179,37 @@ pub struct SetupProgressEvent {
     pub total_bytes: Option<u64>,
     pub elapsed_secs: u64,
     pub message: String,
+    pub stage: Option<UvStage>,
+    pub percent: Option<u8>,
+    pub items_done: Option<u32>,
+    pub items_total: Option<u32>,
+    pub detail: Option<String>,
 }
 
-/// Parsed progress update from a single line of `uv` output.
+/// One progress tick of `uv sync`: the structured snapshot plus elapsed time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UvProgressUpdate {
-    pub downloaded_bytes: Option<u64>,
-    pub total_bytes: Option<u64>,
     pub elapsed_secs: u64,
     pub message: String,
+    pub stage: Option<UvStage>,
+    pub percent: Option<u8>,
+    pub items_done: Option<u32>,
+    pub items_total: Option<u32>,
+    pub detail: Option<String>,
+}
+
+impl UvProgressUpdate {
+    fn from_snapshot(snap: UvSnapshot, elapsed_secs: u64) -> Self {
+        Self {
+            elapsed_secs,
+            message: snap.message,
+            stage: Some(snap.stage),
+            percent: snap.percent,
+            items_done: snap.items_done,
+            items_total: snap.items_total,
+            detail: snap.detail,
+        }
+    }
 }
 
 /// Outcome of [`run_uv_sync`].
@@ -2188,7 +2219,7 @@ pub enum UvSyncOutcome {
     Cancelled,
 }
 
-fn strip_ansi(input: &str) -> String {
+pub(crate) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -2206,272 +2237,6 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn parse_size_unit(unit: &str) -> Option<f64> {
-    match unit {
-        "B" => Some(1.0),
-        "KB" | "kB" => Some(1_000.0),
-        "KiB" => Some(1_024.0),
-        "MB" => Some(1_000_000.0),
-        "MiB" => Some(1_048_576.0),
-        "GB" => Some(1_000_000_000.0),
-        "GiB" => Some(1_073_741_824.0),
-        _ => None,
-    }
-}
-
-fn parse_size_str(raw: &str) -> Option<u64> {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
-    if trimmed.is_empty() {
-        return None;
-    }
-    let split_idx = trimmed.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
-    let (num_part, unit_part) = trimmed.split_at(split_idx);
-    if num_part.is_empty() {
-        return None;
-    }
-    let value: f64 = num_part.parse().ok()?;
-    let mult = parse_size_unit(unit_part.trim())?;
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    Some((value * mult).round() as u64)
-}
-
-fn parse_trailing_size(segment: &str) -> Option<u64> {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    let last = *tokens.last()?;
-    if let Some(v) = parse_size_str(last) {
-        return Some(v);
-    }
-    if tokens.len() >= 2 {
-        let combined = format!("{}{}", tokens[tokens.len() - 2], last);
-        return parse_size_str(&combined);
-    }
-    None
-}
-
-fn parse_leading_size(segment: &str) -> Option<u64> {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    let first = *tokens.first()?;
-    if let Some(v) = parse_size_str(first) {
-        return Some(v);
-    }
-    if tokens.len() >= 2 {
-        let combined = format!("{first}{}", tokens[1]);
-        return parse_size_str(&combined);
-    }
-    None
-}
-
-fn extract_uv_byte_counts(line: &str) -> (Option<u64>, Option<u64>) {
-    for (idx, _) in line.match_indices('/') {
-        let left = &line[..idx];
-        let right = &line[idx + 1..];
-        if let (Some(done), Some(total)) = (parse_trailing_size(left), parse_leading_size(right)) {
-            return (Some(done), Some(total));
-        }
-    }
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    for (i, token) in tokens.iter().enumerate() {
-        if let Some(total) = parse_size_str(token) {
-            return (None, Some(total));
-        }
-        if let Some(next) = tokens.get(i + 1) {
-            let combined = format!("{token}{next}");
-            if let Some(total) = parse_size_str(&combined) {
-                return (None, Some(total));
-            }
-        }
-    }
-    (None, None)
-}
-
-/// Parses one line of `uv sync` output into a progress update, extracting byte counts when
-/// present and ignoring empty lines.
-pub fn parse_uv_progress_line(raw: &str, elapsed_secs: u64) -> Option<UvProgressUpdate> {
-    let clean = strip_ansi(raw).trim().to_string();
-    if clean.is_empty() {
-        return None;
-    }
-    let (downloaded_bytes, total_bytes) = extract_uv_byte_counts(&clean);
-    Some(UvProgressUpdate {
-        downloaded_bytes,
-        total_bytes,
-        elapsed_secs,
-        message: clean,
-    })
-}
-
-/// Counts locked packages (`[[package]]` entries) in `<worker_dir>/uv.lock`.
-pub fn count_lockfile_packages(worker_dir: &Path) -> Option<usize> {
-    let content = std::fs::read_to_string(worker_dir.join("uv.lock")).ok()?;
-    let count = content
-        .lines()
-        .filter(|line| line.trim() == "[[package]]")
-        .count();
-    (count > 0).then_some(count)
-}
-
-fn parse_uv_package_count(line: &str, prefix: &str) -> Option<usize> {
-    let rest = line.strip_prefix(prefix)?;
-    let mut parts = rest.split_whitespace();
-    let n: usize = parts.next()?.parse().ok()?;
-    parts.next()?.starts_with("package").then_some(n)
-}
-
-fn extract_uv_pkg_name(raw: &str) -> Option<String> {
-    let token = raw
-        .trim()
-        .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ':' | ';' | '(' | ')'));
-    if token.is_empty() || token.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
-    }
-    let name = token
-        .split(['=', '<', '>', '!', '~'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if name.is_empty() {
-        return None;
-    }
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "packages" | "package" | "wheel" | "wheels" | "distribution" | "distributions"
-    ) {
-        return None;
-    }
-    Some(name.to_string())
-}
-
-fn line_has_explicit_progress(line: &str) -> bool {
-    if line.contains('%') {
-        return true;
-    }
-    for (idx, _) in line.match_indices('/') {
-        let left_digit = line[..idx]
-            .trim_end()
-            .chars()
-            .last()
-            .is_some_and(|c| c.is_ascii_digit());
-        let right_digit = line[idx + 1..]
-            .trim_start()
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit());
-        if left_digit && right_digit {
-            return true;
-        }
-    }
-    false
-}
-
-/// Tracks real `uv sync` stage and package counts across output lines so the UI receives
-/// real completion percentages even when `uv` runs without a TTY progress bar.
-#[derive(Debug, Default)]
-pub struct UvProgressTracker {
-    total_packages: Option<usize>,
-    downloaded_packages: usize,
-    installed_packages: usize,
-    installed_summary_seen: bool,
-    last_message: Option<String>,
-    last_downloaded_bytes: Option<u64>,
-    last_total_bytes: Option<u64>,
-}
-
-impl UvProgressTracker {
-    pub fn new(total_packages: Option<usize>) -> Self {
-        Self {
-            total_packages: total_packages.filter(|&n| n > 0),
-            ..Self::default()
-        }
-    }
-
-    pub fn process_line(&mut self, raw: &str, elapsed_secs: u64) -> Option<UvProgressUpdate> {
-        let mut update = parse_uv_progress_line(raw, elapsed_secs)?;
-        let msg = update.message.clone();
-        let has_byte_ratio =
-            update.downloaded_bytes.is_some() && update.total_bytes.is_some_and(|t| t > 0);
-        let has_explicit = has_byte_ratio || line_has_explicit_progress(&msg);
-
-        if let Some(n) = parse_uv_package_count(&msg, "Resolved ") {
-            if n > 0 {
-                self.total_packages = Some(n);
-            }
-        } else if !has_explicit {
-            if let Some(rest) = msg.strip_prefix("+ ") {
-                if !self.installed_summary_seen {
-                    self.installed_packages += 1;
-                }
-                if let Some(total) = self.total_packages {
-                    let done = self.installed_packages.min(total);
-                    if let Some(pkg) =
-                        extract_uv_pkg_name(rest.split_whitespace().next().unwrap_or(""))
-                    {
-                        update.message = format!("Installing packages ({done}/{total}): {pkg}");
-                    } else {
-                        update.message = format!("Installing packages ({done}/{total})");
-                    }
-                }
-            } else if let Some(n) = parse_uv_package_count(&msg, "Downloaded ") {
-                self.downloaded_packages = self.downloaded_packages.max(n);
-                let total = self.total_packages.unwrap_or(n).max(n);
-                if total > 0 {
-                    update.message = format!("Downloading packages ({n}/{total})");
-                }
-            } else if let Some(rest) = msg.strip_prefix("Downloaded ") {
-                if let Some(pkg) = extract_uv_pkg_name(rest.split_whitespace().next().unwrap_or(""))
-                {
-                    self.downloaded_packages += 1;
-                    if let Some(total) = self.total_packages {
-                        let done = self.downloaded_packages.min(total);
-                        update.message = format!("Downloading packages ({done}/{total}): {pkg}");
-                    }
-                }
-            } else if let Some(rest) = msg.strip_prefix("Downloading ") {
-                if let Some(pkg) = extract_uv_pkg_name(rest.split_whitespace().next().unwrap_or(""))
-                {
-                    if let Some(total) = self.total_packages {
-                        let done = self.downloaded_packages.min(total);
-                        update.message = format!("Downloading packages ({done}/{total}): {pkg}");
-                    }
-                }
-            } else if let Some(n) = parse_uv_package_count(&msg, "Prepared ") {
-                let total = self.total_packages.unwrap_or(n).max(n);
-                if total > 0 {
-                    update.message = format!("Preparing packages ({n}/{total})");
-                }
-            } else if let Some(n) = parse_uv_package_count(&msg, "Installed ") {
-                self.installed_packages = self.installed_packages.max(n);
-                self.installed_summary_seen = true;
-                let total = self.total_packages.unwrap_or(n).max(n);
-                if total > 0 {
-                    update.message = format!("Installing packages ({n}/{total})");
-                }
-            } else if parse_uv_package_count(&msg, "Audited ").is_some() {
-                update.message = "Verifying environment 100%".to_string();
-            }
-        }
-
-        self.last_message = Some(update.message.clone());
-        self.last_downloaded_bytes = update.downloaded_bytes;
-        self.last_total_bytes = update.total_bytes;
-        Some(update)
-    }
-
-    fn heartbeat(&self, elapsed_secs: u64) -> Option<UvProgressUpdate> {
-        let message = self.last_message.clone()?;
-        Some(UvProgressUpdate {
-            downloaded_bytes: self.last_downloaded_bytes,
-            total_bytes: self.last_total_bytes,
-            elapsed_secs,
-            message,
-        })
-    }
-}
-
 /// Per-request HTTP timeout passed to `uv` so large wheels (e.g. PyTorch CUDA) and cold
 /// connections do not fail prematurely at `uv`'s 30 s default.
 pub const UV_HTTP_TIMEOUT_SECS: &str = "300";
@@ -2487,8 +2252,11 @@ const UV_SYNC_RETRY_BACKOFF: [Duration; 3] = [
 ];
 /// How long to wait for `pyvenv.cfg` and the Python interpreter to become visible after `uv sync` exits.
 const ENV_READY_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Interval between elapsed-time heartbeat updates while `uv` is silent during large downloads.
-const UV_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// Interval between progress snapshots (and filesystem samples) while `uv` runs, whether or not
+/// it prints anything.
+const UV_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the up-front `uv sync --dry-run` may take before the real sync starts without a plan.
+const UV_DRY_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn contains_ascii_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
@@ -2637,9 +2405,19 @@ fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst)
 }
 
-fn uv_sync_command(uv: &Path, worker_dir: &Path, env_dir: &Path, cache_dir: &Path) -> Command {
+fn uv_sync_command(
+    uv: &Path,
+    worker_dir: &Path,
+    env_dir: &Path,
+    cache_dir: &Path,
+    dry_run: bool,
+) -> Command {
     let mut cmd = Command::new(uv);
-    cmd.args(["sync", "--frozen", "--project"])
+    cmd.args(["sync", "--frozen"]);
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    cmd.arg("--project")
         .arg(worker_dir)
         .env("UV_PROJECT_ENVIRONMENT", env_dir)
         .env("UV_CACHE_DIR", cache_dir)
@@ -2689,6 +2467,74 @@ fn verify_env_ready(env_dir: &Path, cancel: &AtomicBool, timeout: Duration) -> b
     }
 }
 
+/// Runs `uv sync --frozen --dry-run` style commands to completion and returns their output lines.
+/// `Ok(None)` means `cancel` was set; errors cover spawn failures, a non-zero exit and `timeout`.
+/// While it runs, one progress update per second (stage Planning, or Python when `uv` fetches an
+/// interpreter) is sent to `on_progress` with elapsed time measured from `run_started`.
+fn run_uv_capture(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: &Arc<AtomicBool>,
+    run_started: Instant,
+    mut on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<Option<Vec<String>>, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("uv could not be started: {e}"))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || read_cr_lf_lines(stdout, tx_out));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || read_cr_lf_lines(stderr, tx));
+    } else {
+        drop(tx);
+    }
+    let started = Instant::now();
+    let mut model = UvProgressModel::new(None);
+    let mut last_tick = Instant::now();
+    let mut last_stage = model.stage();
+    let mut lines = Vec::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            kill_tree(&mut child);
+            return Ok(None);
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                let clean = strip_ansi(&line);
+                model.on_line(&clean);
+                lines.push(clean);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let ticked = last_tick.elapsed() >= UV_PROGRESS_INTERVAL;
+        if ticked || model.stage() != last_stage {
+            last_tick = Instant::now();
+            last_stage = model.stage();
+            on_progress(UvProgressUpdate::from_snapshot(
+                model.snapshot(),
+                run_started.elapsed().as_secs(),
+            ));
+        }
+        if started.elapsed() > timeout {
+            kill_tree(&mut child);
+            return Err("the dry run took too long".to_string());
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(Some(lines))
+    } else {
+        Err(format!("the dry run failed: {}", lines.join(" | ")))
+    }
+}
+
 /// Runs `uv sync --frozen` for the worker, streaming stdout and stderr lines into `on_progress`.
 /// Automatically retries up to [`UV_SYNC_MAX_ATTEMPTS`] times with backoff on transient network,
 /// file-lock, or incomplete-environment errors, emitting a `"Network error, retrying (N/M)..."`
@@ -2703,15 +2549,43 @@ pub fn run_uv_sync(
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
-    let expected_packages = count_lockfile_packages(worker_dir);
+    let started = Instant::now();
+    let mut on_progress = on_progress;
+    // The dry run changes nothing, so the incomplete marker is set only after it.
+    let plan = match run_uv_capture(
+        uv_sync_command(uv, worker_dir, env_dir, cache_dir, true),
+        UV_DRY_RUN_TIMEOUT,
+        cancel,
+        started,
+        &mut on_progress,
+    ) {
+        Ok(Some(lines)) => parse_uv_dry_run(&lines.join("\n")),
+        Ok(None) => return Ok(UvSyncOutcome::Cancelled),
+        Err(e) => {
+            tracing::warn!(error = %e, "uv sync --dry-run failed; continuing without a plan");
+            None
+        }
+    };
+    if let Some(p) = &plan {
+        tracing::info!(
+            download = p.download,
+            install = p.install_count,
+            uninstall = p.uninstall,
+            no_changes = p.no_changes,
+            "uv sync plan"
+        );
+    }
     mark_sync_started(env_dir);
+    let mut sampler = FsSampler::new(cache_dir, env_dir, plan.clone());
     let outcome = run_uv_sync_with_retries_and_verify(
-        |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir),
+        |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir, false),
         uv,
         UV_SYNC_MAX_ATTEMPTS,
         &UV_SYNC_RETRY_BACKOFF,
         ENV_TIMEOUT,
-        expected_packages,
+        started,
+        plan,
+        &mut sampler,
         || verify_env_ready(env_dir, cancel, ENV_READY_VERIFY_TIMEOUT),
         cancel,
         on_progress,
@@ -2750,7 +2624,9 @@ fn run_uv_sync_with_retries(
         max_attempts,
         backoff,
         ENV_TIMEOUT,
+        Instant::now(),
         None,
+        &mut NoSampler,
         || true,
         cancel,
         on_progress,
@@ -2773,7 +2649,9 @@ fn run_uv_sync_with_retries_timeout(
         max_attempts,
         backoff,
         timeout,
+        Instant::now(),
         None,
+        &mut NoSampler,
         || true,
         cancel,
         on_progress,
@@ -2787,23 +2665,28 @@ fn run_uv_sync_with_retries_and_verify(
     max_attempts: usize,
     backoff: &[Duration],
     timeout: Duration,
-    expected_packages: Option<usize>,
+    started: Instant,
+    plan: Option<UvPlan>,
+    sampler: &mut dyn UvSampler,
     mut verify_ready: impl FnMut() -> bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
     let attempts = max_attempts.max(1);
-    let started = Instant::now();
+    let mut model = UvProgressModel::new(plan);
     for attempt in 1..=attempts {
         if cancel.load(Ordering::SeqCst) {
             return Ok(UvSyncOutcome::Cancelled);
         }
+        model.begin_attempt();
+        sampler.begin_attempt();
         let outcome = run_uv_sync_cmd_since(
             make_cmd(attempt),
             program_label,
             started,
             timeout,
-            expected_packages,
+            &mut model,
+            sampler,
             cancel,
             &mut on_progress,
         )
@@ -2840,12 +2723,11 @@ fn run_uv_sync_with_retries_and_verify(
                 } else {
                     format!("Network error, retrying ({next}/{attempts})...")
                 };
-                on_progress(UvProgressUpdate {
-                    downloaded_bytes: None,
-                    total_bytes: None,
-                    elapsed_secs: started.elapsed().as_secs(),
-                    message: retry_msg,
-                });
+                model.on_retry(&retry_msg);
+                on_progress(UvProgressUpdate::from_snapshot(
+                    model.snapshot(),
+                    started.elapsed().as_secs(),
+                ));
                 let delay = backoff
                     .get(attempt - 1)
                     .copied()
@@ -2872,7 +2754,8 @@ fn run_uv_sync_cmd(
         program_label,
         Instant::now(),
         ENV_TIMEOUT,
-        None,
+        &mut UvProgressModel::new(None),
+        &mut NoSampler,
         cancel,
         on_progress,
     )
@@ -2913,12 +2796,14 @@ fn read_cr_lf_lines(reader: impl Read, tx: mpsc::Sender<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_uv_sync_cmd_since(
     mut cmd: Command,
     program_label: &Path,
     started: Instant,
     timeout: Duration,
-    expected_packages: Option<usize>,
+    model: &mut UvProgressModel,
+    sampler: &mut dyn UvSampler,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, UvSyncAttemptError> {
@@ -2941,8 +2826,8 @@ fn run_uv_sync_cmd_since(
     } else {
         drop(tx);
     }
-    let mut tracker = UvProgressTracker::new(expected_packages);
-    let mut last_emit = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut last_stage = model.stage();
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -2958,20 +2843,24 @@ fn run_uv_sync_cmd_since(
                     }
                     tail.push_back(raw_clean);
                 }
-                if let Some(update) = tracker.process_line(&line, started.elapsed().as_secs()) {
-                    last_emit = Instant::now();
-                    on_progress(update);
-                }
+                model.on_line(&line);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if last_emit.elapsed() >= UV_HEARTBEAT_INTERVAL {
-                    if let Some(hb) = tracker.heartbeat(started.elapsed().as_secs()) {
-                        last_emit = Instant::now();
-                        on_progress(hb);
-                    }
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        // One snapshot per second regardless of what `uv` prints, plus one at every stage change.
+        let ticked = last_tick.elapsed() >= UV_PROGRESS_INTERVAL;
+        if ticked {
+            last_tick = Instant::now();
+            model.apply_sample(&sampler.sample());
+        }
+        let stage = model.stage();
+        if ticked || stage != last_stage {
+            last_stage = stage;
+            on_progress(UvProgressUpdate::from_snapshot(
+                model.snapshot(),
+                started.elapsed().as_secs(),
+            ));
         }
         if started.elapsed() > timeout {
             kill_tree(&mut child);
@@ -2988,6 +2877,11 @@ fn run_uv_sync_cmd_since(
         .wait()
         .map_err(|e| UvSyncAttemptError::Failed(e.to_string()))?;
     if status.success() {
+        model.on_exit_ok();
+        on_progress(UvProgressUpdate::from_snapshot(
+            model.snapshot(),
+            started.elapsed().as_secs(),
+        ));
         Ok(UvSyncOutcome::Done)
     } else {
         Err(UvSyncAttemptError::Failed(format!(
@@ -3823,31 +3717,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_uv_progress_line_extracts_byte_counts_and_messages() {
-        assert_eq!(parse_uv_progress_line("   \t ", 5), None);
-
-        let pair = parse_uv_progress_line("Downloading torch 120.5 MiB / 2.40 GiB", 42).unwrap();
-        assert_eq!(pair.elapsed_secs, 42);
-        assert_eq!(pair.message, "Downloading torch 120.5 MiB / 2.40 GiB");
-        assert_eq!(pair.downloaded_bytes, Some((120.5 * 1_048_576.0) as u64));
-        assert_eq!(
-            pair.total_bytes,
-            Some((2.40 * 1_073_741_824.0_f64).round() as u64)
-        );
-
-        let single = parse_uv_progress_line("Downloading numpy (16.5MiB)", 7).unwrap();
-        assert_eq!(single.downloaded_bytes, None);
-        assert_eq!(
-            single.total_bytes,
-            Some((16.5 * 1_048_576.0_f64).round() as u64)
-        );
-
-        let ansi =
-            parse_uv_progress_line("\x1b[32mResolved 120 packages in 1.2s\x1b[0m", 3).unwrap();
-        assert_eq!(ansi.message, "Resolved 120 packages in 1.2s");
-        assert_eq!(ansi.downloaded_bytes, None);
-        assert_eq!(ansi.total_bytes, None);
-
+    fn a_cancelled_run_never_starts_uv() {
         let pre_cancelled = Arc::new(AtomicBool::new(true));
         let d = scratch("uv-cancel");
         let res = run_uv_sync(
@@ -3910,6 +3780,7 @@ mod tests {
             total_bytes: None,
             elapsed_secs: 12,
             message: "Downloading torch".to_string(),
+            ..Default::default()
         };
         let json = serde_json::to_value(&ev).unwrap();
         assert_eq!(json["task"], "uv-sync");
@@ -3918,6 +3789,23 @@ mod tests {
         assert!(json["totalBytes"].is_null());
         assert_eq!(json["elapsedSecs"], 12);
         assert_eq!(json["message"], "Downloading torch");
+        for key in ["stage", "percent", "itemsDone", "itemsTotal", "detail"] {
+            assert!(json[key].is_null(), "{key} must be null when unset");
+        }
+        let structured = SetupProgressEvent {
+            stage: Some(UvStage::Downloading),
+            percent: Some(42),
+            items_done: Some(37),
+            items_total: Some(120),
+            detail: Some("torch 2.4 GB".to_string()),
+            ..ev
+        };
+        let json = serde_json::to_value(&structured).unwrap();
+        assert_eq!(json["stage"], "downloading");
+        assert_eq!(json["percent"], 42);
+        assert_eq!(json["itemsDone"], 37);
+        assert_eq!(json["itemsTotal"], 120);
+        assert_eq!(json["detail"], "torch 2.4 GB");
     }
 
     #[test]
@@ -3973,6 +3861,16 @@ mod tests {
             Path::new("C:/app/worker"),
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
+            false,
+        );
+        let args_of = |c: &Command| -> Vec<String> {
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            args_of(&cmd),
+            ["sync", "--frozen", "--project", "C:/app/worker"]
         );
         let env_of = |key: &str| -> Option<String> {
             cmd.get_envs()
@@ -3990,6 +3888,49 @@ mod tests {
         );
         assert_eq!(env_of("UV_HTTP_RETRIES").as_deref(), Some(UV_HTTP_RETRIES));
         assert_eq!(env_of("PYTHONDONTWRITEBYTECODE").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn uv_dry_run_command_adds_the_flag_and_keeps_the_environment() {
+        let real = uv_sync_command(
+            Path::new("C:/app/bin/uv.exe"),
+            Path::new("C:/app/worker"),
+            Path::new("C:/local/worker-venv"),
+            Path::new("C:/local/uv-cache"),
+            false,
+        );
+        let dry = uv_sync_command(
+            Path::new("C:/app/bin/uv.exe"),
+            Path::new("C:/app/worker"),
+            Path::new("C:/local/worker-venv"),
+            Path::new("C:/local/uv-cache"),
+            true,
+        );
+        let args: Vec<String> = dry
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "sync",
+                "--frozen",
+                "--dry-run",
+                "--project",
+                "C:/app/worker"
+            ]
+        );
+        let envs = |c: &Command| -> Vec<(String, Option<String>)> {
+            c.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|s| s.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(envs(&real), envs(&dry));
     }
 
     #[test]
@@ -4807,47 +4748,6 @@ mod tests {
     }
 
     #[test]
-    fn uv_progress_tracker_emits_stage_and_real_percent_from_lockfile_and_output() {
-        let d = test_tmp::TestDir::new("setup-bug23-uv-tracker");
-        fs::write(
-            d.path().join("uv.lock"),
-            "version = 1\n[[package]]\nname = \"a\"\n[[package]]\nname = \"b\"\n[[package]]\nname = \"c\"\n[[package]]\nname = \"d\"\n",
-        )
-        .unwrap();
-        assert_eq!(count_lockfile_packages(d.path()), Some(4));
-
-        let mut tracker = UvProgressTracker::new(count_lockfile_packages(d.path()));
-        let u1 = tracker
-            .process_line("Downloading torch (2.3 GiB)", 2)
-            .unwrap();
-        assert_eq!(u1.message, "Downloading packages (0/4): torch");
-
-        let u2 = tracker.process_line("Downloaded torch", 5).unwrap();
-        assert_eq!(u2.message, "Downloading packages (1/4): torch");
-
-        let u3 = tracker
-            .process_line("Prepared 2 packages in 4.0s", 8)
-            .unwrap();
-        assert_eq!(u3.message, "Preparing packages (2/4)");
-
-        let u4 = tracker.process_line(" + torch==2.5.1", 10).unwrap();
-        assert_eq!(u4.message, "Installing packages (1/4): torch");
-
-        let u5 = tracker.process_line(" + numpy==2.1.0", 11).unwrap();
-        assert_eq!(u5.message, "Installing packages (2/4): numpy");
-
-        let u6 = tracker
-            .process_line("Audited 4 packages in 0.2s", 12)
-            .unwrap();
-        assert_eq!(u6.message, "Verifying environment 100%");
-
-        // Heartbeat preserves the last stage/percent while updating elapsed_secs.
-        let hb = tracker.heartbeat(15).unwrap();
-        assert_eq!(hb.message, "Verifying environment 100%");
-        assert_eq!(hb.elapsed_secs, 15);
-    }
-
-    #[test]
     fn is_transient_network_error_recognizes_windows_socket_and_file_lock_errors() {
         for retryable in [
             "creating the environment failed: An existing connection was forcibly closed (os error 10054)",
@@ -4877,7 +4777,9 @@ mod tests {
             3,
             &[Duration::from_millis(5), Duration::from_millis(5)],
             ENV_TIMEOUT,
-            Some(10),
+            Instant::now(),
+            None,
+            &mut NoSampler,
             || {
                 verify_calls += 1;
                 verify_calls >= 2
@@ -4896,50 +4798,247 @@ mod tests {
         );
     }
 
+    /// Scripted sampler: returns the next sample on each call and repeats the last one.
+    struct ScriptSampler {
+        steps: Vec<crate::uv_progress::UvSample>,
+        next: usize,
+    }
+
+    impl UvSampler for ScriptSampler {
+        fn begin_attempt(&mut self) {}
+        fn sample(&mut self) -> crate::uv_progress::UvSample {
+            let i = self.next.min(self.steps.len().saturating_sub(1));
+            self.next += 1;
+            self.steps.get(i).cloned().unwrap_or_default()
+        }
+    }
+
     #[test]
-    fn parse_uv_package_count_handles_unicode_and_repeated_whitespace() {
-        assert_eq!(
-            parse_uv_package_count("Resolved 5 packages in 1s", "Resolved "),
-            Some(5)
+    fn silent_uv_still_produces_staged_progress_before_the_final_burst() {
+        // Regression for the wizard sticking on "Starting environment setup": uv prints nothing
+        // for seconds and then everything at once.
+        let plan = crate::uv_progress::parse_uv_dry_run(
+            "Would use project environment at: C:/work/env\nWould install 3 packages\n + a==1.0\n + b==1.0\n + c==1.0\n",
+        )
+        .unwrap();
+        let sample = |n: usize| crate::uv_progress::UvSample {
+            downloads_done: 0,
+            installed_done: n,
+            installed_names: ["a", "b", "c"]
+                .iter()
+                .take(n)
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let mut sampler = ScriptSampler {
+            steps: vec![sample(0), sample(1), sample(2), sample(3)],
+            next: 0,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let mut events: Vec<(Duration, UvProgressUpdate)> = Vec::new();
+        let outcome = run_uv_sync_with_retries_and_verify(
+            |_| {
+                fake_shell_cmd(
+                    "ping -n 5 127.0.0.1 >nul & echo Installed 3 packages in 100ms & echo  + a==1.0",
+                    "sleep 4; echo 'Installed 3 packages in 100ms'; echo ' + a==1.0'",
+                )
+            },
+            Path::new("fake-uv"),
+            1,
+            &[],
+            ENV_TIMEOUT,
+            Instant::now(),
+            Some(plan),
+            &mut sampler,
+            || true,
+            &cancel,
+            |u| events.push((started.elapsed(), u)),
+        )
+        .unwrap();
+        assert_eq!(outcome, UvSyncOutcome::Done);
+        let before_burst: Vec<_> = events
+            .iter()
+            .filter(|(t, u)| *t < Duration::from_millis(3500) && u.stage.is_some())
+            .collect();
+        assert!(
+            before_burst.len() >= 2,
+            "expected staged events before the burst, got {events:?}"
+        );
+        let percents: Vec<u8> = events.iter().filter_map(|(_, u)| u.percent).collect();
+        assert!(percents.windows(2).all(|w| w[0] <= w[1]), "{percents:?}");
+        assert!(percents.iter().all(|p| *p <= 99), "{percents:?}");
+        assert!(
+            before_burst
+                .iter()
+                .any(|(_, u)| u.stage == Some(UvStage::Installing) && u.percent > Some(2)),
+            "installing percent must rise from samples alone: {events:?}"
         );
         assert_eq!(
-            parse_uv_package_count("Resolved  10 packages", "Resolved "),
-            Some(10)
-        );
-        assert_eq!(
-            parse_uv_package_count("Resolved \u{00A0}5 packages", "Resolved "),
-            Some(5)
-        );
-        assert_eq!(
-            parse_uv_package_count("Resolved \u{2003}\u{2003}7\u{2003}packages", "Resolved "),
-            Some(7)
-        );
-        assert_eq!(
-            parse_uv_package_count("Resolved \u{00A0}", "Resolved "),
-            None
-        );
-        assert_eq!(
-            parse_uv_package_count("Resolved 5 files", "Resolved "),
-            None
-        );
-        assert_eq!(
-            parse_uv_package_count("Resolved x packages", "Resolved "),
-            None
+            events.last().map(|(_, u)| u.stage),
+            Some(Some(UvStage::Verifying))
         );
     }
 
     #[test]
-    fn tracker_does_not_count_plus_lines_after_the_installed_summary() {
-        let mut t = UvProgressTracker::new(Some(150));
-        t.process_line("Installed 90 packages in 12s", 1).unwrap();
-        let mut last = String::new();
-        for i in 0..90 {
-            last = t
-                .process_line(&format!(" + pkg{i}==1.0"), 2)
-                .unwrap()
-                .message;
+    fn dry_run_capture_returns_lines_and_reports_failures_and_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let capture = |cmd: Command, timeout: Duration, cancel: &Arc<AtomicBool>| {
+            run_uv_capture(cmd, timeout, cancel, Instant::now(), |_| {})
+        };
+        let lines = capture(
+            fake_shell_cmd(
+                "echo Would install 1 package & echo  + a==1.0",
+                "echo 'Would install 1 package'; echo ' + a==1.0'",
+            ),
+            Duration::from_secs(10),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        let plan = crate::uv_progress::parse_uv_dry_run(&lines.join("\n")).unwrap();
+        assert_eq!(plan.install_count, 1);
+
+        let err = capture(
+            fake_shell_cmd("echo boom 1>&2 & exit /B 1", "echo boom >&2; exit 1"),
+            Duration::from_secs(10),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+
+        let t = Instant::now();
+        let err = capture(
+            fake_shell_cmd("ping -n 8 127.0.0.1 >nul", "sleep 7"),
+            Duration::from_millis(200),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "timeout must kill promptly"
+        );
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(capture(
+            fake_shell_cmd("echo hi", "echo hi"),
+            Duration::from_secs(1),
+            &cancelled
+        )
+        .unwrap()
+        .is_none());
+
+        // Cancelled while the child is running.
+        let mid = Arc::new(AtomicBool::new(false));
+        let mid_bg = mid.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            mid_bg.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let res = capture(
+            fake_shell_cmd("ping -n 8 127.0.0.1 >nul", "sleep 7"),
+            Duration::from_secs(30),
+            &mid,
+        )
+        .unwrap();
+        trigger.join().unwrap();
+        assert!(res.is_none());
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "cancel must kill promptly"
+        );
+    }
+
+    #[test]
+    fn dry_run_capture_reports_progress_with_shared_elapsed_time() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_started = Instant::now() - Duration::from_secs(10);
+        let mut updates = Vec::new();
+        run_uv_capture(
+            fake_shell_cmd("ping -n 4 127.0.0.1 >nul", "sleep 3"),
+            Duration::from_secs(30),
+            &cancel,
+            run_started,
+            |u| updates.push(u),
+        )
+        .unwrap();
+        assert!(updates.len() >= 2, "{updates:?}");
+        assert!(updates
+            .iter()
+            .all(|u| u.stage.is_some() && u.elapsed_secs >= 10));
+        assert!(updates.iter().all(|u| u.percent.is_none()));
+    }
+
+    #[test]
+    fn a_retry_keeps_progress_made_by_the_first_attempt() {
+        use crate::uv_progress::FsSampler;
+        let d = test_tmp::TestDir::new("setup-retry-sampler");
+        let cache = d.path().join("cache");
+        let env = d.path().join("env");
+        let sp = env.join("Lib").join("site-packages");
+        fs::create_dir_all(&sp).unwrap();
+        let plan = crate::uv_progress::parse_uv_dry_run(
+            "Would use project environment at: x\nWould download 4 packages\nWould install 4 packages\n + a==1.0\n + b==1.0\n + c==1.0\n + d==1.0\n",
+        )
+        .unwrap();
+        let mut sampler = FsSampler::new(&cache, &env, Some(plan.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (cache_bg, sp_bg) = (cache.clone(), sp.clone());
+        let mut events: Vec<UvProgressUpdate> = Vec::new();
+        let outcome = run_uv_sync_with_retries_and_verify(
+            |attempt| {
+                if attempt == 1 {
+                    // Attempt 1 finishes 3 downloads and 2 installs, then fails transiently.
+                    for i in 0..3 {
+                        fs::create_dir_all(cache_bg.join("archive-v0").join(format!("h{i}")))
+                            .unwrap();
+                    }
+                    fs::create_dir_all(cache_bg.join("archive-v0").join(".tmpX")).unwrap();
+                    fs::create_dir_all(sp_bg.join("a-1.0.dist-info")).unwrap();
+                    fs::create_dir_all(sp_bg.join("b-1.0.dist-info")).unwrap();
+                    fake_shell_cmd(
+                        "ping -n 3 127.0.0.1 >nul & echo connection reset by peer 1>&2 & exit /B 1",
+                        "sleep 2; echo 'connection reset by peer' >&2; exit 1",
+                    )
+                } else {
+                    fake_shell_cmd("ping -n 3 127.0.0.1 >nul", "sleep 2")
+                }
+            },
+            Path::new("fake-uv"),
+            2,
+            &[Duration::from_millis(5)],
+            ENV_TIMEOUT,
+            Instant::now(),
+            Some(plan),
+            &mut sampler,
+            || true,
+            &cancel,
+            |u| events.push(u),
+        )
+        .unwrap();
+        assert_eq!(outcome, UvSyncOutcome::Done);
+        let retry_at = events
+            .iter()
+            .position(|u| u.stage == Some(UvStage::Retrying))
+            .expect("a retry event");
+        let before = events[..retry_at]
+            .iter()
+            .rfind(|u| u.stage == Some(UvStage::Installing))
+            .or_else(|| events[..retry_at].last())
+            .unwrap();
+        let after: Vec<_> = events[retry_at + 1..]
+            .iter()
+            .filter(|u| matches!(u.stage, Some(UvStage::Downloading | UvStage::Installing)))
+            .collect();
+        assert!(!after.is_empty(), "{events:?}");
+        let mut last_pct = before.percent.unwrap();
+        for u in after {
+            assert!(u.percent.unwrap() >= last_pct, "{events:?}");
+            last_pct = u.percent.unwrap();
+            assert_ne!(u.items_done, Some(0), "counts must not restart: {events:?}");
         }
-        assert!(last.contains("(90/150)"), "{last}");
     }
 
     #[test]

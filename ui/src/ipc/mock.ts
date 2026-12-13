@@ -634,7 +634,14 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         totalBytes: number | null;
         elapsedSecs: number;
         message: string;
+        stage?: SetupProgress["stage"];
+        percent?: number | null;
+        itemsDone?: number | null;
+        itemsTotal?: number | null;
+        detail?: string | null;
       }>;
+      /** Extra fields of the `started` event (for example a stage). */
+      started?: Partial<SetupProgress>;
       verifyMessage?: string;
       hasFailure: () => boolean;
       consumeFailure: () => void;
@@ -655,6 +662,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       totalBytes: steps[0]?.totalBytes ?? null,
       elapsedSecs: 0,
       message: "Starting...",
+      ...spec.started,
     });
     steps.forEach((step, idx) => {
       timers.push(
@@ -668,6 +676,11 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
               totalBytes: step.totalBytes,
               elapsedSecs: step.elapsedSecs,
               message: step.message,
+              stage: step.stage,
+              percent: step.percent,
+              itemsDone: step.itemsDone,
+              itemsTotal: step.itemsTotal,
+              detail: step.detail,
             });
           },
           (idx + 1) * setupMs,
@@ -1660,26 +1673,41 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     checkSetupPath: async (kind, path) =>
       mockCheckSetupPath(kind, path, world.active ? world.knownFiles : undefined),
     prepareWorkerEnv: async () => {
-      const MB = 1024 * 1024;
       runSetupTask("uv-sync", {
+        started: {
+          stage: "planning",
+          message: "Checking what needs to be installed",
+        },
         steps: [
           {
-            downloadedBytes: 120 * MB,
+            downloadedBytes: null,
             totalBytes: null,
             elapsedSecs: 4,
-            message: "Resolving packages",
+            message: "Downloading packages 10/40 (25%) · torch 2.4 GB",
+            stage: "downloading",
+            percent: 25,
+            itemsDone: 10,
+            itemsTotal: 40,
+            detail: "torch 2.4 GB",
           },
           {
-            downloadedBytes: 480 * MB,
+            downloadedBytes: null,
             totalBytes: null,
             elapsedSecs: 12,
-            message: "Downloading packages",
+            message: "Installing packages 30/40 (85%) · torch",
+            stage: "installing",
+            percent: 85,
+            itemsDone: 30,
+            itemsTotal: 40,
+            detail: "torch",
           },
           {
-            downloadedBytes: 920 * MB,
+            downloadedBytes: null,
             totalBytes: null,
             elapsedSecs: 21,
-            message: "Installing packages",
+            message: "Verifying environment",
+            stage: "verifying",
+            percent: 98,
           },
         ],
         hasFailure: () => world.envFailures > 0 || Boolean(opts.offline),

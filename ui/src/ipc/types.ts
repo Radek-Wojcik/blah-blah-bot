@@ -622,7 +622,14 @@ export type SetupTask = "uv-sync" | "llama-server" | "language-model" | "speech-
 
 export type SetupPhase = "started" | "progress" | "verifying" | "done" | "failed" | "cancelled";
 
-/** Event `setup-progress` emitted while a first-run setup task runs. */
+/** Stage of the environment set-up reported by the `uv-sync` task. */
+export type SetupStage =
+  "python" | "planning" | "downloading" | "installing" | "verifying" | "retrying";
+
+/**
+ * Event `setup-progress` emitted while a first-run setup task runs. The structured fields are set
+ * by the `uv-sync` task; other tasks and older events leave them out or `null`.
+ */
 export interface SetupProgress {
   task: SetupTask;
   phase: SetupPhase;
@@ -630,6 +637,13 @@ export interface SetupProgress {
   totalBytes: number | null;
   elapsedSecs: number;
   message: string;
+  stage?: SetupStage | null;
+  /** Real completion 0..100, `null` while it is not known. */
+  percent?: number | null;
+  itemsDone?: number | null;
+  itemsTotal?: number | null;
+  /** Item currently in focus, for example a large package. */
+  detail?: string | null;
 }
 
 // ---------- Stage 3: speakers and voice profiles ----------

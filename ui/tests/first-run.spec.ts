@@ -234,11 +234,40 @@ test.describe("first-run wizard on the mock backend", () => {
   }) => {
     await page.goto(url("fresh", 400));
     await goTo(page, /Processing environment/);
+    // Record every progress text and bar value the environment task shows. Stages are on screen
+    // for a few hundred milliseconds only, so polling the DOM could miss one.
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      (window as unknown as { __setupSeen: string[] }).__setupSeen = seen;
+      const record = () => {
+        const text = document.querySelector('[data-setup-task="uv-sync"] .setup-progress-text');
+        const bar = document
+          .querySelector('[data-setup-task="uv-sync"] [role="progressbar"]')
+          ?.getAttribute("aria-valuenow");
+        if (text?.textContent) {
+          const entry = `${text.textContent}|${bar ?? "none"}`;
+          if (seen[seen.length - 1] !== entry) seen.push(entry);
+        }
+      };
+      new MutationObserver(record).observe(document.body, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+      });
+    });
     await page.getByRole("button", { name: "Prepare environment" }).click();
     const envBar = page.getByRole("progressbar", { name: "Preparing the environment" });
     await expect(envBar).toBeVisible();
-    await expect(page.getByText(/\d+ MB downloaded · \d+s/)).toBeVisible();
     await expect(page.getByText("The processing environment is ready.")).toBeVisible();
+    const seen = await page.evaluate(
+      () => (window as unknown as { __setupSeen: string[] }).__setupSeen,
+    );
+    expect(seen).toContain("Downloading packages 25% (10/40): torch 2.4 GB · 4s|25");
+    expect(seen).toContain("Installing packages 85% (30/40): torch · 12s|85");
+    expect(seen.findIndex((e) => e.startsWith("Downloading packages"))).toBeLessThan(
+      seen.findIndex((e) => e.startsWith("Installing packages")),
+    );
 
     await goTo(page, /llama-server/);
     await page.getByRole("button", { name: "Download llama-server" }).click();
