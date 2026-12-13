@@ -256,6 +256,95 @@ describe("FirstRun wizard: env retry status and folder scan", () => {
     expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("drives the environment bar from structured progress events", async () => {
+    let emitSetup: ((p: SetupProgress) => void) | undefined;
+    let resolvePrepare: (() => void) | undefined;
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    vi.spyOn(backend, "onSetupProgress").mockImplementation(async (cb) => {
+      emitSetup = cb;
+      return () => {
+        emitSetup = undefined;
+      };
+    });
+    vi.spyOn(backend, "prepareWorkerEnv").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePrepare = resolve;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="env" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    await act(async () => {
+      button("Prepare environment").click();
+    });
+    await flush();
+
+    const send = async (p: Partial<SetupProgress>) => {
+      await act(async () => {
+        emitSetup?.({
+          task: "uv-sync",
+          phase: "progress",
+          downloadedBytes: null,
+          totalBytes: null,
+          elapsedSecs: 0,
+          message: "ignored free text 99%",
+          ...p,
+        });
+      });
+      await flush();
+    };
+    const bar = () =>
+      host.querySelector('[role="progressbar"][aria-label="Preparing the environment"]');
+
+    await send({ stage: "planning", percent: null, elapsedSecs: 1 });
+    expect(bar()?.getAttribute("aria-valuenow")).toBeNull();
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
+      "Checking what to install · 1s",
+    );
+
+    await send({
+      stage: "downloading",
+      percent: 25,
+      itemsDone: 10,
+      itemsTotal: 40,
+      detail: "torch 2.4 GB",
+      elapsedSecs: 5,
+    });
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("25");
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
+      "Downloading packages 25% (10/40): torch 2.4 GB · 5s",
+    );
+
+    await send({ stage: "installing", percent: 85, itemsDone: 34, itemsTotal: 40, elapsedSecs: 9 });
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("85");
+
+    await send({ stage: "installing", percent: null, itemsDone: 42, itemsTotal: null });
+    expect(bar()?.getAttribute("aria-valuenow")).toBeNull();
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
+      "Installing packages (42 so far)",
+    );
+
+    await act(async () => {
+      emitSetup?.({
+        task: "uv-sync",
+        phase: "done",
+        downloadedBytes: null,
+        totalBytes: null,
+        elapsedSecs: 30,
+        message: "Environment ready.",
+      });
+      resolvePrepare?.();
+    });
+    await flush();
+  });
+
   it("shows stage + real percentage on determinate bar and clears old percent on determinate-to-indeterminate transition", async () => {
     let emitSetup: ((p: SetupProgress) => void) | undefined;
     let resolvePrepare: (() => void) | undefined;

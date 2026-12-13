@@ -1,4 +1,4 @@
-import type { ModelScanProgress, SetupPhase, SetupProgress } from "../ipc/types";
+import type { ModelScanProgress, SetupPhase, SetupProgress, SetupStage } from "../ipc/types";
 
 export const SETUP_TIME_NOTE =
   "This takes 10-30 minutes and needs about 8 GB of free space. Keep the PC on.";
@@ -196,7 +196,7 @@ function parseUvStage(message: string): { stage: string; detail: string | null }
     const candidate = installing[1] ? extractPackageDetail(installing[1]) : null;
     return { stage: "Installing packages", detail: candidate ?? forPkg ?? trailingPkg };
   }
-  if (/^(?:Audited|Verifying\s+environment)\b/i.test(trimmed)) {
+  if (/^(?:Audited|Checked|Verifying\s+environment)\b/i.test(trimmed)) {
     return { stage: "Verifying environment", detail: null };
   }
   return { stage: trimmed, detail: null };
@@ -215,11 +215,51 @@ function defaultStageForTask(task: SetupProgress["task"]): string {
   }
 }
 
+const STAGE_LABELS: Record<Exclude<SetupStage, "retrying">, string> = {
+  python: "Preparing Python",
+  planning: "Checking what to install",
+  downloading: "Downloading packages",
+  installing: "Installing packages",
+  verifying: "Verifying environment",
+};
+
+function structuredStage(p: SetupProgress): string | null {
+  if (!p.stage) return null;
+  if (p.stage === "retrying") return p.message.trim() || "Retrying...";
+  return STAGE_LABELS[p.stage] ?? null;
+}
+
+function structuredPercent(p: SetupProgress): number | null {
+  if (typeof p.percent !== "number" || !Number.isFinite(p.percent)) return null;
+  return Math.max(0, Math.min(100, Math.round(p.percent)));
+}
+
+function structuredDetail(p: SetupProgress): string | null {
+  const d = p.detail?.trim();
+  return d ? d : null;
+}
+
+/** Item counter such as `(37/120)` or `(42 so far)`, or `null` when no count is known. */
+function formatItems(p: SetupProgress): string | null {
+  const done = p.itemsDone;
+  const total = p.itemsTotal;
+  if (typeof done !== "number" || !Number.isFinite(done) || done < 0) return null;
+  if (typeof total === "number" && Number.isFinite(total) && total > 0) {
+    return `(${Math.min(done, total)}/${total})`;
+  }
+  return done > 0 ? `(${done} so far)` : null;
+}
+
 /**
  * Extracts the current stage label, optional package/item detail, and real completion percentage
  * (or `null` when only indeterminate progress is known — never invents a fake percentage).
+ * Structured fields from the backend win; the message text is parsed only for events without them.
  */
 export function describeSetupProgress(p: SetupProgress): SetupProgressDisplay {
+  const structured = structuredStage(p);
+  if (structured !== null) {
+    return { stage: structured, detail: structuredDetail(p), percent: structuredPercent(p) };
+  }
   const bytePct = progressPercent(p.downloadedBytes, p.totalBytes);
   const msg = p.message.trim();
   if (p.task === "uv-sync") {
@@ -244,6 +284,19 @@ export function formatSetupProgress(p: SetupProgress): string {
   if (p.phase === "done") return p.message.trim() || "Done.";
   if (p.phase === "cancelled") return p.message.trim() || "Cancelled.";
   if (p.phase === "failed") return formatFailureMessage(p.message);
+
+  if (structuredStage(p) !== null) {
+    const { stage, detail, percent } = describeSetupProgress(p);
+    if (p.stage === "retrying") {
+      return p.elapsedSecs > 0 ? `${stage} · ${formatElapsed(p.elapsedSecs)}` : stage;
+    }
+    let head = stage;
+    if (percent !== null) head += ` ${percent}%`;
+    const items = formatItems(p);
+    if (items) head += ` ${items}`;
+    if (detail) head += `: ${detail}`;
+    return p.elapsedSecs > 0 ? `${head} · ${formatElapsed(p.elapsedSecs)}` : head;
+  }
 
   const { stage, detail, percent } = describeSetupProgress(p);
   if (percent !== null) {

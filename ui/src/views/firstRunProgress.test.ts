@@ -269,6 +269,100 @@ describe("formatSetupProgress and describeSetupProgress", () => {
   });
 });
 
+describe("structured uv-sync progress", () => {
+  it("uses the stage label and percent fields, not the message text", () => {
+    const p = progress({
+      message: "Downloading packages 37/120 (42%) · torch 2.4 GB",
+      stage: "downloading",
+      percent: 61,
+      itemsDone: 37,
+      itemsTotal: 120,
+      detail: "torch 2.4 GB",
+      elapsedSecs: 185,
+    });
+    expect(describeSetupProgress(p)).toEqual({
+      stage: "Downloading packages",
+      detail: "torch 2.4 GB",
+      percent: 61,
+    });
+    expect(formatSetupProgress(p)).toBe("Downloading packages 61% (37/120): torch 2.4 GB · 3m 05s");
+  });
+
+  it("keeps the bar indeterminate when the stage is known but the percent is not", () => {
+    const p = progress({
+      stage: "installing",
+      percent: null,
+      itemsDone: 42,
+      itemsTotal: null,
+      message: "Installing packages (42 so far)",
+      elapsedSecs: 12,
+    });
+    expect(describeSetupProgress(p)).toEqual({
+      stage: "Installing packages",
+      detail: null,
+      percent: null,
+    });
+    expect(formatSetupProgress(p)).toBe("Installing packages (42 so far) · 12s");
+  });
+
+  it("labels every stage and shows the retry message as it is", () => {
+    const labels: Array<[NonNullable<SetupProgress["stage"]>, string]> = [
+      ["python", "Preparing Python"],
+      ["planning", "Checking what to install"],
+      ["downloading", "Downloading packages"],
+      ["installing", "Installing packages"],
+      ["verifying", "Verifying environment"],
+    ];
+    for (const [stage, label] of labels) {
+      expect(describeSetupProgress(progress({ stage, message: "x" })).stage).toBe(label);
+    }
+    const retry = progress({
+      stage: "retrying",
+      percent: 40,
+      message: "Network error, retrying (2/4)...",
+      elapsedSecs: 70,
+    });
+    expect(formatSetupProgress(retry)).toBe("Network error, retrying (2/4)... · 1m 10s");
+    expect(describeSetupProgress(retry).percent).toBe(40);
+  });
+
+  it("clamps out-of-range percent and ignores non-numeric values", () => {
+    expect(describeSetupProgress(progress({ stage: "installing", percent: 140 })).percent).toBe(
+      100,
+    );
+    expect(describeSetupProgress(progress({ stage: "installing", percent: -3 })).percent).toBe(0);
+    expect(describeSetupProgress(progress({ stage: "installing", percent: null })).percent).toBe(
+      null,
+    );
+  });
+
+  it("never shows a negative item counter", () => {
+    const p = progress({ stage: "installing", itemsDone: -1, itemsTotal: 10 });
+    expect(formatSetupProgress(p)).toBe("Installing packages");
+  });
+
+  it("keeps the message parsing for events without a stage", () => {
+    expect(
+      describeSetupProgress(
+        progress({ message: "Installing packages (42/100): torch", stage: null }),
+      ),
+    ).toEqual({ stage: "Installing packages", detail: "torch", percent: 42 });
+    const llama = progress({
+      task: "llama-server",
+      message: "Downloading llama-server",
+      downloadedBytes: 80 * MB,
+      totalBytes: 200 * MB,
+    });
+    expect(describeSetupProgress(llama).percent).toBe(40);
+    const model = progress({ task: "language-model", message: "Downloading language model" });
+    expect(describeSetupProgress(model)).toEqual({
+      stage: "Downloading language model",
+      detail: null,
+      percent: null,
+    });
+  });
+});
+
 describe("formatModelProgress", () => {
   it("uses indeterminate progress when fraction is 0 or missing and shows percent when real", () => {
     expect(formatModelProgress(0, "Starting")).toEqual({ percent: null, text: "Starting" });

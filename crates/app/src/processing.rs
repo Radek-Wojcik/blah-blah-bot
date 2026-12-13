@@ -2619,6 +2619,7 @@ impl Processing {
                     total_bytes: None,
                     elapsed_secs: 0,
                     message: format!("Downloading {what}"),
+                    ..Default::default()
                 });
                 let mut cfg = this.worker_config();
                 cfg.hf_token = secrets::get(secrets::HF_TOKEN);
@@ -2644,6 +2645,7 @@ impl Processing {
                                 total_bytes: None,
                                 elapsed_secs: started.elapsed().as_secs(),
                                 message: message.to_string(),
+                                ..Default::default()
                             });
                         }
                     })
@@ -2659,6 +2661,7 @@ impl Processing {
                             total_bytes: None,
                             elapsed_secs: started.elapsed().as_secs(),
                             message: format!("{what_cap} ready"),
+                            ..Default::default()
                         });
                     }
                     Ok(false) => {
@@ -2671,6 +2674,7 @@ impl Processing {
                             message: format!(
                                 "Download of {what} was cancelled; you can resume later"
                             ),
+                            ..Default::default()
                         });
                     }
                     Err(e) => {
@@ -2687,6 +2691,7 @@ impl Processing {
                             total_bytes: None,
                             elapsed_secs: started.elapsed().as_secs(),
                             message: e.message,
+                            ..Default::default()
                         });
                     }
                 }

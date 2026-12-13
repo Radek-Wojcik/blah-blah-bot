@@ -38,6 +38,7 @@ mod setup_commands;
 mod sources;
 mod speaker_commands;
 mod state;
+mod uv_progress;
 
 use std::time::{Duration, Instant};
 
