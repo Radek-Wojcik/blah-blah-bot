@@ -41,6 +41,51 @@ export type MeetingWithCycle = MeetingSummary;
 
 const MEETINGS_PAGE_SIZE = 10;
 
+const REPROCESS_BUTTON_TITLE =
+  "Analyze this meeting again to regenerate tasks, sections, and the report without overwriting your manual edits.";
+
+function ReprocessConfirmModal({
+  headline,
+  onCancel,
+  onConfirm,
+}: {
+  headline: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal title="Reprocess meeting?" onClose={onCancel}>
+      <p className="section-hint">
+        Reprocess <strong>{headline}</strong>?
+      </p>
+      <ul className="section-hint" style={{ margin: "0 0 12px", paddingLeft: "1.25rem" }}>
+        <li>
+          <strong>What it does:</strong> analyzes the meeting again (from the recording if still on
+          disk, otherwise from the saved transcript) and regenerates the tasks, sections, and
+          report.
+        </li>
+        <li>
+          <strong>When to use it:</strong> after changing the template or settings, fixing speakers,
+          or if the previous result was poor.
+        </li>
+        <li>
+          <strong>What is kept:</strong> your manual edits to the draft or report are not
+          overwritten (the new result is saved next to them to review), and anything already
+          published stays published.
+        </li>
+      </ul>
+      <div className="actions">
+        <button type="button" className="btn btn-small btn-ghost" onClick={onCancel}>
+          Cancel
+        </button>
+        <button type="button" className="btn btn-small btn-stop" onClick={onConfirm}>
+          Reprocess
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 /**
  * Resolve each meeting's `cycleId` from `MeetingSummary.cycleId` when provided, falling back to
  * draft/voice metadata or session-local import records when older backends omit it.
@@ -247,6 +292,7 @@ export function MeetingRowCard(props: {
             className="btn btn-small btn-stop"
             type="button"
             disabled={!canProcessMeeting}
+            title={isReprocess ? REPROCESS_BUTTON_TITLE : undefined}
             onClick={() => {
               if (isReprocess) {
                 if (onRequestReprocess) onRequestReprocess(m);
@@ -264,32 +310,14 @@ export function MeetingRowCard(props: {
         </button>
       </div>
       {confirmReprocess && (
-        <Modal title="Reprocess meeting?" onClose={() => setConfirmReprocess(false)}>
-          <p className="section-hint">
-            Reprocessing <strong>{headline}</strong> regenerates the report. If the draft was
-            edited, the new result is saved next to it for you to review and your edits are not
-            overwritten. If the audio was already deleted, the saved transcript is reused. Continue?
-          </p>
-          <div className="actions">
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => setConfirmReprocess(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-small btn-stop"
-              onClick={() => {
-                setConfirmReprocess(false);
-                onProcess(m.id);
-              }}
-            >
-              Reprocess
-            </button>
-          </div>
-        </Modal>
+        <ReprocessConfirmModal
+          headline={headline}
+          onCancel={() => setConfirmReprocess(false)}
+          onConfirm={() => {
+            setConfirmReprocess(false);
+            onProcess(m.id);
+          }}
+        />
       )}
     </li>
   );
@@ -926,34 +954,15 @@ export function ProjectDetailView({
       )}
 
       {reprocessTarget && (
-        <Modal title="Reprocess meeting?" onClose={() => setReprocessTarget(null)}>
-          <p className="section-hint">
-            Reprocessing <strong>{reprocessTarget.shortTitle || reprocessTarget.title}</strong>{" "}
-            regenerates the report. If the draft was edited, the new result is saved next to it for
-            you to review and your edits are not overwritten. If the audio was already deleted, the
-            saved transcript is reused. Continue?
-          </p>
-          <div className="actions">
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => setReprocessTarget(null)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-small btn-stop"
-              onClick={() => {
-                const id = reprocessTarget.id;
-                setReprocessTarget(null);
-                processMeeting(id);
-              }}
-            >
-              Reprocess
-            </button>
-          </div>
-        </Modal>
+        <ReprocessConfirmModal
+          headline={reprocessTarget.shortTitle || reprocessTarget.title}
+          onCancel={() => setReprocessTarget(null)}
+          onConfirm={() => {
+            const id = reprocessTarget.id;
+            setReprocessTarget(null);
+            processMeeting(id);
+          }}
+        />
       )}
 
       {continuePrompt && onContinueMeeting && (

@@ -1199,6 +1199,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(publishedReprocess).toBeUndefined();
     const unlockedBtn = findButton("Reprocess", rows[1]);
     expect(unlockedBtn.disabled).toBe(false);
+    expect(unlockedBtn.getAttribute("title")).toContain("Analyze this meeting again");
 
     await act(async () => {
       unlockedBtn.click();
@@ -1206,7 +1207,10 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     const dialog = host.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain("your edits are not overwritten");
+    expect(dialog.textContent).toContain("What it does:");
+    expect(dialog.textContent).toContain("When to use it:");
+    expect(dialog.textContent).toContain("What is kept:");
+    expect(dialog.textContent).toContain("manual edits to the draft or report are not overwritten");
     expect(processSpy).not.toHaveBeenCalled();
 
     await act(async () => {

@@ -217,6 +217,7 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
     );
     expect(reprocessBtn).toBeTruthy();
     expect(reprocessBtn!.disabled).toBe(false);
+    expect(reprocessBtn!.getAttribute("title")).toContain("Analyze this meeting again");
 
     await act(async () => {
       reprocessBtn!.click();
@@ -224,6 +225,9 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
     await flush();
 
     expect(host.textContent).toContain("Reprocess meeting?");
+    expect(host.textContent).toContain("What it does:");
+    expect(host.textContent).toContain("When to use it:");
+    expect(host.textContent).toContain("What is kept:");
     const modalConfirmBtn = Array.from(
       host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     ).find((b) => b.textContent?.trim() === "Reprocess");
