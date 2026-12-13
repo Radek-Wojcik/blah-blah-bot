@@ -477,24 +477,29 @@ impl Recorder {
     /// The meeting-level part of [`Recorder::validate_continuation`]; safe to call while the
     /// caller holds the `active` lock.
     fn validate_continuation_meeting(&self, meeting_id: &str) -> IpcResult<()> {
-        let (details, cycle_id, latest_id) = self.with_store(|s| {
+        let (details, cycle_id, latest_id, is_published) = self.with_store(|s| {
             let details = s.get_meeting(meeting_id)?;
+            let publication = s.get_publication(meeting_id)?;
             let cycle_id = s
                 .get_report_settings(meeting_id)?
                 .and_then(|r| r.cycle_id)
                 .filter(|c| !c.trim().is_empty())
                 .or_else(|| {
-                    s.get_publication(meeting_id)
-                        .ok()
-                        .flatten()
-                        .map(|p| p.cycle_id)
+                    publication
+                        .as_ref()
+                        .map(|p| p.cycle_id.clone())
                         .filter(|c| !c.trim().is_empty())
                 });
             let latest_id = match cycle_id.as_deref() {
                 Some(cid) => s.latest_meeting_in_cycle(cid)?,
                 None => None,
             };
-            Ok((details, cycle_id, latest_id))
+            let is_published = publication
+                .as_ref()
+                .and_then(|p| p.report_url.as_ref())
+                .is_some()
+                || publishers::flow::is_locked(s, meeting_id)?;
+            Ok((details, cycle_id, latest_id, is_published))
         })?;
         let details = details.ok_or_else(|| IpcError::new("not_found", "Meeting not found"))?;
         if details.meeting.state == MeetingState::Recording {
@@ -507,6 +512,12 @@ impl Recorder {
             return Err(IpcError::new(
                 "needs_recovery",
                 "Recover this interrupted recording before continuing it",
+            ));
+        }
+        if is_published {
+            return Err(IpcError::new(
+                "already_published",
+                "Cannot continue recording after the meeting has been published",
             ));
         }
         if details.tracks.is_empty() {
@@ -1703,5 +1714,33 @@ mod tests {
             .unwrap()
             .meeting_skip_tasks(&id_normal)
             .unwrap());
+    }
+
+    #[test]
+    fn continuation_is_refused_after_meeting_is_published() {
+        use recorder::session::ToneBackend;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let recorder = Recorder::new(store.clone(), Arc::new(ToneBackend), true);
+        let root = test_tmp::TestDir::new("recording-continue-published");
+        let id = stopped_meeting(&recorder, root.path());
+        // Before publication, continuation is allowed.
+        recorder.validate_continuation(&id).unwrap();
+        // Record publication -> continuation must be rejected with already_published.
+        store
+            .lock()
+            .unwrap()
+            .put_publication(&store::Publication {
+                meeting_id: id.clone(),
+                cycle_id: "PROJ-1".into(),
+                folder: Some("meetings/2026-11-16".into()),
+                repo_key: Some("org/repo".into()),
+                commit_sha: Some("abc1234".into()),
+                report_url: Some("https://github.com/org/repo/blob/main/report.md".into()),
+                snapshot_dir: String::new(),
+                published_unix_ms: Some(1_700_000_000_000),
+            })
+            .unwrap();
+        let err = recorder.validate_continuation(&id).unwrap_err();
+        assert_eq!(err.code, "already_published");
     }
 }

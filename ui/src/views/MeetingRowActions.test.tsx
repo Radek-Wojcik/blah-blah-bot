@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import { createMockBackend } from "../ipc/mock";
 import type { MeetingSummary } from "../ipc/types";
-import { MeetingRowCard } from "./ProjectDetail";
+import { MeetingRowCard, ProjectDetailView } from "./ProjectDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -93,9 +93,8 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
     expect(unlockedButtons.includes("Reprocess")).toBe(true);
   });
 
-  it("toggles Don't create tasks per recording, supports undo, and shows errors", async () => {
+  it("BUG-41: does not render Don't create tasks checkbox in meeting rows, but keeps the No tasks tag", async () => {
     const backend = createMockBackend();
-    const skipSpy = vi.spyOn(backend, "setMeetingSkipTasks").mockResolvedValue(undefined);
 
     await act(async () => {
       root.render(
@@ -114,21 +113,10 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
       );
     });
 
-    const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    expect(checkbox).toBeTruthy();
-    expect(checkbox?.checked).toBe(false);
-    expect(checkbox?.disabled).toBe(false);
-    expect(host.textContent).toContain("Don't create tasks");
+    expect(host.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(host.textContent).not.toContain("Don't create tasks");
+    expect(host.textContent).not.toContain("No tasks");
 
-    await act(async () => {
-      checkbox!.click();
-    });
-    await flush();
-    expect(skipSpy).toHaveBeenCalledWith("m5", true);
-    await expect(skipSpy.mock.results[0].value).resolves.toBeUndefined();
-    expect(host.querySelector('[role="alert"]')).toBeNull();
-
-    // Re-render with skipTasks: true and uncheck (undo).
     await act(async () => {
       root.render(
         <BackendProvider value={backend}>
@@ -145,26 +133,13 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
         </BackendProvider>,
       );
     });
-    expect(host.textContent).toContain("No tasks");
-    const checkedBox = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    expect(checkedBox?.checked).toBe(true);
-    await act(async () => {
-      checkedBox!.click();
-    });
-    await flush();
-    expect(skipSpy).toHaveBeenCalledWith("m5", false);
-    await expect(skipSpy.mock.results[1].value).resolves.toBeUndefined();
 
-    // Error handling: failed toggle shows an alert without hiding neutral-summary errors.
-    skipSpy.mockRejectedValueOnce(new Error("meeting is busy"));
-    await act(async () => {
-      checkedBox!.click();
-    });
-    await flush();
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain("meeting is busy");
+    expect(host.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(host.textContent).not.toContain("Don't create tasks");
+    expect(host.textContent).toContain("No tasks");
   });
 
-  it("disables Don't create tasks with tooltip for published or processing meetings", async () => {
+  it("N-11: renders Published badge next to Processed badge for published meetings", async () => {
     const backend = createMockBackend();
 
     await act(async () => {
@@ -172,7 +147,7 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
         <BackendProvider value={backend}>
           <ul>
             <MeetingRowCard
-              meeting={makeMeeting({ publishLocked: true })}
+              meeting={makeMeeting({ job: "done", publishLocked: false, reportUrl: null })}
               recordingMeetingId={null}
               onOpen={() => {}}
               onProcess={() => {}}
@@ -183,16 +158,22 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
         </BackendProvider>,
       );
     });
-    const pubBox = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    expect(pubBox?.disabled).toBe(true);
-    expect(pubBox?.title).toContain("published");
+    const unpublishedBadges = Array.from(host.querySelectorAll(".badge")).map((b) =>
+      b.textContent?.trim(),
+    );
+    expect(unpublishedBadges).toContain("Processed");
+    expect(unpublishedBadges).not.toContain("Published");
 
     await act(async () => {
       root.render(
         <BackendProvider value={backend}>
           <ul>
             <MeetingRowCard
-              meeting={makeMeeting({ job: "running", hasDraft: false })}
+              meeting={makeMeeting({
+                job: "done",
+                publishLocked: true,
+                reportUrl: "https://github.com/org/repo/blob/main/report.md",
+              })}
               recordingMeetingId={null}
               onOpen={() => {}}
               onProcess={() => {}}
@@ -203,8 +184,57 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
         </BackendProvider>,
       );
     });
-    const runBox = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    expect(runBox?.disabled).toBe(true);
-    expect(runBox?.title).toContain("processing");
+    const publishedBadges = Array.from(host.querySelectorAll(".badge")).map((b) =>
+      b.textContent?.trim(),
+    );
+    const processedIdx = publishedBadges.indexOf("Processed");
+    const publishedIdx = publishedBadges.indexOf("Published");
+    expect(processedIdx).toBeGreaterThanOrEqual(0);
+    expect(publishedIdx).toBe(processedIdx + 1);
+  });
+
+  it("BUG-34: clicking Reprocess on a processed meeting opens confirmation and invokes backend.processMeeting", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const processSpy = vi.spyOn(base, "processMeeting").mockResolvedValue(undefined);
+    const backend = {
+      ...base,
+      listMeetings: async () => [
+        makeMeeting({ id: "m-done", title: "Done sync", cycleId: "NOMAD", job: "done" }),
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={() => {}} onOpenMeeting={() => {}} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const reprocessBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Reprocess",
+    );
+    expect(reprocessBtn).toBeTruthy();
+    expect(reprocessBtn!.disabled).toBe(false);
+
+    await act(async () => {
+      reprocessBtn!.click();
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Reprocess meeting?");
+    const modalConfirmBtn = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+    ).find((b) => b.textContent?.trim() === "Reprocess");
+    expect(modalConfirmBtn).toBeTruthy();
+
+    await act(async () => {
+      modalConfirmBtn!.click();
+    });
+    await flush();
+
+    expect(processSpy).toHaveBeenCalledTimes(1);
+    expect(processSpy).toHaveBeenCalledWith("m-done");
   });
 });

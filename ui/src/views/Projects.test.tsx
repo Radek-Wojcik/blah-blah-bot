@@ -1206,7 +1206,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     const dialog = host.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain("overwrite the existing draft");
+    expect(dialog.textContent).toContain("your edits are not overwritten");
     expect(processSpy).not.toHaveBeenCalled();
 
     await act(async () => {
@@ -1752,6 +1752,28 @@ describe("native file dialogs", () => {
   });
 });
 
+describe("MeetingDetailView note download guard", () => {
+  it("opens one Save as dialog on a double click", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const saveAsSpy = vi.spyOn(backend, "saveFileAs");
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <MeetingDetailView meetingId="m5" onBack={vi.fn()} onOpenQueue={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    const btn = findButton("Download note (.md)");
+    await act(async () => {
+      btn.click();
+      btn.click();
+    });
+    await flush();
+    expect(saveAsSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("MeetingDetailView and DraftEditor markdown export", () => {
   it("switches between Draft & Report, Transcript, and Speakers tabs and exports Markdown", async () => {
     const backend = createMockBackend({ clockRate: 0 });
@@ -1769,6 +1791,15 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
 
     expect(host.textContent).toContain("Thruster test 7 pressure flat");
     expect(host.textContent).toContain("Draft");
+    // BUG-42: the three tabs stay, and no duplicate Transcript button exists outside the tablist.
+    const tabLabels = Array.from(host.querySelectorAll('[role="tab"]')).map((t) =>
+      t.textContent?.trim(),
+    );
+    expect(tabLabels).toEqual(["Draft & Report", "Transcript", "Speakers"]);
+    const nonTabTranscriptButtons = Array.from(host.querySelectorAll("button")).filter(
+      (b) => b.getAttribute("role") !== "tab" && b.textContent?.trim() === "Transcript",
+    );
+    expect(nonTabTranscriptButtons).toHaveLength(0);
 
     await act(async () => {
       findButton("Download note (.md)").click();
@@ -1777,15 +1808,13 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     expect(saveAsSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         extension: "md",
-        defaultName: expect.stringMatching(
-          /^thruster-test-7-pressure-flat.*-\d{4}-\d{2}-\d{2}\.md$/,
-        ),
+        defaultName: expect.stringMatching(/^Summary-Nomad-rover-\d{4}-\d{2}-\d{2}\.md$/),
       }),
     );
     expect(saveNoteSpy).toHaveBeenCalledWith(
       "m5",
       expect.stringMatching(
-        /^Documents\\BlahBlahBot\\notes\\thruster-test-7-pressure-flat-.*\.md$/,
+        /^Documents\\BlahBlahBot\\notes\\Summary-Nomad-rover-\d{4}-\d{2}-\d{2}\.md$/,
       ),
     );
     expect(host.textContent).toContain("Saved note to");

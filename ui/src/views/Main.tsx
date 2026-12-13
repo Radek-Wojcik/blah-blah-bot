@@ -13,6 +13,7 @@ import {
   type MeetingTab,
   type Page,
   pushRoute,
+  replaceRoute,
   type Route,
   type SettingsTab,
   stepBack,
@@ -131,6 +132,11 @@ export function Main() {
 
   const page = route.page;
 
+  // Leaving continuation mode replaces the Record entry, so Back never lands on a stale target.
+  const clearContinue = useCallback(
+    () => setHistory((h) => replaceRoute(h, { page: "record", meetingId: null })),
+    [],
+  );
   const navigate = useCallback(
     (next: Route) => {
       if (page === "settings" && settingsDirty && next.page !== "settings") {
@@ -337,9 +343,7 @@ export function Main() {
           {page === "record" && (
             <RecordView
               continueTarget={route.continueTarget ?? null}
-              onClearContinue={() =>
-                setHistory((h) => pushRoute(h, { page: "record", meetingId: null }))
-              }
+              onClearContinue={clearContinue}
             />
           )}
           {page === "queue" && (

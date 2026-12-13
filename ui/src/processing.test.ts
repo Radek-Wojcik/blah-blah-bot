@@ -10,6 +10,7 @@ import {
   buildTimeline,
   canProcess,
   canShowContinueButton,
+  isMeetingPublished,
   jobNeedsAbortPrompt,
   CONTINUATION_GAP_WARN_MS,
   isContinuationGapLong,
@@ -237,6 +238,31 @@ describe("continuation helpers", () => {
     expect(
       canShowContinueButton({ trackCount: 2, state: "recoverable", isLatestInProject: true }, true),
     ).toBe(false);
+    expect(
+      canShowContinueButton(
+        {
+          trackCount: 2,
+          state: "stopped",
+          isLatestInProject: true,
+          publishLocked: true,
+        },
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      canShowContinueButton(
+        {
+          trackCount: 2,
+          state: "stopped",
+          isLatestInProject: true,
+          reportUrl: "https://github.com/org/repo/blob/main/report.md",
+        },
+        true,
+      ),
+    ).toBe(false);
+    expect(isMeetingPublished({ publishLocked: false, reportUrl: null })).toBe(false);
+    expect(isMeetingPublished({ publishLocked: true })).toBe(true);
+    expect(isMeetingPublished({ reportUrl: "https://example.com/r" })).toBe(true);
   });
 
   it("detects gaps longer than 24 hours", () => {

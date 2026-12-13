@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { formatDuration } from "../format";
 import { errorMessage, useRecordingLevels, useRecordingState, useSources } from "../hooks";
@@ -34,6 +34,7 @@ import {
   validateGate,
 } from "../report-gate";
 import type { ContinueTarget } from "../navigation";
+import { isMeetingPublished } from "../processing";
 import { HelpPopover } from "./HelpPopover";
 import { WaveformEq } from "./WaveformEq";
 
@@ -80,6 +81,13 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
+  const [publishedTargetId, setPublishedTargetId] = useState<string | null>(null);
+  const [publishedNotice, setPublishedNotice] = useState(false);
+  // The latest callback, so a new function identity does not re-subscribe the N-9 check.
+  const onClearContinueRef = useRef(onClearContinue);
+  useEffect(() => {
+    onClearContinueRef.current = onClearContinue;
+  });
   const [switchingSystem, setSwitchingSystem] = useState(false);
   const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
   // Sources this panel just asked the backend to record; shown ticked until each one
@@ -185,13 +193,54 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
     void backend.saveLastSources(stableKeys).catch(() => {});
   };
 
-  const startContinuation = (abortProcessing: boolean) => {
+  // N-9: Continuation disappears as soon as the target meeting is published (manual or auto).
+  useEffect(() => {
     if (!continueTarget) return;
+    let cancelled = false;
+    const targetId = continueTarget.meetingId;
+    const check = () => {
+      void backend
+        .getMeeting(targetId)
+        .then((d) => {
+          if (cancelled) return;
+          // Never switch modes under a running recording; the check runs again when it stops.
+          if (recording) return;
+          if (isMeetingPublished(d.summary)) {
+            setPublishedTargetId(targetId);
+            setPublishedNotice(true);
+            onClearContinueRef.current?.();
+          }
+        })
+        .catch(() => undefined);
+    };
+    check();
+    let offMeetings: (() => void) | undefined;
+    let offOutbox: (() => void) | undefined;
+    void backend.onMeetingsChanged(check).then((u) => {
+      if (cancelled) u();
+      else offMeetings = u;
+    });
+    void backend.onOutboxChanged(check).then((u) => {
+      if (cancelled) u();
+      else offOutbox = u;
+    });
+    return () => {
+      cancelled = true;
+      offMeetings?.();
+      offOutbox?.();
+    };
+  }, [backend, continueTarget, recording]);
+
+  const activeContinueTarget =
+    continueTarget && publishedTargetId !== continueTarget.meetingId ? continueTarget : null;
+
+  const startContinuation = (abortProcessing: boolean) => {
+    if (!activeContinueTarget) return;
     setError(null);
     setConfirmAbort(false);
     backend
       .continueRecording({
-        meetingId: continueTarget.meetingId,
+        meetingId: activeContinueTarget.meetingId,
         sourceIds: [...picked],
         abortProcessing,
       })
@@ -209,8 +258,8 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
 
   const handleStartRecording = () => {
     setError(null);
-    if (continueTarget) {
-      startContinuation(continueTarget.abortProcessing);
+    if (activeContinueTarget) {
+      startContinuation(activeContinueTarget.abortProcessing);
       return;
     }
     const problem = validateGate(effectiveForm, defaults);
@@ -311,10 +360,10 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         <button
           type="button"
           className={compact ? "btn btn-record" : "btn btn-record btn-record-primary"}
-          disabled={picked.size === 0 || (!continueTarget && gateProblem !== null)}
+          disabled={picked.size === 0 || (!activeContinueTarget && gateProblem !== null)}
           onClick={handleStartRecording}
         >
-          {continueTarget ? "Continue recording" : "Record"}
+          {activeContinueTarget ? "Continue recording" : "Record"}
         </button>
       )}
     </div>
@@ -338,6 +387,11 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
             </button>
           </div>
         </div>
+      )}
+      {publishedNotice && !activeContinueTarget && (
+        <p className="section-hint" role="status">
+          This meeting was published; continuing it is no longer possible.
+        </p>
       )}
       {error && (
         <p className="error" role="alert">
@@ -390,7 +444,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         </div>
       </div>
 
-      {!recording && continueTarget && (
+      {!recording && activeContinueTarget && (
         <div className="panel quiet recorder-continue-panel" role="status">
           <div
             className="panel-body"
@@ -403,7 +457,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
             }}
           >
             <span>
-              Continuing recording into <strong>{continueTarget.title}</strong>
+              Continuing recording into <strong>{activeContinueTarget.title}</strong>
             </span>
             {onClearContinue && (
               <button type="button" className="btn btn-small btn-ghost" onClick={onClearContinue}>
@@ -414,7 +468,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
         </div>
       )}
 
-      {!recording && !continueTarget && (
+      {!recording && !activeContinueTarget && (
         <div className="panel quiet recorder-config-panel">
           <div className="panel-body">
             <div className="recorder-config-grid">

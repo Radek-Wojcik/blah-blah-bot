@@ -275,6 +275,7 @@ export type IpcErrorCode =
   | "processing_active"
   | "no_recording"
   | "not_latest"
+  | "already_published"
   | "needs_recovery"
   | "invalid"
   | "cancelled"

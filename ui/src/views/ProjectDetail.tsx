@@ -24,6 +24,7 @@ import type { ContinueTarget } from "../navigation";
 import {
   canProcess,
   canShowContinueButton,
+  isMeetingPublished,
   jobNeedsAbortPrompt,
   isContinuationGapLong,
   jobStateLabel,
@@ -124,6 +125,7 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
       {meeting.job && (
         <span className={`badge badge-job-${meeting.job}`}>{jobStateLabel(meeting.job)}</span>
       )}
+      {isMeetingPublished(meeting) && <span className="badge badge-job-done">Published</span>}
       {meeting.needsReprocess && (
         <span
           className="badge badge-warn"
@@ -146,10 +148,7 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
         </span>
       )}
       {meeting.skipTasks && (
-        <span
-          className="badge"
-          title="Tasks are not created or published for this recording. Uncheck 'Don't create tasks' to undo."
-        >
+        <span className="badge" title="Tasks are not created or published for this recording.">
           No tasks
         </span>
       )}
@@ -180,40 +179,15 @@ export function MeetingRowCard(props: {
     onRecover,
     onDelete,
   } = props;
-  const backend = useBackend();
   const [confirmReprocess, setConfirmReprocess] = useState(false);
-  const [skipBusy, setSkipBusy] = useState(false);
-  const [skipError, setSkipError] = useState<string | null>(null);
   const headline = m.shortTitle?.trim() || m.title;
   const showSubtitle = Boolean(m.shortTitle?.trim() && m.shortTitle.trim() !== m.title);
   const safeUrl = isSafeHttpUrl(m.reportUrl) ? m.reportUrl : null;
   const isReprocess = m.job === "done";
-  const isProcessing =
-    m.state === "recording" || m.job === "queued" || m.job === "waiting" || m.job === "running";
-  const publishedLock =
-    !m.needsReprocess && isReprocess && (Boolean(m.reportUrl) || m.publishLocked === true);
   const canProcessMeeting = canProcess(m, recordingMeetingId);
   const hideReprocess = isReprocess && !canProcessMeeting;
-  const skipDisabled = skipBusy || publishedLock || isProcessing;
-  const skipTooltip = publishedLock
-    ? "Cannot change task creation after the meeting has been published."
-    : isProcessing
-      ? "Cannot change task creation while the meeting is recording or processing."
-      : undefined;
   const showContinue = Boolean(onContinue) && canShowContinueButton(m, isLatestInProject);
   const anotherRecordingRuns = recordingMeetingId !== null;
-
-  const toggleSkipTasks = async (next: boolean) => {
-    setSkipError(null);
-    setSkipBusy(true);
-    try {
-      await backend.setMeetingSkipTasks(m.id, next);
-    } catch (e) {
-      setSkipError(errorMessage(e));
-    } finally {
-      setSkipBusy(false);
-    }
-  };
 
   return (
     <li className="cycle-row">
@@ -236,21 +210,6 @@ export function MeetingRowCard(props: {
           {m.screenshotCount > 0 && ` · ${plural(m.screenshotCount, "slide/shot", "slides/shots")}`}
           {showSubtitle && ` · ${m.title}`}
         </span>
-        <label className="check" style={{ marginTop: 4 }} title={skipTooltip}>
-          <input
-            type="checkbox"
-            checked={Boolean(m.skipTasks)}
-            disabled={skipDisabled}
-            title={skipTooltip}
-            onChange={(e) => void toggleSkipTasks(e.target.checked)}
-          />
-          Don&apos;t create tasks
-        </label>
-        {skipError && (
-          <p className="error" role="alert" style={{ margin: "4px 0 0" }}>
-            {skipError}
-          </p>
-        )}
       </div>
 
       <div className="card-actions" style={{ marginTop: 0 }}>
@@ -307,8 +266,9 @@ export function MeetingRowCard(props: {
       {confirmReprocess && (
         <Modal title="Reprocess meeting?" onClose={() => setConfirmReprocess(false)}>
           <p className="section-hint">
-            Reprocessing <strong>{headline}</strong> will overwrite the existing draft and any edits
-            made to it. Continue?
+            Reprocessing <strong>{headline}</strong> regenerates the report. If the draft was
+            edited, the new result is saved next to it for you to review and your edits are not
+            overwritten. If the audio was already deleted, the saved transcript is reused. Continue?
           </p>
           <div className="actions">
             <button
@@ -968,8 +928,10 @@ export function ProjectDetailView({
       {reprocessTarget && (
         <Modal title="Reprocess meeting?" onClose={() => setReprocessTarget(null)}>
           <p className="section-hint">
-            Reprocessing <strong>{reprocessTarget.shortTitle || reprocessTarget.title}</strong> will
-            overwrite the existing draft and any edits made to it. Continue?
+            Reprocessing <strong>{reprocessTarget.shortTitle || reprocessTarget.title}</strong>{" "}
+            regenerates the report. If the draft was edited, the new result is saved next to it for
+            you to review and your edits are not overwritten. If the audio was already deleted, the
+            saved transcript is reused. Continue?
           </p>
           <div className="actions">
             <button

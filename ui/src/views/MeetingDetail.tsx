@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { BackButton } from "../components/BackButton";
 import { formatDateTimeUtc, formatDuration } from "../format";
 import { useRecordingState } from "../hooks";
-import { isoDateUtc, noteFileName, useSaveNote } from "../note-export";
+import { lookupProjectName, neutralSummaryFileName, useSaveNote } from "../note-export";
 import type { MeetingDetails } from "../ipc/types";
 import type { ContinueTarget } from "../navigation";
 import {
@@ -55,6 +55,7 @@ export function MeetingDetailView({
     abortProcessing: boolean;
   } | null>(null);
   const note = useSaveNote(meetingId);
+  const noteBusy = useRef(false);
 
   if (prevInitialTab !== initialTab) {
     setPrevInitialTab(initialTab);
@@ -102,10 +103,24 @@ export function MeetingDetailView({
 
   const summary = details?.summary;
   const heading = summary?.shortTitle?.trim() || summary?.title || meetingId;
-  const defaultNoteName = noteFileName(
-    summary?.shortTitle?.trim() || summary?.title,
-    summary ? isoDateUtc(summary.startedUnixMs) : "",
-  );
+  const downloadNote = async () => {
+    if (noteBusy.current) return;
+    noteBusy.current = true;
+    try {
+      const projectName = await lookupProjectName(backend, summary?.cycleId);
+      // The same date the draft editor uses (`draft.date`, the local meeting date); without a
+      // draft fall back to the local date of the start time.
+      let date = "";
+      try {
+        date = (await backend.getDraft(meetingId)).draft.date;
+      } catch {
+        date = summary ? localIsoDate(summary.startedUnixMs) : "";
+      }
+      await note.save(neutralSummaryFileName(projectName, date));
+    } finally {
+      noteBusy.current = false;
+    }
+  };
   const safeReportUrl = isSafeHttpUrl(summary?.reportUrl) ? summary.reportUrl : null;
 
   return (
@@ -212,7 +227,7 @@ export function MeetingDetailView({
             type="button"
             className="btn btn-small btn-record"
             disabled={note.saving}
-            onClick={() => void note.save(defaultNoteName)}
+            onClick={() => void downloadNote()}
           >
             {note.saving ? "Saving…" : "Download note (.md)"}
           </button>
@@ -341,4 +356,10 @@ export function MeetingDetailView({
       )}
     </>
   );
+}
+
+function localIsoDate(unixMs: number): string {
+  const d = new Date(unixMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }

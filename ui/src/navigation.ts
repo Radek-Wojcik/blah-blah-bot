@@ -52,6 +52,13 @@ export function pushRoute(state: HistoryState, next: Route): HistoryState {
   return { entries, index: entries.length - 1 };
 }
 
+/** Replace the current entry without adding one, so Back does not return to the replaced route. */
+export function replaceRoute(state: HistoryState, next: Route): HistoryState {
+  const entries = state.entries.slice();
+  entries[state.index] = next;
+  return { ...state, entries };
+}
+
 export function canGoBack(state: HistoryState): boolean {
   return state.index > 0;
 }
