@@ -389,7 +389,9 @@ pub(crate) fn collect_meeting_sync_bundle(
         )
         .ok()
         .flatten()?;
-    let locked = publishers::flow::is_locked(store, meeting_id).unwrap_or(true);
+    // Only an operation that is sending right now holds the draft back: after publication the
+    // names persist in `work/draft.json` (what was sent stays in `work/publish/<n>`).
+    let locked = publishers::flow::is_sending(store, meeting_id).unwrap_or(true);
     let scoped_participants = snap.cycle_participants.clone();
     let id_to_cycle_slug: HashMap<String, String> = scoped_participants
         .iter()
@@ -722,7 +724,7 @@ pub(crate) fn refresh_draft_from_bundle(
     draft.refresh_after_speaker_change(&ctx)
 }
 
-/// Refreshes `work/transcript.named.json` and, unless the meeting is locked (approved/published),
+/// Refreshes `work/transcript.named.json` and, unless the meeting is being sent right now,
 /// updates `work/draft.json` (summary, auto short_title, non-edited item text, speaker-assigned
 /// tasks, spoken `assignee_name`s, and resolved warnings) and computes any updated auto-generated
 /// meeting title for SQLite.
@@ -735,7 +737,7 @@ fn apply_meeting_speaker_sync(
     let replacements = build_speaker_replacements(snap, &names, extra_replacements, true);
     let colliding = colliding_diarization_numbers(&snap.voices, &names);
 
-    // Approved / published drafts are locked and must never be overwritten on speaker rename.
+    // The draft is not rewritten while an outbox operation is sending it.
     if bundle.locked {
         return Ok((false, None));
     }
@@ -3511,7 +3513,7 @@ mod tests {
     }
 
     #[test]
-    fn approved_locked_draft_is_not_overwritten_on_speaker_rename() {
+    fn published_draft_gets_speaker_names_persisted_after_sending_has_finished() {
         let lab = Lab::new();
         lab.make_cycle("NOMAD");
         let rec_root = tempfile::tempdir().unwrap();
@@ -3585,7 +3587,7 @@ mod tests {
                 .unwrap()
         );
         let bundle = collect_meeting_sync_bundle(&lab.store, "m1", rec_root.path()).unwrap();
-        assert!(bundle.locked);
+        assert!(!bundle.locked, "nothing is sending: the names persist");
         let before_names = voices::voice_display_names(
             &before.voices,
             &before.participants,
@@ -3598,12 +3600,11 @@ mod tests {
         );
         let extra = voices::diff_voice_display_names(&before_names, &after_names);
         let (changed, new_title) = apply_meeting_speaker_sync(&bundle, &extra).unwrap();
-        assert!(!changed);
-        assert!(new_title.is_none());
+        assert!(changed);
+        let _ = new_title;
 
-        let unchanged = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
-        assert_eq!(unchanged.summary, "Speaker 1 presented the plan.");
-        assert_eq!(unchanged.short_title.as_deref(), Some("Speaker 1 plan"));
+        let updated = queue::draft::DraftFiles::new(&m_dir).load().unwrap();
+        assert_eq!(updated.summary, "Aleks presented the plan.");
     }
 
     #[test]
