@@ -7,15 +7,21 @@ import {
   SHOW_ALL_PERSON_UNASSIGNED,
   addSection,
   briefingTaskKeyForItem,
+  browseEntryKey,
+  buildBrowseExportRows,
+  buildBrowseExportXlsx,
   buildColumns,
   buildDraftExportRows,
   buildDraftExportXlsx,
   certaintyMark,
+  collectBrowseItems,
   collectPersonOptions,
   describeLayout,
+  doneEntryKeysFromBriefing,
   doneItemIdsFromBriefing,
   dropBefore,
   exportFileName,
+  filterAndSortBrowseItems,
   filterAndSortProjectTasks,
   filterAndSortSectionItems,
   formatClock,
@@ -23,6 +29,7 @@ import {
   formatSourceSpeaker,
   formatItemPeople,
   isIsoDate,
+  isoDateFromUnixMs,
   isUnverified,
   matchPercent,
   moveSection,
@@ -806,5 +813,288 @@ describe("archived done tasks", () => {
       status: "done",
     });
     expect(done.map((e) => e.task.id).sort()).toEqual(["draft:m1/i1", "draft:m2/i1"]);
+  });
+});
+
+describe("N-13 combined Browse all items builders (multi-meeting scope, filters, sort, export)", () => {
+  const mkItem = (patch: Partial<DraftItem> & { id: string; text: string }): DraftItem => ({
+    type: "task",
+    assignee: null,
+    assignees: [],
+    assigneeName: null,
+    due: null,
+    certainty: { assignee: "stated", due: "stated" },
+    section: "s1",
+    relatesTo: null,
+    source: null,
+    edited: false,
+    ...patch,
+  });
+
+  const makeSources = () => {
+    const people = [
+      { id: "alice", name: "Alice" },
+      { id: "bob", name: "Bob" },
+    ];
+    const currentDraft: Draft = {
+      meetingId: "m5",
+      cycle: "NOMAD",
+      date: "2026-11-13",
+      language: "en",
+      mode: "auto",
+      template: null,
+      meetingType: null,
+      sections: [
+        { id: "s1", title: "Follow-ups", description: "" },
+        { id: "s2", title: "Decisions", description: "" },
+      ],
+      summary: "Current meeting summary",
+      items: [
+        mkItem({
+          id: "i1",
+          type: "task",
+          text: "Calibrate thruster sensor",
+          assignee: "alice",
+          assignees: ["alice"],
+          due: "2026-11-20",
+          section: "s1",
+        }),
+        mkItem({
+          id: "i2",
+          type: "decision",
+          text: "Use titanium bolts",
+          section: "s2",
+        }),
+      ],
+      warnings: [],
+    };
+    const earlierDraft: Draft = {
+      meetingId: "m2",
+      cycle: "NOMAD",
+      date: "2026-11-09",
+      language: "en",
+      mode: "auto",
+      template: null,
+      meetingType: null,
+      sections: [
+        { id: "s1", title: "Follow-ups", description: "" },
+        { id: "s3", title: "Budget", description: "" },
+      ],
+      summary: "Earlier meeting summary",
+      items: [
+        mkItem({
+          id: "i1",
+          type: "task",
+          text: "Order battery cells",
+          assignee: "bob",
+          assignees: ["bob"],
+          due: "2026-11-15",
+          section: "s1",
+        }),
+        mkItem({
+          id: "i3",
+          type: "budget",
+          text: "Reserve 4k for test stand",
+          assigneeName: "External Sam",
+          section: "s3",
+        }),
+      ],
+      warnings: [],
+    };
+    return [
+      {
+        meetingId: "m5",
+        meetingTitle: "ORBIT weekly sync",
+        meetingDate: "2026-11-13",
+        cycleId: "NOMAD",
+        isCurrent: true,
+        draft: currentDraft,
+        people,
+      },
+      {
+        meetingId: "m2",
+        meetingTitle: "Ground station planning",
+        meetingDate: "2026-11-09",
+        cycleId: "NOMAD",
+        isCurrent: false,
+        draft: earlierDraft,
+        people,
+      },
+    ];
+  };
+
+  it("collects items across meetings, merges matching sections, and tags other-meeting provenance", () => {
+    const sources = makeSources();
+    const collected = collectBrowseItems(sources);
+
+    expect(collected.entries).toHaveLength(4);
+    expect(collected.sections).toEqual([
+      { key: "follow-ups", title: "Follow-ups", count: 2 },
+      { key: "decisions", title: "Decisions", count: 1 },
+      { key: "budget", title: "Budget", count: 1 },
+    ]);
+    expect(collected.personOptions).toEqual([
+      { value: "alice", label: "Alice" },
+      { value: "bob", label: "Bob" },
+      { value: "name:external sam", label: "External Sam" },
+    ]);
+
+    const otherEntries = collected.entries.filter((e) => !e.isCurrentMeeting);
+    expect(otherEntries).toHaveLength(2);
+    expect(otherEntries.every((e) => e.meetingTitle === "Ground station planning")).toBe(true);
+    expect(otherEntries.every((e) => e.meetingDate === "2026-11-09")).toBe(true);
+    expect(isoDateFromUnixMs(Date.UTC(2026, 10, 13, 12, 0, 0))).toBe("2026-11-13");
+  });
+
+  it("filters by meeting scope, sections, tags, person, status, and free-text search", () => {
+    const sources = makeSources();
+    const { entries, people } = collectBrowseItems(sources);
+    const doneEntryKeys = new Set([browseEntryKey("m2", "i1")]);
+
+    // Meeting scope: only current meeting m5
+    const currentOnly = filterAndSortBrowseItems(entries, {
+      meetingIds: new Set(["m5"]),
+      query: "",
+      sortBy: "default",
+      people,
+    });
+    expect(currentOnly.map((e) => e.key)).toEqual(["m5:i1", "m5:i2"]);
+
+    // Section filter across meetings
+    const followUps = filterAndSortBrowseItems(entries, {
+      sections: ["follow-ups"],
+      query: "",
+      sortBy: "default",
+      people,
+    });
+    expect(followUps.map((e) => e.key)).toEqual(["m5:i1", "m2:i1"]);
+
+    // Tag filter
+    const decisionsAndBudget = filterAndSortBrowseItems(entries, {
+      tags: ["decision", "budget"],
+      query: "",
+      sortBy: "default",
+      people,
+    });
+    expect(decisionsAndBudget.map((e) => e.key)).toEqual(["m5:i2", "m2:i3"]);
+
+    // Person filter (participant and spoken-only)
+    const bobItems = filterAndSortBrowseItems(entries, {
+      person: "bob",
+      query: "",
+      sortBy: "default",
+      people,
+    });
+    expect(bobItems.map((e) => e.key)).toEqual(["m2:i1"]);
+
+    const samItems = filterAndSortBrowseItems(entries, {
+      person: "name:external sam",
+      query: "",
+      sortBy: "default",
+      people,
+    });
+    expect(samItems.map((e) => e.key)).toEqual(["m2:i3"]);
+
+    // Task status filter
+    const doneOnly = filterAndSortBrowseItems(entries, {
+      status: "done",
+      doneEntryKeys,
+      query: "",
+      sortBy: "default",
+      people,
+    });
+    expect(doneOnly.map((e) => e.key)).toEqual(["m2:i1"]);
+
+    // Free-text search matches meeting title, section title, and text
+    const byMeetingName = filterAndSortBrowseItems(entries, {
+      query: "ground station",
+      sortBy: "default",
+      people,
+    });
+    expect(byMeetingName.map((e) => e.key)).toEqual(["m2:i1", "m2:i3"]);
+  });
+
+  it("sorts across meetings by tag, date, and meeting", () => {
+    const sources = makeSources();
+    const { entries, people } = collectBrowseItems(sources);
+
+    const byTag = filterAndSortBrowseItems(entries, { query: "", sortBy: "tag", people });
+    expect(byTag.map((e) => e.item.type)).toEqual(["budget", "decision", "task", "task"]);
+
+    // Date sort puts earliest due dates first, then items without due date by meeting date
+    const byDate = filterAndSortBrowseItems(entries, { query: "", sortBy: "date", people });
+    expect(byDate.map((e) => e.key)).toEqual(["m2:i1", "m5:i1", "m2:i3", "m5:i2"]);
+
+    // Meeting sort groups newest meeting first
+    const byMeeting = filterAndSortBrowseItems(entries, { query: "", sortBy: "meeting", people });
+    expect(byMeeting.map((e) => e.meetingId)).toEqual(["m5", "m5", "m2", "m2"]);
+  });
+
+  it("resolves done entry keys across meetings from a briefing and builds multi-meeting xlsx export", () => {
+    const sources = makeSources();
+    const { entries, people } = collectBrowseItems(sources);
+    const briefing: Pick<Briefing, "done"> = {
+      done: [
+        {
+          id: "#42",
+          text: "Order battery cells",
+          due: "2026-11-15",
+          overdue: false,
+          source: "issue",
+          issue: 42,
+          url: null,
+          meeting: "2026-11-09",
+          keys: ["draft:m2/i1"],
+        },
+      ],
+    };
+    const doneKeys = doneEntryKeysFromBriefing(briefing, sources);
+    expect([...doneKeys]).toEqual(["m2:i1"]);
+
+    const rows = buildBrowseExportRows({
+      entries,
+      sectionKeys: ["follow-ups", "budget"],
+      people,
+      doneEntryKeys: doneKeys,
+    });
+    expect(rows).toEqual([
+      [
+        "Follow-ups",
+        "Calibrate thruster sensor",
+        "Task",
+        "Alice",
+        "Open",
+        "ORBIT weekly sync",
+        "2026-11-20",
+      ],
+      [
+        "Follow-ups",
+        "Order battery cells",
+        "Task",
+        "Bob",
+        "Done",
+        "Ground station planning",
+        "2026-11-15",
+      ],
+      [
+        "Budget",
+        "Reserve 4k for test stand",
+        "Budget",
+        "External Sam",
+        "",
+        "Ground station planning",
+        "2026-11-09",
+      ],
+    ]);
+
+    const xlsxBytes = buildBrowseExportXlsx({
+      entries,
+      sectionKeys: ["follow-ups"],
+      people,
+      doneEntryKeys: doneKeys,
+    });
+    expect(Array.from(xlsxBytes.slice(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
+    const zipEntries = readZipEntries(xlsxBytes);
+    expect(zipEntries.get("xl/worksheets/sheet1.xml")).toContain("Ground station planning");
   });
 });

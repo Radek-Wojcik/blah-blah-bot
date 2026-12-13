@@ -303,3 +303,22 @@ def test_the_memory_is_only_ever_in_the_user_part_of_a_prompt(tmp_path):
                 assert (
                     prompts.PROJECT_MEMORY_TITLE in user or "Current memory of the project:" in user
                 )
+
+
+def test_memory_user_deduplicates_participants_case_insensitively():
+    ctx = context_doc(
+        participants=[
+            {"id": "p1", "name": "Radek"},
+            {"id": "p2", "name": "krystian"},
+            {"id": "p3", "name": "patryk"},
+            {"id": "p4", "name": "adam"},
+            {"id": "p5", "name": "bartek"},
+            {"id": "s1", "name": "adam"},
+            {"id": "s2", "name": "Bartek"},
+            {"id": "s3", "name": "Krystian"},
+            {"id": "s4", "name": "patryk"},
+            {"id": "s5", "name": "radek"},
+        ]
+    )
+    user = project_memory.memory_user(ctx, {"summary": "Synced.", "items": []})
+    assert "Participants: Radek, Krystian, patryk, adam, Bartek" in user

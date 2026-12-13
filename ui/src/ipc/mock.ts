@@ -794,6 +794,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     job: jobs.find((j) => j.meetingId === m.id)?.state ?? null,
     cycleId: m.cycleId !== undefined ? m.cycleId : cycleOf(m.id),
     isLatestInProject: isLatestInProject(m),
+    hasDraft: m.hasDraft ?? drafts.has(m.id),
     ...(opts.audioWarning && m.id === "m5"
       ? {
           audioWarning:

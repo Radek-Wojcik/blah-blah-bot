@@ -113,6 +113,21 @@ fn an_unverified_quote_is_dropped_and_an_unknown_assignee_is_none() {
     assert_eq!((r.quote, r.time_ms), (None, None));
 }
 
+#[test]
+fn a_blank_or_question_mark_due_date_is_no_due_date() {
+    let c = cycle(None, None);
+    for bad in ["", "  ", "?"] {
+        let mut it = item("i1", ItemType::Task, "Write the report");
+        it.due = Some(bad.into());
+        let d = draft("m1", vec![it.clone()], vec![]);
+        assert_eq!(
+            TaskRecord::from_item(&c, &d, &it, "m1").due,
+            None,
+            "{bad:?}"
+        );
+    }
+}
+
 // ----- the algorithm ---------------------------------------------------------------------
 
 /// An exporter that lives in memory and remembers what it was asked.
