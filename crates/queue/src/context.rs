@@ -268,6 +268,7 @@ pub fn prepare_context_with(
     req.output_language = output_language;
     req.detail_level = detail_level;
     req.previous_dirs = &previous_dirs;
+    req.local_previous_dir = (!inbox).then_some(previous.as_path());
     req.exclude_meeting_id = Some(meeting_id);
     let owner_cycle_id = resolve_owner_cycle_participant_id(store, cycle_id, &data.cycle)?;
     req.owner_participant_id = owner_cycle_id.as_deref();
@@ -365,7 +366,8 @@ fn owner_slug_in_cycle(
 /// meetings folder into `target`, one `<meeting id>/meeting.json` each, which is the shape
 /// [`cycle_store::build_context`] reads. `target` is emptied first. Meetings without a
 /// `work/draft.json` are left out; a meeting's `work/corrections.json` goes along as
-/// `corrections.json`. Returns the number of drafts copied.
+/// `corrections.json`, and its hand-edited report with the generated base as
+/// `report.edited.md` and `report.generated.md`. Returns the number of drafts copied.
 pub fn stage_local_drafts(
     store: &Store,
     cycle_id: &str,
@@ -419,6 +421,17 @@ pub fn stage_local_drafts(
                 folder.join(cycle_store::corrections::CORRECTIONS_FILE),
             )
             .map_err(err)?;
+        }
+        // The report the user edited by hand, with the generated one it was edited from: the
+        // next meeting reads the changed lines as corrections.
+        for name in [
+            cycle_store::REPORT_EDITED_FILE,
+            cycle_store::REPORT_GENERATED_FILE,
+        ] {
+            let file = meeting_root.join(&meeting.dir).join("work").join(name);
+            if file.is_file() {
+                fs::copy(&file, folder.join(name)).map_err(err)?;
+            }
         }
         copied += 1;
     }
@@ -824,6 +837,82 @@ mod tests {
         stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
         assert_eq!(count_tasks(&target.join("old/meeting.json")), 0);
         assert_eq!(count_tasks(&lab.work("old").join("draft.json")), with_tasks);
+    }
+
+    #[test]
+    fn stage_local_drafts_copies_the_edited_report_and_its_base() {
+        let lab = lab();
+        lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
+        lab.meeting("now", NOON, Some("TEAM"));
+        fs::write(lab.work("old").join("draft.json"), DRAFT).unwrap();
+        let target = lab.work("now").join(PREVIOUS_DIR);
+
+        // Without a hand-edited report nothing extra is staged.
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        assert!(!target
+            .join("old")
+            .join(cycle_store::REPORT_EDITED_FILE)
+            .exists());
+
+        fs::write(
+            lab.work("old").join(cycle_store::REPORT_EDITED_FILE),
+            "# Mine\n",
+        )
+        .unwrap();
+        fs::write(
+            lab.work("old").join(cycle_store::REPORT_GENERATED_FILE),
+            "# Generated\n",
+        )
+        .unwrap();
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        let staged = |name: &str| fs::read_to_string(target.join("old").join(name)).unwrap();
+        assert_eq!(staged(cycle_store::REPORT_EDITED_FILE), "# Mine\n");
+        assert_eq!(staged(cycle_store::REPORT_GENERATED_FILE), "# Generated\n");
+    }
+
+    #[test]
+    fn done_before_rec2_is_not_in_rec2_context_before_or_after_reprocess() {
+        let lab = lab();
+        lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
+        lab.meeting("now", NOON, Some("TEAM"));
+        let mut earlier = Draft::from_json_str(DRAFT).unwrap();
+        earlier.date = "2026-11-06".into();
+        earlier.meeting_id = "old".into();
+        fs::write(
+            lab.work("old").join("draft.json"),
+            serde_json::to_vec(&earlier.to_value()).unwrap(),
+        )
+        .unwrap();
+        // The first task of the earlier meeting is done.
+        lab.store
+            .set_task_done("TEAM", "draft:old/i001", true, None, 5)
+            .unwrap();
+        let texts = || -> Vec<String> {
+            prepare_context(&lab.store, &source(), &lab.env(), "now").unwrap();
+            read(&lab.work("now").join(CONTEXT_FILE))["previous_items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|i| i["text"].as_str().unwrap().into())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(texts(), ["Add a second arm"]);
+
+        // The meeting is drafted again: its own ticks move, and the done task of the earlier
+        // meeting stays out of the context.
+        lab.store
+            .set_task_done("TEAM", "draft:now/i001", true, None, 6)
+            .unwrap();
+        lab.store
+            .remap_task_completions(
+                "TEAM",
+                "draft:now/",
+                &[("draft:now/i001".into(), "draft:now/i002".into())],
+            )
+            .unwrap();
+        assert_eq!(texts(), ["Add a second arm"]);
     }
 
     #[test]

@@ -177,6 +177,37 @@ describe("RecordView layout, Sources checklist, and per-meeting detail level", (
     expect(detailAfter.value).toBe("");
   });
 
+  it("the pre-meeting briefing done list shows only tasks done since the last meeting", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const real = await base.getBriefing("NOMAD", false);
+    const done = (id: string, text: string, archived: boolean) => ({
+      id,
+      text,
+      due: null,
+      overdue: false,
+      source: "draft" as const,
+      issue: null,
+      url: null,
+      meeting: null,
+      archived,
+    });
+    const backend = {
+      ...base,
+      getBriefing: async () => ({
+        ...real,
+        done: [
+          done("draft:m1/i001", "Ordered before the last meeting", true),
+          done("draft:m2/i001", "Ticked since the last meeting", false),
+        ],
+      }),
+    } as ReturnType<typeof createMockBackend>;
+    await mount(backend);
+
+    const list = host.querySelector('[aria-label="Done briefing tasks"]');
+    expect(list?.textContent).toContain("Ticked since the last meeting");
+    expect(list?.textContent).not.toContain("Ordered before the last meeting");
+  });
+
   it("BUG-3: responsive Record view CSS stretches the Record block across 1280, 1920, and 2560 layouts", () => {
     const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
     // Base (1280px): left recorder column gets more space and stretches to 100% width.

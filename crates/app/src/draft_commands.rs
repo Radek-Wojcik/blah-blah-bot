@@ -817,6 +817,9 @@ fn render_with_participants(
 }
 
 const REPORT_OVERRIDE_FILE: &str = "report.edited.md";
+/// The report as generated when the user first edited it by hand: the base to tell the user's own
+/// lines from the generated ones (see `cycle_store::REPORT_GENERATED_FILE`).
+const REPORT_GENERATED_FILE: &str = cycle_store::REPORT_GENERATED_FILE;
 
 fn report_override_path(meeting_dir: &Path) -> std::path::PathBuf {
     meeting_dir.join("work").join(REPORT_OVERRIDE_FILE)
@@ -833,37 +836,47 @@ pub fn load_report_override(meeting_dir: &Path) -> IpcResult<Option<String>> {
 
 /// Atomically writes the user-edited rendered report Markdown override.
 pub fn save_report_override(meeting_dir: &Path, markdown: &str) -> IpcResult<()> {
+    write_atomic(&report_override_path(meeting_dir), markdown)
+}
+
+/// Writes `text` to `path` through a temporary file in the same folder and a rename.
+fn write_atomic(path: &Path, text: &str) -> IpcResult<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let path = report_override_path(meeting_dir);
     let parent = path
         .parent()
-        .ok_or_else(|| IpcError::new("io", "invalid report override path"))?;
+        .ok_or_else(|| IpcError::new("io", "invalid report path"))?;
     std::fs::create_dir_all(parent)?;
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{REPORT_OVERRIDE_FILE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    if let Err(e) = std::fs::write(&tmp, markdown.as_bytes()) {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report");
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text.as_bytes()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(IpcError::new("io", e.to_string()));
     }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(IpcError::new("io", e.to_string()));
     }
     Ok(())
 }
 
-/// Removes the user-edited rendered report Markdown override if present.
+/// Removes the user-edited rendered report Markdown override if present, with the generated
+/// base saved beside it.
 pub fn clear_report_override(meeting_dir: &Path) -> IpcResult<()> {
-    match std::fs::remove_file(report_override_path(meeting_dir)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(IpcError::new("io", e.to_string())),
+    let generated = meeting_dir.join("work").join(REPORT_GENERATED_FILE);
+    for path in [report_override_path(meeting_dir), generated] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IpcError::new("io", e.to_string())),
+        }
     }
+    Ok(())
 }
 
 fn view_of_with_participants(
@@ -1365,12 +1378,17 @@ fn is_meeting_published_in_repo(
     Ok(false)
 }
 
-fn forget_unpublished_draft_ticks(
+/// Moves the ticks the user made on the items of the replaced draft (`draft:<meeting id>/<item>`)
+/// to the new ids of the same tasks of `new` (the ticks of tasks that are gone are deleted),
+/// unless the meeting is already published in the repository, where those ticks are still needed
+/// as aliases of `<folder>/<item>`.
+pub(crate) fn remap_unpublished_draft_ticks(
     repos: &[CycleRepoSetting],
-    cycle_id: &str,
-    meeting_id: &str,
-    delete: impl FnOnce(&str, &str) -> IpcResult<usize>,
+    old: Option<&cycle_store::Draft>,
+    new: &cycle_store::Draft,
+    remap: impl FnOnce(&str, &str, &[(String, String)]) -> IpcResult<usize>,
 ) {
+    let (cycle_id, meeting_id) = (&new.cycle, &new.meeting_id);
     match is_meeting_published_in_repo(repos, cycle_id, meeting_id) {
         Ok(true) => return,
         Ok(false) => {}
@@ -1384,10 +1402,19 @@ fn forget_unpublished_draft_ticks(
             return;
         }
     }
-    if let Err(e) = delete(cycle_id, &format!("draft:{meeting_id}/")) {
+    let prefix = format!("draft:{meeting_id}/");
+    let map: Vec<(String, String)> = old
+        .map(|old| {
+            queue::draft::match_redrafted_tasks(old, new)
+                .into_iter()
+                .map(|(o, n)| (format!("{prefix}{o}"), format!("{prefix}{n}")))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Err(e) = remap(cycle_id, &prefix, &map) {
         tracing::warn!(
             error = %e.message,
-            "could not forget the ticks of the replaced draft"
+            "could not move the ticks of the replaced draft"
         );
     }
 }
@@ -1498,6 +1525,35 @@ pub fn save_report_markdown_with_participants(
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.load().map_err(draft_error)?;
+    // The first hand edit saves the report as generated now: the next meeting reads the lines
+    // the user changed as a diff against it. A failure here only loses that diff.
+    let generated = meeting_dir.join("work").join(REPORT_GENERATED_FILE);
+    if !generated.exists() {
+        match cycles::locate(repos, &draft.cycle) {
+            Ok(located) => {
+                let base = participants_of(located.as_ref());
+                let participants = render_participants(&base, store_people);
+                match render_with_participants(
+                    located.as_ref(),
+                    &participants,
+                    &draft,
+                    Variant::Markdown,
+                ) {
+                    Ok((text, _)) => {
+                        if let Err(e) = write_atomic(&generated, &text) {
+                            tracing::warn!(error = %e.message, "could not save the generated report base");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e.message, "could not render the report base")
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e.message, "could not find the project for the report base")
+            }
+        }
+    }
     save_report_override(meeting_dir, markdown)?;
     view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
 }
@@ -1669,15 +1725,25 @@ pub fn accept_new_draft(
     idle(&state, &meeting_id)?;
     let repos = state.cycle_repos();
     let store_people = state.with_store(|s| s.list_participants())?;
+    // The draft that is about to be replaced: the new one numbers its items from `i001` again,
+    // so the ticks of the old items have to follow their tasks to the new ids. A draft that
+    // exists but cannot be read leaves the ticks alone.
+    let old_draft = DraftFiles::new(&dir).load_if_present();
     let view = accept_new_with_participants(&repos, &store_people, &dir);
-    if let Ok(v) = &view {
-        // The new draft numbers its items from `i1` again, so the ticks the user made on the
-        // old items (`draft:<meeting id>/<item>`) would land on different tasks — unless the
-        // meeting is already published in the repository, where those ticks are still needed
-        // as aliases of `<folder>/<item>`.
-        forget_unpublished_draft_ticks(&repos, &v.draft.cycle, &v.draft.meeting_id, |c, p| {
-            state.with_store(|s| s.delete_task_completions_with_prefix(c, p))
-        });
+    if view.is_ok() {
+        match (old_draft, DraftFiles::new(&dir).load()) {
+            (Ok(old), Ok(new_draft)) => {
+                remap_unpublished_draft_ticks(&repos, old.as_ref(), &new_draft, |c, p, m| {
+                    state.with_store(|s| s.remap_task_completions(c, p, m))
+                });
+            }
+            (old, new) => tracing::warn!(
+                meeting = %meeting_id,
+                old_error = ?old.err().map(|e| e.to_string()),
+                new_error = ?new.err().map(|e| e.to_string()),
+                "a draft could not be read; the ticks were not moved"
+            ),
+        }
     }
     after(&app, &meeting_id, view)
 }
@@ -2517,42 +2583,88 @@ mod tests {
     }
 
     #[test]
-    fn accept_new_forgets_ticks_only_when_meeting_is_not_published_in_repo() {
+    fn accepting_a_new_draft_rekeys_ticks_of_matching_tasks() {
         let (lab, dir) = lab_with_draft();
         let draft = DraftFiles::new(&dir).load().unwrap();
         let mid = draft.meeting_id.clone();
         let cycle = draft.cycle.clone();
         let new_path = dir.join("work").join("draft.new.json");
-
-        // Case 1: not yet published in the repo -> draft ticks for this meeting are deleted.
-        fs::write(&new_path, serde_json::to_vec(&draft.to_value()).unwrap()).unwrap();
-        lab.store
-            .set_task_done(&cycle, &cycle_store::draft_key(&mid, "i1"), true, None, 10)
-            .unwrap();
-        lab.store
-            .set_task_done(&cycle, "draft:other/i1", true, None, 10)
-            .unwrap();
-        let view = accept_new(lab.repos(), &dir).unwrap();
-        forget_unpublished_draft_ticks(
-            lab.repos(),
-            &view.draft.cycle,
-            &view.draft.meeting_id,
-            |c, p| {
-                lab.store
-                    .delete_task_completions_with_prefix(c, p)
-                    .map_err(Into::into)
-            },
-        );
-        let keys: Vec<String> = lab
-            .store
-            .list_task_completion_rows(&cycle)
+        let task_id = draft
+            .items
+            .iter()
+            .find(|i| i.item_type == ItemType::Task)
             .unwrap()
-            .into_iter()
-            .map(|c| c.task_key)
-            .collect();
-        assert_eq!(keys, ["draft:other/i1"]);
+            .id
+            .clone();
 
-        // Case 2: already published in the repo (meeting.json present) -> draft ticks are kept.
+        // The new draft has the same task under another id, next to a task that is new.
+        let renumbered = || {
+            let mut value = draft.to_value();
+            let items = value["items"].as_array_mut().unwrap();
+            let mut fresh = items
+                .iter()
+                .find(|i| i["id"] == task_id.as_str())
+                .unwrap()
+                .clone();
+            for i in items.iter_mut().filter(|i| i["id"] == task_id.as_str()) {
+                i["id"] = "i050".into();
+            }
+            fresh["id"] = task_id.as_str().into();
+            fresh["text"] = "A brand new task".into();
+            items.push(fresh);
+            serde_json::to_vec(&value).unwrap()
+        };
+        let seed = |at: i64| {
+            lab.store
+                .set_task_done(
+                    &cycle,
+                    &cycle_store::draft_key(&mid, &task_id),
+                    true,
+                    None,
+                    at,
+                )
+                .unwrap();
+            lab.store
+                .set_task_done(&cycle, "draft:other/i001", true, None, at)
+                .unwrap();
+        };
+        let rows = || {
+            let mut rows: Vec<(String, i64)> = lab
+                .store
+                .list_task_completion_rows(&cycle)
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.task_key, c.updated_unix_ms))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let accept = |dir: &Path| {
+            let old = DraftFiles::new(dir).load().ok();
+            let view = accept_new(lab.repos(), dir).unwrap();
+            let new = DraftFiles::new(dir).load().unwrap();
+            assert_eq!(new.meeting_id, view.draft.meeting_id);
+            remap_unpublished_draft_ticks(lab.repos(), old.as_ref(), &new, |c, p, m| {
+                lab.store
+                    .remap_task_completions(c, p, m)
+                    .map_err(Into::into)
+            });
+        };
+
+        // Case 1: not yet published in the repo -> the tick follows its task to the new id and
+        // keeps its time; the new task starts open; other meetings are untouched.
+        fs::write(&new_path, renumbered()).unwrap();
+        seed(10);
+        accept(&dir);
+        assert_eq!(
+            rows(),
+            [
+                (cycle_store::draft_key(&mid, "i050"), 10),
+                ("draft:other/i001".to_string(), 10),
+            ]
+        );
+
+        // Case 2: already published in the repo (meeting.json present) -> ticks stay as they are.
         let published = lab.repo().meetings_dir(&cycle).unwrap().join(&draft.date);
         fs::create_dir_all(&published).unwrap();
         fs::write(
@@ -2561,31 +2673,15 @@ mod tests {
         )
         .unwrap();
         fs::write(&new_path, serde_json::to_vec(&draft.to_value()).unwrap()).unwrap();
-        lab.store
-            .set_task_done(&cycle, &cycle_store::draft_key(&mid, "i1"), true, None, 20)
-            .unwrap();
-        let view = accept_new(lab.repos(), &dir).unwrap();
-        forget_unpublished_draft_ticks(
-            lab.repos(),
-            &view.draft.cycle,
-            &view.draft.meeting_id,
-            |c, p| {
-                lab.store
-                    .delete_task_completions_with_prefix(c, p)
-                    .map_err(Into::into)
-            },
-        );
-        let mut keys: Vec<String> = lab
-            .store
-            .list_task_completion_rows(&cycle)
-            .unwrap()
-            .into_iter()
-            .map(|c| c.task_key)
-            .collect();
-        keys.sort();
+        seed(20);
+        accept(&dir);
         assert_eq!(
-            keys,
-            [cycle_store::draft_key(&mid, "i1"), "draft:other/i1".into()]
+            rows(),
+            [
+                (cycle_store::draft_key(&mid, &task_id), 20),
+                (cycle_store::draft_key(&mid, "i050"), 10),
+                ("draft:other/i001".to_string(), 20),
+            ]
         );
     }
 
@@ -2669,7 +2765,7 @@ mod tests {
         )
         .unwrap();
         let completions = lab.store.list_task_completion_rows(&cycle).unwrap();
-        crate::briefing::apply_task_completions(&mut briefing, &completions);
+        crate::briefing::apply_task_completions(&mut briefing, &completions, None);
 
         let open_ids: Vec<&str> = briefing
             .groups
@@ -3220,5 +3316,28 @@ mod tests {
             DraftFiles::new(&dir).has_user_edits().unwrap(),
             edits_before
         );
+    }
+
+    #[test]
+    fn saving_a_report_override_keeps_the_first_generated_base_and_reset_removes_both() {
+        let (lab, dir) = lab_with_draft();
+        let work = dir.join("work");
+        let generated = work.join(REPORT_GENERATED_FILE);
+        let edited = work.join(REPORT_OVERRIDE_FILE);
+        let shown = load_view(lab.repos(), &dir).unwrap().report_markdown;
+        assert!(!generated.exists());
+
+        save_report_markdown_with_participants(lab.repos(), &[], &dir, "# Mine\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&generated).unwrap(), shown);
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "# Mine\n");
+
+        // A second save does not replace the base, even when the draft changed meanwhile.
+        std::fs::write(&generated, "first base").unwrap();
+        save_report_markdown_with_participants(lab.repos(), &[], &dir, "# Mine again\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&generated).unwrap(), "first base");
+
+        reset_report_markdown_with_participants(lab.repos(), &[], &dir).unwrap();
+        assert!(!generated.exists());
+        assert!(!edited.exists());
     }
 }

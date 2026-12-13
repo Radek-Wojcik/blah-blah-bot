@@ -239,6 +239,12 @@ impl PipelineRunner {
                         None => worker::ensure_environment(&settings.worker)?,
                     }
                 }
+                // The draft `reduce` is about to replace, to carry the ticks of its tasks over.
+                // `Err` is a draft that exists but cannot be read: its ticks are then left alone.
+                let old_draft = (stage == Stage::Reduce).then(|| {
+                    crate::draft::DraftFiles::new(&settings.meeting_root.join(&details.meeting.dir))
+                        .load_if_present()
+                });
                 tracing::info!(stage = stage.as_str(), step, "starting the worker");
                 let mut cfg = settings.worker.clone();
                 if let Some(resolve) = &self.key_resolver {
@@ -275,9 +281,22 @@ impl PipelineRunner {
                 if stage == Stage::Reduce {
                     let meeting_dir = settings.meeting_root.join(&details.meeting.dir);
                     // A draft that `reduce` wrote anew (no `draft.new.json` beside the edited
-                    // one) numbers its items from `i1` again: the local ticks of the old items
-                    // would land on different tasks.
-                    forget_draft_ticks(&self.store, self.cycles.as_deref(), &meeting_dir);
+                    // one) numbers its items from `i001` again: the local ticks move to the
+                    // new ids of the same tasks, the rest are dropped.
+                    match &old_draft {
+                        Some(Ok(old)) => remap_draft_ticks(
+                            &self.store,
+                            self.cycles.as_deref(),
+                            &meeting_dir,
+                            old.as_ref(),
+                        ),
+                        Some(Err(e)) => tracing::warn!(
+                            meeting = %meeting_id,
+                            error = %e,
+                            "the previous draft could not be read; keeping its ticks"
+                        ),
+                        None => {}
+                    }
                     let snapshot = match self.store.lock() {
                         Ok(store) => match voices::collect_speaker_sync_snapshot(
                             &store,
@@ -391,16 +410,19 @@ impl PipelineRunner {
     }
 }
 
-/// Deletes the local ticks (`draft:<meeting id>/...`) of the draft of `meeting_dir` when
-/// `reduce` replaced it and the meeting is not yet published in the project repository.
+/// Moves the local ticks (`draft:<meeting id>/<item>`) of the draft of `meeting_dir` to the new
+/// ids of the same tasks when `reduce` replaced it (`old` is the draft as it was before) and the
+/// meeting is not yet published in the project repository; the ticks of tasks that are gone are
+/// deleted. Done time and the meeting that closed a task move along with the tick.
 /// Nothing happens when the run left `draft.new.json` instead (the edited draft stays until the
 /// user accepts the new one), or when the meeting already has a `meeting.json` in the repository
 /// (its pre-publish ticks live only under `draft:<meeting id>/...` and are read as aliases).
 /// A failure is logged, never an error.
-fn forget_draft_ticks(
+fn remap_draft_ticks(
     store: &std::sync::Mutex<Store>,
     cycles: Option<&dyn CycleSource>,
     meeting_dir: &std::path::Path,
+    old: Option<&cycle_store::Draft>,
 ) {
     let files = crate::draft::DraftFiles::new(meeting_dir);
     if files.has_new_draft() {
@@ -432,17 +454,31 @@ fn forget_draft_ticks(
             }
         }
     }
+    let prefix = format!("draft:{}/", draft.meeting_id);
+    let map = remap_keys(&prefix, old, &draft);
     match store.lock() {
         Ok(store) => {
-            if let Err(e) = store.delete_task_completions_with_prefix(
-                &draft.cycle,
-                &format!("draft:{}/", draft.meeting_id),
-            ) {
-                tracing::warn!(error = %e, "could not forget the ticks of the replaced draft");
+            if let Err(e) = store.remap_task_completions(&draft.cycle, &prefix, &map) {
+                tracing::warn!(error = %e, "could not move the ticks of the replaced draft");
             }
         }
-        Err(_) => tracing::warn!("store lock poisoned while forgetting the ticks of a draft"),
+        Err(_) => tracing::warn!("store lock poisoned while moving the ticks of a draft"),
     }
+}
+
+/// The `(old key, new key)` pairs of the tasks of `old` that `new` has again.
+pub(crate) fn remap_keys(
+    prefix: &str,
+    old: Option<&cycle_store::Draft>,
+    new: &cycle_store::Draft,
+) -> Vec<(String, String)> {
+    old.map(|old| {
+        crate::draft::match_redrafted_tasks(old, new)
+            .into_iter()
+            .map(|(o, n)| (format!("{prefix}{o}"), format!("{prefix}{n}")))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// A finished `extract` in which every window was skipped (no valid answer from the model)
@@ -569,54 +605,101 @@ mod tests {
         "language":"en","mode":"fixed","template":null,"meeting_type":null,"sections":[],
         "summary":"","items":[],"warnings":[]}"#;
 
+    /// A draft with the given tasks `(id, text)`.
+    fn draft_with(tasks: &[(&str, &str)]) -> cycle_store::Draft {
+        let mut d = cycle_store::Draft::from_json_str(DRAFT).unwrap();
+        d.items = tasks
+            .iter()
+            .map(|(id, text)| {
+                let mut i = cycle_store::Draft::from_json_str(include_str!(
+                    "../../../worker/tests/fixtures/meeting.valid.json"
+                ))
+                .unwrap()
+                .items[1]
+                    .clone();
+                i.id = (*id).into();
+                i.text = (*text).into();
+                i.item_type = cycle_store::ItemType::Task;
+                i.assignee = None;
+                i.assignee_name = None;
+                i.source = None;
+                i
+            })
+            .collect();
+        d
+    }
+
     #[test]
-    fn a_replaced_draft_loses_its_local_ticks_and_a_kept_one_does_not() {
+    fn a_redraft_moves_ticks_to_the_same_tasks_and_drops_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        fs::write(work.join("draft.json"), DRAFT).unwrap();
+        let old = draft_with(&[("i001", "Order the cable"), ("i002", "Draw the diagram")]);
+        let new = draft_with(&[
+            ("i001", "Brand new"),
+            ("i002", "Order the cable"),
+            ("i003", "Draw the diagram"),
+        ]);
+        crate::draft::DraftFiles::new(dir.path())
+            .save(&new)
+            .unwrap();
         let store = Mutex::new(Store::open_in_memory().unwrap());
         let seed = || {
             let s = store.lock().unwrap();
-            for (cycle, key, done) in [
-                ("NOMAD", "draft:m1/i1", true),
-                ("NOMAD", "draft:m1/i2", false),
-                ("NOMAD", "draft:m2/i1", true),
-                ("NOMAD", "2026-11-06/i1", true),
-                ("OTHER", "draft:m1/i1", true),
+            for (cycle, key, done, at) in [
+                ("NOMAD", "draft:m1/i001", true, 11),
+                ("NOMAD", "draft:m1/i002", false, 22),
+                ("NOMAD", "draft:m1/i007", true, 33),
+                ("NOMAD", "draft:m2/i001", true, 44),
+                ("NOMAD", "2026-11-06/i001", true, 55),
+                ("OTHER", "draft:m1/i001", true, 66),
             ] {
-                s.set_task_done(cycle, key, done, None, 5).unwrap();
+                s.set_task_done(cycle, key, done, None, at).unwrap();
             }
         };
-        let keys = |cycle: &str| -> Vec<String> {
-            let mut keys: Vec<String> = store
+        let rows = |cycle: &str| -> Vec<(String, bool, i64)> {
+            let mut rows: Vec<_> = store
                 .lock()
                 .unwrap()
                 .list_task_completion_rows(cycle)
                 .unwrap()
                 .into_iter()
-                .map(|c| c.task_key)
+                .map(|c| (c.task_key, c.done, c.updated_unix_ms))
                 .collect();
-            keys.sort();
-            keys
+            rows.sort();
+            rows
         };
 
         // `reduce` left a newer draft next to the edited one: the old items stay, and so do
         // the ticks.
         seed();
-        fs::write(work.join("draft.new.json"), DRAFT).unwrap();
-        forget_draft_ticks(&store, None, dir.path());
-        assert_eq!(keys("NOMAD").len(), 4);
+        fs::write(work.join("draft.new.json"), "{}").unwrap();
+        remap_draft_ticks(&store, None, dir.path(), Some(&old));
+        assert_eq!(rows("NOMAD").len(), 5);
 
-        // `reduce` wrote the draft anew: the ticks of this meeting are gone, nothing else.
+        // `reduce` wrote the draft anew: the ticks follow their tasks to the new ids, the tick
+        // of a task that is gone is deleted, nothing else is touched.
         fs::remove_file(work.join("draft.new.json")).unwrap();
-        forget_draft_ticks(&store, None, dir.path());
-        assert_eq!(keys("NOMAD"), ["2026-11-06/i1", "draft:m2/i1"]);
-        assert_eq!(keys("OTHER"), ["draft:m1/i1"]);
+        remap_draft_ticks(&store, None, dir.path(), Some(&old));
+        assert_eq!(
+            rows("NOMAD"),
+            [
+                ("2026-11-06/i001".to_string(), true, 55),
+                ("draft:m1/i002".to_string(), true, 11),
+                ("draft:m1/i003".to_string(), false, 22),
+                ("draft:m2/i001".to_string(), true, 44),
+            ]
+        );
+        assert_eq!(rows("OTHER"), [("draft:m1/i001".to_string(), true, 66)]);
+
+        // Without the old draft nothing can be matched: the ticks are dropped.
+        seed();
+        remap_draft_ticks(&store, None, dir.path(), None);
+        assert_eq!(rows("NOMAD").len(), 2);
     }
 
     #[test]
-    fn forget_draft_ticks_keeps_ticks_when_meeting_is_already_in_repo() {
+    fn remap_draft_ticks_keeps_ticks_when_meeting_is_already_in_repo() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         fs::create_dir_all(&work).unwrap();
@@ -665,7 +748,7 @@ mod tests {
 
         // Not published yet: draft ticks for m1 are deleted.
         seed();
-        forget_draft_ticks(&store, Some(&source), dir.path());
+        remap_draft_ticks(&store, Some(&source), dir.path(), None);
         assert_eq!(keys(), ["draft:m2/i1"]);
 
         // Published in the repo (meeting.json present): draft ticks for m1 are kept.
@@ -673,7 +756,7 @@ mod tests {
         fs::create_dir_all(&published).unwrap();
         fs::write(published.join("meeting.json"), DRAFT).unwrap();
         seed();
-        forget_draft_ticks(&store, Some(&source), dir.path());
+        remap_draft_ticks(&store, Some(&source), dir.path(), None);
         assert_eq!(keys(), ["draft:m1/i1", "draft:m2/i1"]);
     }
 }
