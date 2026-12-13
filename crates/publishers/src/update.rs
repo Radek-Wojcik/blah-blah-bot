@@ -306,10 +306,10 @@ impl BusyReason {
     }
 }
 
-/// Whether any operation of the meeting is running (same rule as `flow::is_sending`, on an
-/// already loaded list of operations).
+/// Whether any operation of the meeting is running (the shared rule of
+/// [`crate::flow::ops_are_sending`], on an already loaded list of operations).
 pub fn is_sending(ops: &[OutboxOp]) -> bool {
-    ops.iter().any(|o| o.state == OpState::Running)
+    crate::flow::ops_are_sending(ops)
 }
 
 /// Checks D5 busy preconditions against the outbox operations of a meeting.

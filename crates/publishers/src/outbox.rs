@@ -231,6 +231,67 @@ fn meetings_path(ctx: &RepoContext) -> &str {
         })
 }
 
+/// The lines that link the issues that the operations of a meeting made (`Issues:` and a
+/// list, safe to post), deduplicated by issue number (the latest title wins when an issue
+/// was updated); empty when there are none yet. Used by both the real post and the preview.
+pub fn issue_links_text(ops: &[OutboxOp]) -> String {
+    issue_links_text_of(ops, None)
+}
+
+/// Like [`issue_links_text`], and with `only_items` only the issues of those task items (a
+/// task removed from the meeting does not keep its link in an update).
+pub fn issue_links_text_of(
+    ops: &[OutboxOp],
+    only_items: Option<&std::collections::HashSet<String>>,
+) -> String {
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    let mut lines: Vec<String> = Vec::new();
+    for op in ops
+        .iter()
+        .filter(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done)
+    {
+        if let Some(keep) = only_items {
+            let item = serde_json::from_str::<Value>(&op.payload)
+                .ok()
+                .and_then(|v| v.get("item_id").and_then(Value::as_str).map(String::from));
+            if !item.is_some_and(|id| keep.contains(&id)) {
+                continue;
+            }
+        }
+        let Some(result) = op
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<Value>(r).ok())
+        else {
+            continue;
+        };
+        let (Some(number), Some(url)) = (
+            result.get("number").and_then(Value::as_u64),
+            result.get("url").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let title: String = result
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .replace(['[', ']', '\n', '\r'], " ");
+        let title: String = title.chars().take(100).collect();
+        let line = format!("- [#{number} {}]({url})", title.trim());
+        if let Some(&idx) = seen.get(&number) {
+            lines[idx] = line;
+        } else {
+            seen.insert(number, lines.len());
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let text = format!("Issues:\n{}", lines.join("\n"));
+    cycle_store::neutralise_mentions(&cycle_store::defuse_discord_mentions(&text))
+}
+
 /// A failed Git publication as the outbox sees it: a transient one that is not just a remote
 /// that kept changing means the remote could not be reached.
 fn git_error(e: cycle_store::PublishError) -> OpError {
@@ -1225,54 +1286,7 @@ impl Dispatcher {
         only_items: Option<&std::collections::HashSet<String>>,
     ) -> Result<String, OpError> {
         let ops = self.with_store(|s| s.list_ops(Some(meeting_id)))?;
-        let mut seen: HashMap<u64, usize> = HashMap::new();
-        let mut lines: Vec<String> = Vec::new();
-        for op in ops
-            .iter()
-            .filter(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done)
-        {
-            if let Some(keep) = only_items {
-                let item = serde_json::from_str::<Value>(&op.payload)
-                    .ok()
-                    .and_then(|v| v.get("item_id").and_then(Value::as_str).map(String::from));
-                if !item.is_some_and(|id| keep.contains(&id)) {
-                    continue;
-                }
-            }
-            let Some(result) = op
-                .result
-                .as_deref()
-                .and_then(|r| serde_json::from_str::<Value>(r).ok())
-            else {
-                continue;
-            };
-            let (Some(number), Some(url)) = (
-                result.get("number").and_then(Value::as_u64),
-                result.get("url").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            let title: String = result
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .replace(['[', ']', '\n', '\r'], " ");
-            let title: String = title.chars().take(100).collect();
-            let line = format!("- [#{number} {}]({url})", title.trim());
-            if let Some(&idx) = seen.get(&number) {
-                lines[idx] = line;
-            } else {
-                seen.insert(number, lines.len());
-                lines.push(line);
-            }
-        }
-        if lines.is_empty() {
-            return Ok(String::new());
-        }
-        let text = format!("Issues:\n{}", lines.join("\n"));
-        Ok(cycle_store::neutralise_mentions(
-            &cycle_store::defuse_discord_mentions(&text),
-        ))
+        Ok(issue_links_text_of(&ops, only_items))
     }
 
     fn load_discord_inputs(
@@ -1303,11 +1317,7 @@ impl Dispatcher {
             .publication(op)?
             .and_then(|r| r.report_url)
             .unwrap_or_default();
-        let word = match draft.language {
-            cycle_store::Language::Pl => "Spotkanie",
-            cycle_store::Language::En => "Meeting",
-        };
-        let title = format!("{word} {} {}", draft.cycle, draft.date);
+        let title = discord::meeting_title(&draft);
         Ok((draft, template, report_link, title))
     }
 
@@ -1348,22 +1358,25 @@ impl Dispatcher {
             }
         }
         let report_attached = files.iter().any(|f| f.filename == "report.md");
-        let text = discord::render_text(&discord::TextSpec {
-            draft: &draft,
-            participants: &ctx.cycle.participants,
-            template_body: template.as_deref(),
-            title: &title,
-            report_link: &report_link,
-            issue_links: &links,
-            report_attached,
-        })
+        let (messages, skipped_files) = discord::meeting_messages(
+            &discord::TextSpec {
+                draft: &draft,
+                participants: &ctx.cycle.participants,
+                template_body: template.as_deref(),
+                title: &title,
+                report_link: &report_link,
+                issue_links: &links,
+                report_attached,
+            },
+            false,
+            files,
+        )
         .map_err(|issues| {
             OpError::permanent(format!(
                 "the Discord message cannot be rendered: {}",
                 issues.first().map_or_else(String::new, ToString::to_string)
             ))
         })?;
-        let plan = discord::build_plan(&text, Vec::new(), files, &ctx.cycle.participants);
         let start = op
             .result
             .as_deref()
@@ -1382,7 +1395,7 @@ impl Dispatcher {
         let report = discord::send_messages(
             &client,
             &hook,
-            &plan.messages,
+            &messages,
             start,
             &self.env.pacing(),
             &mut on_sent,
@@ -1393,14 +1406,14 @@ impl Dispatcher {
                 "{} ({} of {} messages sent)",
                 e.message,
                 f.sent,
-                plan.messages.len()
+                messages.len()
             );
             e
         })?;
         Ok(json!({
             "sent_chunks": report.sent,
-            "messages": plan.messages.len(),
-            "skipped_files": plan.skipped.len(),
+            "messages": messages.len(),
+            "skipped_files": skipped_files,
         }))
     }
 
@@ -1436,43 +1449,8 @@ impl Dispatcher {
             }
         }
         let report_attached = files.iter().any(|f| f.filename == "report.md");
-        let (all_messages, skipped_files) = if bot_cfg.thread {
-            let summary_text = discord::render_text(&discord::TextSpec {
-                draft: &draft,
-                participants: &ctx.cycle.participants,
-                template_body: template.as_deref(),
-                title: &title,
-                report_link: &report_link,
-                issue_links: "",
-                report_attached,
-            })
-            .map_err(|issues| {
-                OpError::permanent(format!(
-                    "the Discord message cannot be rendered: {}",
-                    issues.first().map_or_else(String::new, ToString::to_string)
-                ))
-            })?;
-            let summary_plan = discord::build_plan(
-                &summary_text,
-                Vec::new(),
-                Vec::new(),
-                &ctx.cycle.participants,
-            );
-            let thread_plan =
-                discord::build_plan(&links, Vec::new(), files, &ctx.cycle.participants);
-            let mut msgs = summary_plan.messages;
-            if msgs.is_empty() {
-                msgs.push(OutMessage {
-                    content: title.clone(),
-                    allowed_mentions: json!({"parse": []}),
-                    embeds: Vec::new(),
-                    files: Vec::new(),
-                });
-            }
-            msgs.extend(thread_plan.messages);
-            (msgs, thread_plan.skipped.len())
-        } else {
-            let text = discord::render_text(&discord::TextSpec {
+        let (all_messages, skipped_files) = discord::meeting_messages(
+            &discord::TextSpec {
                 draft: &draft,
                 participants: &ctx.cycle.participants,
                 template_body: template.as_deref(),
@@ -1480,16 +1458,16 @@ impl Dispatcher {
                 report_link: &report_link,
                 issue_links: &links,
                 report_attached,
-            })
-            .map_err(|issues| {
-                OpError::permanent(format!(
-                    "the Discord message cannot be rendered: {}",
-                    issues.first().map_or_else(String::new, ToString::to_string)
-                ))
-            })?;
-            let plan = discord::build_plan(&text, Vec::new(), files, &ctx.cycle.participants);
-            (plan.messages, plan.skipped.len())
-        };
+            },
+            bot_cfg.thread,
+            files,
+        )
+        .map_err(|issues| {
+            OpError::permanent(format!(
+                "the Discord message cannot be rendered: {}",
+                issues.first().map_or_else(String::new, ToString::to_string)
+            ))
+        })?;
 
         let existing_ref = self.with_store(|s| {
             s.get_external_ref(&op.meeting_id, RefTarget::Discord, DISCORD_POST_REF_KEY)
