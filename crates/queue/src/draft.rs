@@ -13,6 +13,7 @@
 //! the draft in memory and fail without changing anything. [`DraftFiles`] loads and saves
 //! the file; saving is atomic and refuses a document that does not validate.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -614,6 +615,16 @@ pub struct NewItem {
 /// Adds an item by hand: no source, marked as edited, certainty `stated` for the fields
 /// the user filled in and `unknown` for the others. Returns the new item's id.
 pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
+    add_item_reserving(draft, new, &HashSet::new())
+}
+
+/// Like [`add_item`], but never assigns an id present in `reserved` (for example, ids already
+/// frozen in a publish snapshot of the meeting).
+pub fn add_item_reserving(
+    draft: &mut Draft,
+    new: NewItem,
+    reserved: &HashSet<String>,
+) -> Result<String, DraftError> {
     if new.text.trim().is_empty() {
         return Err(DraftError::Invalid(
             "the text of an item cannot be empty".into(),
@@ -639,9 +650,10 @@ pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
         }
     }
     check_section(draft, new.section.as_deref())?;
-    let id = (1..)
+    let existing: HashSet<&str> = draft.items.iter().map(|i| i.id.as_str()).collect();
+    let id = (1u64..)
         .map(|n| format!("u{n:03}"))
-        .find(|id| !draft.items.iter().any(|i| &i.id == id))
+        .find(|id| !reserved.contains(id) && !existing.contains(id.as_str()))
         .expect("an unused id exists");
     let (assignee, assignees, assign_everyone) = if new.assign_everyone {
         (None, Vec::new(), true)
@@ -1271,6 +1283,54 @@ mod tests {
             ),
             Err(DraftError::NoSection(_))
         ));
+    }
+
+    #[test]
+    fn add_item_reserving_skips_reserved_and_existing_ids() {
+        let mut d = sectioned();
+        let make = |text: &str| NewItem {
+            item_type: ItemType::Task,
+            text: text.into(),
+            assignee: None,
+            assignees: Vec::new(),
+            assign_everyone: false,
+            due: None,
+            section: None,
+        };
+        let first = add_item(&mut d, make("First")).unwrap();
+        assert_eq!(first, "u001");
+        delete_item(&mut d, &first).unwrap();
+
+        // Reserving u001 prevents reuse after deletion.
+        let mut reserved = HashSet::from(["u001".to_string()]);
+        let second = add_item_reserving(&mut d, make("Second"), &reserved).unwrap();
+        assert_eq!(second, "u002");
+
+        // Reserving u001 + u003 while u002 is still in the draft jumps straight to u004.
+        reserved.insert("u003".to_string());
+        let third = add_item_reserving(&mut d, make("Third"), &reserved).unwrap();
+        assert_eq!(third, "u004");
+    }
+
+    #[test]
+    fn add_item_reserving_goes_past_three_digits() {
+        let mut d = sectioned();
+        let reserved: HashSet<String> = (1..1000).map(|n| format!("u{n:03}")).collect();
+        let id = add_item_reserving(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "Late".into(),
+                assignee: None,
+                assignees: Vec::new(),
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+            &reserved,
+        )
+        .unwrap();
+        assert_eq!(id, "u1000");
     }
 
     #[test]

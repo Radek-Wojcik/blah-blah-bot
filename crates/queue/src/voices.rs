@@ -1759,8 +1759,8 @@ pub struct SpeakerSyncSnapshot {
     /// project). Used for task assignment so a person outside the project is never matched to
     /// a participant of another project.
     pub cycle_participants: Vec<ParticipantInfo>,
-    /// The meeting has operations that were sent or are in flight, so its draft is read-only
-    /// and must not be rewritten (conservative: also true for unpushed local commits).
+    /// An outbox operation of the meeting is sending right now (or the operations cannot be
+    /// read), so the draft must not be rewritten. A published meeting is not held back.
     pub draft_locked: bool,
 }
 
@@ -1813,10 +1813,7 @@ pub fn collect_speaker_sync_snapshot(
         meeting_cycle_participants(store, meeting_id, &meeting_dir, &participants);
     let draft_locked = store
         .list_ops(Some(meeting_id))
-        .map(|ops| {
-            ops.iter()
-                .any(|o| matches!(o.state, store::OpState::Running | store::OpState::Done))
-        })
+        .map(|ops| ops.iter().any(|o| o.state == store::OpState::Running))
         .unwrap_or(true);
     Ok(Some(SpeakerSyncSnapshot {
         meeting_id: meeting_id.to_string(),
@@ -4595,7 +4592,7 @@ mod tests {
             "Alice Example spoke again."
         );
 
-        // Locked (an operation is in flight): nothing is rewritten.
+        // Published (done) but not sending: the names still persist.
         write_sync_test_draft(&m_dir, &draft);
         s.enqueue_op(
             &store::NewOp {
@@ -4603,6 +4600,29 @@ mod tests {
                 target: store::OutboxTarget::Discord,
                 kind: store::OutboxKind::PostDiscord,
                 op_key: "discord".into(),
+                payload: "{}".into(),
+                after_op_key: None,
+            },
+            1,
+        )
+        .unwrap();
+        let op = s.claim_next_op(5, &[]).unwrap().unwrap();
+        s.complete_op(op.id, "{}", 6).unwrap();
+        let snap = collect_speaker_sync_snapshot(&s, "m1", &root)
+            .unwrap()
+            .unwrap();
+        assert!(!snap.draft_locked);
+        apply_speaker_sync_files(&snap, &[]).unwrap();
+        assert_eq!(files.load().unwrap().summary, "Alice Example spoke.");
+
+        // Sending (an operation is in flight): nothing is rewritten.
+        write_sync_test_draft(&m_dir, &draft);
+        s.enqueue_op(
+            &store::NewOp {
+                meeting_id: "m1".into(),
+                target: store::OutboxTarget::Discord,
+                kind: store::OutboxKind::PostDiscord,
+                op_key: "discord2".into(),
                 payload: "{}".into(),
                 after_op_key: None,
             },

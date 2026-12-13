@@ -232,9 +232,10 @@ pub struct DraftView {
     /// `report_markdown` is the text the user edited by hand: it no longer follows edits of
     /// the items, the sections or the report mode until it is reset to the generated report.
     pub report_edited: bool,
-    /// The draft is read-only: the meeting is published, or operations for it are queued.
-    /// Cancelling them in the outbox unlocks it.
+    /// The draft is read-only right now because an outbox operation of the meeting is running.
     pub locked: bool,
+    /// The meeting has been published (or is currently being published).
+    pub published: bool,
 }
 
 fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
@@ -309,8 +310,20 @@ pub fn ensure_draft_unlocked(store: &Store, meeting_id: &str) -> IpcResult<()> {
     }
 }
 
-/// [`ensure_draft_idle`] and [`ensure_draft_unlocked`] for the command layer: every command
-/// that changes the draft starts with it.
+/// `busy` while `extract` or `reduce` is running, or `publishing_now` while an outbox operation
+/// of the meeting is currently running (sending). Published meetings stay editable once sending
+/// has finished.
+pub fn ensure_draft_editable(store: &Store, meeting_id: &str) -> IpcResult<()> {
+    ensure_draft_idle(store, meeting_id)?;
+    match publishers::flow::sending_reason(store, meeting_id)? {
+        Some(why) => Err(IpcError::new("publishing_now", why)),
+        None => Ok(()),
+    }
+}
+
+/// [`ensure_draft_idle`] and [`ensure_draft_unlocked`] for the command layer: commands that stay
+/// read-only once a meeting has been published (status decisions/proposals, accept/discard new
+/// draft).
 fn idle(state: &AppState, meeting_id: &str) -> IpcResult<()> {
     state.with_store_ipc(|s| {
         ensure_draft_idle(s, meeting_id)?;
@@ -560,22 +573,26 @@ fn resolve_view_source_speakers_with_store(
     Ok(())
 }
 
-/// The view with its `locked` flag, `skip_tasks` filtering, and resolved source speaker names.
+/// The view with its `locked` (sending) and `published` flags, `skip_tasks` filtering, and
+/// resolved source speaker names.
 fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResult<DraftView> {
     let dir = meeting_dir(state, meeting_id).ok();
     let root = state.recordings_root().ok();
-    let (locked, skip_tasks, voices, participants, bundle) = state.with_store(|s| {
-        let locked = publishers::flow::is_locked(s, meeting_id)?;
+    let (locked, published, skip_tasks, voices, participants, bundle) = state.with_store(|s| {
+        let ops = s.list_ops(Some(meeting_id))?;
+        let locked = publishers::flow::ops_are_sending(&ops);
+        let published = publishers::flow::ops_lock_draft(&ops);
         let skip_tasks = s.meeting_skip_tasks(meeting_id)?;
         let voices = s.list_meeting_voices(meeting_id)?;
         let participants = s.list_participants()?;
         let bundle = root
             .as_deref()
             .and_then(|r| crate::speaker_commands::collect_meeting_sync_bundle(s, meeting_id, r));
-        Ok::<_, store::StoreError>((locked, skip_tasks, voices, participants, bundle))
+        Ok::<_, store::StoreError>((locked, published, skip_tasks, voices, participants, bundle))
     })?;
-    // Names are applied in memory (nothing is written), so a locked draft shows the current
-    // speaker names too while the published data stays as it was sent.
+    // Names are applied in memory here; while nothing is sending they are also persisted to
+    // `work/draft.json` by the speaker sync, and what was sent stays in `work/publish/<n>`. During
+    // sending the file is left alone and the view still shows the current names.
     if let (Some(bundle), Some(d)) = (bundle.as_ref(), dir.as_deref()) {
         let files = DraftFiles::new(d);
         if let Ok(mut draft) = files.load() {
@@ -620,6 +637,7 @@ fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResu
         }
     }
     view.locked = locked;
+    view.published = published;
     apply_source_speakers_from_voices(&mut view, &voices, &participants, dir.as_deref());
     Ok(view)
 }
@@ -906,6 +924,7 @@ fn view_of_with_participants(
         transcript_present: meeting_dir.join("work").join("transcript.json").is_file(),
         report_warning,
         locked: false,
+        published: false,
     })
 }
 
@@ -960,6 +979,9 @@ pub fn load_view_with_store(
         queue::draft::filter_tasks_from_draft(&mut draft);
     }
     let mut view = view_of_with_participants(repos, &store_people, meeting_dir, &draft, &files)?;
+    let ops = store.list_ops(Some(&meeting_id))?;
+    view.locked = publishers::flow::ops_are_sending(&ops);
+    view.published = publishers::flow::ops_lock_draft(&ops);
     resolve_view_source_speakers_with_store(
         store,
         &meeting_id,
@@ -1111,18 +1133,154 @@ pub fn delete_item(
     delete_item_with_participants(repos, &[], meeting_dir, item_id)
 }
 
+/// The part of `work/publish/<n>/meeting.json` that matters for id reservation. Strict on
+/// purpose: a snapshot that does not look like this cannot be trusted to list its ids.
+#[derive(Deserialize)]
+struct SnapshotIds {
+    items: Vec<SnapshotItemId>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotItemId {
+    id: String,
+}
+
+fn reservation_error(what: &str, path: &Path, e: impl std::fmt::Display) -> IpcError {
+    IpcError::new(
+        "io",
+        format!(
+            "could not read {what} ({}) to keep published item ids unique: {e}",
+            path.display()
+        ),
+    )
+}
+
+/// Item ids frozen in any publish snapshot of the meeting (`work/publish/*/meeting.json`).
+/// Reusing a deleted published id would overwrite its issue, Notion page or completion tick.
+/// Fails closed: only a missing snapshot folder (or a snapshot folder without `meeting.json`)
+/// means "nothing frozen"; any other read or parse error is returned.
+pub(crate) fn snapshot_item_ids(meeting_dir: &Path) -> IpcResult<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let base = meeting_dir.join(publishers::flow::SNAPSHOT_DIR);
+    let entries = match std::fs::read_dir(&base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+        Err(e) => return Err(reservation_error("the publish snapshots", &base, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| reservation_error("the publish snapshots", &base, e))?;
+        let is_dir = entry
+            .file_type()
+            .map_err(|e| reservation_error("a publish snapshot", &entry.path(), e))?
+            .is_dir();
+        if !is_dir {
+            continue;
+        }
+        let path = entry.path().join("meeting.json");
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(reservation_error("a publish snapshot", &path, e)),
+        };
+        let parsed: SnapshotIds = serde_json::from_str(&raw)
+            .map_err(|e| reservation_error("a publish snapshot", &path, e))?;
+        ids.extend(
+            parsed
+                .items
+                .into_iter()
+                .map(|i| i.id)
+                .filter(|i| !i.is_empty()),
+        );
+    }
+    Ok(ids)
+}
+
+/// The item id an outbox operation key refers to: `issue:<id>`, `issue-update:<n>:<id>`,
+/// `notion:<id>` and `notion:<id>:r<n>`.
+fn item_id_of_op_key(op_key: &str) -> Option<&str> {
+    let mut parts = op_key.split(':');
+    let id = match parts.next()? {
+        "issue" | "notion" => parts.next()?,
+        "issue-update" => {
+            parts.next()?;
+            parts.next()?
+        }
+        _ => return None,
+    };
+    (!id.is_empty()).then_some(id)
+}
+
+/// Item ids the store knows for the meeting from what was sent: outbox operation keys (all
+/// states, so cancelled and failed ones count too) and Notion references. These outlive the
+/// snapshot folders, and a Notion re-export sends the current draft without freezing a snapshot.
+pub(crate) fn store_item_ids(store: &Store, meeting_id: &str) -> IpcResult<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for op in store.list_ops(Some(meeting_id))? {
+        if let Some(id) = item_id_of_op_key(&op.op_key) {
+            ids.insert(id.to_string());
+        }
+    }
+    for r in store.list_external_refs(meeting_id)? {
+        if let Some(id) = r.ref_key.strip_prefix("task:") {
+            ids.insert(id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// Every item id that must not be handed out again for the meeting: frozen in a snapshot or
+/// known to the store from what was sent.
+pub(crate) fn reserved_item_ids(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> IpcResult<HashSet<String>> {
+    let mut ids = snapshot_item_ids(meeting_dir)?;
+    ids.extend(store_item_ids(store, meeting_id)?);
+    Ok(ids)
+}
+
+/// Runs an edit of the draft with the store locked by the caller: the check that nothing is
+/// extracting or sending and the edit itself are one step. Publishing freezes the draft and
+/// the outbox worker claims operations under the same store lock, so an edit never overlaps
+/// with them, and two edits of a meeting never overlap with each other.
+pub(crate) fn guarded<T>(
+    store: &Store,
+    meeting_id: &str,
+    edit: impl FnOnce(&Store, &[ParticipantInfo]) -> IpcResult<T>,
+) -> IpcResult<T> {
+    ensure_draft_editable(store, meeting_id)?;
+    let people = store.list_participants()?;
+    edit(store, &people)
+}
+
+/// Adds an item by hand (see [`guarded`]); the id is never one that was published.
+pub fn add_item_in_store(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+    item: NewItemDto,
+) -> IpcResult<DraftView> {
+    guarded(store, meeting_id, |s, people| {
+        let reserved = reserved_item_ids(s, meeting_id, meeting_dir)?;
+        add_item_with_participants(repos, people, meeting_dir, item, &reserved)
+    })
+}
+
 pub fn add_item_with_participants(
     repos: &[CycleRepoSetting],
     store_people: &[ParticipantInfo],
     meeting_dir: &Path,
     item: NewItemDto,
+    reserved: &HashSet<String>,
 ) -> IpcResult<DraftView> {
     check_assignee(repos, meeting_dir, item.assignee.as_deref())?;
     for who in &item.assignees {
         check_assignee(repos, meeting_dir, Some(who))?;
     }
     edit_with_participants(repos, store_people, meeting_dir, |d| {
-        ops::add_item(
+        ops::add_item_reserving(
             d,
             NewItem {
                 item_type: item.item_type,
@@ -1133,6 +1291,7 @@ pub fn add_item_with_participants(
                 due: item.due,
                 section: item.section,
             },
+            reserved,
         )
         .map(|_| ())
     })
@@ -1144,7 +1303,8 @@ pub fn add_item(
     meeting_dir: &Path,
     item: NewItemDto,
 ) -> IpcResult<DraftView> {
-    add_item_with_participants(repos, &[], meeting_dir, item)
+    let reserved = snapshot_item_ids(meeting_dir)?;
+    add_item_with_participants(repos, &[], meeting_dir, item, &reserved)
 }
 
 /// Decides a status change. `comment` is the text posted with it: `None` leaves it as it is
@@ -1612,15 +1772,12 @@ pub fn update_draft_item(
     patch: ItemPatchDto,
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
-    idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = update_item_checked_with_participants(
-        &state.cycle_repos(),
-        &store_people,
-        &dir,
-        &item_id,
-        patch,
-    );
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| {
+        guarded(s, &meeting_id, |_, people| {
+            update_item_checked_with_participants(&repos, people, &dir, &item_id, patch)
+        })
+    });
     after(&app, &meeting_id, view)
 }
 
@@ -1634,16 +1791,19 @@ pub fn move_draft_item(
     before_item_id: Option<String>,
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
-    idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = move_item_with_participants(
-        &state.cycle_repos(),
-        &store_people,
-        &dir,
-        &item_id,
-        section_id.as_deref(),
-        before_item_id.as_deref(),
-    );
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| {
+        guarded(s, &meeting_id, |_, people| {
+            move_item_with_participants(
+                &repos,
+                people,
+                &dir,
+                &item_id,
+                section_id.as_deref(),
+                before_item_id.as_deref(),
+            )
+        })
+    });
     after(&app, &meeting_id, view)
 }
 
@@ -1655,9 +1815,12 @@ pub fn delete_draft_item(
     item_id: String,
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
-    idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = delete_item_with_participants(&state.cycle_repos(), &store_people, &dir, &item_id);
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| {
+        guarded(s, &meeting_id, |_, people| {
+            delete_item_with_participants(&repos, people, &dir, &item_id)
+        })
+    });
     if let Ok(v) = &view {
         forget_deleted_item_tick(&v.draft.cycle, &v.draft.meeting_id, &item_id, |c, k| {
             state.with_store(|s| s.delete_task_completion(c, k))
@@ -1674,9 +1837,8 @@ pub fn add_draft_item(
     item: NewItemDto,
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
-    idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = add_item_with_participants(&state.cycle_repos(), &store_people, &dir, item);
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| add_item_in_store(&repos, s, &meeting_id, &dir, item));
     after(&app, &meeting_id, view)
 }
 
@@ -1688,9 +1850,12 @@ pub fn set_draft_sections(
     sections: Vec<SectionDto>,
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
-    idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = set_sections_with_participants(&state.cycle_repos(), &store_people, &dir, sections);
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| {
+        guarded(s, &meeting_id, |_, people| {
+            set_sections_with_participants(&repos, people, &dir, sections)
+        })
+    });
     if view.is_ok() {
         let _ = app.emit(crate::cycle_commands::EVENT_CYCLES, ());
     }
@@ -1707,10 +1872,11 @@ pub fn set_report_mode(
     meeting_type: Option<String>,
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
-    idle(&state, &meeting_id)?;
     let repos = state.cycle_repos();
     let view = state.with_store_ipc(|s| {
-        change_report_mode(&repos, s, &meeting_id, &dir, &mode, template, meeting_type)
+        guarded(s, &meeting_id, |s, _| {
+            change_report_mode(&repos, s, &meeting_id, &dir, &mode, template, meeting_type)
+        })
     });
     after(&app, &meeting_id, view)
 }
@@ -1869,16 +2035,15 @@ pub fn save_report_markdown(
     meeting_id: String,
     markdown: String,
 ) -> IpcResult<DraftView> {
-    state.with_store_ipc(|s| ensure_draft_idle(s, &meeting_id))?;
     let dir = meeting_dir(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = save_report_markdown_with_participants(
-        &state.cycle_repos(),
-        &store_people,
-        &dir,
-        &markdown,
-    )
-    .and_then(|v| with_lock(&state, &meeting_id, v));
+    let repos = state.cycle_repos();
+    let view = state
+        .with_store_ipc(|s| {
+            guarded(s, &meeting_id, |_, people| {
+                save_report_markdown_with_participants(&repos, people, &dir, &markdown)
+            })
+        })
+        .and_then(|v| with_lock(&state, &meeting_id, v));
     // The answer carries the view and nothing else shows the report text, so the other views
     // are not told (no `draft-changed` for every autosave); the local export still follows.
     if view.is_ok() {
@@ -1896,10 +2061,13 @@ pub fn reset_report_markdown(
     state: State<'_, AppState>,
     meeting_id: String,
 ) -> IpcResult<DraftView> {
-    state.with_store_ipc(|s| ensure_draft_idle(s, &meeting_id))?;
     let dir = meeting_dir(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = reset_report_markdown_with_participants(&state.cycle_repos(), &store_people, &dir);
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| {
+        guarded(s, &meeting_id, |_, people| {
+            reset_report_markdown_with_participants(&repos, people, &dir)
+        })
+    });
     after(&app, &meeting_id, view)
 }
 
@@ -3339,5 +3507,392 @@ mod tests {
         reset_report_markdown_with_participants(lab.repos(), &[], &dir).unwrap();
         assert!(!generated.exists());
         assert!(!edited.exists());
+    }
+
+    #[test]
+    fn published_meeting_allows_item_section_mode_edits_but_refuses_while_running_and_status_stays_locked(
+    ) {
+        let (lab, dir) = lab_with_draft();
+        let mid = "20261116-100000";
+
+        // Before publishing: unlocked and unpublished.
+        ensure_draft_editable(&lab.store, mid).unwrap();
+        ensure_draft_unlocked(&lab.store, mid).unwrap();
+        let initial = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert!(!initial.locked && !initial.published);
+
+        // Enqueue a commit op (Queued): still editable and not yet published.
+        let (op, _) = lab
+            .store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: mid.into(),
+                    target: store::OutboxTarget::Github,
+                    op_key: "commit".into(),
+                    kind: store::OutboxKind::CommitMeeting,
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                10,
+            )
+            .unwrap();
+        ensure_draft_editable(&lab.store, mid).unwrap();
+        ensure_draft_unlocked(&lab.store, mid).unwrap();
+
+        // While Running: editable is refused with `publishing_now`, view is locked and published.
+        let claimed = lab.store.claim_next_op(11, &[]).unwrap().unwrap();
+        assert_eq!(claimed.id, op.id);
+        let err = ensure_draft_editable(&lab.store, mid).unwrap_err();
+        assert_eq!(err.code, "publishing_now");
+        assert!(err.message.contains("wait until sending finishes"), "{err}");
+        let sending_view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert!(sending_view.locked && sending_view.published);
+
+        // Once Done (pushed: true): editable succeeds, view is unlocked but published.
+        lab.store
+            .complete_op(op.id, r#"{"pushed":true}"#, 12)
+            .unwrap();
+        ensure_draft_editable(&lab.store, mid).unwrap();
+        let published_view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert!(!published_view.locked);
+        assert!(published_view.published);
+
+        // Status decisions / proposals / accept-discard still use `ensure_draft_unlocked` -> `published`.
+        let status_err = ensure_draft_unlocked(&lab.store, mid).unwrap_err();
+        assert_eq!(status_err.code, "published");
+
+        // Item edit, add item, sections edit, and report mode change work after publish.
+        let edited = update_item_checked(
+            lab.repos(),
+            &dir,
+            "i001",
+            ItemPatchDto {
+                assignee: Some(Some("sam".into())),
+                ..ItemPatchDto::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.draft.items[0].assignee.as_deref(), Some("sam"));
+
+        let added = add_item(
+            lab.repos(),
+            &dir,
+            NewItemDto {
+                item_type: ItemType::Task,
+                text: "Follow up after publish".into(),
+                assignee: Some("alex".into()),
+                assignees: vec![],
+                assign_everyone: false,
+                due: None,
+                section: Some("hardware".into()),
+            },
+        )
+        .unwrap();
+        assert!(added
+            .draft
+            .items
+            .iter()
+            .any(|i| i.text == "Follow up after publish"));
+
+        let sectioned = set_sections(
+            lab.repos(),
+            &dir,
+            vec![
+                SectionDto {
+                    id: "hardware".into(),
+                    title: "Mechanics".into(),
+                    description: String::new(),
+                },
+                SectionDto {
+                    id: String::new(),
+                    title: "Follow-ups".into(),
+                    description: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(sectioned.draft.sections.len(), 2);
+
+        let moded =
+            change_report_mode(lab.repos(), &lab.store, mid, &dir, "fixed", None, None).unwrap();
+        assert_eq!(moded.draft.mode, ReportMode::Fixed);
+
+        // While extract/reduce runs, `ensure_draft_editable` still refuses with `busy`.
+        let names: Vec<&str> = queue::STAGES.iter().map(|s| s.as_str()).collect();
+        lab.store.create_job(mid, &names, "{}", 20).unwrap();
+        lab.store
+            .set_stage_status(mid, "reduce", store::StageStatus::Running, None, 21)
+            .unwrap();
+        assert_eq!(
+            ensure_draft_editable(&lab.store, mid).unwrap_err().code,
+            "busy"
+        );
+    }
+
+    #[test]
+    fn add_item_after_deleting_a_published_item_gets_a_fresh_id() {
+        let (lab, dir) = lab_with_draft();
+        let make = |text: &str| NewItemDto {
+            item_type: ItemType::Task,
+            text: text.into(),
+            assignee: Some("alex".into()),
+            assignees: vec![],
+            assign_everyone: false,
+            due: None,
+            section: Some("hardware".into()),
+        };
+
+        // Add u001 and freeze snapshot 1.
+        let v1 = add_item(lab.repos(), &dir, make("Published task 1")).unwrap();
+        let u001 = v1.draft.items.last().unwrap().id.clone();
+        assert_eq!(u001, "u001");
+        let draft1 = DraftFiles::new(&dir).load().unwrap();
+        publishers::flow::freeze(
+            &dir,
+            &publishers::flow::SnapshotInput {
+                draft: &draft1,
+                report_md: "# Report 1\n",
+                transcript_md: None,
+                images: &[],
+            },
+        )
+        .unwrap();
+
+        // Add u002 and freeze snapshot 2.
+        let v2 = add_item(lab.repos(), &dir, make("Published task 2")).unwrap();
+        let u002 = v2.draft.items.last().unwrap().id.clone();
+        assert_eq!(u002, "u002");
+        let draft2 = DraftFiles::new(&dir).load().unwrap();
+        publishers::flow::freeze(
+            &dir,
+            &publishers::flow::SnapshotInput {
+                draft: &draft2,
+                report_md: "# Report 2\n",
+                transcript_md: None,
+                images: &[],
+            },
+        )
+        .unwrap();
+
+        // A stray file next to the snapshot folders and a folder without `meeting.json` are
+        // not snapshots and do not block reservation.
+        fs::write(
+            dir.join(publishers::flow::SNAPSHOT_DIR).join("stray.txt"),
+            "x",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join(publishers::flow::SNAPSHOT_DIR).join("empty")).unwrap();
+
+        // Delete both published items from the draft.
+        delete_item(lab.repos(), &dir, "u001").unwrap();
+        delete_item(lab.repos(), &dir, "u002").unwrap();
+
+        // Adding a new item must skip both u001 and u002 and assign u003.
+        let v3 = add_item(lab.repos(), &dir, make("Fresh task after delete")).unwrap();
+        let fresh = v3.draft.items.last().unwrap();
+        assert_eq!(fresh.id, "u003");
+    }
+
+    fn running_op(lab: &Lab, mid: &str, key: &str) -> i64 {
+        let (op, _) = lab
+            .store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: mid.into(),
+                    target: store::OutboxTarget::Github,
+                    op_key: key.into(),
+                    kind: store::OutboxKind::CommitMeeting,
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                10,
+            )
+            .unwrap();
+        lab.store.claim_next_op(11, &[]).unwrap().unwrap();
+        op.id
+    }
+
+    fn new_task(text: &str) -> NewItemDto {
+        NewItemDto {
+            item_type: ItemType::Task,
+            text: text.into(),
+            assignee: Some("alex".into()),
+            assignees: vec![],
+            assign_everyone: false,
+            due: None,
+            section: Some("hardware".into()),
+        }
+    }
+
+    #[test]
+    fn reserved_ids_fail_closed_on_unreadable_or_malformed_snapshots() {
+        let (lab, dir) = lab_with_draft();
+        let mid = "20261116-100000";
+        let base = dir.join(publishers::flow::SNAPSHOT_DIR);
+
+        // No snapshot folder at all: nothing is reserved.
+        assert!(snapshot_item_ids(&dir).unwrap().is_empty());
+
+        let before = fs::read_to_string(dir.join("work").join("draft.json")).unwrap();
+        for bad in [
+            "{not valid json",
+            "{\"items\": 5}",
+            "{}",
+            "{\"items\": [{}]}",
+        ] {
+            fs::create_dir_all(base.join("1")).unwrap();
+            fs::write(base.join("1").join("meeting.json"), bad).unwrap();
+            assert_eq!(snapshot_item_ids(&dir).unwrap_err().code, "io", "{bad}");
+            let err =
+                add_item_in_store(lab.repos(), &lab.store, mid, &dir, new_task("T")).unwrap_err();
+            assert_eq!(err.code, "io", "{bad}");
+            assert_eq!(
+                fs::read_to_string(dir.join("work").join("draft.json")).unwrap(),
+                before,
+                "a refused add writes nothing"
+            );
+        }
+
+        // The snapshot folder cannot be listed (it is a file): an error, not an empty set.
+        fs::remove_dir_all(&base).unwrap();
+        fs::write(&base, "not a folder").unwrap();
+        assert_eq!(snapshot_item_ids(&dir).unwrap_err().code, "io");
+        fs::remove_file(&base).unwrap();
+        assert!(snapshot_item_ids(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn store_known_item_ids_are_never_reused_even_without_snapshots() {
+        let (lab, dir) = lab_with_draft();
+        let mid = "20261116-100000";
+        for (n, key) in [
+            "issue:u001",
+            "issue-update:2:u002",
+            "notion:u003:r1",
+            "commit",
+            "discord",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            lab.store
+                .enqueue_op(
+                    &store::NewOp {
+                        meeting_id: mid.into(),
+                        target: store::OutboxTarget::Github,
+                        op_key: key.into(),
+                        kind: store::OutboxKind::CommitMeeting,
+                        payload: "{}".into(),
+                        after_op_key: None,
+                    },
+                    n as i64,
+                )
+                .unwrap();
+        }
+        lab.store
+            .put_external_ref(&store::ExternalRef {
+                meeting_id: mid.into(),
+                target: store::RefTarget::Notion,
+                ref_key: "task:u004".into(),
+                external_id: "page".into(),
+                url: None,
+                extra: "{}".into(),
+                updated_unix_ms: 1,
+            })
+            .unwrap();
+        let ids = reserved_item_ids(&lab.store, mid, &dir).unwrap();
+        assert_eq!(
+            ids,
+            ["u001", "u002", "u003", "u004"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        let view =
+            add_item_in_store(lab.repos(), &lab.store, mid, &dir, new_task("Fresh")).unwrap();
+        assert_eq!(view.draft.items.last().unwrap().id, "u005");
+        assert_eq!(item_id_of_op_key("status:p1"), None);
+    }
+
+    #[test]
+    fn guarded_edits_are_refused_while_sending_and_allowed_after_publication() {
+        let (lab, dir) = lab_with_draft();
+        let mid = "20261116-100000";
+        let repos = lab.repos();
+        let op = running_op(&lab, mid, "commit");
+        let before = fs::read_to_string(dir.join("work").join("draft.json")).unwrap();
+
+        let refused = |r: IpcResult<DraftView>| {
+            assert_eq!(r.unwrap_err().code, "publishing_now");
+        };
+        refused(guarded(&lab.store, mid, |_, p| {
+            update_item_checked_with_participants(
+                repos,
+                p,
+                &dir,
+                "i001",
+                ItemPatchDto {
+                    text: Some("x".into()),
+                    ..ItemPatchDto::default()
+                },
+            )
+        }));
+        refused(guarded(&lab.store, mid, |_, p| {
+            move_item_with_participants(repos, p, &dir, "i001", None, None)
+        }));
+        refused(guarded(&lab.store, mid, |_, p| {
+            delete_item_with_participants(repos, p, &dir, "i001")
+        }));
+        refused(guarded(&lab.store, mid, |_, p| {
+            set_sections_with_participants(repos, p, &dir, vec![])
+        }));
+        refused(guarded(&lab.store, mid, |s, _| {
+            change_report_mode(repos, s, mid, &dir, "fixed", None, None)
+        }));
+        refused(guarded(&lab.store, mid, |_, p| {
+            save_report_markdown_with_participants(repos, p, &dir, "# Mine\n")
+        }));
+        refused(guarded(&lab.store, mid, |_, p| {
+            reset_report_markdown_with_participants(repos, p, &dir)
+        }));
+        refused(add_item_in_store(
+            repos,
+            &lab.store,
+            mid,
+            &dir,
+            new_task("T"),
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.join("work").join("draft.json")).unwrap(),
+            before
+        );
+
+        // Sending finished: the meeting is published and still editable.
+        lab.store.complete_op(op, r#"{"pushed":true}"#, 12).unwrap();
+        assert!(publishers::flow::is_locked(&lab.store, mid).unwrap());
+        guarded(&lab.store, mid, |_, p| {
+            update_item_checked_with_participants(
+                repos,
+                p,
+                &dir,
+                "i001",
+                ItemPatchDto {
+                    text: Some("Edited after publication".into()),
+                    ..ItemPatchDto::default()
+                },
+            )
+        })
+        .unwrap();
+        guarded(&lab.store, mid, |_, p| {
+            save_report_markdown_with_participants(repos, p, &dir, "# Mine\n")
+        })
+        .unwrap();
+        let view = add_item_in_store(repos, &lab.store, mid, &dir, new_task("T")).unwrap();
+        assert!(view.draft.items.iter().any(|i| i.text == "T"));
+        let saved = DraftFiles::new(&dir).load().unwrap();
+        assert!(saved
+            .items
+            .iter()
+            .any(|i| i.text == "Edited after publication"));
     }
 }
