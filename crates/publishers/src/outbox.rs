@@ -50,6 +50,7 @@ use crate::plan::{
     apply_topics, issue_key, notion_ref_key, CommitPayload, DiscordBotPayload, DiscordPayload,
     GithubIdentity, IssuePayload, NotionPayload, StatusPayload, DISCORD_POST_REF_KEY,
 };
+use crate::update::DiscordUpdatePayload;
 use crate::webhook::Webhook;
 
 /// How long a visibility answer is trusted.
@@ -231,13 +232,32 @@ fn meetings_path(ctx: &RepoContext) -> &str {
 }
 
 /// The lines that link the issues that the operations of a meeting made (`Issues:` and a
-/// list, safe to post); empty when there are none yet.
+/// list, safe to post), deduplicated by issue number (the latest title wins when an issue
+/// was updated); empty when there are none yet. Used by both the real post and the preview.
 pub fn issue_links_text(ops: &[OutboxOp]) -> String {
-    let mut lines = Vec::new();
+    issue_links_text_of(ops, None)
+}
+
+/// Like [`issue_links_text`], and with `only_items` only the issues of those task items (a
+/// task removed from the meeting does not keep its link in an update).
+pub fn issue_links_text_of(
+    ops: &[OutboxOp],
+    only_items: Option<&std::collections::HashSet<String>>,
+) -> String {
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    let mut lines: Vec<String> = Vec::new();
     for op in ops
         .iter()
         .filter(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done)
     {
+        if let Some(keep) = only_items {
+            let item = serde_json::from_str::<Value>(&op.payload)
+                .ok()
+                .and_then(|v| v.get("item_id").and_then(Value::as_str).map(String::from));
+            if !item.is_some_and(|id| keep.contains(&id)) {
+                continue;
+            }
+        }
         let Some(result) = op
             .result
             .as_deref()
@@ -257,7 +277,13 @@ pub fn issue_links_text(ops: &[OutboxOp]) -> String {
             .unwrap_or_default()
             .replace(['[', ']', '\n', '\r'], " ");
         let title: String = title.chars().take(100).collect();
-        lines.push(format!("- [#{number} {}]({url})", title.trim()));
+        let line = format!("- [#{number} {}]({url})", title.trim());
+        if let Some(&idx) = seen.get(&number) {
+            lines[idx] = line;
+        } else {
+            seen.insert(number, lines.len());
+            lines.push(line);
+        }
     }
     if lines.is_empty() {
         return String::new();
@@ -945,14 +971,16 @@ impl Dispatcher {
             ));
         }
         self.gate(&ctx)?;
-        let folder = self
-            .publication(op)?
-            .and_then(|row| row.folder)
+        let pub_row = self.publication(op)?;
+        let folder = pub_row
+            .as_ref()
+            .and_then(|row| row.folder.clone())
             .ok_or_else(|| {
                 OpError::permanent(
                     "the meeting is not in the repository yet: publish it first, then retry",
                 )
             })?;
+        let report_url = pub_row.and_then(|row| row.report_url);
         let out = self.env.snapshot_root().join(&p.out_dir);
         std::fs::create_dir_all(&out).map_err(|e| {
             OpError::permanent(format!("the updated report cannot be written: {e}"))
@@ -960,12 +988,52 @@ impl Dispatcher {
         // The name follows the number, so a text published again never lands on an older file.
         let stem = crate::correction::report_update_stem(p.seq);
         let path = out.join(format!("{stem}.md"));
-        std::fs::write(&path, p.report_markdown.as_bytes()).map_err(|e| {
+        let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let file_content = match title {
+            Some(t) => {
+                let heading = format!("# {t}");
+                let trimmed = p.report_markdown.trim_start();
+                let already_headed = trimmed.strip_prefix(&heading).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
+                });
+                if already_headed {
+                    p.report_markdown.clone()
+                } else {
+                    let mline = p
+                        .meeting_line
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} - Meeting {} {}",
+                                ctx.cycle.name, p.cycle, p.meeting_date
+                            )
+                        });
+                    let mline = cycle_store::neutralise_mentions(&mline);
+                    let meta = match report_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                    {
+                        Some(url) => format!("Meeting: {mline}, report: {url}"),
+                        None => format!("Meeting: {mline}"),
+                    };
+                    format!("{heading}\n\n{meta}\n\n{}", p.report_markdown)
+                }
+            }
+            None => p.report_markdown.clone(),
+        };
+        std::fs::write(&path, file_content.as_bytes()).map_err(|e| {
             OpError::permanent(format!("the updated report cannot be written: {e}"))
         })?;
         let auth = self.git_auth(&ctx);
         let base_path = meetings_path(&ctx);
-        let message = format!("Update the report of meeting {}/{folder}", p.cycle);
+        let message = match title {
+            Some(t) => t.to_string(),
+            None => format!("Update the report of meeting {}/{folder}", p.cycle),
+        };
         let request = AddFileRequest {
             cycle_id: &p.cycle,
             base_path,
@@ -1204,10 +1272,21 @@ impl Dispatcher {
 
     // ----- discord --------------------------------------------------------------------------
 
-    /// The lines that link the issues made for this meeting.
+    /// The lines that link the issues made for this meeting, deduplicated by issue number
+    /// (keeping the latest title when an issue was updated).
     fn issue_links(&self, meeting_id: &str) -> Result<String, OpError> {
+        self.issue_links_of(meeting_id, None)
+    }
+
+    /// Like [`Self::issue_links`], and with `only_items` only the issues of those task items
+    /// (a task removed from the meeting does not keep its link in an update).
+    fn issue_links_of(
+        &self,
+        meeting_id: &str,
+        only_items: Option<&std::collections::HashSet<String>>,
+    ) -> Result<String, OpError> {
         let ops = self.with_store(|s| s.list_ops(Some(meeting_id)))?;
-        Ok(issue_links_text(&ops))
+        Ok(issue_links_text_of(&ops, only_items))
     }
 
     fn load_discord_inputs(
@@ -1495,6 +1574,9 @@ impl Dispatcher {
     }
 
     fn edit_discord(&self, op: &OutboxOp) -> OpResult {
+        if crate::correction::is_discord_update_key(&op.op_key) {
+            return self.post_discord_update(op);
+        }
         let p: CorrectionPayload = payload(op)?;
         let ctx = self.context(&p.cycle)?;
         let Some(target) = ctx.cycle.targets.discord.as_ref() else {
@@ -1538,14 +1620,19 @@ impl Dispatcher {
             )
         })?;
         let bot = self.discord_bot(&token)?;
-        let snapshot_dir = self
-            .publication(op)?
-            .map(|r| r.snapshot_dir)
-            .ok_or_else(|| {
-                OpError::permanent(
-                    "the publication snapshot of the meeting is missing: cannot re-render the Discord summary",
-                )
-            })?;
+        // The summary shows the newest version that went out: the snapshot of the latest sent
+        // update when there is one, the published version otherwise.
+        let snapshot_dir = match self.latest_sent_update_snapshot(&op.meeting_id)? {
+            Some(dir) => dir,
+            None => self
+                .publication(op)?
+                .map(|r| r.snapshot_dir)
+                .ok_or_else(|| {
+                    OpError::permanent(
+                        "the publication snapshot of the meeting is missing: cannot re-render the Discord summary",
+                    )
+                })?,
+        };
         let (draft, template, report_link, title) = self.load_discord_inputs(
             op,
             &ctx,
@@ -1648,6 +1735,385 @@ impl Dispatcher {
         }
     }
 
+    /// Sends a meeting update (`discord-update:<seq>`) to Discord:
+    /// - webhook mode: posts `**<title>**\n<meeting line>\n\n<rendered>` with `sent_chunks` progress
+    ///   so retries resume without duplicating already-posted chunks.
+    /// - bot mode: posts the same update message in the thread if one exists, else in the channel
+    ///   (idempotent via nonce); when `edit_on_correction` is enabled, also edits the original
+    ///   summary message to the new render (skipping cleanly if the message was deleted).
+    fn post_discord_update(&self, op: &OutboxOp) -> OpResult {
+        let p: DiscordUpdatePayload = payload(op)?;
+        let ctx = self.context(&p.cycle)?;
+        let Some(target) = ctx.cycle.targets.discord.as_ref() else {
+            return Ok(json!({
+                "skipped": "this project has no Discord target",
+            }));
+        };
+        let (draft, template, pub_report_link, default_title) =
+            self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
+        let task_ids: std::collections::HashSet<String> = draft
+            .items
+            .iter()
+            .filter(|i| i.item_type == cycle_store::ItemType::Task)
+            .map(|i| i.id.clone())
+            .collect();
+        let links = self.issue_links_of(&op.meeting_id, Some(&task_ids))?;
+        // The text is fixed on the first attempt and stored with the progress: a retry sends
+        // exactly the same text, so resuming at `sent_chunks` can never misalign the chunks.
+        let stored_text = op
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<Value>(r).ok())
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(String::from));
+        let first_attempt = stored_text.is_none();
+        let update_text = match stored_text {
+            Some(text) => text,
+            None => {
+                let update_report_url = self
+                    .with_store(|s| {
+                        s.get_op_by_key(
+                            &op.meeting_id,
+                            &crate::correction::report_update_key(p.seq),
+                        )
+                    })?
+                    .filter(|o| o.state == OpState::Done)
+                    .and_then(|o| o.result)
+                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                    .and_then(|v| {
+                        v.get("url")
+                            .and_then(Value::as_str)
+                            .filter(|u| !u.trim().is_empty())
+                            .map(String::from)
+                    });
+                let report_link = update_report_url.unwrap_or_else(|| pub_report_link.clone());
+                let mline = p
+                    .meeting_line
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| crate::update::meeting_line(&ctx.cycle, &draft));
+                let safe_title = cycle_store::neutralise_mentions(
+                    &cycle_store::defuse_discord_mentions(&p.title),
+                );
+                let safe_mline =
+                    cycle_store::neutralise_mentions(&cycle_store::defuse_discord_mentions(&mline));
+                let rendered = discord::render_text(&discord::TextSpec {
+                    draft: &draft,
+                    participants: &ctx.cycle.participants,
+                    template_body: template.as_deref(),
+                    title: &default_title,
+                    report_link: &report_link,
+                    issue_links: &links,
+                    report_attached: false,
+                })
+                .map_err(|issues| {
+                    OpError::permanent(format!(
+                        "the Discord message cannot be rendered: {}",
+                        issues.first().map_or_else(String::new, ToString::to_string)
+                    ))
+                })?;
+                let mut text = format!(
+                    "**{}**\n{}\n\n{}",
+                    safe_title.trim(),
+                    safe_mline.trim(),
+                    rendered.trim()
+                );
+                if discord::is_absolute_http_url(&report_link) && !text.contains(&report_link) {
+                    text.push_str(&format!("\n\n[Updated report]({report_link})"));
+                }
+                text
+            }
+        };
+        // An earlier update of this meeting that was cancelled after posting part of this very
+        // text (it was superseded by this one): continue after what is already out.
+        let adopted = if first_attempt {
+            self.earlier_partial_progress(op, &update_text)?
+        } else {
+            None
+        };
+        // An update never pings anybody again (the people were told when the meeting was
+        // published), as with the correction replies: no participant is allowed to be mentioned.
+        let no_participants: &[cycle_store::Participant] = &[];
+
+        match target.mode() {
+            Some(DiscordMode::Webhook(webhook_ref)) => {
+                let value = self.env.webhook(webhook_ref).ok_or_else(|| {
+                    OpError::permanent(
+                        "no Discord webhook is stored for this project: add it in the publishing settings, then retry",
+                    )
+                })?;
+                let hook = Webhook::parse(&value).map_err(|why| {
+                    OpError::permanent(format!("the stored webhook is not usable: {why}"))
+                })?;
+                let client = self
+                    .env
+                    .client()
+                    .with_secret(&hook.url())
+                    .with_secret(hook.token());
+                let plan =
+                    discord::build_plan(&update_text, Vec::new(), Vec::new(), no_participants);
+                let sent_of = |v: &Value| v.get("sent_chunks").and_then(Value::as_u64).unwrap_or(0);
+                let start = if first_attempt {
+                    adopted.as_ref().map_or(0, sent_of) as usize
+                } else {
+                    op.result
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                        .map_or(0, |v| sent_of(&v)) as usize
+                };
+                if first_attempt {
+                    let progress = json!({ "sent_chunks": start, "text": update_text }).to_string();
+                    self.with_store(|s| s.set_op_progress(op.id, &progress, self.env.now_ms()))?;
+                }
+                let store = &self.store;
+                let env = &self.env;
+                let mut on_sent = |count: usize, _id: &str| {
+                    let progress = json!({ "sent_chunks": count, "text": update_text }).to_string();
+                    if let Err(e) = lock(store).set_op_progress(op.id, &progress, env.now_ms()) {
+                        tracing::warn!(error = %e, "the progress of a Discord update was not stored");
+                    }
+                };
+                let report = discord::send_messages(
+                    &client,
+                    &hook,
+                    &plan.messages,
+                    start,
+                    &self.env.pacing(),
+                    &mut on_sent,
+                )
+                .map_err(|f| {
+                    let mut e = OpError::from(f.error);
+                    e.message = format!(
+                        "{} ({} of {} messages sent)",
+                        e.message,
+                        f.sent,
+                        plan.messages.len()
+                    );
+                    e
+                })?;
+                Ok(json!({
+                    "sent_chunks": report.sent,
+                    "messages": plan.messages.len(),
+                }))
+            }
+            Some(DiscordMode::Bot(bot_cfg)) => {
+                let token = self.env.discord_bot_token(&bot_cfg.token).ok_or_else(|| {
+                    OpError::permanent(
+                        "no Discord bot token is stored for this project: add it in the publishing settings, then retry",
+                    )
+                })?;
+                let bot = self.discord_bot(&token)?;
+                let post_ref = self.with_store(|s| {
+                    s.get_external_ref(&op.meeting_id, RefTarget::Discord, DISCORD_POST_REF_KEY)
+                })?;
+                let post: Option<DiscordPostExtra> = post_ref.as_ref().map(|r| {
+                    serde_json::from_str(&r.extra).unwrap_or_else(|_| DiscordPostExtra {
+                        channel_id: bot_cfg.channel.clone(),
+                        thread_id: None,
+                        message_ids: vec![r.external_id.clone()],
+                    })
+                });
+                let channel_id = post
+                    .as_ref()
+                    .map(|pe| pe.channel_id.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(bot_cfg.channel.as_str());
+                let thread_id = post.as_ref().and_then(|pe| pe.thread_id.as_deref());
+                let dest = thread_id.unwrap_or(channel_id);
+                let plan =
+                    discord::build_plan(&update_text, Vec::new(), Vec::new(), no_participants);
+                let prev = if first_attempt {
+                    adopted.clone()
+                } else {
+                    op.result
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                };
+                if first_attempt {
+                    let ids = prev
+                        .as_ref()
+                        .and_then(|v| v.get("message_ids").cloned())
+                        .unwrap_or_else(|| json!([]));
+                    let sent = ids.as_array().map_or(0, Vec::len);
+                    let progress = json!({
+                        "sent_chunks": sent,
+                        "edited": false,
+                        "message_ids": ids,
+                        "text": update_text,
+                    })
+                    .to_string();
+                    self.with_store(|s| s.set_op_progress(op.id, &progress, self.env.now_ms()))?;
+                }
+                let pacing = self.env.pacing();
+                let mut message_ids: Vec<String> = prev
+                    .as_ref()
+                    .and_then(|v| v.get("message_ids").and_then(Value::as_array))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut edited = !first_attempt
+                    && prev
+                        .as_ref()
+                        .and_then(|v| v.get("edited").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                let total = plan.messages.len();
+                for (idx, msg) in plan.messages.iter().enumerate().skip(message_ids.len()) {
+                    let n = discord_bot::nonce(&op.meeting_id, &op.op_key, idx);
+                    let posted = bot.post_message(dest, msg, &n, &pacing).map_err(|err| {
+                        let explained = bot.explain_denied(
+                            err,
+                            &bot_cfg.guild,
+                            channel_id,
+                            thread_id.is_some(),
+                        );
+                        let mut e = OpError::from(explained);
+                        let sent = message_ids.len();
+                        if sent > 0 && sent < total {
+                            e.message = format!("{} ({sent} of {total} messages sent)", e.message);
+                        }
+                        e
+                    })?;
+                    message_ids.push(posted.id);
+                    let progress = json!({
+                        "sent_chunks": message_ids.len(),
+                        "edited": edited,
+                        "message_ids": message_ids,
+                        "text": update_text,
+                    })
+                    .to_string();
+                    if let Err(e) =
+                        lock(&self.store).set_op_progress(op.id, &progress, self.env.now_ms())
+                    {
+                        tracing::warn!(error = %e, "the progress of a Discord bot update was not stored");
+                    }
+                    if let Some(wait) = posted.wait {
+                        self.env.sleep(wait);
+                    }
+                }
+
+                let mut deleted = false;
+                let mut summary_chunks = 0usize;
+                if bot_cfg.edit_on_correction && !edited {
+                    if let Some(post_ref) = post_ref.as_ref() {
+                        let summary_links = if thread_id.is_some() { "" } else { &links };
+                        let summary_rendered = discord::render_text(&discord::TextSpec {
+                            draft: &draft,
+                            participants: &ctx.cycle.participants,
+                            template_body: template.as_deref(),
+                            title: &default_title,
+                            // The summary is the message of the published report.
+                            report_link: &pub_report_link,
+                            issue_links: summary_links,
+                            report_attached: false,
+                        })
+                        .map_err(|issues| {
+                            OpError::permanent(format!(
+                                "the Discord message cannot be rendered: {}",
+                                issues.first().map_or_else(String::new, ToString::to_string)
+                            ))
+                        })?;
+                        // Only the first message of a split summary is edited (as for a correction);
+                        // the number of chunks is recorded in the result.
+                        let chunks = discord::split_content(
+                            summary_rendered.trim(),
+                            discord::MAX_CONTENT_UNITS,
+                        );
+                        summary_chunks = chunks.len();
+                        let base_summary = chunks
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| default_title.clone());
+                        // The corrections of the meeting queued so far stay on the summary.
+                        let corrections = self.corrections_queued_up_to(op)?;
+                        let new_summary =
+                            discord_bot::append_corrections(&base_summary, &corrections);
+                        let allowed_mentions =
+                            discord::allowed_mentions(&new_summary, no_participants);
+                        let outcome = bot
+                            .edit_message(
+                                channel_id,
+                                &post_ref.external_id,
+                                &new_summary,
+                                &allowed_mentions,
+                                &pacing,
+                            )
+                            .map_err(|e| {
+                                OpError::from(bot.explain_denied(
+                                    e,
+                                    &bot_cfg.guild,
+                                    channel_id,
+                                    bot_cfg.thread,
+                                ))
+                            })?;
+                        match outcome {
+                            EditOutcome::Edited => edited = true,
+                            EditOutcome::Deleted => deleted = true,
+                        }
+                    }
+                }
+                Ok(json!({
+                    "sent_chunks": message_ids.len(),
+                    "messages": total,
+                    "dest": dest,
+                    "thread_id": thread_id,
+                    "edited": edited,
+                    "deleted": deleted,
+                    "summary_chunks": summary_chunks,
+                    "message_ids": message_ids,
+                }))
+            }
+            None => Ok(json!({
+                "skipped": "Discord target is not configured",
+            })),
+        }
+    }
+
+    /// The progress (with the stored text) of the newest cancelled `discord-update:<n>` operation
+    /// that posted part of exactly `text`, if any.
+    fn earlier_partial_progress(
+        &self,
+        op: &OutboxOp,
+        text: &str,
+    ) -> Result<Option<Value>, OpError> {
+        let ops = self.with_store(|s| s.list_ops(Some(&op.meeting_id)))?;
+        Ok(ops
+            .iter()
+            .filter(|o| {
+                o.id < op.id
+                    && o.state == OpState::Cancelled
+                    && crate::correction::is_discord_update_key(&o.op_key)
+            })
+            .filter_map(|o| {
+                o.result
+                    .as_deref()
+                    .and_then(|r| serde_json::from_str::<Value>(r).ok())
+            })
+            .rfind(|v| {
+                v.get("text").and_then(Value::as_str) == Some(text)
+                    && (v.get("sent_chunks").and_then(Value::as_u64).unwrap_or(0) > 0
+                        || v.get("message_ids")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty()))
+            }))
+    }
+
+    /// Snapshot folder of the newest `discord-update:<n>` operation that is done, if any.
+    fn latest_sent_update_snapshot(&self, meeting_id: &str) -> Result<Option<String>, OpError> {
+        let ops = self.with_store(|s| s.list_ops(Some(meeting_id)))?;
+        Ok(ops
+            .iter()
+            .filter(|o| {
+                o.state == OpState::Done && crate::correction::is_discord_update_key(&o.op_key)
+            })
+            .max_by_key(|o| o.id)
+            .and_then(crate::update::op_snapshot))
+    }
+
     /// All non-cancelled corrections of the meeting queued up to `op`, plus `current`,
     /// deduplicated by correction id in creation order.
     fn meeting_corrections_up_to(
@@ -1655,11 +2121,21 @@ impl Dispatcher {
         op: &OutboxOp,
         current: &Correction,
     ) -> Result<Vec<Correction>, OpError> {
+        let mut out = self.corrections_queued_up_to(op)?;
+        if !out.iter().any(|c| c.id == current.id) {
+            out.push(current.clone());
+        }
+        Ok(out)
+    }
+
+    /// The non-cancelled corrections of the meeting queued up to `op`, in creation order.
+    fn corrections_queued_up_to(&self, op: &OutboxOp) -> Result<Vec<Correction>, OpError> {
         let ops = self.with_store(|s| s.list_ops(Some(&op.meeting_id)))?;
         let mut out: Vec<Correction> = Vec::new();
         for o in ops.iter().filter(|o| {
             o.id <= op.id
                 && o.state != OpState::Cancelled
+                && !crate::correction::is_update_key(&o.op_key)
                 && matches!(
                     o.kind,
                     OutboxKind::EditDiscord | OutboxKind::CommitCorrection
@@ -1670,9 +2146,6 @@ impl Dispatcher {
                     out.push(cp.correction);
                 }
             }
-        }
-        if !out.iter().any(|c| c.id == current.id) {
-            out.push(current.clone());
         }
         Ok(out)
     }

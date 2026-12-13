@@ -674,3 +674,486 @@ fn discord_bot_without_github_url_attaches_report_and_has_no_relative_links() {
         "report.md should be attached in Discord bot mode: {attached_names:?}"
     );
 }
+
+// ----- meeting updates (WP2b) ---------------------------------------------------------------
+
+fn publish_update_in_lab(
+    lab: &Lab,
+    updated_draft: &cycle_store::Draft,
+    report_md: &str,
+) -> flow::UpdateOutcome {
+    let ctx = lab.env.context("NOMAD").unwrap();
+    let store = lab.store.lock().unwrap();
+    flow::publish_meeting_update(
+        lab.env.as_ref(),
+        &store,
+        &flow::PreparedMeetingUpdate {
+            meeting_id: MEETING,
+            meeting_rel: MEETING,
+            draft: updated_draft,
+            ctx: &ctx,
+            report_md,
+            anchors: &anchors(),
+            report_edited: true,
+            report_only: false,
+        },
+    )
+    .expect("publish_meeting_update")
+}
+
+#[test]
+fn meeting_update_commits_titled_report_updates_issue_in_place_and_posts_discord_webhook() {
+    let lab = Lab::new(LabOptions::default());
+    let mut initial = draft();
+    initial.short_title = Some("Wheel design".into());
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    assert_eq!(lab.github.issues("owner/rover").len(), 2);
+    // Close issue #1 on GitHub before the update: issue-update must preserve its closed state.
+    lab.github.close_issue("owner/rover", 1);
+    let before_discord = lab.discord.messages().len();
+
+    let mut updated = initial.clone();
+    updated.items[0].text = "Design the reinforced mount".into();
+    updated.items[0].assignee = Some("sam".into());
+    let outcome = publish_update_in_lab(&lab, &updated, "## Updated notes\n\nReinforced mount.\n");
+    assert_eq!(outcome.plan.seq, 1);
+    lab.run_until_settled(5);
+
+    // 1. Report update file has heading + meeting line + report URL, and commit message == title.
+    let report_update = lab.remote_show("meetings/NOMAD/2026-11-13/report-update.md");
+    assert!(
+        report_update.starts_with("# Update to the meeting from 2026-11-13\n\n"),
+        "missing update heading:\n{report_update}"
+    );
+    assert!(
+        report_update.contains("Meeting: Nomad rover - Wheel design, report: "),
+        "missing meeting + report link line:\n{report_update}"
+    );
+    assert!(report_update.contains("Reinforced mount."));
+    let commit_msg = crate::testing::lab::git(&lab.remote, &["log", "-1", "--pretty=%s", "main"]);
+    assert_eq!(commit_msg, "Update to the meeting from 2026-11-13");
+
+    // 2. Existing GitHub issue #1 updated in place (still 2 issues total, state remains closed).
+    let issues = lab.github.issues("owner/rover");
+    assert_eq!(issues.len(), 2, "must not duplicate issue on update");
+    let i1 = issues.iter().find(|i| i.number == 1).unwrap();
+    assert_eq!(i1.title, "Design the reinforced mount");
+    assert_eq!(i1.assignees, ["sam-gh"]);
+    assert!(!i1.open, "issue-update must keep closed state");
+
+    // 3. Discord webhook received update message with title first line, meeting line, and
+    //    link to report-update.md; issue links deduplicated (#1 appears once with new title).
+    let msgs = lab.discord.messages();
+    assert!(msgs.len() > before_discord);
+    let update_msg = &msgs[before_discord];
+    assert!(
+        update_msg.content.starts_with(
+            "**Update to the meeting from 2026-11-13**\nNomad rover - Wheel design\n\n"
+        ),
+        "unexpected Discord update start:\n{}",
+        update_msg.content
+    );
+    assert!(
+        update_msg.content.contains("report-update.md"),
+        "expected link to report-update.md:\n{}",
+        update_msg.content
+    );
+    let links = lab.dispatcher.issue_links(MEETING).unwrap();
+    assert_eq!(
+        links.matches("[#1 ").count(),
+        1,
+        "issue_links must dedupe #1:\n{links}"
+    );
+    assert!(
+        links.contains("Design the reinforced mount"),
+        "issue_links must use latest updated title:\n{links}"
+    );
+}
+
+#[test]
+fn commit_report_update_does_not_duplicate_existing_heading() {
+    let lab = Lab::new(LabOptions::default());
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &GITHUB, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+
+    let already_headed = "# Update to the meeting from 2026-11-13\n\nCustom body.\n";
+    publish_update_in_lab(&lab, &initial, already_headed);
+    lab.run_until_settled(5);
+
+    let written = lab.remote_show("meetings/NOMAD/2026-11-13/report-update.md");
+    assert_eq!(
+        written
+            .matches("# Update to the meeting from 2026-11-13")
+            .count(),
+        1,
+        "heading should not be duplicated:\n{written}"
+    );
+}
+
+#[test]
+fn discord_update_webhook_resumes_from_sent_chunks_without_duplicating() {
+    let lab = Lab::new(LabOptions {
+        discord: Some(cycle_store::PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    // Use a cycle Discord template that prints the full summary without cutting to 1 message,
+    // so a long summary produces 2 webhook chunks.
+    let ctx = lab.env.context("NOMAD").unwrap();
+    ctx.repo
+        .write_template(
+            "NOMAD",
+            &cycle_store::Template {
+                name: "long-discord".into(),
+                body: "# {title}\n\n{summary}\n".into(),
+                sections: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut cycle = ctx.cycle.clone();
+    cycle.targets.discord.as_mut().unwrap().template = Some("long-discord".into());
+    ctx.repo.save_cycle(&cycle).unwrap();
+
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &DISCORD, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages().len();
+
+    let mut updated = initial.clone();
+    updated.summary = "Long update paragraph sentence. ".repeat(90);
+    publish_update_in_lab(&lab, &updated, "# Report\n");
+
+    // Chunk 0 succeeds (returns 200 with id), chunk 1 fails with 500 -> op retries from chunk 1.
+    lab.discord
+        .inject(Fault::Reply(Reply::json(200, &json!({"id": "chunk-1"}))), 1);
+    lab.discord.inject(Fault::Reply(Reply::empty(500)), 1);
+    lab.tick();
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Queued);
+    let progress: Value =
+        serde_json::from_str(lab.op("discord-update:1").result.as_deref().unwrap()).unwrap();
+    assert_eq!(progress["sent_chunks"], 1);
+
+    // Retry resumes at chunk 2 (FakeDiscord records only the remaining chunks, not chunk 1 again).
+    lab.run_until_settled(5);
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Done);
+    let done_result: Value =
+        serde_json::from_str(lab.op("discord-update:1").result.as_deref().unwrap()).unwrap();
+    let total = done_result["messages"].as_u64().unwrap() as usize;
+    assert!(total >= 2, "expected multi-chunk update: {done_result}");
+    assert_eq!(done_result["sent_chunks"], total);
+    assert_eq!(
+        lab.discord.messages().len() - before,
+        total - 1,
+        "retry must resume from chunk 2 without re-sending chunk 1"
+    );
+}
+
+#[test]
+fn discord_update_bot_posts_in_thread_edits_summary_and_corrections_skip_update_ops() {
+    let lab = Lab::new(LabOptions {
+        discord_bot: true,
+        discord_thread: true,
+        discord_edit_on_correction: true,
+        ..LabOptions::default()
+    });
+    let mut initial = draft();
+    initial.short_title = Some("Bot sync".into());
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+
+    let threads = lab.discord_bot.threads();
+    assert_eq!(threads.len(), 1);
+    let thread_id = threads[0].id.clone();
+    let thread_before = lab.discord_bot.messages(&thread_id).len();
+
+    let mut updated = initial.clone();
+    updated.summary = "Updated summary for bot test.".into();
+    publish_update_in_lab(&lab, &updated, "# Updated report\n");
+    lab.run_until_settled(5);
+
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Done);
+    let thread_msgs = lab.discord_bot.messages(&thread_id);
+    assert!(
+        thread_msgs.len() > thread_before,
+        "expected update reply in thread"
+    );
+    assert!(
+        thread_msgs
+            .last()
+            .unwrap()
+            .content
+            .starts_with("**Update to the meeting from 2026-11-13**\nNomad rover - Bot sync\n\n"),
+        "unexpected thread reply: {}",
+        thread_msgs.last().unwrap().content
+    );
+    // Original summary in channel was edited to the new render.
+    let chan_msgs = lab.discord_bot.messages(&lab.discord_bot.channel_id());
+    assert!(
+        chan_msgs[0]
+            .content
+            .contains("Updated summary for bot test."),
+        "summary message should be edited: {}",
+        chan_msgs[0].content
+    );
+
+    // A correction published AFTER discord-update:1 must skip discord-update ops in
+    // meeting_corrections_up_to and succeed cleanly.
+    let corr = cycle_store::Correction {
+        id: "c1".into(),
+        date: "2026-11-15".into(),
+        text: "Budget note corrected.".into(),
+        item: None,
+        issue: None,
+    };
+    lab.publish_correction(&corr, Trigger::Explicit).unwrap();
+    lab.run_until_settled(5);
+    assert_eq!(state_of(&lab, "discord-edit:c1"), OpState::Done);
+    let chan_after = lab.discord_bot.messages(&lab.discord_bot.channel_id());
+    assert!(
+        chan_after[0].content.contains("Budget note corrected."),
+        "correction edit should succeed after discord-update: {}",
+        chan_after[0].content
+    );
+    // ... and it renders from the newest update, not from the published version.
+    assert!(
+        chan_after[0]
+            .content
+            .contains("Updated summary for bot test."),
+        "the correction must not revert the summary to the published text: {}",
+        chan_after[0].content
+    );
+}
+
+#[test]
+fn a_discord_update_sends_the_text_fixed_at_the_first_attempt() {
+    let lab = Lab::new(LabOptions {
+        discord: Some(cycle_store::PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    let ctx = lab.env.context("NOMAD").unwrap();
+    ctx.repo
+        .write_template(
+            "NOMAD",
+            &cycle_store::Template {
+                name: "long-discord".into(),
+                body: "# {title}\n\n{summary}\n".into(),
+                sections: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut cycle = ctx.cycle.clone();
+    cycle.targets.discord.as_mut().unwrap().template = Some("long-discord".into());
+    ctx.repo.save_cycle(&cycle).unwrap();
+
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &DISCORD, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages().len();
+
+    let mut updated = initial.clone();
+    updated.summary = "Long update sentence. ".repeat(90);
+    publish_update_in_lab(&lab, &updated, "# Report\n");
+
+    lab.discord
+        .inject(Fault::Reply(Reply::json(200, &json!({"id": "chunk-1"}))), 1);
+    lab.discord.inject(Fault::Reply(Reply::empty(500)), 1);
+    lab.tick();
+    let progress: Value =
+        serde_json::from_str(lab.op("discord-update:1").result.as_deref().unwrap()).unwrap();
+    let text = progress["text"]
+        .as_str()
+        .expect("the text is stored")
+        .to_string();
+    assert_eq!(progress["sent_chunks"], 1);
+
+    // Between the attempts the snapshot changes on disk: the retry still sends the stored text.
+    let snapshot = lab
+        .env
+        .snapshot_root()
+        .join(format!("{MEETING}/work/publish"));
+    for entry in std::fs::read_dir(&snapshot).unwrap() {
+        let meeting_json = entry.unwrap().path().join("meeting.json");
+        if let Ok(raw) = std::fs::read_to_string(&meeting_json) {
+            if raw.contains("Long update sentence.") {
+                std::fs::write(
+                    &meeting_json,
+                    raw.replace("Long update sentence.", "Other."),
+                )
+                .unwrap();
+            }
+        }
+    }
+    lab.run_until_settled(5);
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Done);
+    let sent = lab.discord.messages();
+    let chunks = discord::split_content(text.trim(), discord::MAX_CONTENT_UNITS);
+    assert!(chunks.len() >= 2);
+    assert_eq!(sent.len() - before, chunks.len() - 1);
+    assert_eq!(
+        sent[before].content, chunks[1],
+        "the retry continues the stored text"
+    );
+}
+
+#[test]
+fn issue_links_of_an_update_leave_out_removed_tasks() {
+    let lab = Lab::new(LabOptions::default());
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let all = lab.dispatcher.issue_links(MEETING).unwrap();
+    assert_eq!(all.matches("[#").count(), 2, "{all}");
+    let kept: std::collections::HashSet<String> = ["i1".to_string()].into();
+    let some = lab.dispatcher.issue_links_of(MEETING, Some(&kept)).unwrap();
+    assert_eq!(some.matches("[#").count(), 1, "{some}");
+}
+
+#[test]
+fn a_discord_update_shows_the_assignees_but_pings_nobody() {
+    let lab = Lab::new(LabOptions {
+        discord: Some(cycle_store::PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &DISCORD, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages();
+    // The first post names alex with a real mention and is allowed to ping that user.
+    assert!(
+        before[0].content.contains("<@111111111111111111>"),
+        "{}",
+        before[0].content
+    );
+    assert_eq!(
+        before[0]
+            .allowed_mentions
+            .as_ref()
+            .and_then(|m| m.get("users")),
+        Some(&json!(["111111111111111111"]))
+    );
+
+    let mut updated = initial.clone();
+    updated.items[0].text = "Design the reinforced mount".into();
+    publish_update_in_lab(&lab, &updated, "# Report\n");
+    lab.run_until_settled(5);
+    let sent = lab.discord.messages();
+    assert!(sent.len() > before.len());
+    let update = &sent[before.len()];
+    assert!(
+        update.content.starts_with("**Update to the meeting from"),
+        "{}",
+        update.content
+    );
+    assert!(
+        update.content.contains("<@111111111111111111>"),
+        "the assignee is still shown: {}",
+        update.content
+    );
+    for message in &sent[before.len()..] {
+        assert_eq!(
+            message.allowed_mentions,
+            Some(json!({"parse": []})),
+            "an update pings nobody: {}",
+            message.content
+        );
+    }
+}
+
+#[test]
+fn a_second_update_before_the_first_one_went_out_still_sends_the_first_edit() {
+    let lab = Lab::new(LabOptions::default());
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+
+    // Update 1 is queued and does not run yet (GitHub is slow or offline); then the user edits
+    // another task and presses Update again.
+    let mut first = initial.clone();
+    first.items[0].text = "Design the reinforced mount".into();
+    publish_update_in_lab(&lab, &first, "# Report\n");
+    let mut second = first.clone();
+    second.items[1].text = "Order the big wheels".into();
+    let outcome = publish_update_in_lab(&lab, &second, "# Report\n");
+    assert_eq!(outcome.plan.seq, 2);
+    assert_eq!(state_of(&lab, "issue-update:1:i1"), OpState::Cancelled);
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Cancelled);
+
+    lab.run_until_settled(5);
+    let issues = lab.github.issues("owner/rover");
+    let title = |n: u64| issues.iter().find(|i| i.number == n).unwrap().title.clone();
+    assert_eq!(
+        title(1),
+        "Design the reinforced mount",
+        "the first edit is not lost"
+    );
+    assert_eq!(title(2), "Order the big wheels");
+    assert_eq!(state_of(&lab, "issue-update:2:i1"), OpState::Done);
+    assert_eq!(state_of(&lab, "issue-update:2:i2"), OpState::Done);
+}
+
+#[test]
+fn a_superseded_partly_posted_update_continues_where_it_stopped_when_the_text_is_the_same() {
+    let lab = Lab::new(LabOptions {
+        discord: Some(cycle_store::PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    let ctx = lab.env.context("NOMAD").unwrap();
+    ctx.repo
+        .write_template(
+            "NOMAD",
+            &cycle_store::Template {
+                name: "long-discord".into(),
+                body: "# {title}\n\n{summary}\n".into(),
+                sections: Vec::new(),
+            },
+        )
+        .unwrap();
+    let mut cycle = ctx.cycle.clone();
+    cycle.targets.discord.as_mut().unwrap().template = Some("long-discord".into());
+    ctx.repo.save_cycle(&cycle).unwrap();
+
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &DISCORD, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages().len();
+
+    let mut updated = initial.clone();
+    updated.summary = "Long update sentence. ".repeat(90);
+    publish_update_in_lab(&lab, &updated, "# Report\n");
+    // Chunk 1 goes out, chunk 2 is refused for good: the update fails after posting part of it.
+    lab.discord
+        .inject(Fault::Reply(Reply::json(200, &json!({"id": "chunk-1"}))), 1);
+    lab.discord.inject(Fault::Reply(Reply::empty(400)), 1);
+    lab.tick();
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Failed);
+
+    // The failed update is carried into the next one; the text is the same, so it resumes.
+    let outcome = publish_update_in_lab(&lab, &updated, "# Report\n");
+    assert!(outcome
+        .plan
+        .notes
+        .iter()
+        .any(|n| n.contains("partly posted to Discord")));
+    lab.run_until_settled(5);
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Cancelled);
+    assert_eq!(state_of(&lab, "discord-update:2"), OpState::Done);
+    let done: Value =
+        serde_json::from_str(lab.op("discord-update:2").result.as_deref().unwrap()).unwrap();
+    let total = done["messages"].as_u64().unwrap() as usize;
+    assert!(total >= 2);
+    assert_eq!(
+        lab.discord.messages().len() - before,
+        total - 1,
+        "chunk 1 (injected, not recorded) was posted once, the rest by the second update"
+    );
+}

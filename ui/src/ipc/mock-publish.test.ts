@@ -931,14 +931,16 @@ describe("corrections to a published meeting", () => {
     expect(last.text).toBe(long);
   });
 
-  it("refuses a report update the repository cannot take", async () => {
+  it("sends no report update the repository cannot take and says why", async () => {
     const b = createMockBackend({ clockRate: 0, jobStepMs: 1 });
     await b.saveReportMarkdown("m5", "# Mine");
     expect(await codeOf(b.publishReportUpdate("m5"))).toBe("not_published");
     const c = await published();
     await c.saveReportMarkdown("m5", "# Changed");
     await c.setTargetRule("NOMAD", "github", "off");
-    expect(await codeOf(c.publishReportUpdate("m5"))).toBe("nothing_to_publish");
+    // Nothing is sent and the notes say why (no error).
+    expect(await c.publishReportUpdate("m5")).toMatchObject({ queued: 0, upToDate: true });
+    expect((await c.publishReportUpdate("m5")).notes[0]).toMatch(/GitHub is off/);
   });
 
   it("deletes only a correction that was never queued", async () => {

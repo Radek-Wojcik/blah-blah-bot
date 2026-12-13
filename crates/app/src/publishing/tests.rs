@@ -1070,10 +1070,12 @@ fn a_report_update_needs_a_published_meeting_and_something_the_user_wrote() {
     // The published report is the edited one already: nothing to send.
     let same = rig.publishing.publish_report_update(MEETING).unwrap();
     assert!(same.up_to_date && same.queued == 0);
-    // Without a hand edit a re-rendered report is not an update either.
+    // Without a hand edit a re-rendered report is not an update, for either command.
     crate::draft_commands::clear_report_override(&rig.meeting_dir()).unwrap();
     let none = rig.publishing.publish_report_update(MEETING).unwrap();
     assert!(none.up_to_date && none.queued == 0);
+    let none = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(none.up_to_date && none.queued == 0, "{none:?}");
 }
 
 #[test]
@@ -1091,10 +1093,10 @@ fn report_updates_are_numbered_files_and_going_back_to_an_old_text_is_a_new_file
             .up_to_date
     );
     assert_eq!(rig.tick().done, 1);
-    assert_eq!(
-        remote_file(&lab, "report-update.md").trim_end(),
-        long.trim_end()
-    );
+    // The update file starts with the title of the update, then the whole report.
+    let first_file = remote_file(&lab, "report-update.md");
+    assert!(first_file.starts_with("# Update to the meeting from"));
+    assert!(first_file.trim_end().ends_with(long.trim_end()));
 
     edit_report(&rig, "# B\n");
     assert_eq!(
@@ -1105,7 +1107,9 @@ fn report_updates_are_numbered_files_and_going_back_to_an_old_text_is_a_new_file
         1
     );
     assert_eq!(rig.tick().done, 1);
-    assert_eq!(remote_file(&lab, "report-update-2.md").trim_end(), "# B");
+    assert!(remote_file(&lab, "report-update-2.md")
+        .trim_end()
+        .ends_with("# B"));
 
     // A again: the newest file in the repository must be A, not the old B.
     edit_report(&rig, &long);
@@ -1117,16 +1121,71 @@ fn report_updates_are_numbered_files_and_going_back_to_an_old_text_is_a_new_file
         1
     );
     assert_eq!(rig.tick().done, 1);
-    assert_eq!(
-        remote_file(&lab, "report-update-3.md").trim_end(),
-        long.trim_end()
-    );
+    assert!(remote_file(&lab, "report-update-3.md")
+        .trim_end()
+        .ends_with(long.trim_end()));
     assert!(rig
         .ops()
         .iter()
         .any(|o| o.op_key == "report-update:3" && o.state == OpState::Done));
     // No correction note was written.
     assert!(!rig.meeting_dir().join("work/corrections.json").exists());
+}
+
+#[test]
+fn the_report_alias_and_the_meeting_update_share_one_path_so_the_report_is_sent_once() {
+    let (rig, _lab) = published_rig();
+    edit_report(&rig, "# Edited\n");
+    let first = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert_eq!((first.queued, first.up_to_date), (1, false));
+    // The new command sees the group the alias queued: nothing more to send.
+    let again = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(again.up_to_date && again.queued == 0, "{again:?}");
+    assert_eq!(rig.tick().done, 1);
+    let keys: Vec<String> = rig.ops().iter().map(|o| o.op_key.clone()).collect();
+    assert_eq!(
+        keys.iter()
+            .filter(|k| k.starts_with("report-update:"))
+            .count(),
+        1,
+        "{keys:?}"
+    );
+    // After it went out the alias has nothing new either.
+    assert!(
+        rig.publishing
+            .publish_report_update(MEETING)
+            .unwrap()
+            .up_to_date
+    );
+}
+
+#[test]
+fn the_report_only_command_leaves_task_edits_for_the_meeting_update() {
+    let (rig, _lab) = published_rig();
+    let mut edited = draft();
+    edited.items[0].text = "A reworded task".into();
+    rig.save_draft(&edited);
+    edit_report(&rig, "# Edited\n");
+    let alias = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert_eq!(alias.queued, 1);
+    let keys: Vec<String> = rig.ops().iter().map(|o| o.op_key.clone()).collect();
+    assert!(
+        !keys.iter().any(|k| k.starts_with("issue-update:")),
+        "{keys:?}"
+    );
+    // The task edit is still unsent, and the report is not sent a second time.
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.update.unwrap().unsent_changes);
+    let update = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(update.queued >= 1, "{update:?}");
+    // The full update replaces the queued report file by its own: one live report file only.
+    let live_reports = rig
+        .ops()
+        .iter()
+        .filter(|o| o.op_key.starts_with("report-update:") && o.state != OpState::Cancelled)
+        .count();
+    assert_eq!(live_reports, 1);
+    assert!(rig.ops().iter().any(|o| o.op_key == "issue-update:2:i1"));
 }
 
 #[test]
@@ -1157,7 +1216,7 @@ fn a_newer_report_update_replaces_one_that_did_not_go_out() {
 }
 
 #[test]
-fn a_report_update_of_a_discord_only_meeting_or_the_inbox_is_refused() {
+fn a_report_update_of_a_discord_only_meeting_goes_to_discord_and_the_inbox_is_refused() {
     let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(
         Some(PublishMode::OnApproval),
         Some(("cred:discord/nomad", PublishMode::OnApproval)),
@@ -1185,9 +1244,19 @@ fn a_report_update_of_a_discord_only_meeting_or_the_inbox_is_refused() {
         .complete_op(op.id, r#"{"posted":true}"#, rig.publishing.env.now_ms())
         .unwrap();
     edit_report(&rig, "# Mine\n");
-    let err = rig.publishing.publish_report_update(MEETING).unwrap_err();
-    assert_eq!(err.code, "not_in_repository");
+    // No repository holds the file: the report-only command has nothing to send ...
+    let alias = rig.publishing.publish_report_update(MEETING).unwrap();
+    assert!(alias.up_to_date && alias.queued == 0);
     assert_eq!(rig.ops().len(), 1, "nothing was queued");
+    // ... and the full update goes to Discord only.
+    let update = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(update.targets, vec!["discord"]);
+    let keys: Vec<String> = rig.ops().iter().map(|o| o.op_key.clone()).collect();
+    assert!(keys.contains(&"discord-update:1".to_string()), "{keys:?}");
+    assert!(
+        !keys.iter().any(|k| k.starts_with("report-update:")),
+        "{keys:?}"
+    );
 
     let (rig, lab) = Rig::local(None);
     lab.repo().create_cycle(&Cycle::inbox()).unwrap();
@@ -2751,6 +2820,275 @@ fn apply_local_completions_matches_draft_and_folder_aliases() {
     let done_nums: Vec<u64> = dto.done.iter().map(|t| t.number).collect();
     assert_eq!(open_nums, [3]);
     assert_eq!(done_nums, [1, 2]);
+}
+
+// ----- WP2b: meeting update fan-out (N-14) --------------------------------------------------
+
+#[test]
+fn publish_meeting_update_end_to_end_across_github_discord_and_notion() {
+    use publishers::testing::notion::DATABASE_ID;
+    use publishers::testing::{FakeDiscord, FakeGithub, FakeNotion, Visibility};
+
+    let github = FakeGithub::start();
+    github.require_token(TOKEN);
+    github.add_repo("owner/rover", Visibility::Private);
+    let discord = FakeDiscord::start();
+    let notion = FakeNotion::start();
+
+    let mut cycle = fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    );
+    cycle.targets.notion = Some(cycle_store::NotionTarget {
+        token: "cred:notion/nomad".into(),
+        database: DATABASE_ID.into(),
+        data_source: None,
+        publish: Some(PublishMode::OnApproval),
+        properties: cycle_store::NotionProperties {
+            title: "Name".into(),
+            key: "BBB key".into(),
+            assignee: Some("Assignee".into()),
+            due: Some("Due".into()),
+            status: Some("Status".into()),
+            status_value: Some("Not started".into()),
+            meeting: Some("Meeting".into()),
+            cycle: None,
+        },
+    });
+    let (rig, lab) = rig_with_apis(cycle, Some(notion.api_base()), None);
+    {
+        let mut repos = rig.repos.lock().unwrap();
+        repos[0].github_repo = Some("owner/rover".into());
+        repos[0].github_api = Some(github.api_base());
+    }
+    let gh_host = publishers::github::api_host(&github.api_base()).unwrap();
+    rig.secrets
+        .set(
+            &crate::secrets::endpoint_key(crate::secrets::GITHUB_TOKEN, &gh_host),
+            TOKEN,
+        )
+        .unwrap();
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            &discord.webhook_url(),
+        )
+        .unwrap();
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:notion/nomad").unwrap(),
+            &notion.token(),
+        )
+        .unwrap();
+
+    let mut initial = draft();
+    initial
+        .items
+        .push(task("i2", "Order the wheels", Some("sam"), None));
+    initial.short_title = Some("Weekly sync".into());
+    rig.save_draft(&initial);
+
+    // Before publish: PlanDto.update is None and publish_meeting_update returns not_published.
+    let before_plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(before_plan.update.is_none());
+    assert_eq!(
+        rig.publishing
+            .publish_meeting_update(MEETING)
+            .unwrap_err()
+            .code,
+        "not_published"
+    );
+
+    // Publish to all three targets and drain outbox.
+    rig.publishing
+        .publish(
+            MEETING,
+            &[
+                "github".to_string(),
+                "discord".to_string(),
+                "notion".to_string(),
+            ],
+        )
+        .unwrap();
+    for _ in 0..5 {
+        if rig.tick().ran() == 0 {
+            break;
+        }
+    }
+    assert_eq!(github.issues("owner/rover").len(), 2);
+    assert_eq!(notion.pages().len(), 2);
+    let discord_before = discord.messages().len();
+    assert!(discord_before >= 1);
+
+    // Immediately after publish: no unsent changes, update returns up_to_date.
+    let clean_plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let clean_update = clean_plan
+        .update
+        .as_ref()
+        .expect("published plan has update");
+    assert!(!clean_update.unsent_changes);
+    let noop = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(noop.up_to_date && noop.queued == 0);
+
+    // Edit draft: change i1, remove i2, add i3.
+    let mut edited = initial.clone();
+    edited.items[0].text = "Design the carbon mount".into();
+    edited.items[0].assignee = Some("sam".into());
+    edited.items.retain(|i| i.id != "i2");
+    edited
+        .items
+        .push(task("i3", "Calibrate sensors", Some("alex"), None));
+    rig.save_draft(&edited);
+
+    let dirty_plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let preview = dirty_plan.update.as_ref().expect("update preview");
+    assert!(preview.unsent_changes);
+    assert_eq!(preview.diff.tasks_changed, ["i1"]);
+    assert_eq!(preview.diff.tasks_added, ["i3"]);
+    assert_eq!(preview.diff.tasks_removed, ["i2"]);
+    assert_eq!(preview.title, "Update to the meeting from 2026-11-13");
+    assert_eq!(preview.targets, ["github", "notion", "discord"]);
+    assert!(
+        preview
+            .notes
+            .iter()
+            .any(|n| n.contains("issue #2 stays open on GitHub")),
+        "{:?}",
+        preview.notes
+    );
+
+    // Queue update across all targets.
+    let updated = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(!updated.up_to_date);
+    assert_eq!(updated.queued, 6);
+    assert_eq!(updated.targets, ["github", "notion", "discord"]);
+
+    // Verify human-readable labels for update ops.
+    let op_label = |key: &str| {
+        updated
+            .plan
+            .ops
+            .iter()
+            .find(|o| o.op_key == key)
+            .map(|o| o.label.clone())
+    };
+    assert_eq!(
+        op_label("issue-update:1:i1").as_deref(),
+        Some("Update the issue: Design the carbon mount")
+    );
+    assert_eq!(
+        op_label("discord-update:1").as_deref(),
+        Some("Post the meeting update to Discord")
+    );
+    assert_eq!(
+        op_label("notion:i1:r2").as_deref(),
+        Some("Update the task in Notion: Design the carbon mount")
+    );
+
+    // Second call before dispatch sees up_to_date (baseline moved to update group 1).
+    let second = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(second.up_to_date && second.queued == 0);
+
+    // Drain outbox and verify every target received its update.
+    for _ in 0..5 {
+        if rig.tick().ran() == 0 {
+            break;
+        }
+    }
+    let remote = lab.dir.path().join("origin.git");
+    let report_update = git(
+        &remote,
+        &["show", "main:meetings/NOMAD/2026-11-13/report-update.md"],
+    );
+    assert!(report_update.starts_with("# Update to the meeting from 2026-11-13\n\n"));
+    assert!(report_update.contains("Meeting: Nomad rover - Weekly sync"));
+    assert!(report_update.contains("Design the carbon mount"));
+
+    // GitHub: i1 updated in place (number 1), i2 untouched (number 2), i3 created (number 3).
+    let issues = github.issues("owner/rover");
+    assert_eq!(issues.len(), 3);
+    assert_eq!(
+        issues.iter().find(|i| i.number == 1).unwrap().title,
+        "Design the carbon mount"
+    );
+    assert!(issues.iter().any(|i| i.title == "Calibrate sensors"));
+
+    // Notion: 3 pages total (i1 updated, i2 stays, i3 created).
+    assert_eq!(notion.pages().len(), 3);
+
+    // Discord: new update message with title first line and link to report-update.md.
+    let discord_msgs = discord.messages();
+    assert!(discord_msgs.len() > discord_before);
+    let update_post = &discord_msgs[discord_before];
+    assert!(update_post
+        .content
+        .starts_with("**Update to the meeting from 2026-11-13**\nNomad rover - Weekly sync\n\n"));
+    assert!(update_post.content.contains("report-update.md"));
+
+    // Calling again after settled is still up_to_date.
+    let after = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(after.up_to_date && after.queued == 0);
+}
+
+#[test]
+fn publish_meeting_update_refuses_when_publication_or_update_is_in_progress() {
+    let (rig, _lab) = published_rig();
+
+    // 1. Original publication op still queued (e.g. a newly queued original issue) -> publication_in_progress.
+    let now = rig.publishing.env.now_ms();
+    rig.store
+        .lock()
+        .unwrap()
+        .enqueue_op(
+            &store::NewOp {
+                meeting_id: MEETING.into(),
+                target: store::OutboxTarget::Issues,
+                kind: store::OutboxKind::CreateIssue,
+                op_key: "issue:i99".into(),
+                payload: "{}".into(),
+                after_op_key: None,
+            },
+            now,
+        )
+        .unwrap();
+    let err = rig.publishing.publish_meeting_update(MEETING).unwrap_err();
+    assert_eq!(err.code, "publication_in_progress");
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(
+        plan.update.as_ref().and_then(|u| u.busy_code),
+        Some("publication_in_progress")
+    );
+
+    // Cancel the synthetic queued original op so we can start an update.
+    let orig_id = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key == "issue:i99")
+        .unwrap()
+        .id;
+    rig.store.lock().unwrap().cancel_op(orig_id, now).unwrap();
+
+    // 2. Queue an update and claim it (Running) -> update_in_progress.
+    edit_report(&rig, "# Edited report\n");
+    let first = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(first.queued, 1);
+    let claimed = rig
+        .store
+        .lock()
+        .unwrap()
+        .claim_next_op(now, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.op_key, "report-update:1");
+    assert_eq!(claimed.state, OpState::Running);
+
+    let err = rig.publishing.publish_meeting_update(MEETING).unwrap_err();
+    assert_eq!(err.code, "update_in_progress");
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(
+        plan.update.as_ref().and_then(|u| u.busy_code),
+        Some("update_in_progress")
+    );
 }
 
 #[test]

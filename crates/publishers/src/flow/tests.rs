@@ -129,6 +129,29 @@ fn freezing_copies_what_goes_out_and_numbers_the_snapshots() {
 }
 
 #[test]
+fn a_new_snapshot_always_gets_a_folder_nobody_else_holds() {
+    let tmp = test_tmp::TestDir::new("flow-tests");
+    let meeting = tmp.path().join(MEETING);
+    // A folder with a higher number is on disk (for instance after a gap): the next snapshot goes
+    // above it, so it can never land in a folder that earlier operations point to.
+    fs::create_dir_all(meeting.join(SNAPSHOT_DIR).join("7")).unwrap();
+    fs::write(meeting.join(SNAPSHOT_DIR).join("7/meeting.json"), b"kept").unwrap();
+    let d = draft(MEETING, vec![], vec![]);
+    let input = SnapshotInput {
+        draft: &d,
+        report_md: "# Report\n",
+        transcript_md: None,
+        images: &[],
+    };
+    let frozen = freeze(&meeting, &input).unwrap();
+    assert_eq!(frozen.n, 8);
+    assert_eq!(
+        fs::read(meeting.join(SNAPSHOT_DIR).join("7/meeting.json")).unwrap(),
+        b"kept"
+    );
+}
+
+#[test]
 fn key_screenshots_limit_the_snapshot_and_excluded_ones_stay_out() {
     let tmp = test_tmp::TestDir::new("flow-tests");
     let meeting = tmp.path().join(MEETING);

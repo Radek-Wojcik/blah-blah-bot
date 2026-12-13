@@ -392,6 +392,7 @@ pub fn run() {
             publish_commands::list_corrections,
             publish_commands::add_correction,
             publish_commands::publish_corrections,
+            publish_commands::publish_meeting_update,
             publish_commands::publish_report_update,
             draft_commands::reset_report_markdown,
             publish_commands::delete_correction,
