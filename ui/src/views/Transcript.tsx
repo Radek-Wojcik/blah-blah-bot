@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { formatDuration } from "../format";
@@ -11,7 +11,59 @@ import {
   transcriptFileName,
   useSaveTranscript,
 } from "../note-export";
-import { buildTimeline, segmentAt, speakerColors } from "../processing";
+import { buildTimeline, segmentAt, speakerColors, type TimelineItem } from "../processing";
+
+/** Toggle a speaker ID in the active speaker filter set without mutating the input. */
+export function toggleSpeakerSelection(
+  selected: ReadonlySet<string>,
+  speakerId: string,
+): Set<string> {
+  const next = new Set(selected);
+  if (next.has(speakerId)) next.delete(speakerId);
+  else next.add(speakerId);
+  return next;
+}
+
+export interface FilteredTimeline {
+  items: TimelineItem[];
+  visibleSegments: number;
+  totalSegments: number;
+}
+
+/**
+ * Filter a transcript timeline by selected speakers and the hide-excluded toggle.
+ * When no speakers are selected, the full timeline (including screenshots and continuations)
+ * is kept and only excluded segments are omitted if `hideExcluded` is true.
+ * When one or more speakers are selected, only matching utterances are returned.
+ */
+export function filterTranscriptTimeline(
+  timeline: readonly TimelineItem[],
+  options: {
+    selectedSpeakers: ReadonlySet<string>;
+    hideExcluded: boolean;
+  },
+): FilteredTimeline {
+  const { selectedSpeakers, hideExcluded } = options;
+  const filteringBySpeaker = selectedSpeakers.size > 0;
+  let totalSegments = 0;
+  let visibleSegments = 0;
+  const items: TimelineItem[] = [];
+
+  for (const item of timeline) {
+    if (item.kind !== "segment") {
+      if (!filteringBySpeaker) items.push(item);
+      continue;
+    }
+    totalSegments += 1;
+    const seg = item.segment;
+    if (hideExcluded && seg.excluded) continue;
+    if (filteringBySpeaker && !selectedSpeakers.has(seg.speaker)) continue;
+    visibleSegments += 1;
+    items.push(item);
+  }
+
+  return { items, visibleSegments, totalSegments };
+}
 
 /** Transcript of one meeting: speakers, segments with screenshots in between, and the editor. */
 export function TranscriptView(props: {
@@ -31,6 +83,29 @@ export function TranscriptView(props: {
   const [notReady, setNotReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hideExcluded, setHideExcluded] = useState(false);
+  const [speakerFilter, setSpeakerFilter] = useState<{
+    meetingId: string;
+    selected: Set<string>;
+  }>(() => ({ meetingId, selected: new Set() }));
+  const selectedSpeakers = useMemo(
+    () => (speakerFilter.meetingId === meetingId ? speakerFilter.selected : new Set<string>()),
+    [speakerFilter, meetingId],
+  );
+  const toggleSpeaker = useCallback(
+    (speakerId: string) => {
+      setSpeakerFilter((prev) => ({
+        meetingId,
+        selected: toggleSpeakerSelection(
+          prev.meetingId === meetingId ? prev.selected : new Set<string>(),
+          speakerId,
+        ),
+      }));
+    },
+    [meetingId],
+  );
+  const clearSpeakerFilter = useCallback(() => {
+    setSpeakerFilter({ meetingId, selected: new Set<string>() });
+  }, [meetingId]);
   const transcriptExport = useSaveTranscript(meetingId);
 
   // Only the newest request may update the view (fast meeting switches, overlapping events).
@@ -92,6 +167,11 @@ export function TranscriptView(props: {
     () => (data ? buildTimeline(data.segments, data.screenshots, data.continuations ?? []) : []),
     [data],
   );
+  const filtered = useMemo(
+    () => filterTranscriptTimeline(timeline, { selectedSpeakers, hideExcluded }),
+    [timeline, selectedSpeakers, hideExcluded],
+  );
+  const hasSpeakerFilter = selectedSpeakers.size > 0;
 
   /** Persist an edit, then reload so the view shows what the backend stored. */
   const save = async (segment: TranscriptSegment, text: string | null, excluded: boolean) => {
@@ -181,17 +261,43 @@ export function TranscriptView(props: {
           <div className="transcript-head">
             <span className="chip">Language: {data.language}</span>
             <ul className="legend" aria-label="Speakers">
-              {data.speakers.map((s) => (
-                <li key={s.id}>
-                  <span
-                    className="swatch"
-                    style={{ background: colors[s.id] }}
-                    aria-hidden="true"
-                  />
-                  {s.label}
-                </li>
-              ))}
+              {data.speakers.map((s) => {
+                const selected = selectedSpeakers.has(s.id);
+                return (
+                  <li key={s.id}>
+                    <button
+                      type="button"
+                      className="speaker-chip"
+                      aria-pressed={selected}
+                      style={{ "--speaker-color": colors[s.id] } as CSSProperties}
+                      title={selected ? `Remove ${s.label} from filter` : `Show only ${s.label}`}
+                      onClick={() => toggleSpeaker(s.id)}
+                    >
+                      <span
+                        className="swatch"
+                        style={{ background: colors[s.id] }}
+                        aria-hidden="true"
+                      />
+                      {s.label}
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
+            {hasSpeakerFilter && (
+              <div className="speaker-filter-bar">
+                <span className="speaker-filter-count" role="status">
+                  Showing {filtered.visibleSegments} of {filtered.totalSegments}
+                </span>
+                <button
+                  type="button"
+                  className="link-btn speaker-filter-clear"
+                  onClick={clearSpeakerFilter}
+                >
+                  Clear filter
+                </button>
+              </div>
+            )}
             <label className="check">
               <input
                 type="checkbox"
@@ -201,8 +307,11 @@ export function TranscriptView(props: {
               Hide excluded{excludedCount > 0 ? ` (${excludedCount})` : ""}
             </label>
           </div>
+          {hasSpeakerFilter && filtered.visibleSegments === 0 && (
+            <p className="empty">No utterances match the selected speaker filter.</p>
+          )}
           <ol className="segments" aria-label="Transcript">
-            {timeline.map((item, idx) => {
+            {filtered.items.map((item, idx) => {
               if (item.kind === "continuation") {
                 return (
                   <li
@@ -222,7 +331,6 @@ export function TranscriptView(props: {
                 );
               }
               const seg = item.segment;
-              if (hideExcluded && seg.excluded) return null;
               return (
                 <li
                   key={`seg-${seg.id}`}
@@ -237,6 +345,8 @@ export function TranscriptView(props: {
                     segment={seg}
                     speaker={labels[seg.speaker] ?? seg.speaker}
                     color={colors[seg.speaker] ?? "var(--muted)"}
+                    speakerSelected={selectedSpeakers.has(seg.speaker)}
+                    onToggleSpeaker={() => toggleSpeaker(seg.speaker)}
                     onSave={(text) => save(seg, text, seg.excluded)}
                     // `text: null` would restore the recognized text, so a corrected text is sent along.
                     onToggle={() =>
@@ -259,12 +369,24 @@ function SegmentRow(props: {
   segment: TranscriptSegment;
   speaker: string;
   color: string;
+  speakerSelected: boolean;
+  onToggleSpeaker: () => void;
   onSave: (text: string) => Promise<void>;
   onToggle: () => Promise<void>;
   onRestore: () => Promise<void>;
   onError: (message: string | null) => void;
 }) {
-  const { segment, speaker, color, onSave, onToggle, onRestore, onError } = props;
+  const {
+    segment,
+    speaker,
+    color,
+    speakerSelected,
+    onToggleSpeaker,
+    onSave,
+    onToggle,
+    onRestore,
+    onError,
+  } = props;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(segment.text);
   // Set when Escape or a save already ended the edit, so the blur that follows does nothing.
@@ -296,9 +418,16 @@ function SegmentRow(props: {
   return (
     <>
       <span className="seg-time">{time}</span>
-      <span className="seg-speaker" style={{ color }}>
+      <button
+        type="button"
+        className="seg-speaker seg-speaker-btn"
+        style={{ color }}
+        aria-pressed={speakerSelected}
+        title={speakerSelected ? `Remove ${speaker} from filter` : `Show only ${speaker}`}
+        onClick={onToggleSpeaker}
+      >
         {speaker}
-      </span>
+      </button>
       <div className="seg-body">
         {editing ? (
           <textarea
