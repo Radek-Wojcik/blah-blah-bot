@@ -749,6 +749,333 @@ export function buildDraftExportXlsx(opts: DraftExportOptions): Uint8Array {
   });
 }
 
+// ----- Combined "Browse all items" multi-meeting builders --------------------------------
+
+/** Formats a Unix timestamp in milliseconds as an ISO `YYYY-MM-DD` date string (UTC). */
+export function isoDateFromUnixMs(ms: number): string {
+  if (!Number.isFinite(ms)) return "";
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** Unique key for a draft item across multiple meetings. */
+export function browseEntryKey(meetingId: string, itemId: string): string {
+  return `${meetingId}:${itemId}`;
+}
+
+export interface AllItemsMeetingSource {
+  meetingId: string;
+  meetingTitle: string;
+  meetingDate: string;
+  cycleId: string;
+  isCurrent: boolean;
+  draft: Draft;
+  people: { id: string; name: string }[];
+}
+
+export interface BrowseItemEntry {
+  key: string;
+  item: DraftItem;
+  meetingId: string;
+  meetingTitle: string;
+  meetingDate: string;
+  cycleId: string;
+  isCurrentMeeting: boolean;
+  /** Normalized section key (lowercased title) for cross-meeting section filtering. */
+  sectionKey: string;
+  sectionTitle: string;
+  /** Stable ordering index within the collected entries. */
+  order: number;
+}
+
+export interface BrowseSectionOption {
+  key: string;
+  title: string;
+  count: number;
+}
+
+export interface CollectedBrowseData {
+  entries: BrowseItemEntry[];
+  sections: BrowseSectionOption[];
+  people: { id: string; name: string }[];
+  personOptions: ShowAllPersonOption[];
+}
+
+/**
+ * Flattens all sections and items across the given meetings using `buildColumns`, merging
+ * section titles and participant lists for the combined "Browse all items" panel.
+ */
+export function collectBrowseItems(sources: readonly AllItemsMeetingSource[]): CollectedBrowseData {
+  const entries: BrowseItemEntry[] = [];
+  const sectionMap = new Map<string, BrowseSectionOption>();
+  const peopleMap = new Map<string, { id: string; name: string }>();
+
+  for (const source of sources) {
+    for (const person of source.people) {
+      if (!peopleMap.has(person.id)) {
+        peopleMap.set(person.id, person);
+      }
+    }
+    const cols = buildColumns(source.draft);
+    const meetingTitle = source.meetingTitle.trim() || source.meetingId;
+    const meetingDate = source.meetingDate || source.draft.date;
+    for (const col of cols) {
+      const sectionKey = col.title.trim().toLowerCase() || col.key;
+      const existing = sectionMap.get(sectionKey);
+      if (existing) {
+        existing.count += col.items.length;
+      } else {
+        sectionMap.set(sectionKey, {
+          key: sectionKey,
+          title: col.title,
+          count: col.items.length,
+        });
+      }
+      for (const item of col.items) {
+        entries.push({
+          key: browseEntryKey(source.meetingId, item.id),
+          item,
+          meetingId: source.meetingId,
+          meetingTitle,
+          meetingDate,
+          cycleId: source.cycleId || source.draft.cycle,
+          isCurrentMeeting: source.isCurrent,
+          sectionKey,
+          sectionTitle: col.title,
+          order: entries.length,
+        });
+      }
+    }
+  }
+
+  const people = [...peopleMap.values()];
+  const personOptions = collectPersonOptions(
+    entries.map((e) => e.item),
+    people,
+  );
+  return {
+    entries,
+    sections: [...sectionMap.values()],
+    people,
+    personOptions,
+  };
+}
+
+/** Collects done entry keys (`${meetingId}:${itemId}`) across all given meetings from a briefing. */
+export function doneEntryKeysFromBriefing(
+  briefing: Pick<Briefing, "done"> | null,
+  sources: readonly Pick<AllItemsMeetingSource, "meetingId" | "meetingDate">[],
+): Set<string> {
+  const done = new Set<string>();
+  if (!briefing) return done;
+  for (const source of sources) {
+    const ids = doneItemIdsFromBriefing(briefing, source.meetingId, source.meetingDate);
+    for (const id of ids) {
+      done.add(browseEntryKey(source.meetingId, id));
+    }
+  }
+  return done;
+}
+
+export interface BrowseFilterOptions {
+  /** Selected meeting ids; when omitted, all entries pass. */
+  meetingIds?: ReadonlySet<string>;
+  /** Selected section keys; empty or omitted means all sections. */
+  sections?: readonly string[];
+  /** Multi-select tag filter; empty or omitted means all tags. */
+  tags?: readonly ItemType[];
+  /** Person filter: `""` (all), participant id, `"__everyone__"`, `"__unassigned__"`, or `"name:<lower>"`. */
+  person?: string;
+  /** Task status filter: `"all"`, `"open"`, or `"done"`. */
+  status?: ShowAllStatusFilter;
+  /** Free-text search query. */
+  query: string;
+  /** Sort order: `"default"`, `"tag"`, `"date"`, or `"meeting"`. */
+  sortBy: ShowAllSort;
+  /** Combined participants list for resolving assignee ids to names. */
+  people: { id: string; name: string }[];
+  /** Entry keys (`${meetingId}:${itemId}`) currently marked done. */
+  doneEntryKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Filters and sorts items across sections and meetings for the combined "Browse all items" panel.
+ */
+export function filterAndSortBrowseItems(
+  entries: readonly BrowseItemEntry[],
+  opts: BrowseFilterOptions,
+): BrowseItemEntry[] {
+  const peopleById = new Map(opts.people.map((p) => [p.id, p.name]));
+  const needle = opts.query.trim().toLowerCase();
+  const sectionSet = opts.sections && opts.sections.length > 0 ? new Set(opts.sections) : null;
+  const tagSet = opts.tags && opts.tags.length > 0 ? new Set(opts.tags) : null;
+  const personFilter = opts.person ?? SHOW_ALL_PERSON_ALL;
+  const statusFilter = opts.status ?? "all";
+  const doneSet = opts.doneEntryKeys;
+
+  let result = opts.meetingIds
+    ? entries.filter((e) => opts.meetingIds!.has(e.meetingId))
+    : [...entries];
+
+  if (sectionSet) {
+    result = result.filter((e) => sectionSet.has(e.sectionKey));
+  }
+
+  if (tagSet) {
+    result = result.filter((e) => tagSet.has(e.item.type));
+  }
+
+  if (personFilter !== SHOW_ALL_PERSON_ALL) {
+    const personName = peopleById.get(personFilter)?.trim().toLowerCase();
+    result = result.filter(({ item }) => {
+      const assignedIds = assignedIdsOf(item);
+      const spoken = item.assigneeName?.trim().toLowerCase() ?? "";
+      if (personFilter === SHOW_ALL_PERSON_EVERYONE) {
+        return Boolean(item.assignEveryone);
+      }
+      if (personFilter === SHOW_ALL_PERSON_UNASSIGNED) {
+        return !item.assignEveryone && assignedIds.length === 0 && spoken === "";
+      }
+      if (personFilter.startsWith("name:")) {
+        return spoken === personFilter.slice("name:".length);
+      }
+      return (
+        Boolean(item.assignEveryone) ||
+        assignedIds.includes(personFilter) ||
+        (personName !== undefined && spoken === personName)
+      );
+    });
+  }
+
+  if (statusFilter !== "all") {
+    result = result.filter((entry) => {
+      if (entry.item.type !== "task") return false;
+      const isDone = Boolean(doneSet?.has(entry.key));
+      return statusFilter === "done" ? isDone : !isDone;
+    });
+  }
+
+  if (needle.length > 0) {
+    result = result.filter((entry) => {
+      const { item } = entry;
+      const assignedIds = assignedIdsOf(item);
+      const assigneeNames = assignedIds.map((id) => peopleById.get(id) ?? id).join(" ");
+      const haystack = [
+        item.text,
+        item.type,
+        ITEM_TYPE_LABELS[item.type],
+        ITEM_TYPE_PLURALS[item.type],
+        entry.sectionTitle,
+        entry.meetingTitle,
+        entry.meetingDate,
+        entry.meetingId,
+        item.due ?? "",
+        item.relatesTo ?? "",
+        assigneeNames,
+        item.assigneeName ?? "",
+        item.assignEveryone ? "everyone" : "",
+        item.source?.quote ?? "",
+        item.source?.speaker ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(needle);
+    });
+  }
+
+  if (opts.sortBy === "default") {
+    return result;
+  }
+
+  return [...result].sort((a, b) => {
+    if (opts.sortBy === "tag") {
+      const cmp = ITEM_TYPE_LABELS[a.item.type].localeCompare(ITEM_TYPE_LABELS[b.item.type]);
+      return cmp !== 0 ? cmp : a.order - b.order;
+    }
+    if (opts.sortBy === "date") {
+      const da = a.item.due;
+      const db = b.item.due;
+      if (da !== db) {
+        if (da === null) return 1;
+        if (db === null) return -1;
+        const cmp = da.localeCompare(db);
+        if (cmp !== 0) return cmp;
+      }
+      if (a.meetingDate !== b.meetingDate) {
+        if (!a.meetingDate) return 1;
+        if (!b.meetingDate) return -1;
+        const cmp = a.meetingDate.localeCompare(b.meetingDate);
+        if (cmp !== 0) return cmp;
+      }
+      const ta = a.item.source?.tStartMs ?? Number.MAX_SAFE_INTEGER;
+      const tb = b.item.source?.tStartMs ?? Number.MAX_SAFE_INTEGER;
+      if (ta !== tb) return ta - tb;
+      return a.order - b.order;
+    }
+    // sortBy === "meeting": newest meeting first, then title, then original order within meeting.
+    if (a.meetingDate !== b.meetingDate) {
+      if (!a.meetingDate) return 1;
+      if (!b.meetingDate) return -1;
+      const cmp = b.meetingDate.localeCompare(a.meetingDate);
+      if (cmp !== 0) return cmp;
+    }
+    const titleCmp = a.meetingTitle.localeCompare(b.meetingTitle);
+    if (titleCmp !== 0) return titleCmp;
+    const idCmp = a.meetingId.localeCompare(b.meetingId);
+    if (idCmp !== 0) return idCmp;
+    return a.order - b.order;
+  });
+}
+
+export interface BrowseExportOptions {
+  entries: readonly BrowseItemEntry[];
+  sectionKeys: readonly string[];
+  people: { id: string; name: string }[];
+  doneEntryKeys?: ReadonlySet<string>;
+  filter?: Omit<BrowseFilterOptions, "sections" | "people" | "doneEntryKeys">;
+}
+
+/** Builds tabular export rows across sections and meetings for Excel export. */
+export function buildBrowseExportRows(opts: BrowseExportOptions): string[][] {
+  const sectionSet = new Set(opts.sectionKeys);
+  const inSections = opts.entries.filter((e) => sectionSet.has(e.sectionKey));
+  const selected = opts.filter
+    ? filterAndSortBrowseItems(inSections, {
+        ...opts.filter,
+        people: opts.people,
+        doneEntryKeys: opts.doneEntryKeys,
+      })
+    : inSections;
+
+  return selected.map((entry) => {
+    const status =
+      entry.item.type === "task" ? (opts.doneEntryKeys?.has(entry.key) ? "Done" : "Open") : "";
+    const date = entry.item.due ?? entry.meetingDate;
+    return [
+      entry.sectionTitle,
+      entry.item.text,
+      ITEM_TYPE_LABELS[entry.item.type],
+      formatItemPeople(entry.item, opts.people),
+      status,
+      entry.meetingTitle,
+      date,
+    ];
+  });
+}
+
+/** Builds a real `.xlsx` workbook from combined multi-meeting browse entries. */
+export function buildBrowseExportXlsx(opts: BrowseExportOptions): Uint8Array {
+  const rows = buildBrowseExportRows(opts);
+  const uniqueSections = new Set(
+    opts.entries.filter((e) => opts.sectionKeys.includes(e.sectionKey)).map((e) => e.sectionTitle),
+  );
+  const sheetName = uniqueSections.size === 1 ? [...uniqueSections][0] : "Meeting items";
+  return buildXlsx({
+    sheetName,
+    headers: EXPORT_COLUMNS,
+    rows,
+  });
+}
+
 /** Default `.xlsx` filename offered in the Save as dialog: `Tasks-<ProjectName>-<Date>.xlsx`. */
 export function exportFileName(projectName: string | null | undefined, date: string): string {
   const cleaned = (projectName ?? "")

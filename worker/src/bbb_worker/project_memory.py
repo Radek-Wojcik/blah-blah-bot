@@ -13,10 +13,11 @@ failed call writes nothing and never fails the step.
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 from typing import Any
 
-from . import llm_client, prompts
+from . import assignment, llm_client, prompts
 from .steps import write_json
 
 PROPOSED_FILE = "memory.proposed.json"
@@ -58,6 +59,41 @@ def memory_system(language: str) -> str:
     return MEMORY_SYSTEM.format(language=prompts.language_name(language), limit=MAX_ENTRIES)
 
 
+def _spelling_rank(name: str) -> tuple[int, bool]:
+    """Title Case beats mixed case, which beats ALL CAPS, which beats lowercase; a spelling
+    with diacritics wins a tie."""
+    letters = [c for c in name if c.isalpha()]
+    if all(c.islower() for c in letters):
+        quality = 0
+    elif len(letters) > 1 and all(c.isupper() for c in letters):
+        quality = 1
+    elif all(w[0].isupper() for w in name.split()):
+        quality = 3
+    else:
+        quality = 2
+    return quality, not name.isascii()
+
+
+def _dedupe_participant_names(participants: list[dict[str, Any]]) -> list[str]:
+    """Deduplicate participant names case-, whitespace- and diacritics-insensitively, keeping
+    first-seen order and the best spelling seen."""
+    names: list[str] = []
+    index_by_key: dict[str, int] = {}
+    for p in participants:
+        raw = " ".join(unicodedata.normalize("NFC", str(p.get("name") or "")).split())
+        if not raw:
+            continue
+        key = assignment.fold_polish(raw)
+        if key not in index_by_key:
+            index_by_key[key] = len(names)
+            names.append(raw)
+        else:
+            idx = index_by_key[key]
+            if _spelling_rank(raw) > _spelling_rank(names[idx]):
+                names[idx] = raw
+    return names
+
+
 def memory_user(context: dict[str, Any], doc: dict[str, Any]) -> str:
     """The current memory and the approved-to-be report (summary and items)."""
     parts: list[str] = []
@@ -67,7 +103,7 @@ def memory_user(context: dict[str, Any], doc: dict[str, Any]) -> str:
         if current
         else "Current memory of the project:\nnone"
     )
-    people = ", ".join(f"{p['name']}" for p in context.get("participants", []))
+    people = ", ".join(_dedupe_participant_names(context.get("participants") or []))
     if people:
         parts.append(f"Participants: {prompts.clip_text(people, 400)}")
     parts.append(f"Meeting date: {context['meeting_date']}.")

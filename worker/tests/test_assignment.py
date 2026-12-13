@@ -1134,3 +1134,136 @@ def test_normalize_item_assignees_preserves_conjunction_joined_placeholders() ->
     assert it_both["assignee"] is None
     assert it_both["assignee_name"] == "Speaker_01, Speaker 4"
     assert it_both["certainty"]["assignee"] == "unknown"
+
+
+# --- BUG-36: collective / group assignees ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "@chłopaki",
+        "chłopaki",
+        "Chłopaki",
+        "CHŁOPAKI",
+        "chlopaki",
+        "chłopcy",
+        "dziewczyny",
+        "guys",
+        "Guys",
+        "everyone else",
+        "Everyone Else",
+        "the rest",
+        "reszta",
+        "pozostali",
+        "folks",
+        "devs",
+        "programiści",
+    ],
+)
+def test_collective_subgroup_assignee_is_dropped(raw: str) -> None:
+    for field in ("assignee", "assignee_name"):
+        item = _task_item("Do work.", **{field: raw})
+        assignment.normalize_item_assignees(item, PARTICIPANTS)
+        assert item["assignee"] is None
+        assert item["assignees"] == []
+        assert item["assign_everyone"] is False
+        assert item["assignee_name"] is None
+        assert item["certainty"]["assignee"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "wszyscy",
+        "Wszyscy",
+        "@wszyscy",
+        "każdy",
+        "kazdy",
+        "zespół",
+        "zespol",
+        "cały zespół",
+        "caly zespol",
+        "ekipa",
+        "team",
+        "@team",
+        "whole team",
+        "everyone",
+        "everybody",
+        "all of us",
+    ],
+)
+def test_collective_whole_group_assignee_maps_to_everyone(raw: str) -> None:
+    for field in ("assignee", "assignee_name"):
+        item = _task_item("Do work.", **{field: raw})
+        assignment.normalize_item_assignees(item, PARTICIPANTS)
+        assert item["assign_everyone"] is True
+        assert item["assignee"] is None
+        assert item["assignees"] == []
+        assert item["assignee_name"] is None
+
+
+def test_collective_mixed_with_concrete_person_keeps_only_concrete() -> None:
+    item = _task_item("Do work.", assignee_name="Radek i chłopaki")
+    assignment.normalize_item_assignees(item, PARTICIPANTS)
+    assert item["assignee"] == "radek"
+    assert item["assignees"] == []
+    assert item["assign_everyone"] is False
+    assert item["assignee_name"] is None
+
+
+def test_extract_prompt_forbids_collective_assignees() -> None:
+    from bbb_worker import prompts
+
+    assert "chłopaki" in prompts.EXTRACT_SYSTEM
+    assert "assign_everyone" in prompts.EXTRACT_SYSTEM
+    assert "chłopaki" in assignment.EXTRACT_ASSIGNMENT_PROMPT_RULES
+
+
+@pytest.mark.parametrize("raw", ["@chłopaki", "wszyscy"])
+def test_collective_words_in_the_assignees_list_are_filtered(raw: str) -> None:
+    item = _task_item("Do work.", assignees=[raw])
+    assignment.normalize_item_assignees(item, PARTICIPANTS)
+    assert item["assignee"] is None
+    assert item["assignees"] == []
+    assert item["assign_everyone"] is (raw == "wszyscy")
+
+
+def test_collective_in_the_assignees_list_keeps_the_concrete_person() -> None:
+    item = _task_item("Do work.", assignees=["radek", "chłopaki"])
+    assignment.normalize_item_assignees(item, PARTICIPANTS)
+    assert item["assignee"] == "radek"
+    assert item["assign_everyone"] is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "everyone"),
+    [
+        ("wszyscy / zespół", True),
+        ("team + crew", True),
+        ("ladies and gentlemen", False),
+        ("frontend team", False),
+        ("dev team", False),
+        ("zespołem", True),
+        ("wszystkimi", True),
+        ("faceci", False),
+        ("kobiety", False),
+        ("men", False),
+    ],
+)
+def test_more_collective_forms_never_become_an_assignee(raw: str, everyone: bool) -> None:
+    item = _task_item("Do work.", assignee_name=raw)
+    assignment.normalize_item_assignees(item, PARTICIPANTS)
+    assert item["assignee"] is None
+    assert item["assignee_name"] is None
+    assert item["assign_everyone"] is everyone
+
+
+@pytest.mark.parametrize("word", ["Team", "Pan", "Ekipa", "Chłopaki", "Wszyscy"])
+def test_a_participant_named_like_a_collective_word_is_kept(word: str) -> None:
+    people = [*PARTICIPANTS, {"id": "x1", "name": word}]
+    for field in ("assignee", "assignee_name"):
+        item = _task_item("Do work.", **{field: word.lower()})
+        assignment.normalize_item_assignees(item, people)
+        assert item["assignee"] == "x1", (field, word)
+        assert item["assign_everyone"] is False

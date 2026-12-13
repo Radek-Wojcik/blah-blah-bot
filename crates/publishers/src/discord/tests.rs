@@ -251,11 +251,90 @@ fn the_short_template_mentions_assignees_and_links_the_report() {
     assert_eq!(
         text,
         format!(
-            "**Weekly sync** \u{b7} 2026-11-13\n\nWe agreed on the mount.\n\n## Decisions\n\n- Use aluminium\n\n## Tasks\n\n- Design the mount (<@{USER}>, due ?)\n- Order parts (<@&{ROLE}>, due ?)\n- Check wiring (@Kim Plain, due ?)\n\n[Full report](https://example.test/report.md)\n"
+            "**Weekly sync** \u{b7} 2026-11-13\n\nWe agreed on the mount.\n\n## Decisions\n\n- Use aluminium\n\n## Tasks\n\n- Design the mount (<@{USER}>)\n- Order parts (<@&{ROLE}>)\n- Check wiring (@Kim Plain)\n\n[Full report](https://example.test/report.md)\n"
         )
     );
     // Notes are not part of the short message.
     assert!(!text.contains("Wheels"));
+}
+
+#[test]
+fn discord_task_lines_never_show_question_marks_or_empty_due() {
+    let d = draft(
+        json!([
+            {
+                "id": "t1",
+                "type": "task",
+                "text": "Send update",
+                "assignee": "alex",
+                "due": null,
+                "certainty": {"assignee": "inferred", "due": "unknown"},
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            },
+            {
+                "id": "t2",
+                "type": "task",
+                "text": "Call supplier",
+                "assignee": null,
+                "assignee_name": "bartek",
+                "due": null,
+                "certainty": {"assignee": "inferred", "due": "unknown"},
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            },
+            {
+                "id": "t3",
+                "type": "task",
+                "text": "Prepare slides",
+                "assignee": "kim",
+                "due": "2026-11-20",
+                "certainty": {"assignee": "inferred", "due": "inferred"},
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            },
+            {
+                "id": "t4",
+                "type": "task",
+                "text": "Check cable",
+                "assignee": null,
+                "due": "2026-11-22",
+                "certainty": {"assignee": "unknown", "due": "inferred"},
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            },
+            {
+                "id": "t5",
+                "type": "task",
+                "text": "Tidy lab",
+                "assignee": null,
+                "due": null,
+                "certainty": {"assignee": "unknown", "due": "unknown"},
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            }
+        ]),
+        "Short sync.",
+    );
+    let people = people();
+    let text = render_text(&spec(&d, &people, "https://example.test/report.md")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "**Weekly sync** \u{b7} 2026-11-13\n\nShort sync.\n\n## Tasks\n\n- Send update (<@{USER}>)\n- Call supplier (@bartek)\n- Prepare slides (@Kim Plain, due 2026-11-20)\n- Check cable (due 2026-11-22)\n- Tidy lab\n\n[Full report](https://example.test/report.md)\n"
+        )
+    );
+    assert!(!text.contains('?'), "{text}");
 }
 
 #[test]

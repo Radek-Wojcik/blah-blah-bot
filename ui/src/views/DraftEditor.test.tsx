@@ -568,151 +568,6 @@ describe("DraftEditor reordering & section limits", () => {
     expect(moveDraftItem).toHaveBeenCalledWith("m1", "i2", "sec-a", undefined);
   });
 
-  it("limits section items to 5 and opens a full-screen portal modal for Show all", async () => {
-    const view = makeSectionedView(7);
-    const backend = createMockBackend();
-    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
-
-    mountEditor(backend);
-    await flush();
-
-    const sectionList = host.querySelector('ul[aria-label="Items of Section A"]')!;
-    expect(sectionList.querySelectorAll("li.item").length).toBe(5);
-
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (7)"),
-    )!;
-    expect(showAll).toBeTruthy();
-
-    act(() => {
-      showAll.click();
-    });
-    await flush();
-
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen');
-    expect(dialog).toBeTruthy();
-    expect(dialog!.querySelectorAll("li.item").length).toBe(7);
-
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await flush();
-    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeNull();
-  });
-
-  it("keeps Show all modal open when Escape closes AddItemForm or AssigneePicker inside it", async () => {
-    const view = makeSectionedView(6);
-    const backend = createMockBackend();
-    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
-
-    mountEditor(backend);
-    await flush();
-
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (6)"),
-    )!;
-    act(() => {
-      showAll.click();
-    });
-    await flush();
-
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
-    expect(dialog).toBeTruthy();
-
-    // Open AddItemForm inside the modal and press Escape: form closes, modal stays open.
-    const addBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="Add item to Section A"]',
-    )!;
-    act(() => {
-      addBtn.click();
-    });
-    await flush();
-    const form = dialog.querySelector<HTMLFormElement>('form[aria-label="Add item to Section A"]')!;
-    expect(form).toBeTruthy();
-    act(() => {
-      form.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await flush();
-    expect(dialog.querySelector('form[aria-label="Add item to Section A"]')).toBeNull();
-    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
-
-    // Open AssigneePicker inside the modal and press Escape: picker closes, modal stays open.
-    const pickerBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="Assignee of: Item 1"]',
-    )!;
-    act(() => {
-      pickerBtn.click();
-    });
-    await flush();
-    expect(document.body.querySelector(".assignee-picker-popover")).toBeTruthy();
-    act(() => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await flush();
-    expect(document.body.querySelector(".assignee-picker-popover")).toBeNull();
-    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
-
-    // Open inline text editor and press Escape: editing cancels, modal stays open.
-    const itemBtn = dialog.querySelector<HTMLButtonElement>("button.item-text")!;
-    act(() => {
-      itemBtn.click();
-    });
-    await flush();
-    const textarea = dialog.querySelector<HTMLTextAreaElement>("textarea.seg-edit")!;
-    expect(textarea).toBeTruthy();
-    act(() => {
-      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await flush();
-    expect(dialog.querySelector("textarea.seg-edit")).toBeNull();
-    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
-
-    // Open Source popover (with transcriptPresent=false so Jump is disabled) and press Escape:
-    // popover closes, modal stays open.
-    const sourceBtn = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="Source of: Item 1"]',
-    )!;
-    act(() => {
-      sourceBtn.click();
-    });
-    await flush();
-    expect(document.body.querySelector(".popover-portal")).toBeTruthy();
-    act(() => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    await flush();
-    expect(document.body.querySelector(".popover-portal")).toBeNull();
-    expect(document.body.querySelector('[role="dialog"].modal-fullscreen')).toBeTruthy();
-  });
-
-  it("reorders items via Move up/down inside the Show all modal", async () => {
-    const view = makeSectionedView(6);
-    const backend = createMockBackend();
-    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
-    const moveDraftItem = vi.spyOn(backend, "moveDraftItem").mockResolvedValue(view);
-
-    mountEditor(backend);
-    await flush();
-
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (6)"),
-    )!;
-    act(() => {
-      showAll.click();
-    });
-    await flush();
-
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
-    const moveDown6 = dialog.querySelector<HTMLButtonElement>(
-      'button[aria-label="Move down: Item 5"]',
-    )!;
-    act(() => {
-      moveDown6.click();
-    });
-    await flush();
-    expect(moveDraftItem).toHaveBeenCalledWith("m1", "i5", "sec-a", undefined);
-  });
-
   function setInput(el: HTMLInputElement, value: string) {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     act(() => {
@@ -721,90 +576,116 @@ describe("DraftEditor reordering & section limits", () => {
     });
   }
 
-  it("Show all: Add item first, 50 per page, search and sort span all pages", async () => {
-    const view = makeSectionedView(120);
-    view.draft.items[104] = { ...view.draft.items[104], type: "decision", text: "Pick the vendor" };
-    view.draft.items[3] = { ...view.draft.items[3], due: "2026-12-01" };
+  it("N-13: removes per-section Show all buttons and opens one Browse all items panel next to Items", async () => {
+    const view = makeSectionedView(7);
     const backend = createMockBackend();
     vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    vi.spyOn(backend, "listMeetings").mockResolvedValue([]);
 
     mountEditor(backend);
     await flush();
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (120)"),
+
+    // Sections still cap at 5 items, with NO per-section "Show all" buttons.
+    const sectionList = host.querySelector('ul[aria-label="Items of Section A"]')!;
+    expect(sectionList.querySelectorAll("li.item").length).toBe(5);
+    const perSectionShowAll = [...host.querySelectorAll("button")].filter((b) =>
+      b.textContent?.includes("Show all"),
+    );
+    expect(perSectionShowAll).toHaveLength(0);
+
+    // Single "Browse all items" button sits next to Items in the view switcher.
+    const viewBar = host.querySelector('.pane-toggle[aria-label="View"]')!;
+    const browseBtn = [...viewBar.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Browse all items",
     )!;
+    expect(browseBtn).toBeTruthy();
+
     act(() => {
-      showAll.click();
+      browseBtn.click();
     });
     await flush();
 
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
-    expect(dialog.querySelectorAll("li.item").length).toBe(50);
-    // The add button comes before the list of items.
-    const add = dialog.querySelector('button[aria-label="Add item to Section A"]')!;
-    const list = dialog.querySelector('ul[aria-label="All items of Section A"]')!;
-    expect(add.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const panel = host.querySelector<HTMLElement>('section[aria-label="Browse all items"]')!;
+    expect(panel).toBeTruthy();
+    expect(panel.querySelectorAll("li.item").length).toBe(7);
+  });
 
-    const next = [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Next page")!;
+  it("N-13: Browse all items paginates 50 per page and searches/sorts across all sections and pages", async () => {
+    const view = makeSectionedView(120);
+    view.draft.items[104] = {
+      ...view.draft.items[104],
+      type: "decision",
+      text: "Pick the vendor",
+      section: "sec-b",
+    };
+    view.draft.items[3] = { ...view.draft.items[3], due: "2026-12-01" };
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    vi.spyOn(backend, "listMeetings").mockResolvedValue([]);
+
+    mountEditor(backend);
+    await flush();
+
+    const browseBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Browse all items",
+    )!;
+    act(() => {
+      browseBtn.click();
+    });
+    await flush();
+
+    const panel = host.querySelector<HTMLElement>('section[aria-label="Browse all items"]')!;
+    expect(panel.querySelectorAll("li.item").length).toBe(50);
+
+    const search = panel.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!;
+    expect(search.classList.contains("show-all-search")).toBe(true);
+
+    const next = [...panel.querySelectorAll("button")].find((b) => b.textContent === "Next page")!;
     act(() => {
       next.click();
     });
     await flush();
-    expect(dialog.textContent).toContain("51-100 of 120");
+    expect(panel.textContent).toContain("51-100 of 120");
 
-    // A search from page 2 finds an item that lives on page 3 and returns to page 1.
-    setInput(
-      dialog.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!,
-      "decisions",
-    );
+    // Search from page 2 finds an item on page 3 in Section B and returns to page 1.
+    setInput(search, "decisions");
     await flush();
-    expect(dialog.querySelectorAll("li.item").length).toBe(1);
-    expect(dialog.textContent).toContain("Pick the vendor");
+    expect(panel.querySelectorAll("li.item").length).toBe(1);
+    expect(panel.textContent).toContain("Pick the vendor");
 
-    setInput(dialog.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!, "");
+    // Clear search and filter by Section B via section picker.
+    setInput(search, "");
     await flush();
-    const sort = dialog.querySelector<HTMLSelectElement>('select[aria-label="Sort items"]')!;
+    const secGroup = panel.querySelector('[aria-label="Filter by section"]')!;
+    const secBChip = [...secGroup.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Section B"),
+    )!;
+    act(() => {
+      secBChip.click();
+    });
+    await flush();
+    expect(panel.querySelectorAll("li.item").length).toBe(1);
+    expect(panel.textContent).toContain("Pick the vendor");
+
+    // Reset to All sections and sort by date.
+    const allSecChip = [...secGroup.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "All sections",
+    )!;
+    act(() => {
+      allSecChip.click();
+    });
+    await flush();
+    const sort = panel.querySelector<HTMLSelectElement>('select[aria-label="Sort items"]')!;
     act(() => {
       sort.value = "date";
       sort.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
-    const first = dialog.querySelector("li.item")!;
+    const first = panel.querySelector("li.item")!;
     expect(first.textContent).toContain("Item 4");
   });
 
-  it("BUG-20 & BUG-19: always renders Show all at the top of each section and styles the search input", async () => {
-    const view = makeSectionedView(2);
-    const backend = createMockBackend();
-    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
-
-    mountEditor(backend);
-    await flush();
-
-    const headerA = host.querySelector('section[aria-label="Section A"] header.column-head')!;
-    const showAllA = [...headerA.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (2)"),
-    )!;
-    expect(showAllA).toBeTruthy();
-
-    const headerB = host.querySelector('section[aria-label="Section B"] header.column-head')!;
-    const showAllB = [...headerB.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (0)"),
-    )!;
-    expect(showAllB).toBeTruthy();
-
-    act(() => {
-      showAllA.click();
-    });
-    await flush();
-
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
-    const search = dialog.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!;
-    expect(search.classList.contains("show-all-search")).toBe(true);
-    expect(search.placeholder).toBe("Search items...");
-  });
-
-  it("W-8: supports multi-select tags, person filter, one-click open/done toggle, and Excel export", async () => {
+  it("N-13 & BUG-39: supports multi-select tags, person filter, one-click open/done toggle, and tidy vertical Excel export", async () => {
     const view = makeSectionedView(4);
     view.participants = [
       { id: "alice", name: "Alice" },
@@ -834,6 +715,7 @@ describe("DraftEditor reordering & section limits", () => {
         text: "Pick stack",
         assignee: null,
         assignees: [],
+        section: "sec-b",
       },
       {
         ...view.draft.items[3],
@@ -842,10 +724,12 @@ describe("DraftEditor reordering & section limits", () => {
         text: "Try dark mode",
         assignee: null,
         assignees: [],
+        section: "sec-b",
       },
     ];
     const backend = createMockBackend();
     vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    vi.spyOn(backend, "listMeetings").mockResolvedValue([]);
     const setTaskDone = vi.spyOn(backend, "setTaskDone").mockResolvedValue();
     const saveFileAs = vi.spyOn(backend, "saveFileAs").mockResolvedValue("C:\\Exports\\sync.xlsx");
     const saveExportFile = vi
@@ -855,18 +739,18 @@ describe("DraftEditor reordering & section limits", () => {
     mountEditor(backend);
     await flush();
 
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (4)"),
+    const browseBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
-      showAll.click();
+      browseBtn.click();
     });
     await flush();
 
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"].modal-fullscreen')!;
+    const panel = host.querySelector<HTMLElement>('section[aria-label="Browse all items"]')!;
 
     // Multi-select tag chips: select Decision and Idea together.
-    const tagGroup = dialog.querySelector('[aria-label="Filter by tag"]')!;
+    const tagGroup = panel.querySelector('[aria-label="Filter by tag"]')!;
     const decisionChip = [...tagGroup.querySelectorAll("button")].find(
       (b) => b.textContent === "Decision",
     )!;
@@ -878,22 +762,22 @@ describe("DraftEditor reordering & section limits", () => {
       ideaChip.click();
     });
     await flush();
-    expect(dialog.querySelectorAll("li.item").length).toBe(2);
-    expect(dialog.textContent).toContain("Pick stack");
-    expect(dialog.textContent).toContain("Try dark mode");
+    expect(panel.querySelectorAll("li.item").length).toBe(2);
+    expect(panel.textContent).toContain("Pick stack");
+    expect(panel.textContent).toContain("Try dark mode");
 
     // Clear filters.
-    const clearBtn = [...dialog.querySelectorAll("button")].find(
+    const clearBtn = [...panel.querySelectorAll("button")].find(
       (b) => b.textContent === "Clear filters",
     )!;
     act(() => {
       clearBtn.click();
     });
     await flush();
-    expect(dialog.querySelectorAll("li.item").length).toBe(4);
+    expect(panel.querySelectorAll("li.item").length).toBe(4);
 
     // Filter by person: Alice.
-    const personSelect = dialog.querySelector<HTMLSelectElement>(
+    const personSelect = panel.querySelector<HTMLSelectElement>(
       'select[aria-label="Filter by person"]',
     )!;
     act(() => {
@@ -901,8 +785,8 @@ describe("DraftEditor reordering & section limits", () => {
       personSelect.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
-    expect(dialog.querySelectorAll("li.item").length).toBe(1);
-    expect(dialog.textContent).toContain("Alice task");
+    expect(panel.querySelectorAll("li.item").length).toBe(1);
+    expect(panel.textContent).toContain("Alice task");
 
     // Reset person filter and toggle Alice task to Done in one click.
     act(() => {
@@ -910,7 +794,7 @@ describe("DraftEditor reordering & section limits", () => {
       personSelect.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await flush();
-    const toggleBtn = dialog.querySelector<HTMLButtonElement>(
+    const toggleBtn = panel.querySelector<HTMLButtonElement>(
       "button[aria-label='Mark \"Alice task\" as done']",
     )!;
     act(() => {
@@ -920,7 +804,7 @@ describe("DraftEditor reordering & section limits", () => {
     expect(setTaskDone).toHaveBeenCalledWith("NOMAD", "draft:m1/i1", true);
 
     // Filter by Done tasks -> only Alice task appears; Open -> only Bob task appears.
-    const statusGroup = dialog.querySelector('[aria-label="Filter by task status"]')!;
+    const statusGroup = panel.querySelector('[aria-label="Filter by task status"]')!;
     const doneBtn = [...statusGroup.querySelectorAll("button")].find(
       (b) => b.textContent === "Done",
     )!;
@@ -931,25 +815,31 @@ describe("DraftEditor reordering & section limits", () => {
       doneBtn.click();
     });
     await flush();
-    expect(dialog.querySelectorAll("li.item").length).toBe(1);
-    expect(dialog.textContent).toContain("Alice task");
+    expect(panel.querySelectorAll("li.item").length).toBe(1);
+    expect(panel.textContent).toContain("Alice task");
 
     act(() => {
       openBtn.click();
     });
     await flush();
-    expect(dialog.querySelectorAll("li.item").length).toBe(1);
-    expect(dialog.textContent).toContain("Bob task");
+    expect(panel.querySelectorAll("li.item").length).toBe(1);
+    expect(panel.textContent).toContain("Bob task");
 
-    // Export to Excel (.xlsx) via Save dialog + mock.
-    const exportToggle = [...dialog.querySelectorAll("button")].find(
+    // BUG-39: Export to Excel (.xlsx) renders a tidy vertical form inside the panel (no .check margin-left: auto).
+    const exportToggle = [...panel.querySelectorAll("button")].find(
       (b) => b.textContent === "Export (.xlsx)",
     )!;
     act(() => {
       exportToggle.click();
     });
     await flush();
-    const saveBtn = [...dialog.querySelectorAll("button")].find(
+    const exportRegion = panel.querySelector('[role="region"][aria-label="Export to Excel"]')!;
+    expect(exportRegion).toBeTruthy();
+    expect(exportRegion.querySelector(".all-items-export-grid")).not.toBeNull();
+    expect(exportRegion.querySelector(".check")).toBeNull();
+    expect(exportRegion.textContent).not.toContain("Current only");
+
+    const saveBtn = [...exportRegion.querySelectorAll("button")].find(
       (b) => b.textContent === "Save Excel (.xlsx)",
     )!;
     act(() => {
@@ -963,13 +853,78 @@ describe("DraftEditor reordering & section limits", () => {
     const [destPath, bytes] = saveExportFile.mock.calls[0];
     expect(destPath).toBe("C:\\Exports\\sync.xlsx");
     expect(bytes.slice(0, 4)).toEqual([0x50, 0x4b, 0x03, 0x04]);
-    expect(dialog.textContent).toContain("Saved to C:\\Exports\\sync.xlsx");
+    expect(panel.textContent).toContain("Saved to C:\\Exports\\sync.xlsx");
   });
 
-  it("N-8: Show all scope toggle lists all project meetings' tasks and marks GitHub-linked tasks done", async () => {
-    const view = makeSectionedView(2);
+  it("N-13: defaults to current meeting, adds other meetings with Select all / Clear all, shows meeting origin, and toggles GitHub-linked tasks", async () => {
+    const currentView = makeSectionedView(1);
+    currentView.draft.meetingId = "m1";
+    currentView.draft.date = "2026-12-10";
+    currentView.draft.items[0].text = "Current meeting item";
+
+    const otherView = makeSectionedView(2);
+    otherView.draft.meetingId = "m0";
+    otherView.draft.date = "2026-12-01";
+    otherView.draft.items = [
+      {
+        ...otherView.draft.items[0],
+        id: "i1",
+        type: "task",
+        text: "Order the battery",
+        due: "2026-12-20",
+      },
+      {
+        ...otherView.draft.items[1],
+        id: "i2",
+        type: "task",
+        text: "Shipped earlier task",
+        due: null,
+      },
+    ];
+
     const backend = createMockBackend();
-    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    vi.spyOn(backend, "getMeeting").mockResolvedValue({
+      summary: {
+        id: "m1",
+        title: "Weekly sync",
+        startedUnixMs: Date.UTC(2026, 11, 10, 10, 0, 0),
+        durationMs: 1800_000,
+        state: "stopped",
+        trackCount: 1,
+        screenshotCount: 0,
+        cycleId: "NOMAD",
+        hasDraft: true,
+      },
+      tracks: [],
+      screenshots: [],
+    });
+    vi.spyOn(backend, "listMeetings").mockResolvedValue([
+      {
+        id: "m1",
+        title: "Weekly sync",
+        startedUnixMs: Date.UTC(2026, 11, 10, 10, 0, 0),
+        durationMs: 1800_000,
+        state: "stopped",
+        trackCount: 1,
+        screenshotCount: 0,
+        cycleId: "NOMAD",
+        hasDraft: true,
+      },
+      {
+        id: "m0",
+        title: "Battery kickoff",
+        startedUnixMs: Date.UTC(2026, 11, 1, 10, 0, 0),
+        durationMs: 1800_000,
+        state: "stopped",
+        trackCount: 1,
+        screenshotCount: 0,
+        cycleId: "NOMAD",
+        hasDraft: true,
+      },
+    ]);
+    vi.spyOn(backend, "getDraft").mockImplementation(async (id) =>
+      id === "m0" ? otherView : currentView,
+    );
     const briefing = {
       cycleId: "NOMAD",
       cycleName: "Nomad",
@@ -1001,16 +956,16 @@ describe("DraftEditor reordering & section limits", () => {
       overdueCount: 0,
       done: [
         {
-          id: "2026-11-20/i2",
+          id: "2026-12-01/i2",
           text: "Shipped earlier task",
           due: null,
           overdue: false,
           source: "meeting" as const,
           issue: null,
           url: null,
-          meeting: "2026-11-20",
+          meeting: "2026-12-01",
           closedByMeeting: null,
-          keys: ["draft:m-old/i2"],
+          keys: ["draft:m0/i2"],
         },
       ],
       topics: [],
@@ -1028,40 +983,47 @@ describe("DraftEditor reordering & section limits", () => {
     mountEditor(backend);
     await flush();
 
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all (2)"),
+    const browseBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
-      showAll.click();
+      browseBtn.click();
     });
     await flush();
 
-    const dialog = document.body.querySelector('[role="dialog"]')!;
-    const scopeGroup = dialog.querySelector('[aria-label="Task scope"]')!;
-    expect(scopeGroup).toBeTruthy();
+    const panel = host.querySelector<HTMLElement>('section[aria-label="Browse all items"]')!;
+    // By default, only the current meeting is selected.
+    expect(panel.querySelectorAll("li.item").length).toBe(1);
+    expect(panel.textContent).toContain("Current meeting item");
+    expect(panel.textContent).not.toContain("Order the battery");
 
-    const allMeetingsBtn = [...scopeGroup.querySelectorAll("button")].find(
-      (b) => b.textContent === "All project meetings",
+    // Select all meetings -> loads m0 and displays meeting origin (title + date) on m0 items.
+    const meetingsGroup = panel.querySelector('[role="group"][aria-label="Meetings"]')!;
+    const selectAllBtn = [...meetingsGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "Select all",
     )!;
     act(() => {
-      allMeetingsBtn.click();
+      selectAllBtn.click();
     });
     await flush();
+    await flush();
 
-    expect(dialog.textContent).toContain("Order the battery");
-    expect(dialog.textContent).toContain("#12");
-    expect(dialog.textContent).toContain("Shipped earlier task");
+    expect(panel.querySelectorAll("li.item").length).toBe(3);
+    expect(panel.textContent).toContain("Order the battery");
+    expect(panel.textContent).toContain("Shipped earlier task");
 
-    // BUG-31 check: strikethrough class is on the text span, not on the outer row wrapping Done badge.
-    const doneBadge = dialog.querySelector(".badge-job-done")!;
-    expect(doneBadge.closest(".brief-done-text")).toBeNull();
-    expect(dialog.querySelector(".brief-done-text")?.textContent).toBe("Shipped earlier task");
+    const originBadges = [...panel.querySelectorAll('[data-meeting-origin="m0"]')];
+    expect(originBadges).toHaveLength(2);
+    expect(originBadges[0].textContent).toContain("Battery kickoff");
+    expect(originBadges[0].textContent).toContain("2026-12-01");
 
-    // Mark GitHub-linked task #12 done right from the Show all dialog.
-    const markDoneBtn = dialog.querySelector<HTMLButtonElement>(
+    // Current meeting item does not show another-meeting badge.
+    expect(panel.querySelector('[data-meeting-origin="m1"]')).toBeNull();
+
+    // Mark GitHub-linked task #12 done from another meeting; double-click while in flight is ignored.
+    const markDoneBtn = panel.querySelector<HTMLButtonElement>(
       "button[aria-label='Mark \"Order the battery\" as done']",
     )!;
-    // A second click while the first is in flight is ignored.
     act(() => {
       markDoneBtn.click();
       markDoneBtn.click();
@@ -1070,16 +1032,27 @@ describe("DraftEditor reordering & section limits", () => {
 
     expect(setTaskDone).toHaveBeenCalledTimes(1);
     expect(setTaskDone).toHaveBeenCalledWith("NOMAD", "#12", true);
-    // The briefing still lists #12 as open (the sync is not done yet): the click is not lost.
     expect(
-      dialog.querySelector("button[aria-label='Mark \"Order the battery\" as open']"),
+      panel.querySelector("button[aria-label='Mark \"Order the battery\" as open']"),
     ).toBeTruthy();
+
+    // Clear all unchecks every meeting and shows the empty scope notice.
+    const clearAllBtn = [...meetingsGroup.querySelectorAll("button")].find(
+      (b) => b.textContent === "Clear all",
+    )!;
+    act(() => {
+      clearAllBtn.click();
+    });
+    await flush();
+    expect(panel.querySelectorAll("li.item").length).toBe(0);
+    expect(panel.textContent).toContain("No meetings selected");
   });
 
   it("keeps the local state when the GitHub sync of Mark done fails after the local save", async () => {
     const view = makeSectionedView(2);
     const backend = createMockBackend();
     vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    vi.spyOn(backend, "listMeetings").mockResolvedValue([]);
     const taskId = view.draft.items.find((i) => i.type === "task")?.id;
     const makeBriefing = (done: boolean) => ({
       cycleId: "NOMAD",
@@ -1121,21 +1094,21 @@ describe("DraftEditor reordering & section limits", () => {
     });
     mountEditor(backend);
     await flush();
-    const showAll = [...host.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Show all"),
+    const browseBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
-      showAll.click();
+      browseBtn.click();
     });
     await flush();
-    const dialog = document.body.querySelector('[role="dialog"]')!;
-    const toggle = dialog.querySelector<HTMLButtonElement>(".task-status-toggle");
+    const panel = host.querySelector<HTMLElement>('section[aria-label="Browse all items"]')!;
+    const toggle = panel.querySelector<HTMLButtonElement>(".task-status-toggle");
     expect(toggle).toBeTruthy();
     act(() => {
       toggle!.click();
     });
     await flush();
-    expect(dialog.querySelector(".task-status-toggle")?.textContent).toBe("Done");
+    expect(panel.querySelector(".task-status-toggle")?.textContent).toBe("Done");
   });
 });
 
