@@ -111,7 +111,7 @@ describe("DraftEditor report toolbar", () => {
     expect(statusBar?.querySelector('[role="status"]')?.textContent?.trim()).toBe("Copied");
   });
 
-  it("supports Report type selector for Neutral summary and saves with Summary-<Project>-<Date>.md", async () => {
+  it("BUG-40: shows styled Report type segmented switch only on Rendered report and saves Neutral summary", async () => {
     const backend = createMockBackend({
       clockRate: 0,
       pick: { save: "C:\\Notes\\Summary-Nomad-rover-2026-11-13.md" },
@@ -136,14 +136,30 @@ describe("DraftEditor report toolbar", () => {
     });
     await flush();
 
-    const kindSelect = container.querySelector<HTMLSelectElement>(
-      'select[aria-label="Report type"]',
+    // Hidden on the Items tab (and no native select).
+    expect(container.querySelector('[aria-label="Report type"]')).toBeNull();
+    expect(container.querySelector('select[aria-label="Report type"]')).toBeNull();
+
+    const reportTabBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Rendered report",
     );
-    expect(kindSelect).not.toBeNull();
+    expect(reportTabBtn).toBeDefined();
+    await act(async () => {
+      reportTabBtn!.click();
+    });
+    await flush();
+
+    const kindGroup = container.querySelector('[role="group"][aria-label="Report type"]');
+    expect(kindGroup).not.toBeNull();
+    expect(kindGroup?.querySelector("select")).toBeNull();
+
+    const neutralBtn = [...(kindGroup?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent?.trim() === "Neutral summary",
+    );
+    expect(neutralBtn).toBeDefined();
 
     await act(async () => {
-      kindSelect!.value = "neutral";
-      kindSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+      neutralBtn!.click();
     });
     await flush();
 
@@ -201,6 +217,64 @@ describe("DraftEditor report toolbar", () => {
       }),
     );
     expect(saveNoteSpy).toHaveBeenCalledWith("m5", "C:\\Notes\\Summary-Nomad-rover-2026-11-13.md");
+  });
+
+  it("N-16: shows plain edited-by-hand notice and keeps Reset to generated report", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    await backend.saveReportMarkdown("m5", "# Hand-edited report\n\nBody.");
+    const resetSpy = vi.spyOn(backend, "resetReportMarkdown");
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <BackendProvider value={backend}>
+          <DraftEditor
+            meetingId="m5"
+            onOpenTranscript={() => undefined}
+            onOpenQueue={() => undefined}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const reportTabBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "Rendered report",
+    );
+    await act(async () => {
+      reportTabBtn!.click();
+    });
+    await flush();
+
+    const note = container.querySelector(".report-edited-note");
+    expect(note).not.toBeNull();
+    expect(note?.textContent).toContain(
+      "You edited this report by hand, so it no longer updates automatically when you change items or sections.",
+    );
+    expect(note?.textContent).not.toContain("Don't create tasks");
+
+    const resetBtn = [...(note?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent?.trim() === "Reset to generated report",
+    );
+    expect(resetBtn).toBeDefined();
+    await act(async () => {
+      resetBtn!.click();
+    });
+    await flush();
+
+    const discardBtn = [...(note?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent?.trim() === "Discard edits",
+    );
+    expect(discardBtn).toBeDefined();
+    await act(async () => {
+      discardBtn!.click();
+    });
+    await flush();
+
+    expect(resetSpy).toHaveBeenCalledWith("m5");
   });
 
   it("live-edits report markdown in Text mode, auto-saves, reflects in Preview, and updates published report", async () => {

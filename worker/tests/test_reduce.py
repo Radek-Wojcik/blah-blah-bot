@@ -697,3 +697,30 @@ def test_missing_mode_fails_closed_for_project_style():
     ctx = _style_ctx()
     del ctx["mode"]
     assert reduce._style_of(ctx) is None
+
+
+@pytest.mark.parametrize("word", ["wszyscy", "team", "Zespół", "everyone"])
+def test_validate_items_maps_whole_group_words_to_assign_everyone(word):
+    for it in (_raw_task(assignee=word), _raw_task(assignee_name=word)):
+        reduce.validate_items([it], context_doc())
+        assert it["assign_everyone"] is True
+        assert it["assignee"] is None
+        assert it["assignee_name"] is None
+
+
+@pytest.mark.parametrize("word", ["@chłopaki", "guys", "everyone else"])
+def test_validate_items_leaves_subgroup_words_unassigned(word):
+    for it in (_raw_task(assignee=word), _raw_task(assignee_name=word)):
+        reduce.validate_items([it], context_doc())
+        assert not it.get("assign_everyone")
+        assert it["assignee"] is None
+        assert it["assignee_name"] is None
+        assert it["certainty"]["assignee"] == "unknown"
+
+
+def test_validate_items_keeps_a_participant_named_like_a_collective_word():
+    ctx = context_doc(participants=[{"id": "t1", "name": "Team"}, {"id": "sam", "name": "Sam"}])
+    it = _raw_task(assignee_name="Team")
+    reduce.validate_items([it], ctx)
+    assert it["assignee"] == "t1"
+    assert not it.get("assign_everyone")
