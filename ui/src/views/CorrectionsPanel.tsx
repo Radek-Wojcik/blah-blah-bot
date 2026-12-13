@@ -25,8 +25,8 @@ function clip(text: string, max: number): string {
 }
 
 /**
- * Corrections to a published meeting. The draft of a published meeting is locked: what was
- * published is what was approved. What changed afterwards is written here, kept with the meeting,
+ * Corrections to a published meeting. Edits to items and the report stay local until "Update
+ * published..." sends them. What changed afterwards can also be written here, kept with the meeting,
  * published as a new file in the meeting's folder (and as a comment on the issue of the task it
  * is about), and given to the next meeting as current information. A correction that was queued
  * is part of the record: it cannot be edited or deleted.
@@ -145,10 +145,11 @@ export function CorrectionsPanel(props: {
           )}
         </div>
         <p className="section-hint">
-          This draft is locked because the meeting was published, so it stays as it was approved. If
-          something changed afterwards, add a correction. It is kept with the meeting, published as
-          a new file in the meeting&apos;s folder (and as a comment on the issue, when it is about a
-          task), and the next meeting is given it as current information.
+          The meeting was published. Changes to items and the report are saved in the app and sent
+          when you click &quot;Update published...&quot;. A correction is a separate dated note: it
+          is kept with the meeting, published as a new file in the meeting&apos;s folder (and as a
+          comment on the issue, when it is about a task), and the next meeting is given it as
+          current information.
         </p>
         <p className="target-rule-help">{correctionRuleHelp(view.rule)}</p>
         {!view.inRepository && (

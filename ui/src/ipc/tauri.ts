@@ -167,6 +167,7 @@ export function createTauriBackend(): Backend {
     addCorrection: (meetingId, text, item, issue, date) =>
       invoke("add_correction", { meetingId, text, item, issue, date }),
     publishCorrections: (meetingId, ids) => invoke("publish_corrections", { meetingId, ids }),
+    publishMeetingUpdate: (meetingId) => invoke("publish_meeting_update", { meetingId }),
     publishReportUpdate: (meetingId) => invoke("publish_report_update", { meetingId }),
     deleteCorrection: (meetingId, id) => invoke("delete_correction", { meetingId, id }),
     saveLastSources: (keys) => invoke("save_last_sources", { keys }),

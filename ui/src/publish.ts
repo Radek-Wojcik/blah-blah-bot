@@ -5,6 +5,7 @@ import type {
   CycleTasks,
   DiscordMember,
   GlobalPublishRules,
+  MeetingUpdateResult,
   NotionMappingProblem,
   NotionProperties,
   NotionPropertyType,
@@ -29,6 +30,12 @@ import type {
 } from "./ipc/types";
 
 // ----- labels -------------------------------------------------------------------------------
+
+export const TARGET_DISPLAY_NAMES: Record<PublishTargetName, string> = {
+  github: "GitHub",
+  discord: "Discord",
+  notion: "Notion",
+};
 
 export const TARGET_LABELS: Record<PublishTargetName, string> = {
   github: "GitHub (report, transcript, issues)",
@@ -492,18 +499,36 @@ export function isLocalOnlyCommit(op: OutboxOp): boolean {
 }
 
 /**
- * Whether a single operation holds the draft lock.
- * Only operations that have actually been sent (`done`) or are currently running (`running`)
- * lock the draft; queued, failed, cancelled, or local-only unsent commits (`pushed: false`) do not.
+ * Whether a single operation locks the draft from editing right now.
+ * Mirrors backend `flow::op_is_sending`: only a currently running (`running`) operation locks
+ * editing; published (`done`), queued, failed, or cancelled operations leave the draft editable.
  */
 export function opLocksDraft(op: OutboxOp): boolean {
+  return op.state === "running";
+}
+
+/** Whether any outbox operation is currently in flight (`running`), locking draft edits. */
+export function sendingByOps(ops: OutboxOp[]): boolean {
+  return ops.some(opLocksDraft);
+}
+
+/** The draft is read-only only while an outbox operation is currently running (sending). */
+export function lockedByOps(ops: OutboxOp[]): boolean {
+  return sendingByOps(ops);
+}
+
+/**
+ * Whether a single operation means the meeting has been published (or is being published).
+ * Mirrors backend `flow::op_locks_draft`: `running`, or `done` except an unpushed local commit.
+ */
+export function opMarksPublished(op: OutboxOp): boolean {
   if (op.state === "running") return true;
   return op.state === "done" && !isLocalOnlyCommit(op);
 }
 
-/** The draft is read-only only once an external publishing operation is running or done. */
-export function lockedByOps(ops: OutboxOp[]): boolean {
-  return ops.some(opLocksDraft);
+/** Whether the meeting has been published (or is currently sending). */
+export function publishedByOps(ops: OutboxOp[]): boolean {
+  return ops.some(opMarksPublished);
 }
 
 export interface OpCounts {
@@ -573,6 +598,13 @@ export function opStatusLine(op: OutboxOp, now: number, offline: boolean): strin
       if (r.channel_id) return "Posted through the bot.";
     }
     if (op.kind === "edit_discord") {
+      if (op.opKey.startsWith("discord-update:")) {
+        if (r.skipped) return `Discord update skipped: ${r.skipped}.`;
+        if (r.edited) return "Posted update to Discord and edited the summary message.";
+        if (r.deleted) return "Posted update to Discord (original summary message was deleted).";
+        if (r.thread_id) return "Posted update in the Discord thread.";
+        if (r.sent_chunks || r.messages) return "Posted update to Discord.";
+      }
       if (r.skipped) return `Discord edit skipped: ${r.skipped}.`;
       if (r.edited && r.replied) return "Edited the Discord summary and replied in the thread.";
       if (r.edited) return "Edited the Discord summary.";
@@ -623,7 +655,11 @@ export function opLink(
     return link(r.url, `#${r.number}`);
   if (op.kind === "commit_meeting" && r.report_url)
     return link(r.report_url, r.commit ? `commit ${r.commit}` : "report");
-  if (op.kind === "commit_correction" && r.url) return link(r.url, r.file ?? "correction");
+  if (op.kind === "commit_correction" && r.url)
+    return link(
+      r.url,
+      r.file ?? (op.opKey.startsWith("report-update:") ? "report update" : "correction"),
+    );
   if (op.kind === "export_notion" && r.url && !r.removed) return link(r.url, "Notion page");
   if (op.kind === "post_discord") {
     if (r.thread_id && guildId)
@@ -637,13 +673,21 @@ export function opLink(
   return null;
 }
 
-/** An operation that publishes a correction: it belongs to a correction, not to the meeting. */
-export function isCorrectionOp(op: OutboxOp): boolean {
+/** Whether an outbox key belongs to a meeting update group (N-14). */
+export function isUpdateOpKey(opKey: string): boolean {
   return (
-    op.kind === "commit_correction" ||
-    op.kind === "comment_correction" ||
-    op.kind === "edit_discord"
+    opKey.startsWith("report-update:") ||
+    opKey.startsWith("discord-update:") ||
+    opKey.startsWith("issue-update:")
   );
+}
+
+/** An operation that publishes a correction note: it belongs to Corrections, not the meeting outbox. */
+export function isCorrectionOp(op: OutboxOp): boolean {
+  if (op.kind === "comment_correction") return true;
+  if (op.kind === "commit_correction") return !op.opKey.startsWith("report-update:");
+  if (op.kind === "edit_discord") return !op.opKey.startsWith("discord-update:");
+  return false;
 }
 
 /** Text for the offline banner, or null when every target answers. */
@@ -743,6 +787,43 @@ export function pendingStatusNote(plan: PublishPlan | null): string | null {
   return n === 1
     ? "1 status change is not approved and will not be written back."
     : `${n} status changes are not approved and will not be written back.`;
+}
+
+/** One combined line listing enabled targets that are not connected yet, or null when all are. */
+export function notConnectedLine(notConnected: PublishTargetName[] | undefined): string | null {
+  if (!notConnected || notConnected.length === 0) return null;
+  const names = notConnected.map((t) => TARGET_DISPLAY_NAMES[t]);
+  return `Not connected: ${names.join(", ")} — connect ${names.length === 1 ? "it" : "them"} in Project settings > Integrations.`;
+}
+
+const CONNECT_HINT_BY_TARGET: Record<PublishTargetName, RegExp> = {
+  github: /^connect a github repository first$/i,
+  discord: /^configure a discord webhook or bot channel first$/i,
+  notion: /^configure a notion database first$/i,
+};
+
+/** Drops backend per-target "connect ... first" notes already covered by `notConnected`. */
+export function filterConnectNotes(
+  notes: string[],
+  notConnected: PublishTargetName[] | undefined,
+): string[] {
+  if (!notConnected || notConnected.length === 0) return notes;
+  return notes.filter(
+    (note) => !notConnected.some((target) => CONNECT_HINT_BY_TARGET[target].test(note.trim())),
+  );
+}
+
+/** One-sentence summary after pressing "Update published...". */
+export function updateResultSummary(
+  result: Pick<MeetingUpdateResult, "queued" | "upToDate" | "targets" | "notes">,
+): string {
+  if (result.upToDate || result.queued === 0) {
+    return result.notes[0] ?? "Already up to date.";
+  }
+  const names = result.targets.map((t) => TARGET_DISPLAY_NAMES[t]);
+  const where = names.length > 0 ? ` for ${names.join(", ")}` : "";
+  const count = result.queued === 1 ? "1 operation" : `${result.queued} operations`;
+  return `Update queued${where} (${count}).`;
 }
 
 /** The targets a Publish press sends: those the user ticked that the rules allow. */
