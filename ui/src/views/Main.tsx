@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { type StepId } from "../first-run";
 import { formatDuration } from "../format";
@@ -8,6 +8,7 @@ import type { MouseButtonsMode } from "../ipc/types";
 import {
   canGoBack,
   canGoForward,
+  type ContinueTarget,
   createHistory,
   type HistoryState,
   type MeetingTab,
@@ -86,6 +87,55 @@ interface Wizard {
 }
 
 type PendingNav = { kind: "push"; route: Route } | { kind: "back" } | { kind: "forward" };
+
+const SidebarQueueNavButton = memo(function SidebarQueueNavButton({
+  active,
+  onSelect,
+}: {
+  active: boolean;
+  onSelect: () => void;
+}) {
+  const queue = useQueue();
+  const queueProcessing = queue?.jobs.some((j) => j.state === "running") ?? false;
+  return (
+    <>
+      <button
+        className={active ? "nav nav-on" : "nav"}
+        onClick={onSelect}
+        aria-label="Queue"
+        aria-describedby={queueProcessing ? "nav-queue-status" : undefined}
+      >
+        <span className="nav-label">
+          Queue
+          {queueProcessing && <span className="nav-queue-spinner" aria-hidden="true" />}
+        </span>
+      </button>
+      {queueProcessing && (
+        <span id="nav-queue-status" className="visually-hidden">
+          Queue is processing
+        </span>
+      )}
+    </>
+  );
+});
+
+const SidebarRecordingStatus = memo(function SidebarRecordingStatus() {
+  const recording = useRecordingState();
+  if (recording.status !== "recording") return null;
+  return (
+    <p className="side-live">
+      <span className="side-live-time">
+        <span className="dot dot-live" aria-hidden="true" /> REC{" "}
+        {formatDuration(recording.elapsedMs)}
+      </span>
+      {recording.projectName && (
+        <span className="side-live-project" title={recording.projectName}>
+          {recording.projectName}
+        </span>
+      )}
+    </p>
+  );
+});
 
 export function Main() {
   const backend = useBackend();
@@ -216,11 +266,81 @@ export function Main() {
     };
   }, [mouseButtons, wizard, goBack, goForward]);
 
-  const setPage = (p: Page) => navigate({ page: p, meetingId: null });
+  const setPage = useCallback((p: Page) => navigate({ page: p, meetingId: null }), [navigate]);
+  const openProjectsPage = useCallback(() => setPage("projects"), [setPage]);
+  const openRecordPage = useCallback(() => setPage("record"), [setPage]);
+  const openQueuePage = useCallback(() => setPage("queue"), [setPage]);
+  const openSettingsPage = useCallback(() => setPage("settings"), [setPage]);
+  const openProject = useCallback(
+    (cycleId: string) => navigate({ page: "project", meetingId: null, cycleId }),
+    [navigate],
+  );
+  const openMeetingFromProjects = useCallback(
+    (meetingId: string) =>
+      navigate({
+        page: "meeting",
+        meetingId,
+        meetingTab: "draft",
+        returnCycleId: null,
+      }),
+    [navigate],
+  );
+  const openMeetingFromProject = useCallback(
+    (meetingId: string) =>
+      navigate({
+        page: "meeting",
+        meetingId,
+        meetingTab: "draft",
+        returnCycleId: route.cycleId,
+      }),
+    [navigate, route.cycleId],
+  );
+  const continueMeeting = useCallback(
+    (target: ContinueTarget) =>
+      navigate({ page: "record", meetingId: null, continueTarget: target }),
+    [navigate],
+  );
+  const openDraftFromQueue = useCallback(
+    (id: string) => navigate({ page: "meeting", meetingId: id, meetingTab: "draft" }),
+    [navigate],
+  );
+  const changeMeetingTab = useCallback(
+    (meetingTab: MeetingTab) =>
+      setHistory((h) => pushRoute(h, { ...h.entries[h.index], meetingTab })),
+    [],
+  );
+  const backFromMeeting = useCallback(() => {
+    if (route.returnCycleId) {
+      navigate({ page: "project", meetingId: null, cycleId: route.returnCycleId });
+    } else {
+      setPage("projects");
+    }
+  }, [navigate, route.returnCycleId, setPage]);
+  const changeSettingsTab = useCallback(
+    (settingsTab: SettingsTab) =>
+      setHistory((h) => pushRoute(h, { ...h.entries[h.index], settingsTab })),
+    [],
+  );
+  const backFromSettings = useCallback(
+    () => (canGoBack(history) ? goBack() : setPage("projects")),
+    [goBack, history, setPage],
+  );
+  const confirmSettingsExit = useCallback(() => {
+    const next = pendingNav;
+    setPendingNav(null);
+    setSettingsDirty(false);
+    if (!next) return;
+    if (next.kind === "push") {
+      setHistory((h) => pushRoute(h, next.route));
+    } else if (next.kind === "back") {
+      setHistory((h) => stepBack(h));
+    } else if (next.kind === "forward") {
+      setHistory((h) => stepForward(h));
+    }
+  }, [pendingNav]);
+  const cancelSettingsExit = useCallback(() => setPendingNav(null), []);
+  const runSetupFromSettings = useCallback(() => openSetup("welcome"), [openSetup]);
   const inProjects = page === "projects" || page === "project" || page === "meeting";
-  const recording = useRecordingState();
-  const queue = useQueue();
-  const queueProcessing = queue?.jobs.some((j) => j.state === "running") ?? false;
 
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -257,67 +377,25 @@ export function Main() {
           <h1 className="brand glitch" data-text="BlahBlahBot">
             Blah<span>Blah</span>Bot
           </h1>
-          <button className={inProjects ? "nav nav-on" : "nav"} onClick={() => setPage("projects")}>
+          <button className={inProjects ? "nav nav-on" : "nav"} onClick={openProjectsPage}>
             Projects
           </button>
-          <button
-            className={page === "record" ? "nav nav-on" : "nav"}
-            onClick={() => setPage("record")}
-          >
+          <button className={page === "record" ? "nav nav-on" : "nav"} onClick={openRecordPage}>
             Record
           </button>
-          <button
-            className={page === "queue" ? "nav nav-on" : "nav"}
-            onClick={() => setPage("queue")}
-            aria-label="Queue"
-            aria-describedby={queueProcessing ? "nav-queue-status" : undefined}
-          >
-            <span className="nav-label">
-              Queue
-              {queueProcessing && <span className="nav-queue-spinner" aria-hidden="true" />}
-            </span>
-          </button>
-          {queueProcessing && (
-            <span id="nav-queue-status" className="visually-hidden">
-              Queue is processing
-            </span>
-          )}
-          <button
-            className={page === "settings" ? "nav nav-on" : "nav"}
-            onClick={() => setPage("settings")}
-          >
+          <SidebarQueueNavButton active={page === "queue"} onSelect={openQueuePage} />
+          <button className={page === "settings" ? "nav nav-on" : "nav"} onClick={openSettingsPage}>
             Settings
           </button>
-          {recording.status === "recording" && (
-            <p className="side-live">
-              <span className="side-live-time">
-                <span className="dot dot-live" aria-hidden="true" /> REC{" "}
-                {formatDuration(recording.elapsedMs)}
-              </span>
-              {recording.projectName && (
-                <span className="side-live-project" title={recording.projectName}>
-                  {recording.projectName}
-                </span>
-              )}
-            </p>
-          )}
+          <SidebarRecordingStatus />
         </div>
       </nav>
       <section className="content">
         <div className="content-inner">
           {page === "projects" && (
             <ProjectsView
-              onOpenProject={(cycleId: string) =>
-                navigate({ page: "project", meetingId: null, cycleId })
-              }
-              onOpenMeeting={(meetingId: string) =>
-                navigate({
-                  page: "meeting",
-                  meetingId,
-                  meetingTab: "draft",
-                  returnCycleId: null,
-                })
-              }
+              onOpenProject={openProject}
+              onOpenMeeting={openMeetingFromProjects}
               onOpenSetup={openSetup}
             />
           )}
@@ -325,18 +403,9 @@ export function Main() {
             <ProjectDetailView
               key={route.cycleId}
               cycleId={route.cycleId}
-              onBack={() => setPage("projects")}
-              onOpenMeeting={(meetingId: string) =>
-                navigate({
-                  page: "meeting",
-                  meetingId,
-                  meetingTab: "draft",
-                  returnCycleId: route.cycleId,
-                })
-              }
-              onContinueMeeting={(target) =>
-                navigate({ page: "record", meetingId: null, continueTarget: target })
-              }
+              onBack={openProjectsPage}
+              onOpenMeeting={openMeetingFromProject}
+              onContinueMeeting={continueMeeting}
               onOpenSetup={openSetup}
             />
           )}
@@ -346,59 +415,29 @@ export function Main() {
               onClearContinue={clearContinue}
             />
           )}
-          {page === "queue" && (
-            <QueueView
-              onOpenDraft={(id) =>
-                navigate({ page: "meeting", meetingId: id, meetingTab: "draft" })
-              }
-            />
-          )}
+          {page === "queue" && <QueueView onOpenDraft={openDraftFromQueue} />}
           {page === "meeting" && route.meetingId && (
             <MeetingDetailView
               key={route.meetingId}
               meetingId={route.meetingId}
               initialTab={route.meetingTab}
               highlightMs={route.highlightMs}
-              onTabChange={(meetingTab) =>
-                setHistory((h) => pushRoute(h, { ...route, meetingTab }))
-              }
-              onBack={() => {
-                if (route.returnCycleId) {
-                  navigate({ page: "project", meetingId: null, cycleId: route.returnCycleId });
-                } else {
-                  setPage("projects");
-                }
-              }}
-              onOpenQueue={() => setPage("queue")}
-              onContinueMeeting={(target) =>
-                navigate({ page: "record", meetingId: null, continueTarget: target })
-              }
+              onTabChange={changeMeetingTab}
+              onBack={backFromMeeting}
+              onOpenQueue={openQueuePage}
+              onContinueMeeting={continueMeeting}
             />
           )}
           {page === "settings" && (
             <SettingsView
               initialTab={route.settingsTab}
-              onTabChange={(settingsTab) =>
-                setHistory((h) => pushRoute(h, { ...route, settingsTab }))
-              }
-              onBack={() => (canGoBack(history) ? goBack() : setPage("projects"))}
+              onTabChange={changeSettingsTab}
+              onBack={backFromSettings}
               onDirtyChange={setSettingsDirty}
               pendingExit={pendingNav !== null}
-              onConfirmExit={() => {
-                const next = pendingNav;
-                setPendingNav(null);
-                setSettingsDirty(false);
-                if (!next) return;
-                if (next.kind === "push") {
-                  setHistory((h) => pushRoute(h, next.route));
-                } else if (next.kind === "back") {
-                  setHistory((h) => stepBack(h));
-                } else if (next.kind === "forward") {
-                  setHistory((h) => stepForward(h));
-                }
-              }}
-              onCancelExit={() => setPendingNav(null)}
-              onRunSetup={() => openSetup("welcome")}
+              onConfirmExit={confirmSettingsExit}
+              onCancelExit={cancelSettingsExit}
+              onRunSetup={runSetupFromSettings}
             />
           )}
         </div>
