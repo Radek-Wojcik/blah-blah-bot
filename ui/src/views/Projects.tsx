@@ -235,6 +235,13 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
   );
 
   const orderedIds = useMemo(() => orderedCycles?.map((item) => item.id) ?? [], [orderedCycles]);
+  const indexById = useMemo(() => new Map(orderedIds.map((id, idx) => [id, idx])), [orderedIds]);
+  const movableCount = useMemo(
+    () => (orderedCycles ? orderedCycles.filter((item) => !isInboxCycle(item.id)).length : 0),
+    [orderedCycles],
+  );
+  const firstMovable = orderedCycles && isInboxCycle(orderedCycles[0]?.id) ? 1 : 0;
+  const draggedIndex = draggedId ? (indexById.get(draggedId) ?? -1) : -1;
   const orderedCyclesRef = useRef<CycleListItem[]>(orderedCycles ?? []);
   const orderedIdsRef = useRef<string[]>(orderedIds);
   const applyOrderRef = useRef(applyOrder);
@@ -581,7 +588,7 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
         </p>
       ) : (
         <>
-          {orderedCycles.filter((item) => !isInboxCycle(item.id)).length > 1 && (
+          {movableCount > 1 && (
             <p className="projects-reorder-hint">
               Drag <span aria-hidden="true">⋮⋮</span> or focus a handle and press{" "}
               <kbd>Alt+Arrows</kbd> to reorder projects.
@@ -601,12 +608,8 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                   : "Project configuration needs attention";
               const updatedText = c.stateAsOf ? `Updated ${c.stateAsOf}` : "Local project";
               const isInbox = isInboxCycle(c.id);
-              const movableCount = orderedCycles.filter((item) => !isInboxCycle(item.id)).length;
               // The default project stays first and cannot be moved; the others move among themselves.
               const canReorder = movableCount > 1 && !isInbox;
-              const firstMovable = isInboxCycle(orderedCycles[0]?.id) ? 1 : 0;
-              const currentIds = orderedCycles.map((item) => item.id);
-              const draggedIndex = draggedId ? currentIds.indexOf(draggedId) : -1;
               const isDropTarget = dragOverId === c.id && draggedId !== null && draggedId !== c.id;
               const dropSide: "before" | "after" | null =
                 isDropTarget && draggedIndex !== -1
@@ -662,7 +665,7 @@ export function ProjectsView({ onOpenProject, onOpenMeeting, onOpenSetup }: Proj
                               e.preventDefault();
                               if (delta === -1 && index <= firstMovable) return;
                               if (delta === 1 && index >= orderedCycles.length - 1) return;
-                              const next = moveProjectId(currentIds, c.id, delta);
+                              const next = moveProjectId(orderedIds, c.id, delta);
                               if (!next) return;
                               pendingFocusIdRef.current = c.id;
                               applyOrder(next);

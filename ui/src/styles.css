@@ -39,7 +39,7 @@ body {
   overflow: hidden;
 }
 
-/* Moving grid and scanlines over everything, non-interactive. */
+/* Static grid and scanlines over everything, non-interactive. */
 body::before,
 body::after {
   content: "";
@@ -54,35 +54,21 @@ body::before {
     linear-gradient(90deg, rgba(0, 240, 255, 0.03) 1px, transparent 1px);
   background-size: 44px 44px;
   mask-image: radial-gradient(ellipse at center, #000 30%, transparent 85%);
-  animation: grid-drift 90s linear infinite;
 }
 body::after {
   background: repeating-linear-gradient(
     to bottom,
-    rgba(255, 255, 255, 0.03) 0,
-    rgba(255, 255, 255, 0.03) 1px,
+    rgba(255, 255, 255, 0.025) 0,
+    rgba(255, 255, 255, 0.025) 1px,
     transparent 1px,
     transparent 3px
   );
-  mix-blend-mode: overlay;
 }
 
-@keyframes grid-drift {
-  to {
-    background-position:
-      0 44px,
-      44px 0;
-  }
-}
 @keyframes pulse {
   50% {
     opacity: 0.35;
     transform: scale(0.8);
-  }
-}
-@keyframes border-run {
-  to {
-    background-position: 200% 0;
   }
 }
 @keyframes flicker {
@@ -113,7 +99,7 @@ select {
   outline-offset: 2px;
 }
 
-/* ---------- Chamfered panel with an animated neon edge ---------- */
+/* ---------- Chamfered panel with a neon edge ---------- */
 .panel {
   --edge: var(--cyan);
   position: relative;
@@ -121,7 +107,6 @@ select {
   overflow: hidden;
   padding: 1px;
   background: linear-gradient(90deg, var(--edge), var(--magenta), var(--edge));
-  background-size: 200% 100%;
   clip-path: polygon(
     0 0,
     calc(100% - var(--c)) 0,
@@ -130,7 +115,6 @@ select {
     var(--c) 100%,
     0 calc(100% - var(--c))
   );
-  animation: border-run 24s linear infinite;
 }
 .panel > .panel-body {
   background: linear-gradient(160deg, var(--panel-2), var(--panel));
@@ -407,10 +391,12 @@ select {
 }
 .meter-fill {
   display: block;
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, var(--green), var(--yellow));
   box-shadow: 0 0 8px var(--green);
-  transition: width 0.25s;
+  transform-origin: left;
+  transition: transform 0.25s;
 }
 .add-row {
   display: flex;
@@ -800,9 +786,6 @@ select {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .panel::after {
-    display: none;
-  }
   .nav-queue-spinner {
     animation: none;
     background: var(--cyan);
@@ -816,20 +799,19 @@ select {
   }
 }
 
-/* ---------- Extra motion: glitch text, scan sweep, boot-in, ticker ---------- */
+/* ---------- Extra motion: glitch text on hover/focus, boot-in, ticker ---------- */
 @keyframes glitch-a {
   0%,
-  86%,
   100% {
     opacity: 0;
     clip-path: inset(0 0 100% 0);
   }
-  90% {
+  30% {
     opacity: 0.7;
     clip-path: inset(15% 0 50% 0);
     transform: translate(-2px, 0);
   }
-  95% {
+  65% {
     opacity: 0.35;
     clip-path: inset(55% 0 15% 0);
     transform: translate(2px, 0);
@@ -837,29 +819,19 @@ select {
 }
 @keyframes glitch-b {
   0%,
-  87%,
   100% {
     opacity: 0;
     clip-path: inset(0 0 100% 0);
   }
-  91% {
+  35% {
     opacity: 0.6;
     clip-path: inset(45% 0 25% 0);
     transform: translate(2px, 0);
   }
-  96% {
+  70% {
     opacity: 0.3;
     clip-path: inset(8% 0 65% 0);
     transform: translate(-2px, 0);
-  }
-}
-@keyframes sweep {
-  0% {
-    transform: translateX(-120%);
-  }
-  55%,
-  100% {
-    transform: translateX(220%);
   }
 }
 @keyframes boot {
@@ -883,13 +855,8 @@ select {
     opacity: 0;
   }
 }
-@keyframes hue {
-  50% {
-    filter: hue-rotate(40deg);
-  }
-}
 
-/* Glitching text: needs data-text equal to the visible text. */
+/* Glitching text: needs data-text equal to the visible text; runs only on hover/focus. */
 .glitch {
   position: relative;
   display: inline-block;
@@ -902,52 +869,27 @@ select {
   position: absolute;
   inset: 0;
   pointer-events: none;
+  opacity: 0;
 }
 .glitch::before {
   color: var(--magenta);
   text-shadow: none;
-  animation: glitch-a 12s ease-in-out infinite;
 }
 .glitch::after {
   color: var(--cyan);
   text-shadow: none;
-  animation: glitch-b 12s ease-in-out infinite 0.5s;
 }
-.glitch-fast::before,
-.glitch-fast::after {
-  animation-duration: 8s;
+.glitch:hover::before,
+.glitch:focus-visible::before {
+  animation: glitch-a 0.45s ease-in-out 1;
 }
-
-/* A light beam sweeps across every neon panel now and then. */
-.panel::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: linear-gradient(
-    100deg,
-    transparent 35%,
-    rgba(0, 240, 255, 0.07) 50%,
-    transparent 65%
-  );
-  animation: sweep 18s ease-in-out infinite;
-}
-.cards > li:nth-child(2n) .panel::after {
-  animation-delay: 5s;
-}
-.cards > li:nth-child(3n) .panel::after {
-  animation-delay: 10s;
-}
-.panel.quiet::after {
-  display: none;
+.glitch:hover::after,
+.glitch:focus-visible::after {
+  animation: glitch-b 0.45s ease-in-out 1;
 }
 
-/* Panels power on with a wipe. */
-.panel {
-  animation:
-    border-run 24s linear infinite,
-    boot 1.4s ease-out backwards;
-}
+/* Panels power on with a single fade. */
+.panel,
 .panel.quiet {
   animation: boot 1.4s ease-out backwards;
 }
@@ -976,9 +918,6 @@ select {
 .btn:hover:not(:disabled)::after,
 .btn:focus-visible:not(:disabled)::after {
   animation: btn-slices 0.4s ease-in-out 1;
-}
-.btn-record:not(:disabled) {
-  animation: hue 12s ease-in-out infinite;
 }
 .nav-on::after,
 .page-head h2::after {
@@ -1278,7 +1217,6 @@ body.overlay-body::after {
   height: 100%;
   background: linear-gradient(90deg, var(--cyan), var(--magenta));
   box-shadow: 0 0 8px var(--cyan);
-  transition: width 0.3s;
 }
 .progress-pct {
   font-family: var(--font-mono);
@@ -4259,7 +4197,6 @@ a.task-issue-num:hover {
   background: var(--yellow);
   box-shadow: 0 0 6px var(--yellow);
   pointer-events: none;
-  transition: bottom 0.08s linear;
 }
 
 /* Queue controls: Show finished toggle, slider + number field, English date/time picker */
