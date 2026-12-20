@@ -5,6 +5,8 @@ import {
   type BrowseItemEntry,
   ITEM_TYPES,
   ITEM_TYPE_LABELS,
+  MEETINGS_DROPDOWN_CHUNK_SIZE,
+  SHOW_ALL_PAGE_SIZE,
   SHOW_ALL_PERSON_ALL,
   SHOW_ALL_PERSON_EVERYONE,
   SHOW_ALL_PERSON_UNASSIGNED,
@@ -26,6 +28,7 @@ import { errorMessage } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type { Briefing, DraftView, ItemType, MeetingSummary } from "../ipc/types";
 import { lookupProjectName } from "../note-export";
+import { Modal } from "./Modal";
 
 interface AvailableMeeting {
   id: string;
@@ -41,6 +44,7 @@ export interface AllItemsPanelProps {
   speakerMap: Record<string, string>;
   onOpenTranscript: (atMs: number) => void;
   onError: (message: string | null) => void;
+  onClose: () => void;
 }
 
 /**
@@ -48,7 +52,7 @@ export interface AllItemsPanelProps {
  * meeting and optionally any other meetings in the project.
  */
 export function AllItemsPanel(props: AllItemsPanelProps) {
-  const { meetingId, meetingTitle, view, speakerMap, onOpenTranscript, onError } = props;
+  const { meetingId, meetingTitle, view, speakerMap, onOpenTranscript, onError, onClose } = props;
   const backend = useBackend();
   const cycleId = view.draft.cycle;
   const currentTitle = meetingTitle.trim() || meetingId;
@@ -57,8 +61,14 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
   const [otherMeetings, setOtherMeetings] = useState<AvailableMeeting[]>([]);
   const [selectedMeetingIds, setSelectedMeetingIds] = useState<string[]>(() => [meetingId]);
   const [loadedDrafts, setLoadedDrafts] = useState<Record<string, DraftView>>({});
-  const [failedDraftIds, setFailedDraftIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [meetingsError, setMeetingsError] = useState<string | null>(null);
+  // Meetings whose draft could not be loaded: id -> message (null when the draft simply does not exist).
+  const [failedDrafts, setFailedDrafts] = useState<Record<string, string | null>>({});
+  const inFlightDraftIdsRef = useRef<Set<string>>(new Set());
+  const selectedIdsRef = useRef<string[]>([]);
+  const meetingsTriggerRef = useRef<HTMLButtonElement>(null);
+  const [meetingsDropdownOpen, setMeetingsDropdownOpen] = useState(false);
+  const [meetingSearch, setMeetingSearch] = useState("");
+  const [meetingsVisibleCount, setMeetingsVisibleCount] = useState(MEETINGS_DROPDOWN_CHUNK_SIZE);
 
   const availableMeetings = useMemo<AvailableMeeting[]>(
     () => [
@@ -82,8 +92,50 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
   const [briefing, setBriefing] = useState<Briefing | null>(null);
   const [doneOverrides, setDoneOverrides] = useState<Record<string, boolean>>({});
   const [pendingTaskKeys, setPendingTaskKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [taskError, setTaskError] = useState<string | null>(null);
   const inFlightTaskKeysRef = useRef<Set<string>>(new Set());
   const briefingRequestRef = useRef(0);
+
+  // Close the meetings dropdown when clicking outside of it, or on Escape (only the dropdown, not the modal).
+  useEffect(() => {
+    if (!meetingsDropdownOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setMeetingsDropdownOpen(false);
+      meetingsTriggerRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey, true);
+    const onDown = (e: MouseEvent) => {
+      if (!(e.target instanceof Element) || !e.target.closest("[data-meetings-dropdown]")) {
+        setMeetingsDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, [meetingsDropdownOpen]);
+
+  const filteredMeetings = useMemo(() => {
+    const needle = meetingSearch.trim().toLowerCase();
+    if (!needle) return availableMeetings;
+    return availableMeetings.filter((m) =>
+      `${m.title} ${m.date} ${m.id}`.toLowerCase().includes(needle),
+    );
+  }, [availableMeetings, meetingSearch]);
+
+  const visibleMeetings = useMemo(
+    () => filteredMeetings.slice(0, meetingsVisibleCount),
+    [filteredMeetings, meetingsVisibleCount],
+  );
+  const hasMoreMeetings = visibleMeetings.length < filteredMeetings.length;
+
+  const selectedMeetings = useMemo(() => {
+    const selectedSet = new Set(selectedMeetingIds);
+    return availableMeetings.filter((m) => selectedSet.has(m.id));
+  }, [availableMeetings, selectedMeetingIds]);
 
   const [exportOpen, setExportOpen] = useState(false);
   const [exportSectionKeys, setExportSectionKeys] = useState<string[] | null>(null);
@@ -124,51 +176,39 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
   const missingMeetingIds = useMemo(
     () =>
       selectedMeetingIds.filter(
-        (id) => id !== meetingId && !(id in loadedDrafts) && !failedDraftIds.has(id),
+        (id) => id !== meetingId && !(id in loadedDrafts) && !(id in failedDrafts),
       ),
-    [selectedMeetingIds, meetingId, loadedDrafts, failedDraftIds],
+    [selectedMeetingIds, meetingId, loadedDrafts, failedDrafts],
   );
   const loadingMeetings = missingMeetingIds.length > 0;
+  const meetingsError =
+    selectedMeetingIds.map((id) => failedDrafts[id]).find((m) => typeof m === "string") ?? null;
 
   useEffect(() => {
-    if (missingMeetingIds.length === 0) return;
+    selectedIdsRef.current = selectedMeetingIds;
+  }, [selectedMeetingIds]);
 
-    let cancelled = false;
-    void Promise.allSettled(
-      missingMeetingIds.map(async (id) => ({ id, view: await backend.getDraft(id) })),
-    ).then((results) => {
-      if (cancelled) return;
-      const added: Record<string, DraftView> = {};
-      const failed: string[] = [];
-      let firstError: string | null = null;
-      for (let i = 0; i < results.length; i += 1) {
-        const res = results[i];
-        const id = missingMeetingIds[i];
-        if (res.status === "fulfilled") {
-          added[res.value.id] = res.value.view;
-        } else {
-          failed.push(id);
-          if (!(isIpcError(res.reason) && res.reason.code === "no_draft") && !firstError) {
-            firstError = errorMessage(res.reason);
-          }
-        }
-      }
-      if (Object.keys(added).length > 0) {
-        setLoadedDrafts((prev) => ({ ...prev, ...added }));
-      }
-      if (failed.length > 0) {
-        setFailedDraftIds((prev) => {
-          const next = new Set(prev);
-          for (const id of failed) next.add(id);
-          return next;
+  useEffect(() => {
+    // Each id is fetched once: ids already in flight are skipped when the selection changes.
+    for (const id of missingMeetingIds) {
+      if (inFlightDraftIdsRef.current.has(id)) continue;
+      inFlightDraftIdsRef.current.add(id);
+      backend
+        .getDraft(id)
+        .then((dv) => {
+          setLoadedDrafts((prev) => ({ ...prev, [id]: dv }));
+        })
+        .catch((reason: unknown) => {
+          // A meeting deselected while loading is not remembered as failed, so it can be retried.
+          if (!selectedIdsRef.current.includes(id)) return;
+          const message =
+            isIpcError(reason) && reason.code === "no_draft" ? null : errorMessage(reason);
+          setFailedDrafts((prev) => ({ ...prev, [id]: message }));
+        })
+        .finally(() => {
+          inFlightDraftIdsRef.current.delete(id);
         });
-      }
-      setMeetingsError(firstError);
-    });
-
-    return () => {
-      cancelled = true;
-    };
+    }
   }, [backend, missingMeetingIds]);
 
   const activeSources = useMemo<AllItemsMeetingSource[]>(() => {
@@ -306,7 +346,7 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
     ],
   );
 
-  const pager = useMemo(() => paginateItems(filtered, page), [filtered, page]);
+  const pager = useMemo(() => paginateItems(filtered, page, SHOW_ALL_PAGE_SIZE), [filtered, page]);
 
   const setTaskPending = useCallback((key: string, pending: boolean) => {
     if (pending) inFlightTaskKeysRef.current.add(key);
@@ -320,6 +360,7 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
       if (!targetCycleId) return;
       if (inFlightTaskKeysRef.current.has(entry.key)) return;
       setTaskPending(entry.key, true);
+      setTaskError(null);
       onError(null);
       setDoneOverrides((prev) => ({ ...prev, [entry.key]: nextDone }));
       try {
@@ -340,7 +381,9 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
         try {
           await backend.setTaskDone(targetCycleId, taskKey, nextDone);
         } catch (e) {
-          onError(errorMessage(e));
+          const message = errorMessage(e);
+          setTaskError(message);
+          onError(message);
           // The change may be saved locally even if remote sync failed; prefer what the store holds.
           const reloaded = await refreshBriefing(true);
           if (!reloaded) {
@@ -365,6 +408,14 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
       if (checked) return prev.includes(id) ? prev : [...prev, id];
       return prev.filter((x) => x !== id);
     });
+    if (!checked) {
+      setFailedDrafts((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
     setPage(1);
   }, []);
 
@@ -455,15 +506,50 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
     view.draft.date,
   ]);
 
-  const allMeetingsSelected =
-    availableMeetings.length > 0 && selectedMeetingIds.length === availableMeetings.length;
+  const onlyCurrentSelected =
+    selectedMeetingIds.length === 1 && selectedMeetingIds[0] === meetingId;
+
+  const modalFooter = (
+    <div className="actions" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+      {pager.total > 0 && pager.totalPages > 1 && (
+        <nav className="pager" aria-label="Pages">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={pager.page <= 1}
+            onClick={() => setPage(pager.page - 1)}
+          >
+            Previous page
+          </button>
+          <span className="pager-info" aria-live="polite">
+            {pager.start}-{pager.end} of {pager.total} (page {pager.page} of {pager.totalPages})
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={pager.page >= pager.totalPages}
+            onClick={() => setPage(pager.page + 1)}
+          >
+            Next page
+          </button>
+        </nav>
+      )}
+      <button
+        type="button"
+        className="btn btn-ghost"
+        style={{ marginLeft: "auto" }}
+        onClick={onClose}
+      >
+        Close
+      </button>
+    </div>
+  );
 
   return (
-    <section className="panel all-items-panel" aria-label="Browse all items">
-      <div className="panel-body">
+    <Modal title="Browse all items" fullscreen onClose={onClose} footer={modalFooter}>
+      <div className="all-items-panel">
         <header className="all-items-header">
           <div className="all-items-title-group">
-            <h3 className="sub-head tight">Browse all items</h3>
             <span className="chip" aria-live="polite">
               {filtered.length === collected.entries.length
                 ? `${filtered.length}`
@@ -489,20 +575,121 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
         <div className="all-items-controls">
           <div className="all-items-scope" role="group" aria-label="Meetings">
             <div className="all-items-scope-head">
-              <span className="show-all-filter-label">
-                Meetings ({selectedMeetingIds.length} of {availableMeetings.length})
-              </span>
+              <div data-meetings-dropdown="" style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className={
+                    meetingsDropdownOpen ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"
+                  }
+                  aria-expanded={meetingsDropdownOpen}
+                  aria-haspopup="dialog"
+                  aria-label="Choose meetings"
+                  ref={meetingsTriggerRef}
+                  onClick={() => {
+                    if (!meetingsDropdownOpen) {
+                      setMeetingsVisibleCount(MEETINGS_DROPDOWN_CHUNK_SIZE);
+                    }
+                    setMeetingsDropdownOpen(!meetingsDropdownOpen);
+                  }}
+                >
+                  Meetings ({selectedMeetingIds.length} of {availableMeetings.length})
+                </button>
+                {meetingsDropdownOpen && (
+                  <div
+                    role="region"
+                    aria-label="Meeting picker"
+                    style={{
+                      position: "absolute",
+                      top: "calc(100% + 4px)",
+                      left: 0,
+                      zIndex: 20,
+                      width: "min(85vw, 420px)",
+                      padding: "10px",
+                      background: "var(--panel)",
+                      border: "1px solid var(--line)",
+                      boxShadow: "0 8px 24px rgba(0, 0, 0, 0.45)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "8px",
+                    }}
+                  >
+                    <input
+                      type="search"
+                      className="input"
+                      aria-label="Search meetings"
+                      placeholder="Filter meetings by title..."
+                      value={meetingSearch}
+                      onChange={(e) => {
+                        setMeetingSearch(e.target.value);
+                        setMeetingsVisibleCount(MEETINGS_DROPDOWN_CHUNK_SIZE);
+                      }}
+                    />
+                    <div
+                      role="group"
+                      aria-label="Available meetings"
+                      style={{
+                        maxHeight: "240px",
+                        overflowY: "auto",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "6px",
+                        paddingRight: "4px",
+                      }}
+                      onScroll={(e) => {
+                        if (!hasMoreMeetings) return;
+                        const el = e.currentTarget;
+                        if (el.scrollTop + el.clientHeight >= el.scrollHeight - 24) {
+                          setMeetingsVisibleCount((n) => n + MEETINGS_DROPDOWN_CHUNK_SIZE);
+                        }
+                      }}
+                    >
+                      {visibleMeetings.length === 0 ? (
+                        <p className="section-hint">No meetings match.</p>
+                      ) : (
+                        visibleMeetings.map((m) => {
+                          const checked = selectedMeetingIds.includes(m.id);
+                          return (
+                            <label key={m.id} className="all-items-check">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => toggleMeeting(m.id, e.target.checked)}
+                              />
+                              <span>
+                                {m.title}
+                                {m.date ? ` (${m.date})` : ""}
+                                {m.isCurrent ? " — current" : ""}
+                              </span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                    {hasMoreMeetings && (
+                      <button
+                        type="button"
+                        className="btn btn-small btn-ghost"
+                        onClick={() =>
+                          setMeetingsVisibleCount((n) => n + MEETINGS_DROPDOWN_CHUNK_SIZE)
+                        }
+                      >
+                        Load more ({filteredMeetings.length - visibleMeetings.length} more)
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
               <div className="all-items-scope-actions">
                 <button
                   type="button"
                   className="btn btn-small btn-ghost"
-                  disabled={allMeetingsSelected}
+                  disabled={onlyCurrentSelected}
                   onClick={() => {
-                    setSelectedMeetingIds(availableMeetings.map((m) => m.id));
+                    setSelectedMeetingIds([meetingId]);
                     setPage(1);
                   }}
                 >
-                  Select all
+                  Current only
                 </button>
                 <button
                   type="button"
@@ -517,25 +704,39 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
                 </button>
               </div>
             </div>
-            <div className="all-items-meeting-grid">
-              {availableMeetings.map((m) => {
-                const checked = selectedMeetingIds.includes(m.id);
-                return (
-                  <label key={m.id} className="all-items-check">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => toggleMeeting(m.id, e.target.checked)}
-                    />
+            {selectedMeetings.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "6px",
+                }}
+                aria-label="Selected meetings"
+              >
+                {selectedMeetings.map((m) => (
+                  <span
+                    key={m.id}
+                    className="chip"
+                    style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                  >
                     <span>
                       {m.title}
                       {m.date ? ` (${m.date})` : ""}
                       {m.isCurrent ? " — current" : ""}
                     </span>
-                  </label>
-                );
-              })}
-            </div>
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      style={{ padding: "0 4px", minHeight: "auto", lineHeight: 1 }}
+                      aria-label={`Remove ${m.title}`}
+                      onClick={() => toggleMeeting(m.id, false)}
+                    >
+                      x
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
             {loadingMeetings && (
               <p className="section-hint" role="status">
                 Loading selected meetings…
@@ -544,6 +745,11 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
             {meetingsError && (
               <p className="show-all-export-error" role="alert">
                 {meetingsError}
+              </p>
+            )}
+            {taskError && (
+              <p className="show-all-export-error" role="alert">
+                {taskError}
               </p>
             )}
           </div>
@@ -809,20 +1015,9 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
                       {ITEM_TYPE_LABELS[item.type]}
                     </span>
                     {isTask && (
-                      <button
-                        type="button"
-                        className={`badge task-status-toggle ${
-                          isDone ? "badge-job-done" : "badge-job-running"
-                        }`}
-                        aria-pressed={isDone}
-                        aria-label={
-                          isDone ? `Mark "${item.text}" as open` : `Mark "${item.text}" as done`
-                        }
-                        disabled={pending}
-                        onClick={() => void toggleEntryTaskDone(entry, !isDone)}
-                      >
+                      <span className={`badge ${isDone ? "badge-job-done" : "badge-job-running"}`}>
                         {isDone ? "Done" : "Open"}
-                      </button>
+                      </span>
                     )}
                     <span className="chip all-items-section-chip">{entry.sectionTitle}</span>
                     {!entry.isCurrentMeeting && (
@@ -833,6 +1028,20 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
                         {entry.meetingTitle}
                         {entry.meetingDate ? ` · ${entry.meetingDate}` : ""}
                       </span>
+                    )}
+                    {isTask && (
+                      <button
+                        type="button"
+                        className={`btn btn-small task-status-toggle ${isDone ? "btn-ghost" : ""}`}
+                        style={{ marginLeft: "auto" }}
+                        aria-label={
+                          isDone ? `Mark "${item.text}" as open` : `Mark "${item.text}" as done`
+                        }
+                        disabled={pending || !(entry.cycleId || cycleId)}
+                        onClick={() => void toggleEntryTaskDone(entry, !isDone)}
+                      >
+                        {isDone ? "Reopen" : "Mark done"}
+                      </button>
                     )}
                   </div>
 
@@ -863,31 +1072,7 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
             })}
           </ul>
         )}
-
-        {pager.total > 0 && pager.totalPages > 1 && (
-          <nav className="pager all-items-pager" aria-label="Pages">
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={pager.page <= 1}
-              onClick={() => setPage(pager.page - 1)}
-            >
-              Previous page
-            </button>
-            <span className="pager-info" aria-live="polite">
-              {pager.start}-{pager.end} of {pager.total} (page {pager.page} of {pager.totalPages})
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              disabled={pager.page >= pager.totalPages}
-              onClick={() => setPage(pager.page + 1)}
-            >
-              Next page
-            </button>
-          </nav>
-        )}
       </div>
-    </section>
+    </Modal>
   );
 }
