@@ -82,6 +82,96 @@ fn rebase_in_progress(git_dir: &Path) -> bool {
     git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
 }
 
+/// Converts a Windows verbatim path (`\\?\C:\..`, `\\?\UNC\srv\share\..`) to its plain
+/// form so `git.exe` (e.g. `GIT_INDEX_FILE`) accepts it. Other prefixes (device paths,
+/// `\\?\Volume{..}`) are returned unchanged.
+#[cfg(windows)]
+fn strip_verbatim(canon: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+    let mut comps = canon.components();
+    let Some(Component::Prefix(p)) = comps.next() else {
+        return canon.to_path_buf();
+    };
+    let mut out = match p.kind() {
+        Prefix::VerbatimDisk(d) => OsString::from(format!("{}:", char::from(d))),
+        Prefix::VerbatimUNC(srv, share) => {
+            let mut o = OsString::from(r"\\");
+            o.push(srv);
+            o.push(r"\");
+            o.push(share);
+            o
+        }
+        _ => return canon.to_path_buf(),
+    };
+    let mut rest = PathBuf::new();
+    for c in comps {
+        match c {
+            Component::RootDir => {}
+            other => rest.push(other.as_os_str()),
+        }
+    }
+    out.push(r"\");
+    out.push(rest.as_os_str());
+    PathBuf::from(out)
+}
+
+/// Returns an absolute path without a Windows verbatim prefix.
+fn clean_abs_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        #[cfg(windows)]
+        {
+            return strip_verbatim(&canon);
+        }
+        #[cfg(not(windows))]
+        return canon;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Fast-path `.git` resolution without spawning `git.exe`. Returns `None` (caller uses git)
+/// whenever the result could differ from `git rev-parse --absolute-git-dir`.
+fn resolve_git_dir_fast(root: &Path) -> Option<PathBuf> {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return None;
+    }
+    let dot_git = root.join(".git");
+    let dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let first_line = content.lines().next()?.trim_end_matches(['\r', '\n']);
+        let raw = first_line
+            .strip_prefix("gitdir:")?
+            .trim_start_matches([' ', '\t']);
+        if raw.is_empty() {
+            return None;
+        }
+        let target = Path::new(raw);
+        let resolved = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            root.join(target)
+        };
+        if !resolved.is_dir() {
+            return None;
+        }
+        resolved
+    } else {
+        return None;
+    };
+    if !dir.join("HEAD").is_file() {
+        return None;
+    }
+    Some(clean_abs_path(&dir))
+}
+
 /// Whether a file of a cycle contains the lines Git writes around a merge conflict.
 fn has_conflict_markers(text: &str) -> bool {
     text.lines()
@@ -384,9 +474,14 @@ impl Repo {
         }
     }
 
-    /// The `.git` directory (resolved through git, so worktrees work too).
+    /// The `.git` directory. Resolves standard `.git/` directories and `gitdir:` pointer files
+    /// (worktrees, submodules) directly without spawning `git`, falling back to
+    /// `git rev-parse --absolute-git-dir` only when the fast path cannot resolve it.
     pub fn git_dir(&self) -> Result<PathBuf> {
         self.require_git()?;
+        if let Some(dir) = resolve_git_dir_fast(&self.root) {
+            return Ok(dir);
+        }
         let dir = git::run_ok(Some(&self.root), ["rev-parse", "--absolute-git-dir"])?;
         Ok(PathBuf::from(dir))
     }
@@ -1825,5 +1920,110 @@ mod tests {
         assert!(local.has_upstream());
         assert!(local_path.join("trunk.txt").is_file());
         assert!(!local_path.join("feature.txt").exists());
+    }
+
+    #[test]
+    fn git_dir_fast_path_parses_normal_repo_and_worktree_without_spawning_git() {
+        let tmp = test_tmp::TestDir::new("repo-git-dir-fast");
+        let main_path = tmp.path().join("main-repo");
+        fs::create_dir_all(&main_path).unwrap();
+        g(&main_path, &["init", "--quiet"]);
+        g(&main_path, &["config", "user.name", "Test"]);
+        g(&main_path, &["config", "user.email", "t@example.com"]);
+        fs::write(main_path.join("README.md"), "hello\n").unwrap();
+        g(&main_path, &["add", "README.md"]);
+        g(&main_path, &["commit", "--quiet", "-m", "initial"]);
+
+        let wt_path = tmp.path().join("wt-repo");
+        g(
+            &main_path,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "wt-branch",
+                wt_path.to_str().unwrap(),
+            ],
+        );
+
+        assert!(main_path.join(".git").is_dir());
+        assert!(wt_path.join(".git").is_file());
+
+        let expected_main =
+            fs::canonicalize(g(&main_path, &["rev-parse", "--absolute-git-dir"])).unwrap();
+        let expected_wt =
+            fs::canonicalize(g(&wt_path, &["rev-parse", "--absolute-git-dir"])).unwrap();
+
+        let main_repo = Repo::open(&main_path).unwrap();
+        let wt_repo = Repo::open(&wt_path).unwrap();
+
+        // Call the resolver directly: no process-global counters shared with other tests.
+        // GIT_DIR in the environment legitimately disables the fast path.
+        if std::env::var_os("GIT_DIR").is_none() {
+            assert!(
+                resolve_git_dir_fast(&main_path).is_some(),
+                "normal .git dir must resolve without git"
+            );
+            assert!(
+                resolve_git_dir_fast(&wt_path).is_some(),
+                "worktree gitdir file must resolve without git"
+            );
+        }
+        let got_main = main_repo.git_dir().unwrap();
+        let got_wt = wt_repo.git_dir().unwrap();
+        assert_eq!(fs::canonicalize(&got_main).unwrap(), expected_main);
+        assert_eq!(fs::canonicalize(&got_wt).unwrap(), expected_wt);
+    }
+
+    #[test]
+    fn git_dir_fast_path_matches_git_edge_cases() {
+        let tmp = test_tmp::TestDir::new("repo-git-dir-edge");
+        let root = tmp.path().join("r");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        // Empty .git directory (no HEAD) is not a git dir: defer to git.
+        assert!(resolve_git_dir_fast(&root).is_none());
+        fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        if std::env::var_os("GIT_DIR").is_none() {
+            assert!(resolve_git_dir_fast(&root).is_some());
+        }
+        // Pointer file: indented `gitdir:` is rejected, plain one accepted.
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let ptr = tmp.path().join("p");
+        fs::create_dir_all(&ptr).unwrap();
+        fs::write(ptr.join(".git"), format!("  gitdir: {}\n", real.display())).unwrap();
+        assert!(resolve_git_dir_fast(&ptr).is_none());
+        fs::write(ptr.join(".git"), format!("gitdir: {}\r\n", real.display())).unwrap();
+        if std::env::var_os("GIT_DIR").is_none() {
+            assert!(resolve_git_dir_fast(&ptr).is_some());
+        }
+        // Pointer to a directory that is not a git dir (no HEAD).
+        let plain = tmp.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(ptr.join(".git"), format!("gitdir: {}\n", plain.display())).unwrap();
+        assert!(resolve_git_dir_fast(&ptr).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_handles_disk_unc_and_volume_prefixes() {
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\C:\a\b")),
+            PathBuf::from(r"C:\a\b")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\srv\share\a\b")),
+            PathBuf::from(r"\\srv\share\a\b")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\Volume{1234}\a\b")),
+            PathBuf::from(r"\\?\Volume{1234}\a\b")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new("\\\\?\\C:\\")),
+            PathBuf::from("C:\\")
+        );
     }
 }

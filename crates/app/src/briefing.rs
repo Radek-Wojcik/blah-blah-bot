@@ -527,7 +527,9 @@ pub fn build_briefing_scoped(
     let mut pull = None;
     let mut pull_error = None;
     if refresh && has_git_remote {
-        match located.repo.pull_rebase() {
+        let pulled = located.repo.pull_rebase();
+        cycles::invalidate_cycle_names_cache();
+        match pulled {
             Ok(report) => {
                 if let PullOutcome::Failed(why) = &report.outcome {
                     pull_error = Some(why.clone());
