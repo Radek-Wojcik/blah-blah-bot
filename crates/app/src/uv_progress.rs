@@ -10,7 +10,7 @@
 //!
 //! Without a plan no percentage is invented: the stage is still named, the bar stays indeterminate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -29,8 +29,13 @@ const INSTALL_END: f64 = 97.0;
 const VERIFY_PERCENT: f64 = 98.0;
 /// Highest percent reported before the terminal `Done` event.
 const MAX_RUNNING_PERCENT: u8 = 99;
-/// Weight of a wheel whose size `uv` did not print, in the byte-weighted download fraction.
+/// Weight of a wheel whose size `uv` did not print or lock, in the byte-weighted download fraction.
+/// Cache bytes below this are uv bookkeeping (`CACHEDIR.TAG`, lock files), not real downloads.
+const CACHE_METADATA_BYTES: u64 = 1024;
 const DEFAULT_WHEEL_BYTES: u64 = MIB;
+/// Conservative size estimate for CUDA/ROCm PyTorch wheels when the custom index omits `size`
+/// in `uv.lock` (PyTorch cu128 Windows wheel is ~2.5-2.6 GiB).
+const TORCH_CUDA_FALLBACK_BYTES: u64 = 2_600 * MIB;
 
 /// A package `uv` is going to install.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +47,7 @@ pub struct PlannedPkg {
     pub reinstall: bool,
 }
 
-/// What `uv sync --dry-run` says it would do.
+/// What `uv sync --dry-run` (or the `uv.lock` baseline) says it would do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UvPlan {
     /// Packages that must be downloaded (not in the cache yet).
@@ -53,6 +58,10 @@ pub struct UvPlan {
     pub install_count: usize,
     pub uninstall: usize,
     pub no_changes: bool,
+    /// Expected total download size in bytes (from `uv.lock`), or `0` when unknown.
+    pub expected_download_bytes: u64,
+    /// Known wheel sizes in bytes keyed by normalised distribution name (from `uv.lock`).
+    pub pkg_sizes: HashMap<String, u64>,
 }
 
 fn leading_package_count(rest: &str) -> Option<usize> {
@@ -141,6 +150,646 @@ pub fn parse_uv_dry_run(output: &str) -> Option<UvPlan> {
     Some(plan)
 }
 
+#[derive(Debug, Default)]
+struct LockDep {
+    name: String,
+    version: Option<String>,
+    marker: Option<String>,
+    extras: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct LockWheel {
+    url: String,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct LockPkg {
+    name: String,
+    version: String,
+    is_local_root: bool,
+    resolution_markers: Vec<String>,
+    dependencies: Vec<LockDep>,
+    /// `[package.dev-dependencies]` groups (uv installs the `dev` group by default).
+    dev_dependencies: HashMap<String, Vec<LockDep>>,
+    /// `[package.optional-dependencies]` extras.
+    optional_dependencies: HashMap<String, Vec<LockDep>>,
+    sdist_size: Option<u64>,
+    wheels: Vec<LockWheel>,
+}
+
+fn find_toml_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(pos) = line[from..].find(key) {
+        let start = from + pos;
+        let end = start + key.len();
+        let before_ok = start == 0
+            || !line.as_bytes()[start - 1].is_ascii_alphanumeric()
+                && !matches!(line.as_bytes()[start - 1], b'_' | b'-');
+        if before_ok {
+            let rest = line[end..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                return Some(after_eq.trim_start());
+            }
+        }
+        from = start + 1;
+    }
+    None
+}
+
+fn extract_toml_string(line: &str, key: &str) -> Option<String> {
+    let rest = find_toml_key(line, key)?;
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let after = &rest[quote.len_utf8()..];
+    let end = after.find(quote)?;
+    Some(after[..end].to_string())
+}
+
+fn extract_toml_u64(line: &str, key: &str) -> Option<u64> {
+    let rest = find_toml_key(line, key)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Splits `text` on the top-level (outside parentheses) occurrences of ` sep `.
+fn split_top_level<'a>(text: &'a str, sep: &str) -> Vec<&'a str> {
+    let needle = format!(" {sep} ");
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && text[i..].starts_with(&needle) {
+            parts.push(&text[start..i]);
+            i += needle.len();
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+fn parse_version_tuple(v: &str) -> Option<Vec<u64>> {
+    let nums: Option<Vec<u64>> = v.trim().split('.').map(|p| p.parse().ok()).collect();
+    nums.filter(|n| !n.is_empty())
+}
+
+fn compare_versions(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Evaluates one `variable op 'value'` marker atom for the install target (Windows or Linux,
+/// CPython 3.11). Unknown variables and operators are accepted so progress stays an estimate.
+fn marker_atom_matches(atom: &str, is_windows: bool) -> bool {
+    let atom = atom.trim();
+    let (var, op, rest) = match ["==", "!=", ">=", "<=", "<", ">"]
+        .iter()
+        .filter_map(|op| atom.find(op).map(|pos| (pos, *op)))
+        .min_by_key(|(pos, _)| *pos)
+    {
+        Some((pos, op)) => (atom[..pos].trim(), op, atom[pos + op.len()..].trim()),
+        None => return true,
+    };
+    let value = rest
+        .trim_matches(|c| c == '\'' || c == '"')
+        .to_ascii_lowercase();
+    let var = var.to_ascii_lowercase();
+    let target_str: Option<&str> = match var.as_str() {
+        "sys_platform" => Some(if is_windows { "win32" } else { "linux" }),
+        "platform_system" => Some(if is_windows { "windows" } else { "linux" }),
+        "os_name" => Some(if is_windows { "nt" } else { "posix" }),
+        "platform_machine" => Some(if is_windows { "amd64" } else { "x86_64" }),
+        "implementation_name" => Some("cpython"),
+        "platform_python_implementation" => Some("cpython"),
+        "extra" => Some(""),
+        _ => None,
+    };
+    if let Some(target) = target_str {
+        return match op {
+            "==" => target == value,
+            "!=" => target != value,
+            _ => true,
+        };
+    }
+    if var == "python_full_version" || var == "python_version" {
+        let (Some(target), Some(want)) =
+            (parse_version_tuple("3.11.0"), parse_version_tuple(&value))
+        else {
+            return true;
+        };
+        let ord = compare_versions(&target, &want);
+        return match op {
+            "==" => ord.is_eq(),
+            "!=" => !ord.is_eq(),
+            "<" => ord.is_lt(),
+            "<=" => ord.is_le(),
+            ">" => ord.is_gt(),
+            ">=" => ord.is_ge(),
+            _ => true,
+        };
+    }
+    true
+}
+
+/// Evaluates a PEP 508 marker for the install target: `or` of `and` of atoms, with parentheses.
+/// The Python 3.11 branch is preferred when a lockfile splits `<3.12` and `>=3.12`.
+fn marker_matches_target(marker: &str, is_windows: bool) -> bool {
+    let m = marker.trim();
+    if m.is_empty() {
+        return true;
+    }
+    split_top_level(m, "or").into_iter().any(|branch| {
+        split_top_level(branch, "and").into_iter().all(|term| {
+            let term = term.trim();
+            if term.starts_with('(') && term.ends_with(')') {
+                marker_matches_target(&term[1..term.len() - 1], is_windows)
+            } else {
+                marker_atom_matches(term, is_windows)
+            }
+        })
+    })
+}
+
+fn wheel_score(url: &str, is_windows: bool) -> u8 {
+    let u = url.to_ascii_lowercase();
+    if is_windows {
+        if u.contains("cp311") && u.contains("win_amd64") {
+            5
+        } else if u.contains("abi3") && u.contains("win_amd64") {
+            4
+        } else if u.contains("win_amd64") {
+            3
+        } else if u.contains("none-any.whl") {
+            2
+        } else {
+            1
+        }
+    } else if u.contains("cp311") && (u.contains("x86_64") || u.contains("aarch64")) {
+        5
+    } else if u.contains("abi3") && (u.contains("x86_64") || u.contains("aarch64")) {
+        4
+    } else if u.contains("none-any.whl") {
+        3
+    } else {
+        1
+    }
+}
+
+fn estimated_pkg_size(pkg: &LockPkg, is_windows: bool) -> u64 {
+    let best_wheel = pkg
+        .wheels
+        .iter()
+        .max_by_key(|w| (wheel_score(&w.url, is_windows), u8::from(w.size.is_some())));
+    if let Some(size) = best_wheel.and_then(|w| w.size) {
+        return size;
+    }
+    let norm = normalize_dist_name(&pkg.name);
+    if norm == "torch" && (pkg.version.contains("+cu") || pkg.version.contains("+rocm")) {
+        return TORCH_CUDA_FALLBACK_BYTES;
+    }
+    pkg.sdist_size.unwrap_or(DEFAULT_WHEEL_BYTES)
+}
+
+/// Parses `worker/uv.lock` into a baseline [`UvPlan`] with expected package counts and byte sizes
+/// so progress percentages work even when `uv sync --dry-run` fails, times out, or is unparsable.
+pub fn parse_uv_lock(content: &str) -> Option<UvPlan> {
+    parse_uv_lock_for_platform(content, cfg!(windows))
+}
+
+/// Parses one `{ name = "x", ... }` dependency entry of a lock array.
+fn parse_lock_dep(entry: &str) -> Option<LockDep> {
+    let name = extract_toml_string(entry, "name")?;
+    let extras = find_toml_key(entry, "extra")
+        .filter(|rest| rest.starts_with('['))
+        .map(|rest| {
+            let inner = rest[1..].split(']').next().unwrap_or("");
+            inner
+                .split(',')
+                .map(|e| e.trim().trim_matches(|c| c == '"' || c == '\''))
+                .filter(|e| !e.is_empty())
+                .map(normalize_dist_name)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(LockDep {
+        name,
+        version: extract_toml_string(entry, "version"),
+        marker: extract_toml_string(entry, "marker"),
+        extras,
+    })
+}
+
+/// Splits the text of an inline TOML array of tables into its `{ ... }` entries.
+fn inline_table_entries(line: &str) -> Vec<&str> {
+    let Some(open) = line.find('[') else {
+        return Vec::new();
+    };
+    let Some(close) = line.rfind(']') else {
+        return Vec::new();
+    };
+    if close <= open {
+        return Vec::new();
+    }
+    line[open + 1..close]
+        .split('{')
+        .skip(1)
+        .map(|e| e.trim().trim_end_matches(',').trim())
+        .collect()
+}
+
+/// Quoted strings inside an inline TOML array of strings.
+fn inline_string_entries(line: &str) -> Vec<String> {
+    let Some(open) = line.find('[') else {
+        return Vec::new();
+    };
+    let inner = line[open + 1..].split(']').next().unwrap_or("");
+    inner
+        .split(',')
+        .map(|e| e.trim().trim_matches(|c| c == '"' || c == '\''))
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_uv_lock_for_platform(content: &str, is_windows: bool) -> Option<UvPlan> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Package,
+        /// Any `[package.*]` subtable that carries nothing we need (metadata, ...).
+        Subtable,
+        /// `[package.dev-dependencies]` / `[package.optional-dependencies]` header seen.
+        DevHeader,
+        OptHeader,
+        Markers,
+        Deps,
+        Wheels,
+        /// Inside `group = [` of a dev/optional table; the group name is in `group`.
+        DevGroup,
+        OptGroup,
+    }
+
+    let mut packages: Vec<LockPkg> = Vec::new();
+    let mut current: Option<LockPkg> = None;
+    let mut section = Section::None;
+    let mut group = String::new();
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[package]]" {
+            if let Some(pkg) = current.take() {
+                if !pkg.name.is_empty() {
+                    packages.push(pkg);
+                }
+            }
+            current = Some(LockPkg::default());
+            section = Section::Package;
+            continue;
+        }
+        if line.starts_with('[') && !line.starts_with("[[") {
+            if current.is_some() {
+                section = match line {
+                    "[package.dev-dependencies]" => Section::DevHeader,
+                    "[package.optional-dependencies]" => Section::OptHeader,
+                    _ => Section::Subtable,
+                };
+            }
+            continue;
+        }
+        let Some(pkg) = current.as_mut() else {
+            continue;
+        };
+        match section {
+            Section::Subtable | Section::None => continue,
+            Section::DevHeader | Section::OptHeader => {
+                // `group = [` (multi-line) or `group = [ { ... } ]` (single line).
+                let Some((key, rest)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = normalize_dist_name(key.trim());
+                let is_dev = section == Section::DevHeader;
+                let target = if is_dev {
+                    &mut pkg.dev_dependencies
+                } else {
+                    &mut pkg.optional_dependencies
+                };
+                let list = target.entry(key.clone()).or_default();
+                if rest.contains(']') {
+                    list.extend(
+                        inline_table_entries(rest)
+                            .into_iter()
+                            .filter_map(parse_lock_dep),
+                    );
+                } else {
+                    group = key;
+                    section = if is_dev {
+                        Section::DevGroup
+                    } else {
+                        Section::OptGroup
+                    };
+                }
+            }
+            Section::DevGroup | Section::OptGroup => {
+                let is_dev = section == Section::DevGroup;
+                if line == "]" {
+                    section = if is_dev {
+                        Section::DevHeader
+                    } else {
+                        Section::OptHeader
+                    };
+                    continue;
+                }
+                if let Some(dep) = parse_lock_dep(line) {
+                    let target = if is_dev {
+                        &mut pkg.dev_dependencies
+                    } else {
+                        &mut pkg.optional_dependencies
+                    };
+                    target.entry(group.clone()).or_default().push(dep);
+                }
+            }
+            Section::Markers => {
+                if line == "]" {
+                    section = Section::Package;
+                    continue;
+                }
+                let trimmed = line.trim_end_matches(',').trim();
+                if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    pkg.resolution_markers.push(inner.to_string());
+                }
+            }
+            Section::Deps => {
+                if line == "]" {
+                    section = Section::Package;
+                    continue;
+                }
+                if let Some(dep) = parse_lock_dep(line) {
+                    pkg.dependencies.push(dep);
+                }
+            }
+            Section::Wheels => {
+                if line == "]" {
+                    section = Section::Package;
+                    continue;
+                }
+                if let Some(url) = extract_toml_string(line, "url") {
+                    pkg.wheels.push(LockWheel {
+                        url,
+                        size: extract_toml_u64(line, "size"),
+                    });
+                }
+            }
+            Section::Package => {
+                if line.starts_with("name ") || line.starts_with("name=") {
+                    if let Some(v) = extract_toml_string(line, "name") {
+                        pkg.name = v;
+                    }
+                } else if line.starts_with("version ") || line.starts_with("version=") {
+                    if let Some(v) = extract_toml_string(line, "version") {
+                        pkg.version = v;
+                    }
+                } else if line.starts_with("source ") || line.starts_with("source=") {
+                    if line.contains("editable") || line.contains("virtual") {
+                        pkg.is_local_root = true;
+                    }
+                } else if line.starts_with("sdist ") || line.starts_with("sdist=") {
+                    pkg.sdist_size = extract_toml_u64(line, "size");
+                } else if line.starts_with("resolution-markers") && line.contains('[') {
+                    if line.contains(']') {
+                        pkg.resolution_markers.extend(inline_string_entries(line));
+                    } else {
+                        section = Section::Markers;
+                    }
+                } else if line.starts_with("dependencies") && line.contains('[') {
+                    if line.contains(']') {
+                        pkg.dependencies.extend(
+                            inline_table_entries(line)
+                                .into_iter()
+                                .filter_map(parse_lock_dep),
+                        );
+                    } else {
+                        section = Section::Deps;
+                    }
+                } else if line.starts_with("wheels") && line.contains('[') {
+                    if line.contains(']') {
+                        for entry in inline_table_entries(line) {
+                            if let Some(url) = extract_toml_string(entry, "url") {
+                                pkg.wheels.push(LockWheel {
+                                    url,
+                                    size: extract_toml_u64(entry, "size"),
+                                });
+                            }
+                        }
+                    } else {
+                        section = Section::Wheels;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pkg) = current.take() {
+        if !pkg.name.is_empty() {
+            packages.push(pkg);
+        }
+    }
+    if packages.is_empty() {
+        return None;
+    }
+
+    let matching: Vec<&LockPkg> = packages
+        .iter()
+        .filter(|p| {
+            p.resolution_markers.is_empty()
+                || p.resolution_markers
+                    .iter()
+                    .any(|m| marker_matches_target(m, is_windows))
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+
+    let mut by_name: HashMap<String, Vec<&LockPkg>> = HashMap::new();
+    for p in &matching {
+        by_name
+            .entry(normalize_dist_name(&p.name))
+            .or_default()
+            .push(*p);
+    }
+
+    let roots: Vec<&LockPkg> = matching
+        .iter()
+        .copied()
+        .filter(|p| p.is_local_root)
+        .collect();
+    let selected: Vec<&LockPkg> = if !roots.is_empty() {
+        let mut visited: HashSet<String> = HashSet::new();
+        // (package name, extra) pairs whose optional dependencies were already expanded.
+        let mut extras_done: HashSet<(String, String)> = HashSet::new();
+        let mut out: Vec<&LockPkg> = Vec::new();
+        // (package, dependencies to expand, package itself still to be counted).
+        let mut pending: VecDeque<(&LockPkg, Vec<&LockDep>, bool)> = VecDeque::new();
+        for r in roots {
+            if visited.insert(normalize_dist_name(&r.name)) {
+                let mut deps: Vec<&LockDep> = r.dependencies.iter().collect();
+                // `uv sync --frozen` installs the root package's default `dev` group too.
+                if let Some(dev) = r.dev_dependencies.get("dev") {
+                    deps.extend(dev.iter());
+                }
+                pending.push_back((r, deps, true));
+            }
+        }
+        while let Some((pkg, deps, counted)) = pending.pop_front() {
+            if counted {
+                out.push(pkg);
+            }
+            for dep in deps {
+                if let Some(m) = &dep.marker {
+                    if !marker_matches_target(m, is_windows) {
+                        continue;
+                    }
+                }
+                let dep_key = normalize_dist_name(&dep.name);
+                let Some(cands) = by_name.get(&dep_key) else {
+                    continue;
+                };
+                let chosen = dep
+                    .version
+                    .as_deref()
+                    .and_then(|v| cands.iter().copied().find(|c| c.version == v))
+                    .or_else(|| cands.first().copied());
+                let Some(next) = chosen else {
+                    continue;
+                };
+                if visited.insert(dep_key.clone()) {
+                    pending.push_back((next, next.dependencies.iter().collect(), true));
+                }
+                for extra in &dep.extras {
+                    if extras_done.insert((dep_key.clone(), extra.clone())) {
+                        if let Some(opt) = next.optional_dependencies.get(extra) {
+                            pending.push_back((next, opt.iter().collect(), false));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        let mut seen = HashSet::new();
+        matching
+            .into_iter()
+            .filter(|p| seen.insert(normalize_dist_name(&p.name)))
+            .collect()
+    };
+
+    let mut plan = UvPlan::default();
+    for pkg in selected {
+        let norm = normalize_dist_name(&pkg.name);
+        if pkg.is_local_root {
+            plan.install.push(PlannedPkg {
+                name: pkg.name.clone(),
+                version: String::new(),
+                reinstall: false,
+            });
+            continue;
+        }
+        let size = estimated_pkg_size(pkg, is_windows);
+        plan.pkg_sizes.insert(norm, size);
+        plan.expected_download_bytes = plan.expected_download_bytes.saturating_add(size);
+        plan.download += 1;
+        plan.install.push(PlannedPkg {
+            name: pkg.name.clone(),
+            version: pkg.version.clone(),
+            reinstall: false,
+        });
+    }
+    plan.install_count = plan.install.len();
+    (plan.install_count > 0).then_some(plan)
+}
+
+/// Reads `<worker_dir>/uv.lock` and parses it into a baseline [`UvPlan`].
+pub fn plan_from_uv_lock(worker_dir: &Path) -> Option<UvPlan> {
+    let text = std::fs::read_to_string(worker_dir.join("uv.lock")).ok()?;
+    parse_uv_lock(&text)
+}
+
+/// Combines an optional `--dry-run` plan with the `uv.lock` baseline.
+///
+/// When `--dry-run` succeeded, its exact download/install counts win and `uv.lock` supplies the
+/// expected byte sizes. When `--dry-run` failed, timed out, or was unparsable, the `uv.lock`
+/// baseline is used directly so progress still has a real percentage.
+pub fn merge_dry_run_with_baseline(
+    dry_run: Option<UvPlan>,
+    baseline: Option<UvPlan>,
+) -> Option<UvPlan> {
+    match (dry_run, baseline) {
+        (Some(mut plan), Some(base)) => {
+            plan.pkg_sizes = base.pkg_sizes;
+            if plan.no_changes || plan.download == 0 {
+                plan.expected_download_bytes = 0;
+            } else {
+                let downloadable_sizes: Vec<u64> = plan
+                    .install
+                    .iter()
+                    .filter(|p| !p.version.is_empty())
+                    .map(|p| {
+                        plan.pkg_sizes
+                            .get(&normalize_dist_name(&p.name))
+                            .copied()
+                            .unwrap_or(DEFAULT_WHEEL_BYTES)
+                    })
+                    .collect();
+                if downloadable_sizes.is_empty() {
+                    plan.expected_download_bytes = base.expected_download_bytes;
+                } else if plan.download >= downloadable_sizes.len() {
+                    plan.expected_download_bytes = downloadable_sizes
+                        .iter()
+                        .fold(0u64, |acc, &s| acc.saturating_add(s));
+                } else {
+                    let sum: u64 = downloadable_sizes
+                        .iter()
+                        .fold(0u64, |acc, &s| acc.saturating_add(s));
+                    let scaled = ((sum as f64) * (plan.download as f64)
+                        / (downloadable_sizes.len() as f64))
+                        .round() as u64;
+                    let floor = (plan.download as u64).saturating_mul(DEFAULT_WHEEL_BYTES);
+                    plan.expected_download_bytes = scaled.max(floor);
+                }
+            }
+            Some(plan)
+        }
+        (Some(plan), None) => Some(plan),
+        (None, Some(base)) => Some(base),
+        (None, None) => None,
+    }
+}
+
 /// Normalises a distribution name (PEP 503): lowercase, runs of `-`, `_`, `.` become one `_`.
 pub fn normalize_dist_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -184,21 +833,69 @@ pub fn site_packages_dir(env: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
+/// Recursively sums file sizes under `root`, skipping any entry that cannot be read
+/// (for example transient Windows sharing violations or in-flight `.tmp` renames). Never aborts
+/// the scan on a single entry error.
+pub fn dir_size_bytes_resilient(root: &Path) -> u64 {
+    dir_size_bytes_checked(root).0
+}
+
+/// Like [`dir_size_bytes_resilient`] but also reports whether any entry had to be skipped because
+/// of an I/O error, so callers never cache a possibly incomplete size.
+pub fn dir_size_bytes_checked(root: &Path) -> (u64, bool) {
+    if !root.exists() {
+        return (0, false);
+    }
+    let mut total: u64 = 0;
+    let mut had_error = false;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            had_error = true;
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                had_error = true;
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                had_error = true;
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                match entry.metadata() {
+                    Ok(meta) => total = total.saturating_add(meta.len()),
+                    Err(_) => had_error = true,
+                }
+            }
+        }
+    }
+    (total, had_error)
+}
+
 /// Scans `<env>/site-packages` for `*.dist-info` directories. Returns `normalised_name==version`
-/// keys with the directory's modification time, or `None` when the directory cannot be read
-/// completely right now (missing, or an entry failed, for example because a scanner holds it).
+/// keys with the directory's modification time, or `None` when the `site-packages` directory itself
+/// does not exist or cannot be opened. Individual entry errors are skipped rather than aborting.
 pub fn try_scan_dist_infos(env: &Path) -> Option<HashMap<String, SystemTime>> {
     let dir = site_packages_dir(env)?;
     let mut out = HashMap::new();
     for entry in std::fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
         let Some(stem) = name.strip_suffix(".dist-info") else {
             continue;
         };
         let Ok(meta) = entry.metadata() else {
-            return None;
+            continue;
         };
         if !meta.is_dir() {
             continue;
@@ -220,12 +917,15 @@ pub fn installed_dist_infos(env: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Number of finished downloads in the uv cache, `None` when the directory cannot be read
-/// completely. In-flight extraction directories (dot-prefixed temporary names) are not counted.
+/// Number of finished downloads in the uv cache, `None` when the directory does not exist or
+/// cannot be opened. Individual entry errors are skipped. In-flight extraction directories
+/// (dot-prefixed temporary names) are not counted.
 pub fn try_count_archive_entries(cache: &Path) -> Option<usize> {
     let mut count = 0;
     for entry in std::fs::read_dir(cache.join("archive-v0")).ok()? {
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         if !entry.file_name().to_string_lossy().starts_with('.') {
             count += 1;
         }
@@ -245,6 +945,12 @@ pub struct UvSample {
     pub installed_done: usize,
     /// Normalised names of planned packages that are installed (only when a plan exists).
     pub installed_names: Vec<String>,
+    /// New bytes written to the uv cache + managed Python directory since the run began.
+    pub downloaded_bytes: u64,
+    /// New bytes written to the managed Python directory since the run began.
+    pub python_bytes: u64,
+    /// Non-zero once new distributions appeared in the environment (cheap proxy, no byte walk).
+    pub env_bytes: u64,
 }
 
 /// Source of filesystem samples; injectable in tests.
@@ -266,32 +972,129 @@ impl UvSampler for NoSampler {
     }
 }
 
-/// Samples the uv cache and the environment directory, relative to the state when the run began.
-/// Baselines are taken once per run (not per attempt): the plan is computed once, so progress made
-/// by an earlier attempt must stay counted after a retry.
+/// Samples the uv cache, managed Python directory, and environment directory relative to the
+/// state when the run began. Baselines are taken once per run (not per attempt): the plan is
+/// computed once, so progress made by an earlier attempt must stay counted after a retry.
 pub struct FsSampler {
     cache_dir: PathBuf,
+    python_dir: Option<PathBuf>,
     env_dir: PathBuf,
     plan: Option<UvPlan>,
     initialized: bool,
     started_at: SystemTime,
     baseline_archive: usize,
     baseline_dist: HashSet<String>,
+    baseline_cache_bytes: u64,
+    baseline_python_bytes: u64,
+    /// Set once cache/env activity started: the managed Python dir is no longer re-walked.
+    python_frozen: bool,
+    /// No download is planned: byte sampling is skipped entirely.
+    skip_bytes: bool,
+    /// Byte baselines (cache, Python dir) were taken on the first sample of this run.
+    bytes_baselined: bool,
+    /// Cached byte sizes of immutable content-addressed entries in `<cache>/archive-v0/<hash>`.
+    immutable_dir_sizes: HashMap<PathBuf, u64>,
     last: UvSample,
 }
 
 impl FsSampler {
+    #[cfg(test)]
     pub fn new(cache_dir: &Path, env_dir: &Path, plan: Option<UvPlan>) -> Self {
+        Self::with_python_dir(cache_dir, None, env_dir, plan)
+    }
+
+    pub fn with_python_dir(
+        cache_dir: &Path,
+        python_dir: Option<&Path>,
+        env_dir: &Path,
+        plan: Option<UvPlan>,
+    ) -> Self {
         Self {
             cache_dir: cache_dir.to_path_buf(),
+            python_dir: python_dir.map(Path::to_path_buf),
             env_dir: env_dir.to_path_buf(),
             plan,
             initialized: false,
             started_at: SystemTime::now(),
             baseline_archive: 0,
             baseline_dist: HashSet::new(),
+            baseline_cache_bytes: 0,
+            baseline_python_bytes: 0,
+            python_frozen: false,
+            skip_bytes: false,
+            bytes_baselined: false,
+            immutable_dir_sizes: HashMap::new(),
             last: UvSample::default(),
         }
+    }
+
+    /// Measures `self.cache_dir` resiliently, reusing cached sizes for immutable non-dot-prefixed
+    /// entries under `archive-v0` so 1-second scans stay cheap once large wheels are extracted.
+    fn cache_size_bytes(&mut self) -> u64 {
+        let Ok(entries) = std::fs::read_dir(&self.cache_dir) else {
+            return 0;
+        };
+        let mut total: u64 = 0;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            } else if ft.is_dir() {
+                if entry.file_name() == "archive-v0" {
+                    let Ok(archives) = std::fs::read_dir(&path) else {
+                        continue;
+                    };
+                    for child in archives {
+                        let Ok(child) = child else {
+                            continue;
+                        };
+                        let Ok(cft) = child.file_type() else {
+                            continue;
+                        };
+                        if cft.is_symlink() {
+                            continue;
+                        }
+                        let cpath = child.path();
+                        let name = child.file_name();
+                        let is_temp = name.to_string_lossy().starts_with('.');
+                        if cft.is_file() {
+                            if let Ok(meta) = child.metadata() {
+                                total = total.saturating_add(meta.len());
+                            }
+                        } else if cft.is_dir() {
+                            let bytes = if is_temp {
+                                dir_size_bytes_resilient(&cpath)
+                            } else if let Some(&cached) = self.immutable_dir_sizes.get(&cpath) {
+                                cached
+                            } else {
+                                let (measured, had_error) = dir_size_bytes_checked(&cpath);
+                                // Only trust complete, non-empty measurements: a transient
+                                // sharing violation must not freeze a too-small size forever.
+                                if !had_error && measured > 0 {
+                                    self.immutable_dir_sizes.insert(cpath, measured);
+                                }
+                                measured
+                            };
+                            total = total.saturating_add(bytes);
+                        }
+                    }
+                } else {
+                    total = total.saturating_add(dir_size_bytes_resilient(&path));
+                }
+            }
+        }
+        total
     }
 
     fn planned_installed(&self, pkg: &PlannedPkg, current: &HashMap<String, SystemTime>) -> bool {
@@ -324,6 +1127,18 @@ impl UvSampler for FsSampler {
         self.started_at = SystemTime::now();
         self.baseline_archive = count_archive_entries(&self.cache_dir);
         self.baseline_dist = installed_dist_infos(&self.env_dir);
+        self.python_frozen = false;
+        // Nothing will be downloaded: skip the expensive byte baselines entirely.
+        let nothing_to_do = self
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.no_changes || p.download == 0);
+        self.skip_bytes = nothing_to_do;
+        // The byte baselines walk the cache and Python dirs; they are taken lazily on the first
+        // sample so the first snapshot is never delayed by a scan (uv has written ~nothing yet).
+        self.bytes_baselined = false;
+        self.baseline_cache_bytes = 0;
+        self.baseline_python_bytes = 0;
         self.last = UvSample::default();
     }
 
@@ -356,6 +1171,42 @@ impl UvSampler for FsSampler {
                 }
             }
         }
+        if !self.skip_bytes && !self.bytes_baselined {
+            self.bytes_baselined = true;
+            self.baseline_cache_bytes = self.cache_size_bytes();
+            self.baseline_python_bytes = self
+                .python_dir
+                .as_deref()
+                .map_or(0, dir_size_bytes_resilient);
+        }
+        if !self.skip_bytes {
+            let cache_delta = self
+                .cache_size_bytes()
+                .saturating_sub(self.baseline_cache_bytes);
+            let mut python_delta = next.python_bytes;
+            if !self.python_frozen {
+                python_delta = python_delta.max(
+                    self.python_dir
+                        .as_deref()
+                        .map_or(0, dir_size_bytes_resilient)
+                        .saturating_sub(self.baseline_python_bytes),
+                );
+            }
+            next.python_bytes = next.python_bytes.max(python_delta);
+            next.downloaded_bytes = next
+                .downloaded_bytes
+                .max(cache_delta.saturating_add(python_delta));
+            // Real wheels are being fetched or installed: Python is done, stop re-walking it.
+            if cache_delta > CACHE_METADATA_BYTES
+                || next.downloads_done > 0
+                || next.installed_done > 0
+            {
+                self.python_frozen = true;
+            }
+        }
+        // Cheap stand-in for "the environment received files": count of new distributions. A
+        // recursive byte walk of the venv (50k+ files) every second is not worth it.
+        next.env_bytes = next.env_bytes.max(next.installed_done as u64);
         self.last = next.clone();
         next
     }
@@ -380,6 +1231,8 @@ pub struct UvSnapshot {
     pub percent: Option<u8>,
     pub items_done: Option<u32>,
     pub items_total: Option<u32>,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
     pub detail: Option<String>,
     pub message: String,
 }
@@ -395,9 +1248,13 @@ struct LargePkg {
 #[derive(Debug)]
 pub struct UvProgressModel {
     plan: Option<UvPlan>,
+    allow_planning: bool,
     downloads_done: usize,
     installed_done: usize,
     installed_names: Vec<String>,
+    downloaded_bytes: u64,
+    python_bytes: u64,
+    env_bytes: u64,
     large: Vec<LargePkg>,
     prepared_seen: bool,
     installed_seen: bool,
@@ -440,12 +1297,26 @@ fn parse_size(raw: &str) -> Option<u64> {
 }
 
 impl UvProgressModel {
+    /// Creates a progress model for the real `uv sync` run. Never reports `Planning`.
     pub fn new(plan: Option<UvPlan>) -> Self {
+        Self::with_planning(plan, false)
+    }
+
+    /// Creates a progress model for the pre-flight `--dry-run` capture (allows `Planning`).
+    pub fn for_planning() -> Self {
+        Self::with_planning(None, true)
+    }
+
+    fn with_planning(plan: Option<UvPlan>, allow_planning: bool) -> Self {
         Self {
             plan,
+            allow_planning,
             downloads_done: 0,
             installed_done: 0,
             installed_names: Vec::new(),
+            downloaded_bytes: 0,
+            python_bytes: 0,
+            env_bytes: 0,
             large: Vec::new(),
             prepared_seen: false,
             installed_seen: false,
@@ -538,16 +1409,42 @@ impl UvProgressModel {
         }
     }
 
-    /// Applies a filesystem sample (counts only).
+    /// Applies a filesystem sample (counts only). Keeps `python_hint` across empty samples.
+    #[cfg(test)]
     pub fn on_sample(&mut self, downloads_done: usize, installed_done: usize) {
-        self.python_hint = false;
+        if downloads_done > 0 || installed_done > 0 {
+            self.python_hint = false;
+            self.python_downloading = false;
+        }
         self.downloads_done = self.downloads_done.max(downloads_done);
         self.installed_done = self.installed_done.max(installed_done);
     }
 
-    /// Applies a full sample including the names of installed planned packages.
+    /// Applies a full sample including byte counters and names of installed planned packages.
     pub fn apply_sample(&mut self, sample: &UvSample) {
-        self.on_sample(sample.downloads_done, sample.installed_done);
+        let cache_bytes = sample.downloaded_bytes.saturating_sub(sample.python_bytes);
+        if sample.python_bytes > self.python_bytes
+            && cache_bytes <= CACHE_METADATA_BYTES
+            && sample.downloads_done == 0
+            && sample.installed_done == 0
+            && !self.prepared_seen
+            && !self.installed_seen
+        {
+            self.python_downloading = true;
+        }
+        if sample.downloads_done > 0
+            || sample.installed_done > 0
+            || cache_bytes > CACHE_METADATA_BYTES
+            || sample.env_bytes > 0
+        {
+            self.python_hint = false;
+            self.python_downloading = false;
+        }
+        self.downloads_done = self.downloads_done.max(sample.downloads_done);
+        self.installed_done = self.installed_done.max(sample.installed_done);
+        self.downloaded_bytes = self.downloaded_bytes.max(sample.downloaded_bytes);
+        self.python_bytes = self.python_bytes.max(sample.python_bytes);
+        self.env_bytes = self.env_bytes.max(sample.env_bytes);
         self.installed_names = sample.installed_names.clone();
     }
 
@@ -602,10 +1499,15 @@ impl UvProgressModel {
             None => {
                 if self.prepared_seen || self.installed_seen || self.installed_done > 0 {
                     UvStage::Installing
-                } else if self.downloads_done > 0 || !self.large.is_empty() {
+                } else if self.downloads_done > 0
+                    || self.downloaded_bytes > 0
+                    || !self.large.is_empty()
+                {
                     UvStage::Downloading
-                } else {
+                } else if self.allow_planning {
                     UvStage::Planning
+                } else {
+                    UvStage::Downloading
                 }
             }
         }
@@ -627,19 +1529,33 @@ impl UvProgressModel {
             .fold(0u64, |acc, l| acc.saturating_add(l.size));
         let total =
             large_total.saturating_add((small_count as u64).saturating_mul(DEFAULT_WHEEL_BYTES));
-        if self.large.is_empty() || total == 0 {
-            return (done_pkgs as f64 / total_pkgs as f64).min(1.0);
-        }
-        let large_done = self.large.iter().filter(|l| l.done).count();
-        let large_done_bytes: u64 = self
-            .large
-            .iter()
-            .filter(|l| l.done)
-            .fold(0u64, |acc, l| acc.saturating_add(l.size));
-        let small_done = done_pkgs.saturating_sub(large_done).min(small_count);
-        let done = large_done_bytes
-            .saturating_add((small_done as u64).saturating_mul(DEFAULT_WHEEL_BYTES));
-        (done as f64 / total as f64).min(1.0)
+        let pkg_frac = if self.large.is_empty() || total == 0 {
+            (done_pkgs as f64 / total_pkgs as f64).min(1.0)
+        } else {
+            let large_done = self.large.iter().filter(|l| l.done).count();
+            let large_done_bytes: u64 = self
+                .large
+                .iter()
+                .filter(|l| l.done)
+                .fold(0u64, |acc, l| acc.saturating_add(l.size));
+            let small_done = done_pkgs.saturating_sub(large_done).min(small_count);
+            let done = large_done_bytes
+                .saturating_add((small_done as u64).saturating_mul(DEFAULT_WHEEL_BYTES));
+            (done as f64 / total as f64).min(1.0)
+        };
+        let byte_frac = match self.plan.as_ref() {
+            Some(plan) if plan.expected_download_bytes > 0 && self.downloaded_bytes > 0 => {
+                let raw =
+                    (self.downloaded_bytes as f64 / plan.expected_download_bytes as f64).min(1.0);
+                if done_pkgs < total_pkgs || self.large.iter().any(|l| !l.done) {
+                    raw.min(0.99)
+                } else {
+                    raw
+                }
+            }
+            _ => 0.0,
+        };
+        pkg_frac.max(byte_frac).min(1.0)
     }
 
     fn install_fraction(&self) -> f64 {
@@ -744,12 +1660,29 @@ impl UvProgressModel {
             }
             _ => (None, None, None),
         };
+        let (downloaded_bytes, total_bytes) = match stage {
+            UvStage::Downloading => {
+                let total = self.plan.as_ref().and_then(|p| {
+                    (p.expected_download_bytes > 0).then_some(p.expected_download_bytes)
+                });
+                let done = match total {
+                    Some(t) if self.downloaded_bytes > 0 => Some(self.downloaded_bytes.min(t)),
+                    None if self.downloaded_bytes > 0 => Some(self.downloaded_bytes),
+                    _ => None,
+                };
+                (done, total)
+            }
+            UvStage::Python => ((self.python_bytes > 0).then_some(self.python_bytes), None),
+            _ => (None, None),
+        };
         let message = self.message(stage, percent, items_done, items_total, detail.as_deref());
         UvSnapshot {
             stage,
             percent,
             items_done,
             items_total,
+            downloaded_bytes,
+            total_bytes,
             detail,
             message,
         }
@@ -1120,6 +2053,8 @@ Would install 2 packages\r\n\x1b[2m + a==1.0\x1b[0m\r\n + b==2.0\r";
             install_count: install.len(),
             uninstall: 0,
             no_changes: false,
+            expected_download_bytes: 0,
+            pkg_sizes: HashMap::new(),
         }
     }
 
@@ -1211,6 +2146,7 @@ Would install 2 packages\r\n\x1b[2m + a==1.0\x1b[0m\r\n + b==2.0\r";
             downloads_done: 3,
             installed_done: 4,
             installed_names: ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         });
         let s = m.snapshot();
         assert_eq!(s.stage, UvStage::Installing);
@@ -1220,9 +2156,10 @@ Would install 2 packages\r\n\x1b[2m + a==1.0\x1b[0m\r\n + b==2.0\r";
 
     #[test]
     fn without_a_plan_the_stage_is_named_but_no_percent_is_invented() {
+        // Real uv sync never shows Planning even when no plan is available.
         let mut m = UvProgressModel::new(None);
         let s = m.snapshot();
-        assert_eq!((s.stage, s.percent), (UvStage::Planning, None));
+        assert_eq!((s.stage, s.percent), (UvStage::Downloading, None));
         m.on_sample(2, 0);
         let s = m.snapshot();
         assert_eq!((s.stage, s.percent), (UvStage::Downloading, None));
@@ -1231,6 +2168,9 @@ Would install 2 packages\r\n\x1b[2m + a==1.0\x1b[0m\r\n + b==2.0\r";
         assert_eq!((s.stage, s.percent), (UvStage::Installing, None));
         assert_eq!(s.items_done, Some(5));
         assert_eq!(s.message, "Installing packages (5 so far)");
+        // Pre-flight planning model still allows Planning.
+        let mut planning = UvProgressModel::for_planning();
+        assert_eq!(planning.snapshot().stage, UvStage::Planning);
     }
 
     #[test]
@@ -1250,14 +2190,18 @@ Would install 2 packages\r\n\x1b[2m + a==1.0\x1b[0m\r\n + b==2.0\r";
     }
 
     #[test]
-    fn python_stage_comes_from_lines_and_yields_to_samples() {
+    fn python_stage_comes_from_lines_and_survives_empty_samples() {
         let mut m = UvProgressModel::new(Some(plan_of(2, &["a"])));
         m.on_line("Downloading cpython-3.11.9-windows-x86_64-none (20.1MiB)");
         assert_eq!(m.snapshot().stage, UvStage::Python);
         m.on_line("Using CPython 3.11.9 interpreter at: C:\\py\\python.exe");
         m.on_line("Creating virtual environment at: C:/work/env1");
         assert_eq!(m.snapshot().stage, UvStage::Python);
+        // Empty sample must keep python_hint instead of prematurely clearing it.
         m.on_sample(0, 0);
+        assert_eq!(m.snapshot().stage, UvStage::Python);
+        // Once real download activity arrives, it transitions out of Python.
+        m.on_sample(1, 0);
         assert_eq!(m.snapshot().stage, UvStage::Downloading);
     }
 
@@ -1281,5 +2225,404 @@ Would install 2 packages\r\n\x1b[2m + a==1.0\x1b[0m\r\n + b==2.0\r";
         assert_eq!(parse_size("many"), None);
         assert_eq!(format_size(12 * MIB), "12 MB");
         assert_eq!(format_size(2 * GIB + GIB / 2), "2.5 GB");
+    }
+
+    #[test]
+    fn real_worker_uv_lock_produces_baseline_plan_over_100_pkgs_and_2gb() {
+        let worker_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("worker");
+        let plan = plan_from_uv_lock(&worker_dir)
+            .expect("worker/uv.lock must parse into a baseline UvPlan");
+        assert!(
+            plan.install_count > 100,
+            "expected >100 packages, got {}",
+            plan.install_count
+        );
+        assert!(
+            plan.download > 100,
+            "expected >100 downloadable packages, got {}",
+            plan.download
+        );
+        assert!(
+            plan.install
+                .iter()
+                .any(|p| normalize_dist_name(&p.name) == "torch"),
+            "torch must be present in worker/uv.lock plan"
+        );
+        assert!(
+            plan.expected_download_bytes > 2 * GIB,
+            "expected >2 GiB total bytes, got {}",
+            plan.expected_download_bytes
+        );
+    }
+
+    #[test]
+    fn growing_temp_dir_sampler_advances_percent_monotonically_and_never_planning() {
+        let d = test_tmp::TestDir::new("uvp-growing-bytes");
+        let cache = d.path().join("uv-cache");
+        let py_dir = d.path().join("uv-python");
+        let env = d.path().join("worker-venv");
+        let sp = env.join("Lib").join("site-packages");
+
+        let mut plan = plan_of(3, &["torch", "a", "b"]);
+        plan.expected_download_bytes = 10_000;
+
+        let mut sampler =
+            FsSampler::with_python_dir(&cache, Some(&py_dir), &env, Some(plan.clone()));
+        let mut model = UvProgressModel::new(Some(plan));
+        sampler.begin_attempt();
+
+        let mut percents = Vec::new();
+        let mut tick = |sampler: &mut FsSampler, model: &mut UvProgressModel| {
+            let sample = sampler.sample();
+            model.apply_sample(&sample);
+            let snap = model.snapshot();
+            assert_ne!(snap.stage, UvStage::Planning, "must never be Planning");
+            percents.push(snap.percent.expect("percent must be Some with a plan"));
+            snap
+        };
+
+        // Initial tick before any files exist.
+        let s0 = tick(&mut sampler, &mut model);
+        assert_eq!(s0.stage, UvStage::Downloading);
+
+        // Managed Python download grows uv-python dir.
+        fs::create_dir_all(&py_dir).unwrap();
+        fs::write(py_dir.join("cpython.part"), vec![0u8; 1_000]).unwrap();
+        let s_py = tick(&mut sampler, &mut model);
+        assert_eq!(s_py.stage, UvStage::Python);
+
+        // In-flight wheel download into .tmp inside archive-v0 (zero finished entries, no uv lines).
+        let tmp_dir = cache.join("archive-v0").join(".tmpTorch");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(tmp_dir.join("part1"), vec![0u8; 3_000]).unwrap();
+        let s1 = tick(&mut sampler, &mut model);
+        assert_eq!(s1.stage, UvStage::Downloading);
+        assert!(s1.downloaded_bytes.unwrap_or(0) >= 4_000);
+        assert_eq!(s1.total_bytes, Some(10_000));
+
+        // Grow in-flight download further: percent must increase with zero uv output.
+        fs::write(tmp_dir.join("part2"), vec![0u8; 4_000]).unwrap();
+        let s2 = tick(&mut sampler, &mut model);
+        assert_eq!(s2.stage, UvStage::Downloading);
+        assert!(
+            s2.percent.unwrap() > s1.percent.unwrap(),
+            "expected percent to grow from {:?} to {:?}",
+            s1.percent,
+            s2.percent
+        );
+
+        // Finish downloads as immutable archive-v0 entries and verify cache hit on re-scan.
+        fs::remove_dir_all(&tmp_dir).unwrap();
+        for (i, sz) in [(0, 4_000usize), (1, 3_000), (2, 3_000)] {
+            let dir = cache.join("archive-v0").join(format!("hash{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("wheel.bin"), vec![0u8; sz]).unwrap();
+        }
+        let s3 = tick(&mut sampler, &mut model);
+        assert_eq!(s3.stage, UvStage::Installing);
+        assert_eq!(sampler.immutable_dir_sizes.len(), 3);
+
+        // Install packages into site-packages.
+        fs::create_dir_all(sp.join("torch-1.0.dist-info")).unwrap();
+        fs::create_dir_all(sp.join("a-1.0.dist-info")).unwrap();
+        let s4 = tick(&mut sampler, &mut model);
+        assert_eq!(s4.stage, UvStage::Installing);
+        assert!(s4.percent.unwrap() >= s3.percent.unwrap());
+
+        fs::create_dir_all(sp.join("b-1.0.dist-info")).unwrap();
+        let s5 = tick(&mut sampler, &mut model);
+        assert_eq!(s5.stage, UvStage::Installing);
+
+        model.on_exit_ok();
+        let s6 = model.snapshot();
+        assert_eq!(s6.stage, UvStage::Verifying);
+        percents.push(s6.percent.unwrap());
+
+        assert!(
+            percents.windows(2).all(|w| w[0] <= w[1]),
+            "percents must be monotonic: {percents:?}"
+        );
+    }
+
+    const MINI_LOCK: &str = r#"
+version = 1
+resolution-markers = ["sys_platform == 'win32'", "sys_platform != 'win32'"]
+
+[[package]]
+name = "root"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "alpha" },
+    { name = "fsspec", extra = ["http"] },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "devtool" },
+]
+other = [
+    { name = "othertool" },
+]
+
+[[package]]
+name = "alpha"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "beta" }, { name = "emscr", marker = "sys_platform == 'emscripten'" }, { name = "posixonly", marker = "os_name == 'posix'" }]
+wheels = [{ url = "https://x/alpha-1.0-py3-none-any.whl", size = 100 }]
+
+[[package]]
+name = "beta"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "orbranch", marker = "sys_platform == 'darwin' or sys_platform == 'win32'" }]
+wheels = [{ url = "https://x/beta-1.0-py3-none-any.whl", size = 200 }]
+
+[[package]]
+name = "orbranch"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = []
+
+[[package]]
+name = "emscr"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "posixonly"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "devtool"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://x/devtool-1.0-py3-none-any.whl", size = 300 }]
+
+[[package]]
+name = "othertool"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "fsspec"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://x/fsspec-1.0-py3-none-any.whl", size = 400 }]
+
+[package.optional-dependencies]
+http = [
+    { name = "aiohttp" },
+]
+
+[[package]]
+name = "aiohttp"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://x/aiohttp-1.0-py3-none-any.whl", size = 500 }]
+"#;
+
+    #[test]
+    fn lock_parser_counts_dev_group_extras_and_single_line_arrays() {
+        let plan = parse_uv_lock_for_platform(MINI_LOCK, true).unwrap();
+        let mut names: Vec<String> = plan
+            .install
+            .iter()
+            .map(|p| normalize_dist_name(&p.name))
+            .collect();
+        names.sort();
+        // root + alpha + beta + orbranch (or-branch matches win32) + devtool (dev group)
+        // + fsspec + aiohttp (extra `http`). Not: emscripten, posix-only, the `other` group.
+        assert_eq!(
+            names,
+            ["aiohttp", "alpha", "beta", "devtool", "fsspec", "orbranch", "root"]
+        );
+        assert_eq!(plan.download, 6);
+        assert!(plan.expected_download_bytes >= 100 + 200 + 300 + 400 + 500);
+        // On Linux the posix-only dependency is installed and win32-only markers are not.
+        let linux = parse_uv_lock_for_platform(MINI_LOCK, false).unwrap();
+        let lnames: Vec<String> = linux
+            .install
+            .iter()
+            .map(|p| normalize_dist_name(&p.name))
+            .collect();
+        assert!(lnames.contains(&"posixonly".to_string()), "{lnames:?}");
+        assert!(!lnames.contains(&"orbranch".to_string()), "{lnames:?}");
+    }
+
+    #[test]
+    fn marker_evaluator_handles_or_branches_and_foreign_platforms() {
+        let m = |s: &str| marker_matches_target(s, true);
+        assert!(m("sys_platform == 'darwin' or sys_platform == 'win32'"));
+        assert!(!m("sys_platform == 'emscripten'"));
+        assert!(m("sys_platform != 'emscripten'"));
+        assert!(!m("os_name == 'posix'"));
+        assert!(m("os_name == 'nt'"));
+        assert!(!m("platform_system == 'Linux'"));
+        assert!(!m("platform_system == 'Darwin'"));
+        assert!(m(
+            "python_full_version < '3.12' and sys_platform == 'win32'"
+        ));
+        assert!(!m(
+            "python_full_version >= '3.12' and sys_platform == 'win32'"
+        ));
+        assert!(m(
+            "(platform_machine == 'aarch64' and sys_platform == 'linux') or sys_platform == 'win32'"
+        ));
+        assert!(!m(
+            "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')"
+        ));
+    }
+
+    #[test]
+    fn cache_size_does_not_cache_empty_entries() {
+        let d = test_tmp::TestDir::new("uvp-cache-empty-entry");
+        let cache = d.path().join("uv-cache");
+        let entry = cache.join("archive-v0").join("hash0");
+        fs::create_dir_all(&entry).unwrap();
+        let mut sampler = FsSampler::new(&cache, &d.path().join("venv"), None);
+        assert_eq!(sampler.cache_size_bytes(), 0);
+        assert!(sampler.immutable_dir_sizes.is_empty());
+        fs::write(entry.join("w.bin"), vec![0u8; 500]).unwrap();
+        assert_eq!(sampler.cache_size_bytes(), 500);
+        assert_eq!(sampler.immutable_dir_sizes.len(), 1);
+    }
+
+    #[test]
+    fn sampler_skips_byte_walks_when_nothing_is_planned_and_never_walks_the_venv() {
+        let d = test_tmp::TestDir::new("uvp-no-changes");
+        let cache = d.path().join("uv-cache");
+        let env = d.path().join("venv");
+        fs::create_dir_all(cache.join("archive-v0").join("h")).unwrap();
+        fs::write(cache.join("archive-v0").join("h").join("w"), vec![0u8; 900]).unwrap();
+        let mut plan = plan_of(0, &[]);
+        plan.no_changes = true;
+        let mut sampler = FsSampler::new(&cache, &env, Some(plan));
+        sampler.begin_attempt();
+        assert!(sampler.immutable_dir_sizes.is_empty(), "no baseline scan");
+        fs::create_dir_all(&env).unwrap();
+        fs::write(env.join("big.bin"), vec![0u8; 5_000]).unwrap();
+        let s = sampler.sample();
+        assert_eq!(s.downloaded_bytes, 0);
+        assert_eq!(s.env_bytes, 0, "the venv is not walked for bytes");
+        assert!(sampler.immutable_dir_sizes.is_empty());
+    }
+
+    #[test]
+    fn tiny_cache_metadata_does_not_end_the_python_stage() {
+        let mut m = UvProgressModel::new(Some(plan_of(2, &["a"])));
+        m.on_line("Downloading cpython-3.11.9-windows-x86_64-none (20.1MiB)");
+        m.apply_sample(&UvSample {
+            downloaded_bytes: 43,
+            ..UvSample::default()
+        });
+        assert_eq!(m.snapshot().stage, UvStage::Python);
+    }
+
+    #[test]
+    fn real_uv_dry_run_against_worker_produces_matching_plan_and_non_planning_stage() {
+        let uv_on_path = std::env::var_os("PATH").and_then(|p| {
+            let exe = if cfg!(windows) { "uv.exe" } else { "uv" };
+            std::env::split_paths(&p)
+                .map(|d| d.join(exe))
+                .find(|f| f.is_file())
+        });
+        let Some(uv) = uv_on_path else {
+            // Explicit skip: set BBB_REQUIRE_UV=1 (CI) to turn a missing uv into a failure.
+            assert!(
+                std::env::var_os("BBB_REQUIRE_UV").is_none(),
+                "BBB_REQUIRE_UV is set but uv was not found on PATH"
+            );
+            eprintln!("SKIPPED real_uv_dry_run_against_worker: uv not found on PATH");
+            return;
+        };
+
+        let worker_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("worker");
+        let tmp = test_tmp::TestDir::new("uvp-dry-run");
+        // Non-existent subdirectories inside the TestDir so uv reports a cold dry-run without
+        // touching user state (cache, managed Python, environment).
+        let env_dir = tmp.path().join("nonexistent-venv");
+        let cache_dir = tmp.path().join("nonexistent-cache");
+        let python_dir = tmp.path().join("nonexistent-python");
+
+        let out = std::process::Command::new(&uv)
+            .args([
+                "sync",
+                "--frozen",
+                "--dry-run",
+                "--color",
+                "never",
+                "--no-progress",
+                "--project",
+            ])
+            .arg(&worker_dir)
+            .env_remove("UV_NO_CACHE")
+            .env_remove("UV_QUIET")
+            .env_remove("UV_OFFLINE")
+            .env_remove("UV_NO_PROGRESS")
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env("UV_PROJECT_ENVIRONMENT", &env_dir)
+            .env("UV_CACHE_DIR", &cache_dir)
+            .env("UV_PYTHON_INSTALL_DIR", &python_dir)
+            .output()
+            .expect("failed to spawn real uv");
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success(),
+            "real uv sync --frozen --dry-run failed ({:?}): {}",
+            out.status.code(),
+            combined
+        );
+
+        let expected_dl = combined
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("Would download ")
+                    .and_then(leading_package_count)
+            })
+            .expect("real uv dry-run output should contain 'Would download N packages'");
+        let expected_inst = combined
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("Would install ")
+                    .and_then(leading_package_count)
+            })
+            .expect("real uv dry-run output should contain 'Would install N packages'");
+
+        let dry_plan = parse_uv_dry_run(&combined)
+            .expect("parse_uv_dry_run must parse real uv --dry-run output");
+        assert_eq!(dry_plan.download, expected_dl);
+        assert_eq!(dry_plan.install_count, expected_inst);
+
+        let baseline = plan_from_uv_lock(&worker_dir);
+        // The offline lock parser must agree with what real uv would install (dev group included).
+        let base = baseline.as_ref().expect("baseline plan from uv.lock");
+        assert_eq!(
+            base.install_count, expected_inst,
+            "uv.lock baseline package count must match uv's dry run"
+        );
+        let merged = merge_dry_run_with_baseline(Some(dry_plan), baseline).unwrap();
+        assert!(merged.expected_download_bytes > 2 * GIB);
+
+        let mut model = UvProgressModel::new(Some(merged));
+        let snap = model.snapshot();
+        assert_ne!(snap.stage, UvStage::Planning);
+        assert!(snap.percent.is_some(), "expected numeric percent: {snap:?}");
     }
 }

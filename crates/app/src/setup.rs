@@ -14,12 +14,12 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use store::LlmKind;
@@ -28,7 +28,8 @@ use crate::processing::ProcessingSettings;
 #[cfg(test)]
 use crate::uv_progress::NoSampler;
 use crate::uv_progress::{
-    parse_uv_dry_run, FsSampler, UvPlan, UvProgressModel, UvSampler, UvSnapshot, UvStage,
+    merge_dry_run_with_baseline, parse_uv_dry_run, plan_from_uv_lock, FsSampler, UvPlan,
+    UvProgressModel, UvSample, UvSampler, UvSnapshot, UvStage,
 };
 
 // ----- item keys and codes ---------------------------------------------------------------------
@@ -2195,6 +2196,8 @@ pub struct UvProgressUpdate {
     pub percent: Option<u8>,
     pub items_done: Option<u32>,
     pub items_total: Option<u32>,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
     pub detail: Option<String>,
 }
 
@@ -2207,6 +2210,8 @@ impl UvProgressUpdate {
             percent: snap.percent,
             items_done: snap.items_done,
             items_total: snap.items_total,
+            downloaded_bytes: snap.downloaded_bytes,
+            total_bytes: snap.total_bytes,
             detail: snap.detail,
         }
     }
@@ -2219,16 +2224,34 @@ pub enum UvSyncOutcome {
     Cancelled,
 }
 
+/// Strips ANSI CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL` / `ESC ] ... ESC \`) escape sequences.
 pub(crate) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&next) {
+                            break;
+                        }
+                    }
                 }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
         } else {
             out.push(c);
@@ -2255,8 +2278,14 @@ const ENV_READY_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Interval between progress snapshots (and filesystem samples) while `uv` runs, whether or not
 /// it prints anything.
 const UV_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-/// How long the up-front `uv sync --dry-run` may take before the real sync starts without a plan.
-const UV_DRY_RUN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the up-front `uv sync --dry-run` may take before falling back to the `uv.lock` plan.
+const UV_DRY_RUN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Interval between persistent diagnostic log entries while `uv sync` runs.
+const UV_DIAG_INTERVAL: Duration = Duration::from_secs(5);
+/// Persistent diagnostic log file written under the app's log directory during `uv sync`.
+pub const UV_SETUP_DIAG_LOG_FILE: &str = "uv-setup-diag.log";
+/// The diagnostics log is rotated to `<name>.1` once it grows past this size.
+const UV_SETUP_DIAG_LOG_MAX_BYTES: u64 = 512 * 1024;
 
 fn contains_ascii_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
@@ -2405,20 +2434,194 @@ fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst)
 }
 
+/// Best-effort append-only diagnostic log for `uv sync` runs in the app's log directory.
+struct SetupDiagLog {
+    path: Option<PathBuf>,
+}
+
+impl SetupDiagLog {
+    fn new(log_dir: Option<&Path>) -> Self {
+        Self {
+            path: log_dir.map(|d| d.join(UV_SETUP_DIAG_LOG_FILE)),
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self { path: None }
+    }
+
+    fn append(&self, line: &str) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Keep one previous generation so the log never grows without bound.
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > UV_SETUP_DIAG_LOG_MAX_BYTES) {
+            let mut rotated = path.as_os_str().to_owned();
+            rotated.push(".1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(path, &rotated);
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "[ts={ts}] {line}");
+        }
+    }
+}
+
+fn format_command_line(cmd: &Command) -> String {
+    let mut parts = vec![cmd.get_program().to_string_lossy().into_owned()];
+    for arg in cmd.get_args() {
+        parts.push(arg.to_string_lossy().into_owned());
+    }
+    parts.join(" ")
+}
+
+/// Replaces credentials in a log line: `scheme://user:pass@host` userinfo and the value after
+/// `Bearer`, `token=`, `password=`, `api_key=`, `authorization:` and similar keys.
+fn redact_secrets(text: &str) -> String {
+    // 1. URL userinfo.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let (head, tail) = rest.split_at(pos + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '?' | '#'))
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+
+    // 2. Token-like values after known keys (case-insensitive).
+    const KEYS: [&str; 10] = [
+        "bearer ",
+        "basic ",
+        "token=",
+        "token:",
+        "password=",
+        "passwd=",
+        "api_key=",
+        "apikey=",
+        "authorization:",
+        "secret=",
+    ];
+    let mut result = String::with_capacity(out.len());
+    let mut i = 0;
+    let lower = out.to_ascii_lowercase();
+    'outer: while i < out.len() {
+        for key in KEYS {
+            if lower[i..].starts_with(key) {
+                result.push_str(&out[i..i + key.len()]);
+                let mut j = i + key.len();
+                while out[j..].starts_with(' ') {
+                    result.push(' ');
+                    j += 1;
+                }
+                // `Authorization: Bearer x`: the scheme word is kept, its value is redacted
+                // by the `bearer ` / `basic ` keys on the next iteration.
+                if key == "authorization:"
+                    && (lower[j..].starts_with("bearer ") || lower[j..].starts_with("basic "))
+                {
+                    i = j;
+                    continue 'outer;
+                }
+                let end = out[j..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\''))
+                    .map_or(out.len(), |e| j + e);
+                if end > j {
+                    result.push_str("***");
+                }
+                i = end;
+                continue 'outer;
+            }
+        }
+        let ch = out[i..].chars().next().unwrap_or(' ');
+        result.push(ch);
+        i += ch.len_utf8();
+    }
+    result
+}
+
+fn sanitize_diag_line(raw: &str) -> String {
+    let cleaned: String = strip_ansi(raw)
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .collect();
+    let redacted = redact_secrets(cleaned.trim());
+    let trimmed = redacted.trim();
+    if trimmed.chars().count() > 160 {
+        let head: String = trimmed.chars().take(160).collect();
+        format!("{head}...")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn first_and_last_sanitized(lines: &[String]) -> (Vec<String>, Vec<String>) {
+    let non_empty: Vec<String> = lines
+        .iter()
+        .map(|l| sanitize_diag_line(l))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let first: Vec<String> = non_empty.iter().take(3).cloned().collect();
+    let last: Vec<String> = non_empty
+        .iter()
+        .rev()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (first, last)
+}
+
 fn uv_sync_command(
     uv: &Path,
     worker_dir: &Path,
     env_dir: &Path,
     cache_dir: &Path,
+    python_dir: Option<&Path>,
     dry_run: bool,
 ) -> Command {
     let mut cmd = Command::new(uv);
-    cmd.args(["sync", "--frozen"]);
+    cmd.args(["sync", "--frozen", "--color", "never", "--no-progress"]);
     if dry_run {
         cmd.arg("--dry-run");
     }
     cmd.arg("--project")
         .arg(worker_dir)
+        .env_remove("UV_NO_CACHE")
+        .env_remove("UV_QUIET")
+        .env_remove("UV_OFFLINE")
+        .env_remove("UV_NO_PROGRESS")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        // Inherited settings that would break a first-run sync or the dry-run output parsing.
+        .env_remove("UV_PYTHON")
+        .env_remove("UV_PYTHON_DOWNLOADS")
+        .env_remove("UV_NO_SYNC")
+        .env_remove("UV_SYSTEM_PYTHON")
+        .env_remove("UV_VERBOSE")
+        .env_remove("UV_PROJECT")
+        .env_remove("UV_FROZEN")
         .env("UV_PROJECT_ENVIRONMENT", env_dir)
         .env("UV_CACHE_DIR", cache_dir)
         .env("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT_SECS)
@@ -2427,6 +2630,9 @@ fn uv_sync_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(py_dir) = python_dir {
+        cmd.env("UV_PYTHON_INSTALL_DIR", py_dir);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2467,6 +2673,21 @@ fn verify_env_ready(env_dir: &Path, cancel: &AtomicBool, timeout: Duration) -> b
     }
 }
 
+#[derive(Debug)]
+struct UvCaptureOutput {
+    exit_code: Option<i32>,
+    elapsed: Duration,
+    lines: Vec<String>,
+}
+
+#[derive(Debug)]
+struct UvCaptureFailure {
+    reason: String,
+    exit_code: Option<i32>,
+    elapsed: Duration,
+    lines: Vec<String>,
+}
+
 /// Runs `uv sync --frozen --dry-run` style commands to completion and returns their output lines.
 /// `Ok(None)` means `cancel` was set; errors cover spawn failures, a non-zero exit and `timeout`.
 /// While it runs, one progress update per second (stage Planning, or Python when `uv` fetches an
@@ -2477,13 +2698,17 @@ fn run_uv_capture(
     cancel: &Arc<AtomicBool>,
     run_started: Instant,
     mut on_progress: impl FnMut(UvProgressUpdate),
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<Option<UvCaptureOutput>, UvCaptureFailure> {
     if cancel.load(Ordering::SeqCst) {
         return Ok(None);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("uv could not be started: {e}"))?;
+    let started = Instant::now();
+    let mut child = cmd.spawn().map_err(|e| UvCaptureFailure {
+        reason: format!("uv could not be started: {e}"),
+        exit_code: None,
+        elapsed: started.elapsed(),
+        lines: Vec::new(),
+    })?;
     let (tx, rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -2494,8 +2719,7 @@ fn run_uv_capture(
     } else {
         drop(tx);
     }
-    let started = Instant::now();
-    let mut model = UvProgressModel::new(None);
+    let mut model = UvProgressModel::for_planning();
     let mut last_tick = Instant::now();
     let mut last_stage = model.stage();
     let mut lines = Vec::new();
@@ -2524,14 +2748,35 @@ fn run_uv_capture(
         }
         if started.elapsed() > timeout {
             kill_tree(&mut child);
-            return Err("the dry run took too long".to_string());
+            return Err(UvCaptureFailure {
+                reason: "the dry run took too long".to_string(),
+                exit_code: None,
+                elapsed: started.elapsed(),
+                lines,
+            });
         }
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| UvCaptureFailure {
+        reason: e.to_string(),
+        exit_code: None,
+        elapsed: started.elapsed(),
+        lines: lines.clone(),
+    })?;
+    let elapsed = started.elapsed();
+    let exit_code = status.code();
     if status.success() {
-        Ok(Some(lines))
+        Ok(Some(UvCaptureOutput {
+            exit_code,
+            elapsed,
+            lines,
+        }))
     } else {
-        Err(format!("the dry run failed: {}", lines.join(" | ")))
+        Err(UvCaptureFailure {
+            reason: format!("the dry run exited with status {exit_code:?}"),
+            exit_code,
+            elapsed,
+            lines,
+        })
     }
 }
 
@@ -2541,6 +2786,7 @@ fn run_uv_capture(
 /// progress message between attempts. Stops the child process tree and returns
 /// [`UvSyncOutcome::Cancelled`] when `cancel` is set. Needs the network on the first run.
 /// Stopped after two hours.
+#[cfg(test)]
 pub fn run_uv_sync(
     uv: &Path,
     worker_dir: &Path,
@@ -2549,36 +2795,132 @@ pub fn run_uv_sync(
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
+    run_uv_sync_with_dirs(
+        uv,
+        worker_dir,
+        env_dir,
+        cache_dir,
+        None,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Like [`run_uv_sync`], with an explicit managed Python install directory (`UV_PYTHON_INSTALL_DIR`)
+/// and an optional directory where `uv-setup-diag.log` is appended for post-mortem diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub fn run_uv_sync_with_dirs(
+    uv: &Path,
+    worker_dir: &Path,
+    env_dir: &Path,
+    cache_dir: &Path,
+    python_dir: Option<&Path>,
+    diag_log_dir: Option<&Path>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<UvSyncOutcome, String> {
     let started = Instant::now();
     let mut on_progress = on_progress;
+    let diag = SetupDiagLog::new(diag_log_dir);
+    let baseline = plan_from_uv_lock(worker_dir);
+    match &baseline {
+        Some(b) => diag.append(&format!(
+            "uv-sync start baseline_pkgs={} baseline_download={} expected_bytes={}",
+            b.install_count, b.download, b.expected_download_bytes
+        )),
+        None => diag.append("uv-sync start baseline=none"),
+    }
+
     // The dry run changes nothing, so the incomplete marker is set only after it.
-    let plan = match run_uv_capture(
-        uv_sync_command(uv, worker_dir, env_dir, cache_dir, true),
+    let dry_cmd = uv_sync_command(uv, worker_dir, env_dir, cache_dir, python_dir, true);
+    diag.append(&format!("dry-run cmd={}", format_command_line(&dry_cmd)));
+    let dry_run_plan = match run_uv_capture(
+        dry_cmd,
         UV_DRY_RUN_TIMEOUT,
         cancel,
         started,
         &mut on_progress,
     ) {
-        Ok(Some(lines)) => parse_uv_dry_run(&lines.join("\n")),
-        Ok(None) => return Ok(UvSyncOutcome::Cancelled),
-        Err(e) => {
-            tracing::warn!(error = %e, "uv sync --dry-run failed; continuing without a plan");
+        Ok(Some(out)) => {
+            let parsed = parse_uv_dry_run(&out.lines.join("\n"));
+            if parsed.is_none() {
+                let (first, last) = first_and_last_sanitized(&out.lines);
+                tracing::warn!(
+                    exit_code = ?out.exit_code,
+                    elapsed_ms = out.elapsed.as_millis() as u64,
+                    first_lines = ?first,
+                    last_lines = ?last,
+                    "uv sync --dry-run output was unparsable; falling back to uv.lock baseline"
+                );
+                diag.append(&format!(
+                    "dry-run unparsable exit_code={:?} duration_ms={} first={:?} last={:?}",
+                    out.exit_code,
+                    out.elapsed.as_millis(),
+                    first,
+                    last
+                ));
+            } else if let Some(p) = &parsed {
+                diag.append(&format!(
+                    "dry-run ok exit_code={:?} duration_ms={} download={} install={} uninstall={} no_changes={}",
+                    out.exit_code,
+                    out.elapsed.as_millis(),
+                    p.download,
+                    p.install_count,
+                    p.uninstall,
+                    p.no_changes
+                ));
+            }
+            parsed
+        }
+        Ok(None) => {
+            diag.append("dry-run cancelled");
+            return Ok(UvSyncOutcome::Cancelled);
+        }
+        Err(fail) => {
+            let (first, last) = first_and_last_sanitized(&fail.lines);
+            tracing::warn!(
+                reason = %fail.reason,
+                exit_code = ?fail.exit_code,
+                elapsed_ms = fail.elapsed.as_millis() as u64,
+                first_lines = ?first,
+                last_lines = ?last,
+                "uv sync --dry-run failed; falling back to uv.lock baseline"
+            );
+            diag.append(&format!(
+                "dry-run failed reason={} exit_code={:?} duration_ms={} first={:?} last={:?}",
+                sanitize_diag_line(&fail.reason),
+                fail.exit_code,
+                fail.elapsed.as_millis(),
+                first,
+                last
+            ));
             None
         }
     };
+
+    let plan = merge_dry_run_with_baseline(dry_run_plan, baseline);
     if let Some(p) = &plan {
         tracing::info!(
             download = p.download,
             install = p.install_count,
             uninstall = p.uninstall,
             no_changes = p.no_changes,
+            expected_download_bytes = p.expected_download_bytes,
             "uv sync plan"
         );
+        diag.append(&format!(
+            "plan effective download={} install={} uninstall={} no_changes={} expected_bytes={}",
+            p.download, p.install_count, p.uninstall, p.no_changes, p.expected_download_bytes
+        ));
+    } else {
+        diag.append("plan effective=none");
     }
+
     mark_sync_started(env_dir);
-    let mut sampler = FsSampler::new(cache_dir, env_dir, plan.clone());
-    let outcome = run_uv_sync_with_retries_and_verify(
-        |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir, false),
+    let mut sampler = FsSampler::with_python_dir(cache_dir, python_dir, env_dir, plan.clone());
+    let outcome = run_uv_sync_with_retries_and_verify_diag(
+        |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir, python_dir, false),
         uv,
         UV_SYNC_MAX_ATTEMPTS,
         &UV_SYNC_RETRY_BACKOFF,
@@ -2586,12 +2928,32 @@ pub fn run_uv_sync(
         started,
         plan,
         &mut sampler,
+        &diag,
         || verify_env_ready(env_dir, cancel, ENV_READY_VERIFY_TIMEOUT),
         cancel,
         on_progress,
     );
-    if matches!(outcome, Ok(UvSyncOutcome::Done)) {
-        mark_sync_finished(env_dir);
+    match &outcome {
+        Ok(UvSyncOutcome::Done) => {
+            mark_sync_finished(env_dir);
+            diag.append(&format!(
+                "uv-sync done total_duration_ms={}",
+                started.elapsed().as_millis()
+            ));
+        }
+        Ok(UvSyncOutcome::Cancelled) => {
+            diag.append(&format!(
+                "uv-sync cancelled total_duration_ms={}",
+                started.elapsed().as_millis()
+            ));
+        }
+        Err(err) => {
+            diag.append(&format!(
+                "uv-sync failed total_duration_ms={} error={}",
+                started.elapsed().as_millis(),
+                sanitize_diag_line(err)
+            ));
+        }
     }
     outcome
 }
@@ -2658,8 +3020,40 @@ fn run_uv_sync_with_retries_timeout(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_uv_sync_with_retries_and_verify(
+    make_cmd: impl FnMut(usize) -> Command,
+    program_label: &Path,
+    max_attempts: usize,
+    backoff: &[Duration],
+    timeout: Duration,
+    started: Instant,
+    plan: Option<UvPlan>,
+    sampler: &mut dyn UvSampler,
+    verify_ready: impl FnMut() -> bool,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(UvProgressUpdate),
+) -> Result<UvSyncOutcome, String> {
+    let diag = SetupDiagLog::disabled();
+    run_uv_sync_with_retries_and_verify_diag(
+        make_cmd,
+        program_label,
+        max_attempts,
+        backoff,
+        timeout,
+        started,
+        plan,
+        sampler,
+        &diag,
+        verify_ready,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_uv_sync_with_retries_and_verify_diag(
     mut make_cmd: impl FnMut(usize) -> Command,
     program_label: &Path,
     max_attempts: usize,
@@ -2668,6 +3062,7 @@ fn run_uv_sync_with_retries_and_verify(
     started: Instant,
     plan: Option<UvPlan>,
     sampler: &mut dyn UvSampler,
+    diag: &SetupDiagLog,
     mut verify_ready: impl FnMut() -> bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
@@ -2680,13 +3075,19 @@ fn run_uv_sync_with_retries_and_verify(
         }
         model.begin_attempt();
         sampler.begin_attempt();
+        let cmd = make_cmd(attempt);
+        diag.append(&format!(
+            "attempt={attempt}/{attempts} cmd={}",
+            format_command_line(&cmd)
+        ));
         let outcome = run_uv_sync_cmd_since(
-            make_cmd(attempt),
+            cmd,
             program_label,
             started,
             timeout,
             &mut model,
             sampler,
+            diag,
             cancel,
             &mut on_progress,
         )
@@ -2749,6 +3150,7 @@ fn run_uv_sync_cmd(
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, String> {
+    let diag = SetupDiagLog::disabled();
     run_uv_sync_cmd_since(
         cmd,
         program_label,
@@ -2756,6 +3158,7 @@ fn run_uv_sync_cmd(
         ENV_TIMEOUT,
         &mut UvProgressModel::new(None),
         &mut NoSampler,
+        &diag,
         cancel,
         on_progress,
     )
@@ -2804,12 +3207,14 @@ fn run_uv_sync_cmd_since(
     timeout: Duration,
     model: &mut UvProgressModel,
     sampler: &mut dyn UvSampler,
+    diag: &SetupDiagLog,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
 ) -> Result<UvSyncOutcome, UvSyncAttemptError> {
     if cancel.load(Ordering::SeqCst) {
         return Ok(UvSyncOutcome::Cancelled);
     }
+    let attempt_started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| {
         UvSyncAttemptError::Failed(format!(
             "uv could not be started ({}): {e}",
@@ -2826,8 +3231,16 @@ fn run_uv_sync_cmd_since(
     } else {
         drop(tx);
     }
+    // Emit an immediate first snapshot so the UI immediately leaves Planning and shows the real stage.
+    let first_snap = model.snapshot();
+    let mut last_stage = first_snap.stage;
+    on_progress(UvProgressUpdate::from_snapshot(
+        first_snap,
+        started.elapsed().as_secs(),
+    ));
     let mut last_tick = Instant::now();
-    let mut last_stage = model.stage();
+    let mut last_diag = Instant::now();
+    let mut last_sample = UvSample::default();
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -2851,19 +3264,43 @@ fn run_uv_sync_cmd_since(
         // One snapshot per second regardless of what `uv` prints, plus one at every stage change.
         let ticked = last_tick.elapsed() >= UV_PROGRESS_INTERVAL;
         if ticked {
+            last_sample = sampler.sample();
+            // After the (possibly slow) sample so a long walk never makes the loop spin.
             last_tick = Instant::now();
-            model.apply_sample(&sampler.sample());
+            model.apply_sample(&last_sample);
         }
         let stage = model.stage();
         if ticked || stage != last_stage {
             last_stage = stage;
+            let snap = model.snapshot();
+            if last_diag.elapsed() >= UV_DIAG_INTERVAL {
+                last_diag = Instant::now();
+                diag.append(&format!(
+                    "sample elapsed_s={} stage={:?} pct={:?} dl={}/{:?} inst={}/{:?} dl_bytes={} py_bytes={} env_bytes={} total_bytes={:?}",
+                    started.elapsed().as_secs(),
+                    snap.stage,
+                    snap.percent,
+                    last_sample.downloads_done,
+                    snap.items_total,
+                    last_sample.installed_done,
+                    snap.items_total,
+                    last_sample.downloaded_bytes,
+                    last_sample.python_bytes,
+                    last_sample.env_bytes,
+                    snap.total_bytes
+                ));
+            }
             on_progress(UvProgressUpdate::from_snapshot(
-                model.snapshot(),
+                snap,
                 started.elapsed().as_secs(),
             ));
         }
         if started.elapsed() > timeout {
             kill_tree(&mut child);
+            diag.append(&format!(
+                "attempt timed out after_ms={}",
+                attempt_started.elapsed().as_millis()
+            ));
             return Err(UvSyncAttemptError::TimedOut(
                 "creating the environment took longer than two hours and was stopped; run it again to continue".into(),
             ));
@@ -2876,6 +3313,11 @@ fn run_uv_sync_cmd_since(
     let status = child
         .wait()
         .map_err(|e| UvSyncAttemptError::Failed(e.to_string()))?;
+    diag.append(&format!(
+        "attempt exit_code={:?} duration_ms={}",
+        status.code(),
+        attempt_started.elapsed().as_millis()
+    ));
     if status.success() {
         model.on_exit_ok();
         on_progress(UvProgressUpdate::from_snapshot(
@@ -2896,11 +3338,9 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn scratch(name: &str) -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix(&format!("bbb-setup-{name}-"))
-            .tempdir()
-            .unwrap()
+    /// Per-test directory under `target/test-tmp` (never `%TEMP%`), removed on drop.
+    fn scratch(name: &str) -> test_tmp::TestDir {
+        test_tmp::TestDir::new(&format!("setup-{name}"))
     }
 
     /// A file that passes the `.exe` checks on Windows.
@@ -3861,6 +4301,7 @@ mod tests {
             Path::new("C:/app/worker"),
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
+            Some(Path::new("C:/local/uv-python")),
             false,
         );
         let args_of = |c: &Command| -> Vec<String> {
@@ -3870,24 +4311,59 @@ mod tests {
         };
         assert_eq!(
             args_of(&cmd),
-            ["sync", "--frozen", "--project", "C:/app/worker"]
+            [
+                "sync",
+                "--frozen",
+                "--color",
+                "never",
+                "--no-progress",
+                "--project",
+                "C:/app/worker"
+            ]
         );
-        let env_of = |key: &str| -> Option<String> {
+        let env_of = |key: &str| -> Option<Option<String>> {
             cmd.get_envs()
                 .find(|(k, _)| *k == OsStr::new(key))
-                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+                .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
         };
         assert_eq!(
-            env_of("UV_PROJECT_ENVIRONMENT").as_deref(),
-            Some("C:/local/worker-venv")
+            env_of("UV_PROJECT_ENVIRONMENT"),
+            Some(Some("C:/local/worker-venv".to_string()))
         );
-        assert_eq!(env_of("UV_CACHE_DIR").as_deref(), Some("C:/local/uv-cache"));
         assert_eq!(
-            env_of("UV_HTTP_TIMEOUT").as_deref(),
-            Some(UV_HTTP_TIMEOUT_SECS)
+            env_of("UV_CACHE_DIR"),
+            Some(Some("C:/local/uv-cache".to_string()))
         );
-        assert_eq!(env_of("UV_HTTP_RETRIES").as_deref(), Some(UV_HTTP_RETRIES));
-        assert_eq!(env_of("PYTHONDONTWRITEBYTECODE").as_deref(), Some("1"));
+        assert_eq!(
+            env_of("UV_PYTHON_INSTALL_DIR"),
+            Some(Some("C:/local/uv-python".to_string()))
+        );
+        assert_eq!(
+            env_of("UV_HTTP_TIMEOUT"),
+            Some(Some(UV_HTTP_TIMEOUT_SECS.to_string()))
+        );
+        assert_eq!(
+            env_of("UV_HTTP_RETRIES"),
+            Some(Some(UV_HTTP_RETRIES.to_string()))
+        );
+        assert_eq!(
+            env_of("PYTHONDONTWRITEBYTECODE"),
+            Some(Some("1".to_string()))
+        );
+        for removed in [
+            "UV_NO_CACHE",
+            "UV_QUIET",
+            "UV_OFFLINE",
+            "UV_NO_PROGRESS",
+            "FORCE_COLOR",
+            "CLICOLOR_FORCE",
+        ] {
+            assert_eq!(
+                env_of(removed),
+                Some(None),
+                "{removed} must be explicitly removed"
+            );
+        }
     }
 
     #[test]
@@ -3897,6 +4373,7 @@ mod tests {
             Path::new("C:/app/worker"),
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
+            Some(Path::new("C:/local/uv-python")),
             false,
         );
         let dry = uv_sync_command(
@@ -3904,6 +4381,7 @@ mod tests {
             Path::new("C:/app/worker"),
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
+            Some(Path::new("C:/local/uv-python")),
             true,
         );
         let args: Vec<String> = dry
@@ -3915,6 +4393,9 @@ mod tests {
             [
                 "sync",
                 "--frozen",
+                "--color",
+                "never",
+                "--no-progress",
                 "--dry-run",
                 "--project",
                 "C:/app/worker"
@@ -3931,6 +4412,67 @@ mod tests {
                 .collect()
         };
         assert_eq!(envs(&real), envs(&dry));
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_and_osc_sequences() {
+        // CSI sequence
+        assert_eq!(
+            strip_ansi("\x1b[1;32mWould download\x1b[0m 5"),
+            "Would download 5"
+        );
+        // OSC terminated by BEL
+        assert_eq!(
+            strip_ansi("\x1b]9;4;1;50\x07Downloading torch"),
+            "Downloading torch"
+        );
+        // OSC terminated by ST (ESC \)
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+    }
+
+    #[test]
+    fn diag_sanitizer_redacts_credentials() {
+        let l = sanitize_diag_line("error: https://user:pa55@proxy.local:8080/simple failed");
+        assert!(!l.contains("pa55") && !l.contains("user:"), "{l}");
+        assert!(l.contains("proxy.local:8080"), "{l}");
+        let l = sanitize_diag_line("fetch https://tok3n@index.example/simple/x");
+        assert!(!l.contains("tok3n"), "{l}");
+        let l = sanitize_diag_line("Authorization: Bearer abc123SECRET and more");
+        assert!(!l.contains("abc123SECRET"), "{l}");
+        assert!(l.contains("and more"), "{l}");
+        let l = sanitize_diag_line("url?token=zzz999&x=1");
+        assert!(!l.contains("zzz999"), "{l}");
+        assert_eq!(sanitize_diag_line("plain line"), "plain line");
+    }
+
+    #[test]
+    fn setup_diag_log_rotates_when_over_cap() {
+        let d = scratch("uv-diag-rotate");
+        let path = d.path().join(UV_SETUP_DIAG_LOG_FILE);
+        fs::write(
+            &path,
+            vec![b'x'; (UV_SETUP_DIAG_LOG_MAX_BYTES + 10) as usize],
+        )
+        .unwrap();
+        SetupDiagLog::new(Some(d.path())).append("fresh");
+        let fresh = fs::read_to_string(&path).unwrap();
+        assert!(fresh.contains("fresh") && fresh.len() < 100, "{fresh}");
+        assert!(d.path().join("uv-setup-diag.log.1").is_file());
+    }
+
+    #[test]
+    fn setup_diag_log_appends_to_log_dir() {
+        let d = scratch("uv-diag");
+        let log = SetupDiagLog::new(Some(d.path()));
+        log.append("uv-sync start baseline_pkgs=113");
+        let content = fs::read_to_string(d.path().join(UV_SETUP_DIAG_LOG_FILE)).unwrap();
+        assert!(
+            content.contains("uv-sync start baseline_pkgs=113"),
+            "{content}"
+        );
     }
 
     #[test]
@@ -4829,6 +5371,7 @@ mod tests {
                 .take(n)
                 .map(|s| s.to_string())
                 .collect(),
+            ..Default::default()
         };
         let mut sampler = ScriptSampler {
             steps: vec![sample(0), sample(1), sample(2), sample(3)],
@@ -4886,7 +5429,7 @@ mod tests {
         let capture = |cmd: Command, timeout: Duration, cancel: &Arc<AtomicBool>| {
             run_uv_capture(cmd, timeout, cancel, Instant::now(), |_| {})
         };
-        let lines = capture(
+        let out = capture(
             fake_shell_cmd(
                 "echo Would install 1 package & echo  + a==1.0",
                 "echo 'Would install 1 package'; echo ' + a==1.0'",
@@ -4896,7 +5439,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let plan = crate::uv_progress::parse_uv_dry_run(&lines.join("\n")).unwrap();
+        let plan = crate::uv_progress::parse_uv_dry_run(&out.lines.join("\n")).unwrap();
         assert_eq!(plan.install_count, 1);
 
         let err = capture(
@@ -4905,7 +5448,7 @@ mod tests {
             &cancel,
         )
         .unwrap_err();
-        assert!(err.contains("boom"), "{err}");
+        assert!(err.lines.iter().any(|l| l.contains("boom")), "{err:?}");
 
         let t = Instant::now();
         let err = capture(
@@ -4914,7 +5457,7 @@ mod tests {
             &cancel,
         )
         .unwrap_err();
-        assert!(err.contains("too long"), "{err}");
+        assert!(err.reason.contains("too long"), "{err:?}");
         assert!(
             t.elapsed() < Duration::from_secs(2),
             "timeout must kill promptly"

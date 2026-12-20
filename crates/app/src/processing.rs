@@ -302,6 +302,11 @@ fn uv_cache_dir_for(local_data_dir: &Path) -> PathBuf {
     local_data_dir.join("uv-cache")
 }
 
+/// Dedicated `uv` managed Python installation folder under Local AppData (never `%TEMP%`).
+pub(crate) fn uv_python_dir_for(local_data_dir: &Path) -> PathBuf {
+    local_data_dir.join("uv-python")
+}
+
 // ----- GPU gate with live settings -----------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,6 +720,7 @@ impl Processing {
             let settings = settings.clone();
             let env_dir = env_dir.clone();
             let uv_cache_dir = uv_cache_dir.clone();
+            let uv_python_dir = uv_python_dir_for(local_data_dir);
             let resource_dir = resource_dir.clone();
             let meeting_root = meeting_root.clone();
             move || {
@@ -725,6 +731,7 @@ impl Processing {
                         &s,
                         &env_dir,
                         &uv_cache_dir,
+                        &uv_python_dir,
                         resource_dir.as_deref(),
                         None,
                     ),
@@ -1045,6 +1052,7 @@ impl Processing {
             &s,
             &self.env_dir,
             &self.uv_cache_dir,
+            &uv_python_dir_for(&self.local_data_dir),
             self.resource_dir.as_deref(),
             None,
         )
@@ -1069,6 +1077,10 @@ impl Processing {
 
     pub(crate) fn uv_cache_dir(&self) -> &Path {
         &self.uv_cache_dir
+    }
+
+    pub(crate) fn uv_python_dir(&self) -> PathBuf {
+        uv_python_dir_for(&self.local_data_dir)
     }
 
     pub(crate) fn resource_dir(&self) -> Option<&Path> {
@@ -3026,6 +3038,7 @@ fn worker_config(
     s: &ProcessingSettings,
     env_dir: &Path,
     uv_cache_dir: &Path,
+    uv_python_dir: &Path,
     resource_dir: Option<&Path>,
     llm_api_key: Option<worker::Secret>,
 ) -> WorkerConfig {
@@ -3038,6 +3051,7 @@ fn worker_config(
         worker_dir: find_worker_dir(&s.worker_dir, resource_dir),
         env_dir: env_dir.to_path_buf(),
         uv_cache_dir: Some(uv_cache_dir.to_path_buf()),
+        uv_python_dir: Some(uv_python_dir.to_path_buf()),
         models_dir: non_empty(&s.models_dir),
         llama_server: setup::resolve_llama(&s.llama_server_path, &setup::DetectEnv::from_process())
             .path(),
@@ -3565,6 +3579,7 @@ mod tests {
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             uv_cache_dir: None,
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -3867,12 +3882,17 @@ mod tests {
             &ProcessingSettings::default(),
             &env_dir,
             &cache_dir,
+            &uv_python_dir_for(&local),
             Some(&res),
             None,
         );
         assert_eq!(cfg.uv, bundled_uv);
         assert_eq!(cfg.env_dir, local.join("worker-venv"));
         assert_eq!(cfg.uv_cache_dir.as_deref(), Some(cache_dir.as_path()));
+        assert_eq!(
+            cfg.uv_python_dir.as_deref(),
+            Some(local.join("uv-python").as_path())
+        );
     }
 
     #[test]

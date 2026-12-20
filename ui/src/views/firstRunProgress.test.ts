@@ -288,6 +288,47 @@ describe("structured uv-sync progress", () => {
     expect(formatSetupProgress(p)).toBe("Downloading packages 61% (37/120): torch 2.4 GB · 3m 05s");
   });
 
+  it("shows downloaded/total bytes in structured progress when present", () => {
+    const GB = 1024 * 1024 * 1024;
+    const withTotal = progress({
+      stage: "downloading",
+      percent: 25,
+      itemsDone: 10,
+      itemsTotal: 113,
+      downloadedBytes: 720 * MB,
+      totalBytes: Math.round(2.8 * GB),
+      elapsedSecs: 45,
+      message: "Downloading packages 10/113 (25%)",
+    });
+    expect(formatSetupProgress(withTotal)).toBe(
+      "Downloading packages 25% (10/113) · 720 MB / 2.8 GB · 45s",
+    );
+
+    const gbDownloaded = progress({
+      stage: "downloading",
+      percent: 50,
+      itemsDone: 40,
+      itemsTotal: 113,
+      downloadedBytes: Math.round(1.4 * GB),
+      totalBytes: Math.round(2.8 * GB),
+      elapsedSecs: 0,
+      message: "Downloading packages",
+    });
+    expect(formatSetupProgress(gbDownloaded)).toBe(
+      "Downloading packages 50% (40/113) · 1.4 GB / 2.8 GB",
+    );
+
+    const unknownTotal = progress({
+      stage: "python",
+      percent: 1,
+      downloadedBytes: 18 * MB,
+      totalBytes: null,
+      elapsedSecs: 4,
+      message: "Preparing Python",
+    });
+    expect(formatSetupProgress(unknownTotal)).toBe("Preparing Python 1% · 18 MB downloaded · 4s");
+  });
+
   it("keeps the bar indeterminate when the stage is known but the percent is not", () => {
     const p = progress({
       stage: "installing",
