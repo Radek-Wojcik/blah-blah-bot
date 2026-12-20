@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { plural, recentDone, statusLine } from "../briefing";
 import { BackButton } from "../components/BackButton";
@@ -383,46 +383,91 @@ export function ProjectDetailView({
       .catch((e) => setError(errorMessage(e)));
   }, [backend, cycleId]);
 
+  // Every briefing request takes a number; only the newest one may write the state, so a slow
+  // older answer never overwrites a newer one (mount pull, manual reload, `cycles-changed`).
+  const requestSeq = useRef(0);
+
   const loadBriefing = useCallback(
     (forcePull: boolean, preserveError = false) => {
+      const seq = ++requestSeq.current;
+      const current = () => seq === requestSeq.current;
       if (!preserveError) setError(null);
       setRefreshing(true);
       const run = forcePull
         ? backend.getBriefing(cycleId, true)
         : backend.getBriefing(cycleId, false).then((cached) => {
-            setBriefing(cached);
+            if (current()) setBriefing(cached);
             return backend.getBriefing(cycleId, true);
           });
       void run
-        .then(setBriefing)
-        .catch((e) => setError(errorMessage(e)))
-        .finally(() => setRefreshing(false));
+        .then((fresh) => {
+          if (current()) setBriefing(fresh);
+        })
+        .catch((e) => {
+          if (current()) setError(errorMessage(e));
+        })
+        .finally(() => {
+          if (current()) setRefreshing(false);
+        });
     },
     [backend, cycleId],
   );
 
   useEffect(() => {
     loadCycleDetails();
-    let cancelled = false;
+    const seq = ++requestSeq.current;
+    const current = () => seq === requestSeq.current;
     void backend
       .getBriefing(cycleId, false)
       .then((cached) => {
-        if (!cancelled) setBriefing(cached);
+        if (current()) setBriefing(cached);
         return backend.getBriefing(cycleId, true);
       })
       .then((fresh) => {
-        if (!cancelled) setBriefing(fresh);
+        if (current()) setBriefing(fresh);
       })
       .catch((e) => {
-        if (!cancelled) setError(errorMessage(e));
+        if (current()) setError(errorMessage(e));
       })
       .finally(() => {
-        if (!cancelled) setRefreshing(false);
+        if (current()) setRefreshing(false);
+      });
+    return () => {
+      requestSeq.current += 1;
+    };
+  }, [backend, cycleId, loadCycleDetails]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    void backend
+      .onCyclesChanged(() => {
+        if (cancelled) return;
+        const seq = ++requestSeq.current;
+        void backend
+          .getBriefing(cycleId, false)
+          .then((fresh) => {
+            if (seq !== requestSeq.current) return;
+            setBriefing(fresh);
+            setError(null);
+          })
+          .catch((e) => {
+            if (seq === requestSeq.current) setError(errorMessage(e));
+          })
+          .finally(() => {
+            // It superseded any older request, which can no longer clear the spinner.
+            if (seq === requestSeq.current) setRefreshing(false);
+          });
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else unsub = u;
       });
     return () => {
       cancelled = true;
+      unsub?.();
     };
-  }, [backend, cycleId, loadCycleDetails]);
+  }, [backend, cycleId]);
 
   const projectMeetings = useMemo(
     () =>

@@ -321,4 +321,51 @@ describe("RecordView layout, Sources checklist, and per-meeting detail level", (
     const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
     expect(css).toMatch(/\.draft-bar\s+\.help-popover\s*\{[^}]*align-self:\s*center/);
   });
+
+  it("BUG-30: reloads the briefing when cycles-changed fires", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const initial = await base.getBriefing("NOMAD", false);
+    let currentBriefing = {
+      ...initial,
+      done: [
+        {
+          id: "draft:m-1/i2",
+          text: "Done before rec 2",
+          due: null,
+          overdue: false,
+          source: "draft" as const,
+          issue: null,
+          url: null,
+          meeting: "2026-11-06",
+          archived: false,
+        },
+      ],
+    };
+    const listeners: Array<() => void> = [];
+    const backend = {
+      ...base,
+      getBriefing: async () => currentBriefing,
+      onCyclesChanged: async (cb: () => void) => {
+        listeners.push(cb);
+        return () => {
+          const idx = listeners.indexOf(cb);
+          if (idx >= 0) listeners.splice(idx, 1);
+        };
+      },
+    };
+
+    await mount(backend);
+    expect(host.textContent).toContain("Done before rec 2");
+
+    currentBriefing = {
+      ...currentBriefing,
+      done: currentBriefing.done.map((t) => ({ ...t, archived: true })),
+    };
+    await act(async () => {
+      for (const cb of [...listeners]) cb();
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("Done before rec 2");
+  });
 });

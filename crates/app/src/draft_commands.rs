@@ -1910,6 +1910,7 @@ pub fn accept_new_draft(
                 "a draft could not be read; the ticks were not moved"
             ),
         }
+        let _ = app.emit(crate::cycle_commands::EVENT_CYCLES, ());
     }
     after(&app, &meeting_id, view)
 }

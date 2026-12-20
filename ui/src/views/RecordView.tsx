@@ -126,23 +126,41 @@ export function RecordView(props: RecordViewProps = {}) {
 
   useEffect(() => {
     if (!selectedCycleId) return;
-    let cancelled = false;
+    // A newer request (a `cycles-changed` reload) must not be overwritten by this older answer.
+    const seq = ++requestSeq.current;
     void backend
       .getBriefing(selectedCycleId, false)
       .then((cached) => {
-        if (!cancelled) setBriefing(cached);
+        if (seq === requestSeq.current) setBriefing(cached);
       })
       .catch((e) => {
-        if (!cancelled) setBriefingError(errorMessage(e));
+        if (seq === requestSeq.current) setBriefingError(errorMessage(e));
       })
       .finally(() => {
-        if (!cancelled) setBriefingRefreshing(false);
+        if (seq === requestSeq.current) setBriefingRefreshing(false);
       });
     return () => {
-      cancelled = true;
       requestSeq.current += 1;
     };
   }, [backend, selectedCycleId]);
+
+  useEffect(() => {
+    if (!selectedCycleId) return;
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    void backend
+      .onCyclesChanged(() => {
+        if (!cancelled) loadBriefing(selectedCycleId, false);
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else unsub = u;
+      });
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [backend, selectedCycleId, loadBriefing]);
 
   const sortedTasks = useMemo(
     () =>
