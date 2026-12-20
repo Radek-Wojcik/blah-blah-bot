@@ -109,13 +109,13 @@ test.describe("publishing on the mock backend", () => {
 
     // Nothing is approved by itself, so nothing is written back yet.
     const plan = panel(page).getByRole("list", { name: "What will be published" });
-    await expect(plan).toContainText("Create the issue");
-    await expect(plan).not.toContainText("Close issue #12");
+    await expect(plan).toContainText("GitHub: 4 issues, report, transcript");
+    await expect(plan).not.toContainText("status change");
     await expect(panel(page)).toContainText("3 status changes are not approved");
 
     await approveAll(page);
-    await expect(plan).toContainText("Close issue #12 (approved status change s1).");
-    await expect(plan).toContainText("Close the topic t-1");
+    await expect(plan).toContainText("2 status changes");
+    await expect(plan).toContainText("topics: 1 added, 1 changed");
     await expect(panel(page)).not.toContainText("are not approved");
 
     await publishConfirmed(page);
@@ -136,7 +136,6 @@ test.describe("publishing on the mock backend", () => {
     expect(posts[0].content).toContain("Issues: #13, #14, #15, #16");
 
     // The plan of topics.yaml gives way to the result of the commit.
-    await expect(panel(page).getByRole("list", { name: "Planned topic changes" })).toHaveCount(0);
     await expect(
       panel(page).getByRole("heading", { name: "topics.yaml", exact: true }),
     ).toBeVisible();
@@ -313,14 +312,14 @@ test.describe("publishing on the mock backend", () => {
   }) => {
     await page.goto(DRAFT);
     const plan = () => panel(page).getByRole("list", { name: "What will be published" });
-    await expect(plan()).toContainText("Post the summary to Discord");
+    await expect(plan()).toContainText("Discord: summary");
     // With more than one target waiting, the meeting can narrow them down.
     await expect(panel(page).getByRole("checkbox", { name: /Publish to Discord/ })).toBeChecked();
     await setProjectRule(page, "Discord", "Off");
     await expect(plan()).not.toContainText("Discord");
     await expect(panel(page).getByRole("checkbox", { name: /Publish to Discord/ })).toHaveCount(0);
     await setProjectRule(page, "Discord", "On approval");
-    await expect(plan()).toContainText("Post the summary to Discord");
+    await expect(plan()).toContainText("Discord: summary");
     // The choice is the project's: it shows in Project Settings too.
     await page
       .getByRole("navigation", { name: "Main navigation" })
@@ -358,7 +357,7 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page)).toContainText("3 status changes are not approved");
     await expect(
       panel(page).getByRole("list", { name: "What will be published" }),
-    ).not.toContainText("Close issue");
+    ).not.toContainText("status change");
     // The choice reaches cycle.yaml: Project Settings shows it.
     await page
       .getByRole("navigation", { name: "Main navigation" })
@@ -393,39 +392,32 @@ test.describe("publishing on the mock backend", () => {
     await setProjectRule(page, "GitHub", "Off");
     await expect(
       panel(page).getByRole("list", { name: "What will be published" }),
-    ).not.toContainText("Commit and push");
+    ).not.toContainText("GitHub:");
   });
 
-  test("topics.yaml is shown before and after, per topic, before publishing", async ({ page }) => {
+  test("planned topic changes appear as concise counts in the GitHub block before publishing", async ({
+    page,
+  }) => {
     await page.goto(DRAFT);
-    const diff = panel(page).getByRole("list", { name: "Planned topic changes" });
+    const plan = panel(page).getByRole("list", { name: "What will be published" });
     // Only the new topic is planned until the closing of t-1 is approved.
-    await expect(diff.getByRole("listitem")).toHaveCount(1);
-    await expect(diff.getByRole("listitem", { name: "Topic m5-i07 added" })).toContainText(
-      "+ [open] Confirm the delivery date of the antenna array",
-    );
+    await expect(plan).toContainText("topics: 1 added");
     await statuses(page).getByRole("button", { name: "Approve t-1" }).click();
-    const changed = diff.getByRole("listitem", { name: "Topic t-1 changed" });
-    await expect(changed).toContainText("− [open] Decide the rover wheel size and the tyre type");
-    await expect(changed).toContainText("+ [closed] Decide the rover wheel size");
-    await expect(changed).toContainText("text differs");
-    await expect(changed).toContainText("Someone else changed this topic since your last pull");
-    await expect(panel(page)).toContainText("Compared with the remote as of the last time");
+    await expect(plan).toContainText("topics: 1 added, 1 changed (1 overriding remote)");
     // Looking changes nothing: no operation exists.
     await expect(panel(page).getByRole("list", { name: "Outbox" })).toHaveCount(0);
   });
 
-  test("when topics.yaml cannot be compared the plan names the topics and says so", async ({
+  test("when topics.yaml cannot be compared the plan shows counts without remote override", async ({
     page,
   }) => {
     await page.goto(DRAFT);
     await hooks(page, (h) => h.setTopicsUnknown(true));
     await statuses(page).getByRole("button", { name: "Approve t-1" }).click();
-    await expect(panel(page)).toContainText("listed by name only");
-    await expect(panel(page).getByRole("list", { name: "Planned topic changes" })).toHaveCount(0);
     const plan = panel(page).getByRole("list", { name: "What will be published" });
-    await expect(plan).toContainText("Add the topic");
-    await expect(plan).toContainText("Close the topic t-1");
+    await expect(plan).toContainText("topics: 1 added, 1 changed");
+    await expect(plan).not.toContainText("overriding remote");
+    await expect(plan).not.toContainText("overriding remote");
   });
 
   test("the rule of every project is set in the settings as well", async ({ page }) => {
@@ -1098,8 +1090,10 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
 
     await openOrbitDraftFromProject(page);
     await expect(panel(page).getByRole("checkbox", { name: /Publish to Notion/ })).toBeChecked();
-    const plannedNotion = panel(page).getByRole("list", { name: "Planned Notion tasks" });
-    await expect(plannedNotion.getByRole("listitem")).toHaveCount(4);
+    await expect(panel(page).getByRole("list", { name: "What will be published" })).toContainText(
+      "Notion: 4 new tasks",
+    );
+    await expect(panel(page).getByRole("list", { name: "Planned Notion tasks" })).toHaveCount(0);
 
     await publishConfirmed(page);
     await expect(panel(page).getByText("Published: everything was sent.")).toBeVisible({
@@ -1245,7 +1239,7 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     await openOrbitDraftFromProject(page);
     await expect(panel(page)).toContainText("Discord bot · thread");
     await expect(panel(page).getByRole("list", { name: "What will be published" })).toContainText(
-      "Post the summary to Discord through the bot, with the issue links and the screenshots in a thread.",
+      "Discord: summary + thread",
     );
 
     await publishConfirmed(page);
@@ -1323,12 +1317,11 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     page,
   }) => {
     await page.goto(DRAFT);
-    // N-15: preview shows the Discord message and pending report link before publishing.
-    const discordPreview = panel(page).getByLabel("Discord message preview");
-    await expect(discordPreview).toBeVisible();
-    await expect(discordPreview).toContainText("discord.com webhook 0000...0007");
-    await expect(discordPreview).toContainText("Report link added after publishing.");
-    await expect(discordPreview).toContainText("Meeting NOMAD 2026-11-13");
+    // N-19: concise one-block-per-target summary replaces the raw Discord message preview.
+    const plan = panel(page).getByRole("list", { name: "What will be published" });
+    await expect(plan).toContainText("GitHub: 4 issues, report, transcript");
+    await expect(plan).toContainText("Discord: summary");
+    await expect(panel(page).getByLabel("Discord message preview")).toHaveCount(0);
 
     await publishConfirmed(page);
     await expect(panel(page).getByText("Published: everything was sent.")).toBeVisible({

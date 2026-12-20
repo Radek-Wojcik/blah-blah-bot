@@ -59,13 +59,12 @@ import {
   opLocksDraft,
   opStatusLine,
   opsOf,
+  planTargetBlocks,
   planTopicsSummary,
-  plannedTopicLine,
   otherBlocks,
   outboxHeadline,
   parseWebhook,
   pendingStatusNote,
-  planLines,
   proposalEffect,
   publicRepoBlock,
   publishedByOps,
@@ -407,25 +406,23 @@ describe("outbox", () => {
 });
 
 describe("plan", () => {
-  it("describes what will happen in the order it runs", () => {
-    const topics: Topic[] = [
-      { id: "t-1", text: "Decide the rover wheel size", status: "open", openedIn: "2026-11-06" },
-    ];
-    expect(planLines(plan(), topics)).toEqual([
-      "Commit and push 4 files to demo-org/nomad-cycles: meeting.json, report.md, 2 screenshots.",
-      'Create the issue "Update the schedule", assigned to jan-demo, due 2026-11-19.',
-      "Close issue #12 (approved status change s1).",
-      'Add the topic "m5-i07" to topics.yaml.',
-      "Close the topic t-1 (Decide the rover wheel size) in topics.yaml.",
+  it("builds one concise block per target with counts for GitHub, status changes and topics", () => {
+    expect(planTargetBlocks(plan())).toEqual([
+      {
+        id: "github",
+        target: "GitHub",
+        summary: "1 issue, report, 2 screenshots",
+        details: "1 status change · topics: 1 added, 1 changed",
+      },
     ]);
   });
 
-  it("mentions Discord and a commit without a push", () => {
+  it("summarizes GitHub local commit, local export, and Discord modes concisely", () => {
     const p = plan({
       summary: {
         ...plan().summary,
         pushes: false,
-        files: ["report.md"],
+        files: ["report.md", "transcript.md"],
         issues: [],
         statuses: [],
         topicsAdded: [],
@@ -433,9 +430,41 @@ describe("plan", () => {
         discord: true,
       },
     });
-    expect(planLines(p)).toEqual([
-      "Commit 1 file to demo-org/nomad-cycles: report.md.",
-      "Post the summary to Discord, with links to the report and the issues.",
+    expect(planTargetBlocks(p)).toEqual([
+      {
+        id: "github",
+        target: "GitHub",
+        summary: "report, transcript, local commit only",
+        details: null,
+      },
+      {
+        id: "discord",
+        target: "Discord",
+        summary: "summary",
+        details: null,
+      },
+    ]);
+
+    const localOnly = plan({
+      repo: { ...plan().repo, github: null, hasRemote: false },
+      summary: {
+        ...plan().summary,
+        pushes: false,
+        files: ["report.md", "transcript.md"],
+        issues: [],
+        statuses: [],
+        topicsAdded: [],
+        topicsSet: [],
+        discord: false,
+      },
+    });
+    expect(planTargetBlocks(localOnly)).toEqual([
+      {
+        id: "local",
+        target: "Local export",
+        summary: "report, transcript",
+        details: null,
+      },
     ]);
   });
 
@@ -639,7 +668,7 @@ describe("rules and the topics of the plan", () => {
     closedIn: status === "closed" ? "2026-11-13" : null,
   });
 
-  it("describes the topic changes of a plan in a few words and each topic as a line", () => {
+  it("describes the topic changes of a plan in a few words and warns about remote overrides", () => {
     const topics = {
       againstRemote: true,
       unchanged: 2,
@@ -662,18 +691,114 @@ describe("rules and the topics of the plan", () => {
     };
     expect(planTopicsSummary(topics)).toBe("1 added, 1 changed");
     expect(planTopicsSummary({ ...topics, changes: [] })).toBeNull();
-    expect(plannedTopicLine(topics.changes[1].before)).toBe("[open] Wheel size and tyres");
-    expect(plannedTopicLine(null)).toBe("(not there)");
-    // The names stay in the list with or without the difference, which is the fallback alone.
+    // Concise block reports topic counts and remote override count without per-topic diff boxes.
     const p = plan();
-    const names = (q: PublishPlan) => planLines(q).filter((l) => l.includes("topics.yaml"));
-    expect(names(plan({ summary: { ...p.summary, topics } }))).toEqual(
-      names(plan({ summary: { ...p.summary, topics: null } })),
+    expect(planTargetBlocks(plan({ summary: { ...p.summary, topics } }))[0].details).toBe(
+      "1 status change · topics: 1 added, 1 changed (1 overriding remote)",
     );
-    expect(names(p)).toEqual([
-      'Add the topic "m5-i07" to topics.yaml.',
-      "Close the topic t-1 in topics.yaml.",
-    ]);
+    expect(planTargetBlocks(plan({ summary: { ...p.summary, topics: null } }))[0].details).toBe(
+      "1 status change · topics: 1 added, 1 changed",
+    );
+  });
+});
+
+describe("planTargetBlocks branches", () => {
+  const base = () => plan().summary;
+
+  it("returns no blocks for an empty plan", () => {
+    const s = {
+      ...base(),
+      commit: false,
+      files: [],
+      issues: [],
+      statuses: [],
+      topicsAdded: [],
+      topicsSet: [],
+      topics: null,
+      notion: [],
+      discord: false,
+    };
+    expect(planTargetBlocks(plan({ summary: s }))).toEqual([]);
+  });
+
+  it("labels a Discord bot post without thread", () => {
+    const s = {
+      ...base(),
+      commit: false,
+      issues: [],
+      statuses: [],
+      topicsAdded: [],
+      topicsSet: [],
+      discord: true,
+      discordMode: "bot" as const,
+      discordThread: false,
+    };
+    const blocks = planTargetBlocks(plan({ summary: s }));
+    expect(blocks.map((b) => b.summary)).toEqual(["summary (bot)"]);
+  });
+
+  it("words Notion all-new and all-updated tasks", () => {
+    const item = (url: string | null) => ({ itemId: "i1", title: "Task", existingUrl: url });
+    const notionOnly = (notion: ReturnType<typeof item>[]) =>
+      planTargetBlocks(
+        plan({
+          summary: {
+            ...base(),
+            commit: false,
+            issues: [],
+            statuses: [],
+            topicsAdded: [],
+            topicsSet: [],
+            discord: false,
+            notion,
+          },
+        }),
+      )[0];
+    expect(notionOnly([item(null)]).summary).toBe("1 new task");
+    expect(notionOnly([item(null), item(null)]).summary).toBe("2 new tasks");
+    expect(notionOnly([item("https://n/1")]).summary).toBe("1 task (updated)");
+    expect(notionOnly([item("https://n/1"), item("https://n/2")]).summary).toBe(
+      "2 tasks (all updated)",
+    );
+  });
+
+  it("still says files are committed when the preview lists none", () => {
+    const s = {
+      ...base(),
+      commit: true,
+      files: [],
+      issues: [],
+      statuses: [],
+      topicsAdded: [],
+      topicsSet: [],
+      notion: [],
+      discord: false,
+    };
+    expect(planTargetBlocks(plan({ summary: s }))[0].summary).toContain("meeting files");
+  });
+
+  it("does not invent topic changes when the remote comparison found none", () => {
+    const topics = { againstRemote: true, unchanged: 3, changes: [] };
+    const s = { ...base(), topics, statuses: [] };
+    expect(planTargetBlocks(plan({ summary: s }))[0].details).toBeNull();
+  });
+
+  it("carries a warning when a topic overrides a remote edit", () => {
+    const topics = {
+      againstRemote: true,
+      unchanged: 0,
+      changes: [
+        {
+          id: "t-1",
+          change: "changed" as const,
+          before: null,
+          after: null,
+          overridesRemote: true,
+        },
+      ],
+    };
+    const b = planTargetBlocks(plan({ summary: { ...base(), topics } }))[0];
+    expect(b.warning).toContain("colleague");
   });
 });
 
@@ -910,13 +1035,21 @@ describe("Stage 7: Discord bot and Notion helpers", () => {
         ],
       },
     });
-    const lines = planLines(p);
-    expect(lines).toContain(
-      "Export 2 tasks to Notion, 1 already there (updated, the status is kept).",
-    );
-    expect(lines).toContain(
-      "Post the summary to Discord through the bot, with the issue links and the screenshots in a thread.",
-    );
+    const blocks = planTargetBlocks(p);
+    expect(blocks).toEqual([
+      {
+        id: "notion",
+        target: "Notion",
+        summary: "2 tasks (1 new, 1 updated)",
+        details: "Existing pages keep their current status.",
+      },
+      {
+        id: "discord",
+        target: "Discord",
+        summary: "summary + thread",
+        details: null,
+      },
+    ]);
 
     const notionOp = op(1, {
       target: "notion",
