@@ -31,7 +31,7 @@ use crate::topics::{Topic, TopicStatus};
 /// Where a task was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskOrigin {
-    /// An issue labelled with the cycle.
+    /// A GitHub issue of the repository.
     Issue,
     /// A task item of a meeting that is not in the repository yet: the local `work/draft.json`.
     Draft,

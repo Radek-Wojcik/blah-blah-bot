@@ -30,12 +30,8 @@ fn anchors() -> BTreeMap<String, String> {
 /// The meeting of the demo: two tasks, a decision, a new topic and a note, and three status
 /// changes the model proposed, decided by the user.
 fn demo_draft(lab: &Lab) -> (Draft, u64, u64) {
-    let finished = lab
-        .github
-        .add_issue(REPO, "Mount the camera", &["cycle:NOMAD"]);
-    let untouched = lab
-        .github
-        .add_issue(REPO, "Order the antenna", &["cycle:NOMAD"]);
+    let finished = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let untouched = lab.github.add_issue(REPO, "Order the antenna", &[]);
     let mut approved = proposal(
         "s1",
         &format!("#{finished}"),
@@ -157,7 +153,7 @@ fn a_demo_meeting_reaches_the_repository_the_issues_and_the_channel() {
     );
     let mount = &issues[2];
     assert_eq!(mount.assignees, ["alex-gh"]);
-    assert!(mount.labels.contains(&"cycle:NOMAD".to_string()));
+    assert!(mount.labels.is_empty(), "{:?}", mount.labels);
     assert!(mount.body.contains("Due: 2026-11-20"));
     assert!(mount.body.contains("meetings/NOMAD/2026-11-13/report.md"));
 
@@ -239,7 +235,7 @@ fn an_issue_closed_on_github_is_done_in_the_next_briefing() {
     let list = apply_fetch(
         fetched,
         REPO,
-        "cycle:NOMAD",
+        "",
         "NOMAD",
         &repo.issue_cache_path("NOMAD").unwrap(),
     );
@@ -396,7 +392,7 @@ fn a_republish_does_not_reopen_an_issue_closed_in_the_cache() {
     let fetched = api
         .list_cycle_issues(&RepoRef::parse(REPO).unwrap(), "NOMAD", MAX_PAGES)
         .map_err(|e| e.message);
-    let list = apply_fetch(fetched, REPO, "cycle:NOMAD", "NOMAD", &cache_path);
+    let list = apply_fetch(fetched, REPO, "", "NOMAD", &cache_path);
     assert!(list.closed.contains(&number), "{list:?}");
 
     // The meeting is published again (an edited report): the issue stays closed in the cache.

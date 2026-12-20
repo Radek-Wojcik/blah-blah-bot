@@ -110,7 +110,7 @@ fn issues_carry_the_report_link_and_the_post_links_the_issues() {
     let first = &issues[0];
     assert_eq!(first.title, "Design the mount");
     assert_eq!(first.assignees, ["alex-gh"]);
-    assert!(first.labels.contains(&"cycle:NOMAD".to_string()));
+    assert!(first.labels.is_empty(), "{:?}", first.labels);
     assert!(first.body.contains("Due: 2026-11-20"));
     assert!(first
         .body
@@ -438,9 +438,7 @@ fn a_lost_snapshot_is_a_permanent_failure_with_advice() {
 #[test]
 fn approved_status_changes_close_issues_and_comment() {
     let lab = Lab::new(LabOptions::default());
-    let number = lab
-        .github
-        .add_issue("owner/rover", "Old task", &["cycle:NOMAD"]);
+    let number = lab.github.add_issue("owner/rover", "Old task", &[]);
     let mut d = draft();
     let mut approved = proposal(
         "s1",
@@ -770,6 +768,34 @@ fn meeting_update_commits_titled_report_updates_issue_in_place_and_posts_discord
         links.contains("Design the reinforced mount"),
         "issue_links must use latest updated title:\n{links}"
     );
+}
+
+#[test]
+fn meeting_update_finds_its_issue_by_number_when_the_repository_has_many_newer_issues() {
+    let lab = Lab::new(LabOptions::default());
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    assert_eq!(lab.github.issues("owner/rover").len(), 2);
+    // More open issues of other people than any listing scan reads (5 pages of 100).
+    for n in 0..520 {
+        lab.github
+            .add_issue("owner/rover", &format!("Unrelated {n}"), &[]);
+    }
+    let mut updated = initial.clone();
+    updated.items[0].text = "Design the reinforced mount".into();
+    publish_update_in_lab(&lab, &updated, "## Updated notes\n\nReinforced mount.\n");
+    lab.run_until_settled(5);
+
+    let issues = lab.github.issues("owner/rover");
+    assert_eq!(
+        issues.len(),
+        2 + 520,
+        "an update must not create a duplicate"
+    );
+    let i1 = issues.iter().find(|i| i.number == 1).unwrap();
+    assert_eq!(i1.title, "Design the reinforced mount");
 }
 
 #[test]

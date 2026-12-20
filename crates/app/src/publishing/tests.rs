@@ -437,7 +437,7 @@ fn the_tasks_of_a_cycle_come_from_the_last_read_of_its_issues() {
     .unwrap();
     let cache = IssueCache {
         repo: "owner/rover".into(),
-        label: "cycle:NOMAD".into(),
+        label: String::new(),
         fetched_unix_ms: Some(1_794_000_000_000),
         issues: vec![OpenIssue {
             number: 7,
@@ -488,7 +488,7 @@ fn ticking_a_task_of_a_draft_queues_nothing_even_in_a_project_linked_to_github()
     let gh = publishers::testing::FakeGithub::start();
     gh.add_repo(REPO, Visibility::Private);
     gh.require_token(TOKEN);
-    let issue_num = gh.add_issue(REPO, "Design the mount", &["cycle:NOMAD"]);
+    let issue_num = gh.add_issue(REPO, "Design the mount", &[]);
 
     let mut lab = Lab::new();
     lab.make_cycle("NOMAD");
@@ -503,7 +503,7 @@ fn ticking_a_task_of_a_draft_queues_nothing_even_in_a_project_linked_to_github()
     // The cache links the issue to the item of the meeting, as issue sync does.
     IssueCache {
         repo: REPO.into(),
-        label: "cycle:NOMAD".into(),
+        label: String::new(),
         fetched_unix_ms: Some(1),
         issues: vec![OpenIssue {
             number: issue_num,
@@ -1836,7 +1836,7 @@ fn ticking_task_done_and_unticking_propagates_to_github_issue_via_outbox() {
     let gh = publishers::testing::FakeGithub::start();
     gh.add_repo(REPO, Visibility::Private);
     gh.require_token(TOKEN);
-    let issue_num = gh.add_issue(REPO, "Design the mount", &["cycle:NOMAD"]);
+    let issue_num = gh.add_issue(REPO, "Design the mount", &[]);
 
     let mut lab = Lab::new();
     lab.make_cycle("NOMAD");
@@ -1852,7 +1852,7 @@ fn ticking_task_done_and_unticking_propagates_to_github_issue_via_outbox() {
     let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
     let cache = cycle_store::IssueCache {
         repo: REPO.into(),
-        label: "cycle:NOMAD".into(),
+        label: String::new(),
         fetched_unix_ms: Some(1),
         issues: vec![cycle_store::OpenIssue {
             number: issue_num,
@@ -1955,8 +1955,8 @@ fn sync_task_done_resolves_folder_item_key_and_errors_without_meeting_link() {
     let gh = publishers::testing::FakeGithub::start();
     gh.add_repo(REPO, Visibility::Private);
     gh.require_token(TOKEN);
-    let linked_num = gh.add_issue(REPO, "Linked task", &["cycle:NOMAD"]);
-    let unlinked_num = gh.add_issue(REPO, "Unlinked task", &["cycle:NOMAD"]);
+    let linked_num = gh.add_issue(REPO, "Linked task", &[]);
+    let unlinked_num = gh.add_issue(REPO, "Unlinked task", &[]);
 
     let mut lab = Lab::new();
     lab.make_cycle("NOMAD");
@@ -1981,7 +1981,7 @@ fn sync_task_done_resolves_folder_item_key_and_errors_without_meeting_link() {
     let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
     let cache = cycle_store::IssueCache {
         repo: REPO.into(),
-        label: "cycle:NOMAD".into(),
+        label: String::new(),
         fetched_unix_ms: Some(1),
         issues: Vec::new(),
         closed: Vec::new(),
@@ -2108,7 +2108,7 @@ fn sync_task_done_does_not_cross_match_create_issue_from_another_cycle() {
     gh.add_repo(REPO, Visibility::Private);
     gh.add_repo("owner/orion", Visibility::Private);
     gh.require_token(TOKEN);
-    let nomad_issue = gh.add_issue(REPO, "Nomad task", &["cycle:NOMAD"]);
+    let nomad_issue = gh.add_issue(REPO, "Nomad task", &[]);
     let orion_issue = gh.add_issue("owner/orion", "Orion task", &["cycle:ORION"]);
     assert_eq!(nomad_issue, orion_issue);
 
@@ -2197,7 +2197,7 @@ fn sync_task_done_advances_seq_after_cancelled_op() {
     let gh = publishers::testing::FakeGithub::start();
     gh.add_repo(REPO, Visibility::Private);
     gh.require_token(TOKEN);
-    let issue_num = gh.add_issue(REPO, "Tracked task", &["cycle:NOMAD"]);
+    let issue_num = gh.add_issue(REPO, "Tracked task", &[]);
 
     let mut lab = Lab::new();
     lab.make_cycle("NOMAD");
@@ -2213,7 +2213,7 @@ fn sync_task_done_advances_seq_after_cancelled_op() {
     let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
     let cache = cycle_store::IssueCache {
         repo: REPO.into(),
-        label: "cycle:NOMAD".into(),
+        label: String::new(),
         fetched_unix_ms: Some(1),
         issues: Vec::new(),
         closed: Vec::new(),

@@ -510,7 +510,7 @@ mod tests {
         let open_issue = publish(&api, "i1", Some("sam-sample"));
         let closed_issue = publish(&api, "i2", None);
         gh.close_issue(REPO, closed_issue);
-        gh.add_issue(REPO, "By hand", &["cycle:NOMAD"]);
+        gh.add_issue(REPO, "By hand", &[]);
         let src = source(store, lab.repos().to_vec());
 
         // Nothing was read yet: the briefing is the one of the cycle files, and says nothing

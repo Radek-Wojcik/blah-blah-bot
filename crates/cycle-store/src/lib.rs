@@ -58,8 +58,9 @@ pub use draft::{
 pub use error::{CycleError, Result, ValidationIssue};
 pub use git::git_available;
 pub use issues::{
-    apply_fetch, fetch_open_issues, parse_issue_record, IssueCache, IssueLink, IssueList,
-    IssueRecord, ItemMarker, OpenIssue, StatusMarker,
+    apply_fetch, belongs_to_cycle, fetch_open_issues, fetch_open_issues_of_cycle,
+    parse_issue_record, IssueCache, IssueLink, IssueList, IssueRecord, ItemMarker, OpenIssue,
+    StatusMarker,
 };
 pub use memory::ProjectMemory;
 pub use publish::{

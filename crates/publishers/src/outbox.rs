@@ -723,6 +723,18 @@ impl Dispatcher {
             .as_deref()
             .and_then(|r| serde_json::from_str::<Value>(r).ok())
             .and_then(|v| v.get("issue_number").and_then(Value::as_u64));
+        // An update or republish has no progress of its own: the number comes from the
+        // meeting's finished `issue:<item>` op, so the issue is fetched directly instead of
+        // being searched for among all issues of the repository.
+        let known = match known {
+            Some(n) => Some(n),
+            None => self
+                .with_store(|s| s.get_op_by_key(&op.meeting_id, &issue_key(&p.item_id)))?
+                .filter(|o| o.state == OpState::Done)
+                .and_then(|o| o.result)
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                .and_then(|v| v.get("number").and_then(Value::as_u64)),
+        };
         let store = &self.store;
         let env = &self.env;
         let mut on_created = |number: u64| {

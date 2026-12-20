@@ -49,7 +49,7 @@ pub fn refresh_cycle_issues(
     Some(apply_fetch(
         fetched,
         &github_repo.full_name(),
-        &format!("cycle:{cycle_id}"),
+        "",
         cycle_id,
         &cache_path,
     ))
@@ -128,7 +128,7 @@ mod tests {
         let open_one = gh_issue(&api, &repo_ref, "i1");
         let closed_one = gh_issue(&api, &repo_ref, "i2");
         gh.close_issue(REPO, closed_one);
-        gh.add_issue(REPO, "By hand", &["cycle:NOMAD"]);
+        gh.add_issue(REPO, "By hand", &[]);
 
         let repo = lab.repo();
         let list = refresh_cycle_issues(&store, &lab.repos()[0], &repo, "NOMAD", client()).unwrap();
@@ -198,7 +198,7 @@ mod tests {
         let lab = linked(&gh);
         let store = MemorySecrets::default();
         set_github_token(&store, Some(&gh.api_base()), TOKEN).unwrap();
-        let first = gh.add_issue(REPO, "Closed later", &["cycle:NOMAD"]);
+        let first = gh.add_issue(REPO, "Closed later", &[]);
         gh.close_issue(REPO, first);
         let repo = lab.repo();
         refresh_cycle_issues(&store, &lab.repos()[0], &repo, "NOMAD", client()).unwrap();
@@ -249,7 +249,7 @@ mod tests {
         gh.add_repo(REPO, Visibility::Public);
         let lab = linked(&gh);
         let store = MemorySecrets::default();
-        gh.add_issue(REPO, "Open", &["cycle:NOMAD"]);
+        gh.add_issue(REPO, "Open", &[]);
         let repo = lab.repo();
         let list = refresh_cycle_issues(&store, &lab.repos()[0], &repo, "NOMAD", client()).unwrap();
         assert!(!list.from_cache, "{list:?}");

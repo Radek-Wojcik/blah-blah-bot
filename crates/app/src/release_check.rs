@@ -10,7 +10,7 @@
 //! environment, from a file or from another program's configuration.
 //!
 //! What the checks leave behind in the test repository: a branch `release-check-<time>` (the
-//! test removes it again), and a closed issue with the label `cycle:RC<time>` (an issue
+//! test removes it again), and a closed issue carrying the marker for `RC<time>` (an issue
 //! cannot be deleted through the API).
 
 mod full_loop;
@@ -200,7 +200,7 @@ fn an_issue_is_created_once_closed_with_a_comment_and_read_back() {
         "writing back twice changes nothing"
     );
 
-    // The label filtered list trails a write by a few seconds on github.com.
+    // The issue list trails a write by a few seconds on github.com.
     let mut found = None;
     for _ in 0..30 {
         let listed = gh.list_cycle_issues(&t.repo, &cycle, 1).expect("list");
@@ -210,7 +210,7 @@ fn an_issue_is_created_once_closed_with_a_comment_and_read_back() {
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    let found = found.expect("the issue is listed with its label within 30 s");
+    let found = found.expect("the issue is listed within 30 s");
     assert!(!found.open);
     assert!(found.marker.is_some(), "the marker survived");
 }

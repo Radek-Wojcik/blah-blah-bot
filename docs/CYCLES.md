@@ -89,7 +89,7 @@ Only `id` and `name` are required. Unknown keys are rejected, so a misspelled ke
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `id` | identifier | required | Project id. Also the issue label `cycle:<id>` and the folder name. |
+| `id` | identifier | required | Project id. Also the folder name and the project identifier in issue markers. |
 | `name` | text | required | Display name. |
 | `languages.asr` | `auto`, `pl`, `en` | `auto` | Transcription language. |
 | `languages.output` | `auto`, `pl`, `en` | `auto` | Report language; `auto` follows the dominant language of the meeting. Can be overridden per meeting. |
@@ -171,7 +171,7 @@ Only new files go into the meeting folder `meetings/<ID>/<folder>`: `report.md`,
 
 ### Issues
 
-One issue per task item, labeled `cycle:<ID>`, assigned to the participant's `github` login when there is one. The body has the text, the due date (in the organization issue field "Target date" when the repository's organization has one, otherwise a `Due: YYYY-MM-DD` line), a link to the report and to the passage of the transcript, the quote, and a hidden marker:
+One issue per task item (no labels added), assigned to the participant's `github` login when there is one. The body has the text, the due date (in the organization issue field "Target date" when the repository's organization has one, otherwise a `Due: YYYY-MM-DD` line), a link to the report and to the passage of the transcript, the quote, and a hidden marker:
 
 ```
 <!-- bbb:v1 cycle=NOMAD meeting=20261113-140501 item=i3 t=745000 -->
@@ -363,8 +363,8 @@ The structured result of one meeting, described by `schemas/meeting.schema.json`
 * Before a briefing the application runs `git pull --rebase`. It never stashes: with uncommitted changes to tracked files (project edits made in the application) nothing is pulled and the briefing says so. A failure (no network, no upstream, a conflict) never discards anything: the clone stays as it was, an interrupted rebase is aborted, and the reason is recorded.
 * The date of the last successful pull (or clone) and the last error are kept in `.git/bbb-cache.json`, and the application shows it as "state as of <date>".
 * The briefing screen opens at once with the last known state, then updates a clone in the background. Without network it stays on the old state and reads "State as of <date>. Could not update: <reason>". It lists the open tasks by person (the open issues of the cache and the task items of the `meeting.json` files, a task that points to an issue only once) and the open topics of `topics.yaml`; closed topics are left out.
-* Open issues come from the GitHub REST API (`GET /repos/{owner}/{name}/issues?state=open&labels=cycle:<id>`, pull requests excluded, up to 500 issues). A failed request returns the last cached list with its date. The cache is `.git/bbb-issues-<ID>.json`. Issues are read only.
-* Issue state comes from the GitHub REST API (`GET /repos/{owner}/{name}/issues?state=all&labels=cycle:<id>`, pull requests excluded, most recently updated first, at most five pages) before a briefing and on a manual pull, for repositories linked to GitHub. A failed request keeps the last cached state with its date. The cache is `.git/bbb-issues-<ID>.json`: open issues, the numbers of closed ones and the links between issues and items. Reading issues does not depend on `targets.github.issues`.
+* The standalone open-issues fetch (`fetch_open_issues`) reads `GET /repos/{owner}/{name}/issues?state=open&sort=updated&direction=desc` (pull requests excluded, up to 500 most recently updated issues). It is repo-wide; `fetch_open_issues_of_cycle` keeps only the issues of one project (marker of that project, or no marker and no `cycle:<other>` label). A failed request returns the last cached list with its date. Issues are read only.
+* Issue state comes from the GitHub REST API (`GET /repos/{owner}/{name}/issues?state=open` and then `state=closed`, each `sort=updated&direction=desc`, pull requests excluded, at most five pages / 500 issues per state so closed items never push open issues out, matched client-side by the hidden marker for this project while keeping unmarked hand-made issues that carry no `cycle:<other>` label from older versions) before a briefing and on a manual pull, for repositories linked to GitHub. A failed request keeps the last cached state with its date. The cache is `.git/bbb-issues-<ID>.json`: open issues, the numbers of closed ones and the links between issues and items. Reading issues does not depend on `targets.github.issues`.
 * Publishing without a network is not lost: the operations wait in the outbox and are retried, see [ADR 0018](decisions/0018-publishing.md).
 * A project created without a remote lives in a local repository; there is nothing to pull and no error is recorded.
 * The briefing also reads the local drafts: the `work/draft.json` of every meeting of the project that is on this computer (a meeting that is still recording, or was deleted, has none). What the repository already has wins: a meeting whose `meeting.json` is in the repository is read from there only, and a task that is already listed (same text and owner, or the same issue) is not listed twice. So a project without a repository, and any meeting that is not published yet, still shows its tasks (marked "Not published yet", meaning not yet committed to the project's Git repository—even if the meeting was already sent to Discord or Notion) and its topics. A draft that cannot be read is a warning in the briefing, never an error. Nothing is written to the repository by this.

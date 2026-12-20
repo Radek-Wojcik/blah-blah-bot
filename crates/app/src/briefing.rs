@@ -1311,7 +1311,7 @@ mod tests {
         // The cache of open issues: #12 is the test plan, #13 belongs to a login nobody knows.
         let cache = cycle_store::IssueCache {
             repo: "owner/rover".into(),
-            label: "cycle:NOMAD".into(),
+            label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
             closed_known: true,
@@ -2138,7 +2138,7 @@ mod tests {
         );
         cycle_store::IssueCache {
             repo: "owner/rover".into(),
-            label: "cycle:NOMAD".into(),
+            label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
             closed_known: true,
@@ -2204,7 +2204,7 @@ mod tests {
     fn save_issue_12(repo: &Repo) {
         cycle_store::IssueCache {
             repo: "owner/rover".into(),
-            label: "cycle:NOMAD".into(),
+            label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
             closed: Vec::new(),
             closed_known: true,
@@ -2229,7 +2229,7 @@ mod tests {
     ) {
         cycle_store::IssueCache {
             repo: "owner/rover".into(),
-            label: "cycle:NOMAD".into(),
+            label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
             issues,
             closed,

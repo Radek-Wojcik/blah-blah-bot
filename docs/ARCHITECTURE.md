@@ -317,7 +317,7 @@ Only `id` and `name` are required; unknown keys are rejected. The full field ref
 
 ### 6.3 Tasks as issues
 
-- One issue per task, labeled `cycle:<id>`.
+- One issue per task (no labels are added; project ownership is tracked via the hidden marker in the body).
 - Assignee from the participant's GitHub login.
 - Due date: the "Target date" issue field for repositories owned by an organization when the organization defines it; otherwise, and on any error, a `Due: YYYY-MM-DD` line in the body.
 - A hidden marker in the body, `<!-- bbb:v1 cycle=<id> meeting=<meeting id> item=<item id> t=<ms> -->`, links the issue to the meeting and the transcript position, and is how a retry finds an issue it may already have created.

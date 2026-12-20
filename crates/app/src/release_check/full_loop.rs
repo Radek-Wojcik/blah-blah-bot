@@ -14,7 +14,7 @@
 //!
 //! What stays behind on the real services: three commits on `main` of the test repository
 //! (the earlier meeting, the demo meeting and its correction, in folders of a cycle that only
-//! exists for this run), closed issues labelled `cycle:RC<time>` and two messages in the test
+//! exists for this run), closed issues carrying the marker for `RC<time>` and two messages in the test
 //! channel. The issues are closed again at the end, also when a step fails.
 
 use std::io::Write;
@@ -853,7 +853,6 @@ fn run(world: &World, log: Option<Captured>) {
     println!("the demo meeting is commit {sha} on main of {}", world.repo);
 
     // ----- the issues ---------------------------------------------------------------------------
-    let label = format!("cycle:{cycle_id}");
     let camera_op = op(&ops, "issue:i1");
     let wheels_op = op(&ops, "issue:i2");
     let (camera_n, wheels_n) = (number_of(camera_op), number_of(wheels_op));
@@ -866,7 +865,7 @@ fn run(world: &World, log: Option<Captured>) {
         .iter()
         .filter_map(|l| l["name"].as_str())
         .collect();
-    assert!(labels.contains(&label.as_str()), "{labels:?}");
+    assert!(labels.is_empty(), "expected no labels, got {labels:?}");
     let body = issue["body"].as_str().unwrap();
     assert!(body.contains("Due: 2026-11-20"), "the due line: {body}");
     assert_eq!(

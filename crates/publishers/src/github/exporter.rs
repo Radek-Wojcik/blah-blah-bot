@@ -16,8 +16,9 @@ use super::{Github, IssueSpec, RepoRef};
 use crate::export::{permanent_error, ExternalTask, TaskExporter, TaskKey, TaskRecord};
 use crate::http::{ErrorKind, HttpError, Request};
 
-/// Pages of the cycle's issues a lookup by key reads (the most recently updated 200).
-const SCAN_PAGES: u32 = 2;
+/// Pages per state (open, closed) of the repository's issues a lookup by key reads; the
+/// issues of other cycles share the listing, so the whole budget is used.
+const SCAN_PAGES: u32 = cycle_store::issues::MAX_PAGES;
 
 /// The issues of one repository as a task exporter.
 pub struct GithubIssues<'a> {
