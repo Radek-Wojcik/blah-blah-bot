@@ -126,15 +126,17 @@ export function formatEta(etaSeconds: number | null | undefined): string | null 
   return minutes > 0 ? `~${hours}h ${minutes}m left` : `~${hours}h left`;
 }
 
-function formatScheduledLabel(unixMs: number): string {
-  return new Date(unixMs).toLocaleString("en-US", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  });
+const SCHEDULED_DATE_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+export function formatScheduledLabel(unixMs: number): string {
+  return SCHEDULED_DATE_FORMATTER.format(unixMs);
 }
 
 /** The processing queue: live jobs on the left and temporary GPU overrides on the right. */

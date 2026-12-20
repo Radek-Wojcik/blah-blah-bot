@@ -174,4 +174,138 @@ describe("a project without a repository", () => {
     expect(findButton("Sync GitHub issues")).toBeUndefined();
     expect(findButton("Connect GitHub…")).toBeDefined();
   });
+
+  it("reloads the briefing when cycles-changed fires", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const empty = await base.getBriefing("SANDBOX", false);
+    let currentBriefing: Briefing = {
+      ...empty,
+      openCount: 1,
+      groups: [
+        {
+          kind: "participant",
+          participantId: "mira",
+          name: "Mira Demo",
+          github: null,
+          overdueCount: 0,
+          tasks: [
+            {
+              id: "draft:m-1/i1",
+              text: "Open task",
+              due: null,
+              overdue: false,
+              source: "draft",
+              issue: null,
+              url: null,
+              meeting: "2026-11-06",
+            },
+          ],
+        },
+      ],
+      done: [
+        {
+          id: "draft:m-1/i2",
+          text: "Recently done task",
+          due: null,
+          overdue: false,
+          source: "draft",
+          issue: null,
+          url: null,
+          meeting: "2026-11-06",
+          archived: false,
+        },
+      ],
+    };
+    // The view registers several listeners (cycle facts, briefing): keep and call them all.
+    const listeners = new Set<() => void>();
+    const backend: Backend = {
+      ...base,
+      getBriefing: async () => currentBriefing,
+      onCyclesChanged: async (cb) => {
+        listeners.add(cb);
+        return () => {
+          listeners.delete(cb);
+        };
+      },
+    };
+
+    await render(backend);
+    expect(host.textContent).toContain("Recently done task");
+
+    // Backend archives the done task after a new recording is processed and emits cycles-changed.
+    currentBriefing = {
+      ...currentBriefing,
+      done: currentBriefing.done.map((t) => ({ ...t, archived: true })),
+    };
+    await act(async () => {
+      for (const cb of [...listeners]) cb();
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("Recently done task");
+  });
+
+  it("keeps the newer briefing when an older slow response arrives after cycles-changed", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const empty = await base.getBriefing("SANDBOX", false);
+    const withTask = (text: string): Briefing => ({
+      ...empty,
+      openCount: 1,
+      groups: [
+        {
+          kind: "participant",
+          participantId: "mira",
+          name: "Mira Demo",
+          github: null,
+          overdueCount: 0,
+          tasks: [
+            {
+              id: `draft:m-1/${text}`,
+              text,
+              due: null,
+              overdue: false,
+              source: "draft",
+              issue: null,
+              url: null,
+              meeting: "2026-11-06",
+            },
+          ],
+        },
+      ],
+    });
+    let resolveSlow: (b: Briefing) => void = () => undefined;
+    const slow = new Promise<Briefing>((r) => {
+      resolveSlow = r;
+    });
+    const listeners = new Set<() => void>();
+    let calls = 0;
+    const backend: Backend = {
+      ...base,
+      getBriefing: async () => {
+        calls += 1;
+        if (calls === 1) return withTask("Cached task");
+        if (calls === 2) return slow; // the pull started on mount
+        return withTask("Fresh task"); // the reload after cycles-changed
+      },
+      onCyclesChanged: async (cb) => {
+        listeners.add(cb);
+        return () => {
+          listeners.delete(cb);
+        };
+      },
+    };
+
+    await render(backend);
+    expect(host.textContent).toContain("Cached task");
+    await act(async () => {
+      for (const cb of [...listeners]) cb();
+    });
+    await flush();
+    expect(host.textContent).toContain("Fresh task");
+
+    resolveSlow(withTask("Stale task"));
+    await flush();
+    expect(host.textContent).toContain("Fresh task");
+    expect(host.textContent).not.toContain("Stale task");
+  });
 });

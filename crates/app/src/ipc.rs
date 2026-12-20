@@ -6,6 +6,11 @@
 //! - Events are kebab-case names (`recording-state`, `meetings-changed`) with the full new
 //!   state as payload, so the UI never has to merge partial updates.
 
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 
 /// Error returned to the UI.
@@ -183,20 +188,93 @@ pub fn derive_short_title(summary_text: &str) -> Option<String> {
 }
 
 /// Read `short_title` from `<meeting_dir>/work/draft.json` or derive it from `summary`.
-pub fn read_draft_short_title(meeting_dir: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(meeting_dir.join("work").join("draft.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+pub fn read_draft_short_title(meeting_dir: &Path) -> Option<String> {
+    read_draft_short_title_from_path(&meeting_dir.join("work").join("draft.json"))
+        .ok()
+        .flatten()
+}
+
+/// `Err(())` means the file could not be read or parsed (possibly transient): callers must not
+/// cache that outcome. `Ok(None)` means a valid draft without a usable title.
+fn read_draft_short_title_from_path(draft_path: &Path) -> Result<Option<String>, ()> {
+    let bytes = std::fs::read(draft_path).map_err(|_| ())?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
     if let Some(st) = val
         .get("short_title")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(st.to_string());
+        return Ok(Some(st.to_string()));
     }
-    val.get("summary")
+    Ok(val
+        .get("summary")
         .and_then(|v| v.as_str())
-        .and_then(derive_short_title)
+        .and_then(derive_short_title))
+}
+
+#[derive(Debug, Clone)]
+struct DraftTitleCacheEntry {
+    modified: Option<SystemTime>,
+    len: u64,
+    short_title: Option<String>,
+}
+
+const DRAFT_TITLE_CACHE_LIMIT: usize = 2_048;
+
+fn draft_title_cache() -> &'static Mutex<HashMap<PathBuf, DraftTitleCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, DraftTitleCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns `(has_draft, short_title)` for `<meeting_dir>/work/draft.json`, caching the parsed
+/// `short_title` by file `(mtime, len)` so repeated `list_meetings` calls do not re-read and
+/// re-parse every `draft.json` on disk.
+pub fn read_draft_short_title_cached(meeting_dir: &Path) -> (bool, Option<String>) {
+    let draft_path = meeting_dir.join("work").join("draft.json");
+    let Ok(meta) = std::fs::metadata(&draft_path) else {
+        if let Ok(mut cache) = draft_title_cache().lock() {
+            cache.remove(&draft_path);
+        }
+        return (false, None);
+    };
+    if !meta.is_file() {
+        if let Ok(mut cache) = draft_title_cache().lock() {
+            cache.remove(&draft_path);
+        }
+        return (false, None);
+    }
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    if let Ok(cache) = draft_title_cache().lock() {
+        if let Some(entry) = cache.get(&draft_path) {
+            if entry.modified == modified && entry.len == len {
+                return (true, entry.short_title.clone());
+            }
+        }
+    }
+    let Ok(short_title) = read_draft_short_title_from_path(&draft_path) else {
+        // Transient IO/parse error: report no title now, retry on the next call.
+        return (true, None);
+    };
+    if modified.is_none() {
+        // Without an mtime the (mtime, len) key cannot detect same-length edits.
+        return (true, short_title);
+    }
+    if let Ok(mut cache) = draft_title_cache().lock() {
+        if cache.len() >= DRAFT_TITLE_CACHE_LIMIT && !cache.contains_key(&draft_path) {
+            cache.clear();
+        }
+        cache.insert(
+            draft_path,
+            DraftTitleCacheEntry {
+                modified,
+                len,
+                short_title: short_title.clone(),
+            },
+        );
+    }
+    (true, short_title)
 }
 
 /// Detect when a recorded application track (`process-loopback`) yielded almost no speech
@@ -299,8 +377,137 @@ pub fn enrich_meeting_summary_with_speech(
     summary.audio_warning = compute_audio_warning(summary.duration_ms, speech);
 }
 
+/// Pure-SQLite portion of [`enrich_meeting_summary_with_speech`] (no disk I/O or git calls).
+pub fn enrich_meeting_summary_from_store(store: &store::Store, summary: &mut MeetingSummary) {
+    let publication = store.get_publication(&summary.id).ok().flatten();
+    summary.cycle_id = store
+        .get_report_settings(&summary.id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.cycle_id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            publication
+                .as_ref()
+                .map(|p| p.cycle_id.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
+    summary.report_url = publication.and_then(|p| p.report_url);
+    summary.publish_locked = publishers::flow::is_locked(store, &summary.id).unwrap_or(false);
+    summary.needs_reprocess = store.meeting_needs_reprocess(&summary.id).unwrap_or(false);
+    summary.is_latest_in_project = summary.cycle_id.as_deref().is_some_and(|cid| {
+        store.latest_meeting_in_cycle(cid).ok().flatten().as_deref() == Some(summary.id.as_str())
+    });
+    let speech = match store.meeting_track_speech(&summary.id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(meeting = %summary.id, error = %e, "could not query meeting track speech");
+            Vec::new()
+        }
+    };
+    summary.audio_warning = compute_audio_warning(summary.duration_ms, &speech);
+}
+
+/// Snapshot of SQLite data required to build the meeting list in O(1) queries.
+pub struct MeetingListSnapshot {
+    pub rows: Vec<store::EnrichedMeetingRow>,
+    pub speech_by_meeting: HashMap<String, Vec<(String, u64)>>,
+    pub locking_ops: Vec<(String, store::OutboxKind, store::OpState, Option<String>)>,
+}
+
+/// Load all SQLite data needed for `list_meetings` in a handful of batch queries (no N+1,
+/// no embedding BLOB reads, no outbox payload reads, no disk I/O, no git subprocesses).
+pub fn load_meeting_list_snapshot(
+    store: &store::Store,
+    speaker_threshold: f32,
+) -> store::Result<MeetingListSnapshot> {
+    let rows = store.list_meetings_enriched(speaker_threshold)?;
+    let speech_by_meeting = match store.list_all_track_speech() {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not query track speech totals");
+            HashMap::new()
+        }
+    };
+    let locking_ops = store.list_locking_op_candidates()?;
+    Ok(MeetingListSnapshot {
+        rows,
+        speech_by_meeting,
+        locking_ops,
+    })
+}
+
+fn is_locking_op(kind: store::OutboxKind, state: store::OpState, result: Option<&str>) -> bool {
+    match state {
+        store::OpState::Running => true,
+        store::OpState::Done => {
+            let unpushed_local = matches!(
+                kind,
+                store::OutboxKind::CommitMeeting | store::OutboxKind::CommitCorrection
+            ) && result
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .and_then(|v| v.get("pushed").and_then(serde_json::Value::as_bool))
+                == Some(false);
+            !unpushed_local
+        }
+        store::OpState::Queued | store::OpState::Failed | store::OpState::Cancelled => false,
+    }
+}
+
+/// Assemble [`MeetingSummary`] items from a [`MeetingListSnapshot`] **outside** the `Store`
+/// mutex: resolves cached `draft.json` short titles and calls `cycle_has_auto_target` at most
+/// once per distinct cycle that has unconfirmed speakers.
+pub fn assemble_meeting_summaries(
+    snapshot: MeetingListSnapshot,
+    recordings_root: &Path,
+    jobs: &HashMap<String, crate::processing::JobState>,
+    mut cycle_has_auto_target: impl FnMut(&str) -> bool,
+) -> Vec<MeetingSummary> {
+    let locked_meetings: HashSet<String> = snapshot
+        .locking_ops
+        .into_iter()
+        .filter(|(_, kind, state, result)| is_locking_op(*kind, *state, result.as_deref()))
+        .map(|(meeting_id, _, _, _)| meeting_id)
+        .collect();
+
+    let mut auto_target_by_cycle: HashMap<String, bool> = HashMap::new();
+    let mut out = Vec::with_capacity(snapshot.rows.len());
+    for row in snapshot.rows {
+        let dir = row.summary.meeting.dir.clone();
+        let mut summary: MeetingSummary = row.summary.into();
+        summary.job = jobs.get(&summary.id).copied();
+        summary.cycle_id = row.cycle_id;
+        summary.report_url = row.report_url;
+        summary.needs_reprocess = row.needs_reprocess;
+        summary.is_latest_in_project = row.is_latest_in_project;
+        summary.publish_locked = locked_meetings.contains(&summary.id);
+        let (has_draft, short_title) = read_draft_short_title_cached(&recordings_root.join(&dir));
+        summary.has_draft = has_draft;
+        summary.short_title = short_title;
+        let speech = snapshot
+            .speech_by_meeting
+            .get(&summary.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        summary.audio_warning = compute_audio_warning(summary.duration_ms, speech);
+        summary.speakers_confirmation_needed =
+            if !summary.publish_locked && row.has_unconfirmed_speakers {
+                summary.cycle_id.as_deref().is_some_and(|cid| {
+                    *auto_target_by_cycle
+                        .entry(cid.to_string())
+                        .or_insert_with(|| cycle_has_auto_target(cid))
+                })
+            } else {
+                false
+            };
+        out.push(summary);
+    }
+    out
+}
+
 /// Set `speakers_confirmation_needed` when the meeting is not yet published/locked, has
 /// unconfirmed speakers under `threshold`, and its project has at least one Automatic target.
+#[allow(dead_code)]
 pub fn populate_speakers_confirmation_needed(
     store: &store::Store,
     summary: &mut MeetingSummary,
@@ -407,6 +614,24 @@ mod background_error_tests {
         assert_eq!(err.code, "internal");
         assert!(!err.message.contains("SECRET"));
         assert!(!err.message.contains("panicked"));
+    }
+
+    #[test]
+    fn short_title_cache_does_not_pin_unreadable_draft() {
+        let dir = test_tmp::TestDir::new("ipc-title-cache-err");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let draft = work.join("draft.json");
+        // Same byte length for the broken and the valid content.
+        let broken = r#"{"short_title": "Weekly"#;
+        let valid = r#"{"short_title": "Weekly"}"#;
+        std::fs::write(&draft, broken).unwrap();
+        assert_eq!(read_draft_short_title_cached(dir.path()), (true, None));
+        std::fs::write(&draft, valid).unwrap();
+        assert_eq!(
+            read_draft_short_title_cached(dir.path()),
+            (true, Some("Weekly".to_string()))
+        );
     }
 
     #[test]
@@ -726,5 +951,226 @@ mod background_error_tests {
         store.set_meeting_skip_tasks("m-d", true).unwrap();
         let on = MeetingDetails::from_store(&store, store.get_meeting("m-d").unwrap().unwrap());
         assert!(on.summary.skip_tasks);
+    }
+
+    #[test]
+    fn list_meetings_batch_handles_200_real_rows_outside_store_lock() {
+        let dir = test_tmp::TestDir::new("bug45-list-meetings-200");
+        let db_path = dir.path().join("meetings.db");
+        let store = std::sync::Arc::new(Mutex::new(store::Store::open(&db_path).unwrap()));
+
+        let embedding = vec![0.25_f32; 192];
+        {
+            let s = store.lock().unwrap();
+            for i in 0..200_u32 {
+                let id = format!("m-{i:03}");
+                let cycle_id = format!("cycle-{}", i % 4);
+                s.create_meeting(&store::Meeting {
+                    id: id.clone(),
+                    title: format!("Meeting {i}"),
+                    started_unix_ms: 1_700_000_000_000 + i64::from(i) * 60_000,
+                    duration_ms: Some(120_000),
+                    state: store::MeetingState::Stopped,
+                    dir: id.clone(),
+                })
+                .unwrap();
+                s.set_report_settings(
+                    &id,
+                    &store::ReportSettings {
+                        cycle_id: Some(cycle_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                if i % 10 == 0 {
+                    s.set_meeting_needs_reprocess(&id, true).unwrap();
+                }
+                if i % 5 == 0 {
+                    s.set_meeting_skip_tasks(&id, true).unwrap();
+                }
+                // Write a real draft.json for half the meetings.
+                if i % 2 == 0 {
+                    let work = dir.path().join(&id).join("work");
+                    std::fs::create_dir_all(&work).unwrap();
+                    std::fs::write(
+                        work.join("draft.json"),
+                        format!(r#"{{"short_title":"Short {i}","summary":"Body {i}"}}"#),
+                    )
+                    .unwrap();
+                }
+                // Give every meeting an unconfirmed voice with a realistic 192-float embedding BLOB
+                // except every 4th meeting (confirmed).
+                let confirmed = i % 4 == 0;
+                s.put_meeting_voices(
+                    &id,
+                    &[store::VoiceRow {
+                        voice_id: "mic:SPEAKER_00".into(),
+                        track: "mic".into(),
+                        label: "SPEAKER_00".into(),
+                        embedding: embedding.clone(),
+                        speech_ms: 15_000,
+                        decision: store::VoiceDecision::Unknown,
+                        score: None,
+                        matched_participant: None,
+                        assigned_participant: None,
+                        confirmed,
+                        auto_confirmed: false,
+                        merged_into: None,
+                    }],
+                )
+                .unwrap();
+
+                // Seed outbox ops:
+                // - i == 199: Done & pushed -> publish_locked = true
+                // - i == 198: Done & local-only unpushed commit -> publish_locked = false
+                // - i == 197: Running -> publish_locked = true
+                // - i == 196: Queued -> publish_locked = false
+                if matches!(i, 197..=199) {
+                    let (op, _) = s
+                        .enqueue_op(
+                            &store::NewOp {
+                                meeting_id: id.clone(),
+                                kind: store::OutboxKind::CommitMeeting,
+                                target: store::OutboxTarget::Github,
+                                op_key: format!("commit:{id}"),
+                                payload: r#"{"large":"payload"}"#.into(),
+                                after_op_key: None,
+                            },
+                            1_000,
+                        )
+                        .unwrap();
+                    let claimed = s.claim_next_op(2_000, &[]).unwrap();
+                    assert_eq!(claimed.map(|c| c.id), Some(op.id));
+                    match i {
+                        199 => {
+                            s.complete_op(op.id, r#"{"pushed":true}"#, 2_100).unwrap();
+                        }
+                        198 => {
+                            s.complete_op(op.id, r#"{"pushed":false}"#, 2_100).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                if i == 199 {
+                    // Enqueue a Queued op for m-196 after 197..199 were claimed.
+                    s.enqueue_op(
+                        &store::NewOp {
+                            meeting_id: "m-196".into(),
+                            kind: store::OutboxKind::CommitMeeting,
+                            target: store::OutboxTarget::Github,
+                            op_key: "commit:m-196".into(),
+                            payload: r#"{"large":"payload"}"#.into(),
+                            after_op_key: None,
+                        },
+                        2_200,
+                    )
+                    .unwrap();
+                    s.put_publication(&store::Publication {
+                        meeting_id: id.clone(),
+                        cycle_id,
+                        folder: Some("cycle-3/2026-11-24".into()),
+                        repo_key: Some("github.com/o/r".into()),
+                        commit_sha: Some("deadbeef".into()),
+                        report_url: Some("https://example.invalid/report/199".into()),
+                        snapshot_dir: "snap".into(),
+                        published_unix_ms: Some(3_000),
+                    })
+                    .unwrap();
+                }
+            }
+        }
+
+        // Simulate `commands::list_meetings`: acquire Store mutex only for snapshot, then release.
+        let snapshot = {
+            let guard = store.lock().unwrap();
+            load_meeting_list_snapshot(
+                &guard,
+                crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+            )
+            .unwrap()
+        };
+
+        let jobs = HashMap::new();
+        let mut auto_target_calls: HashMap<String, usize> = HashMap::new();
+        let summaries = assemble_meeting_summaries(snapshot, dir.path(), &jobs, |cid| {
+            // Proves zero git/cycle auto-target lookups happen while the Store mutex is held.
+            assert!(
+                store.try_lock().is_ok(),
+                "Store mutex must NOT be held during cycle_has_auto_target lookup"
+            );
+            *auto_target_calls.entry(cid.to_string()).or_insert(0) += 1;
+            cid == "cycle-1" || cid == "cycle-3"
+        });
+
+        assert_eq!(summaries.len(), 200);
+        // Ordered newest first (m-199 down to m-000).
+        assert_eq!(summaries[0].id, "m-199");
+        assert_eq!(summaries[199].id, "m-000");
+
+        // Auto-target lookup must happen at most once per distinct cycle with unconfirmed speakers
+        // (cycle-0 has all voices confirmed because i % 4 == 0, so only cycle-1, cycle-2, cycle-3).
+        assert_eq!(auto_target_calls.len(), 3);
+        assert!(auto_target_calls.values().all(|&count| count == 1));
+
+        let by_id: HashMap<&str, &MeetingSummary> =
+            summaries.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        // Locking rules match publishers::flow::op_locks_draft:
+        assert!(by_id["m-199"].publish_locked);
+        assert!(!by_id["m-198"].publish_locked);
+        assert!(by_id["m-197"].publish_locked);
+        assert!(!by_id["m-196"].publish_locked);
+
+        // Publication metadata, flags, draft short_title:
+        assert_eq!(
+            by_id["m-199"].report_url.as_deref(),
+            Some("https://example.invalid/report/199")
+        );
+        assert!(by_id["m-190"].needs_reprocess);
+        assert!(!by_id["m-191"].needs_reprocess);
+        assert!(by_id["m-195"].skip_tasks);
+        assert!(by_id["m-198"].has_draft);
+        assert_eq!(by_id["m-198"].short_title.as_deref(), Some("Short 198"));
+        assert!(!by_id["m-199"].has_draft);
+        assert_eq!(by_id["m-199"].short_title, None);
+
+        // Exactly 4 meetings are `is_latest_in_project` (m-196..m-199, one per cycle):
+        let latest_ids: HashSet<&str> = summaries
+            .iter()
+            .filter(|m| m.is_latest_in_project)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            latest_ids,
+            HashSet::from(["m-196", "m-197", "m-198", "m-199"])
+        );
+
+        // Speakers confirmation needed:
+        // - m-199 is locked -> false
+        // - m-197 is locked -> false
+        // - m-195 (cycle-3, unconfirmed, unlocked, auto_target=true) -> true
+        // - m-193 (cycle-1, unconfirmed, unlocked, auto_target=true) -> true
+        // - m-194 (cycle-2, unconfirmed, unlocked, auto_target=false) -> false
+        // - m-192 (cycle-0, confirmed) -> false
+        assert!(!by_id["m-199"].speakers_confirmation_needed);
+        assert!(!by_id["m-197"].speakers_confirmation_needed);
+        assert!(by_id["m-195"].speakers_confirmation_needed);
+        assert!(by_id["m-193"].speakers_confirmation_needed);
+        assert!(!by_id["m-194"].speakers_confirmation_needed);
+        assert!(!by_id["m-192"].speakers_confirmation_needed);
+
+        // Second pass exercises the cached draft.json title path and yields identical results.
+        let snapshot2 = {
+            let guard = store.lock().unwrap();
+            load_meeting_list_snapshot(
+                &guard,
+                crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+            )
+            .unwrap()
+        };
+        let summaries2 = assemble_meeting_summaries(snapshot2, dir.path(), &jobs, |cid| {
+            cid == "cycle-1" || cid == "cycle-3"
+        });
+        assert_eq!(summaries2[1].short_title.as_deref(), Some("Short 198"));
     }
 }

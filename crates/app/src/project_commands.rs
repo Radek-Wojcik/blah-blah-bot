@@ -407,7 +407,9 @@ where
     };
 
     apply_wizard_cycle_overrides(&mut cycle, &req)?;
-    repo.save_cycle(&cycle)?;
+    let saved = repo.save_cycle(&cycle);
+    cycles::invalidate_cycle_names_cache();
+    saved?;
 
     let _ = cycles::sync_cycle(&settings.cycle_repos, sync, id);
 

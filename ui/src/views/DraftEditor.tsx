@@ -104,7 +104,7 @@ function assigneePatch(ids: string[]): { assignee: string | null } | { assignees
   return ids.length > 1 ? { assignees: ids } : { assignee: ids[0] ?? null };
 }
 
-type Pane = "items" | "browse" | "report";
+type Pane = "items" | "report";
 type ReportKind = "classic" | "neutral";
 
 /**
@@ -125,6 +125,7 @@ export function DraftEditor(props: {
   const [title, setTitle] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>("items");
+  const [browseOpen, setBrowseOpen] = useState(false);
   const [reportKind, setReportKind] = useState<ReportKind>("classic");
   const [defaults, setDefaults] = useState<ReportDefaults | null>(null);
   const [sourceOf, setSourceOf] = useState<string | null>(null);
@@ -711,9 +712,10 @@ export function DraftEditor(props: {
         </button>
         <button
           type="button"
-          className={pane === "browse" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
-          aria-pressed={pane === "browse"}
-          onClick={() => setPane("browse")}
+          className="btn btn-small btn-ghost"
+          aria-haspopup="dialog"
+          aria-expanded={browseOpen}
+          onClick={() => setBrowseOpen(true)}
         >
           Browse all items
         </button>
@@ -835,15 +837,19 @@ export function DraftEditor(props: {
         </>
       )}
 
-      {pane === "browse" && (
+      {browseOpen && (
         <AllItemsPanel
           key={meetingId}
           meetingId={meetingId}
           meetingTitle={title}
           view={view}
           speakerMap={speakerMap}
-          onOpenTranscript={onOpenTranscript}
+          onOpenTranscript={(atMs) => {
+            setBrowseOpen(false);
+            onOpenTranscript(atMs);
+          }}
           onError={setError}
+          onClose={() => setBrowseOpen(false)}
         />
       )}
 

@@ -1,4 +1,4 @@
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { formatDuration } from "../format";
@@ -12,6 +12,8 @@ import {
   useSaveTranscript,
 } from "../note-export";
 import { buildTimeline, segmentAt, speakerColors, type TimelineItem } from "../processing";
+
+export const SEGMENT_CHUNK_SIZE = 200;
 
 /** Toggle a speaker ID in the active speaker filter set without mutating the input. */
 export function toggleSpeakerSelection(
@@ -174,21 +176,42 @@ export function TranscriptView(props: {
   const hasSpeakerFilter = selectedSpeakers.size > 0;
 
   /** Persist an edit, then reload so the view shows what the backend stored. */
-  const save = async (segment: TranscriptSegment, text: string | null, excluded: boolean) => {
-    setError(null);
-    try {
-      await backend.editSegment(meetingId, segment.id, { text, excluded });
-      load();
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
+  const save = useCallback(
+    async (segmentId: number, text: string | null, excluded: boolean) => {
+      setError(null);
+      try {
+        await backend.editSegment(meetingId, segmentId, { text, excluded });
+        load();
+      } catch (e) {
+        setError(errorMessage(e));
+      }
+    },
+    [backend, meetingId, load],
+  );
+
+  const handleSaveSegment = useCallback(
+    (segment: TranscriptSegment, text: string) => save(segment.id, text, segment.excluded),
+    [save],
+  );
+  const handleToggleExcluded = useCallback(
+    (segment: TranscriptSegment) =>
+      // `text: null` would restore the recognized text, so a corrected text is sent along.
+      save(segment.id, segment.originalText !== null ? segment.text : null, !segment.excluded),
+    [save],
+  );
+  const handleRestoreSegment = useCallback(
+    (segment: TranscriptSegment) => save(segment.id, null, segment.excluded),
+    [save],
+  );
 
   // The segment to show (a jump from the draft), scrolled to once the transcript is there.
-  const target =
-    data && highlightMs !== undefined && highlightMs !== null
-      ? (segmentAt(data.segments, highlightMs)?.id ?? null)
-      : null;
+  const target = useMemo(
+    () =>
+      data && highlightMs !== undefined && highlightMs !== null
+        ? (segmentAt(data.segments, highlightMs)?.id ?? null)
+        : null,
+    [data, highlightMs],
+  );
   const targetRef = useRef<HTMLLIElement | null>(null);
   const scrolledTo = useRef<number | null>(null);
   useEffect(() => {
@@ -198,7 +221,33 @@ export function TranscriptView(props: {
     targetRef.current?.scrollIntoView({ block: "center" });
   }, [target, data]);
 
-  const excludedCount = data?.segments.filter((s) => s.excluded).length ?? 0;
+  const excludedCount = useMemo(
+    () => (data ? data.segments.reduce((n, s) => n + (s.excluded ? 1 : 0), 0) : 0),
+    [data],
+  );
+
+  const filterKey = useMemo(
+    () => `${meetingId}|${hideExcluded ? "1" : "0"}|${[...selectedSpeakers].sort().join(",")}`,
+    [meetingId, hideExcluded, selectedSpeakers],
+  );
+  const [chunkState, setChunkState] = useState<{ key: string; limit: number }>(() => ({
+    key: "",
+    limit: SEGMENT_CHUNK_SIZE,
+  }));
+  const targetIndex = useMemo(() => {
+    if (target === null) return -1;
+    return filtered.items.findIndex(
+      (item) => item.kind === "segment" && item.segment.id === target,
+    );
+  }, [filtered.items, target]);
+  const baseLimit = chunkState.key === filterKey ? chunkState.limit : SEGMENT_CHUNK_SIZE;
+  const visibleLimit = targetIndex >= 0 ? Math.max(baseLimit, targetIndex + 1) : baseLimit;
+  const visibleItems = useMemo(
+    () =>
+      filtered.items.length > visibleLimit ? filtered.items.slice(0, visibleLimit) : filtered.items,
+    [filtered.items, visibleLimit],
+  );
+  const remainingCount = filtered.items.length - visibleItems.length;
   // The name is read when the button is pressed: the meeting and its project may not have been
   // loaded yet, and a file called after another meeting's project would mislead.
   const downloadTranscript = async () => {
@@ -311,7 +360,7 @@ export function TranscriptView(props: {
             <p className="empty">No utterances match the selected speaker filter.</p>
           )}
           <ol className="segments" aria-label="Transcript">
-            {filtered.items.map((item, idx) => {
+            {visibleItems.map((item, idx) => {
               if (item.kind === "continuation") {
                 return (
                   <li
@@ -346,34 +395,59 @@ export function TranscriptView(props: {
                     speaker={labels[seg.speaker] ?? seg.speaker}
                     color={colors[seg.speaker] ?? "var(--muted)"}
                     speakerSelected={selectedSpeakers.has(seg.speaker)}
-                    onToggleSpeaker={() => toggleSpeaker(seg.speaker)}
-                    onSave={(text) => save(seg, text, seg.excluded)}
-                    // `text: null` would restore the recognized text, so a corrected text is sent along.
-                    onToggle={() =>
-                      save(seg, seg.originalText !== null ? seg.text : null, !seg.excluded)
-                    }
-                    onRestore={() => save(seg, null, seg.excluded)}
+                    onToggleSpeaker={toggleSpeaker}
+                    onSave={handleSaveSegment}
+                    onToggle={handleToggleExcluded}
+                    onRestore={handleRestoreSegment}
                     onError={setError}
                   />
                 </li>
               );
             })}
           </ol>
+          {remainingCount > 0 && (
+            <div className="actions" style={{ marginTop: "var(--gap)", justifyContent: "center" }}>
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() =>
+                  setChunkState({
+                    key: filterKey,
+                    limit: visibleLimit + SEGMENT_CHUNK_SIZE,
+                  })
+                }
+              >
+                Show more ({remainingCount} remaining)
+              </button>
+              <button
+                type="button"
+                className="btn btn-small btn-ghost"
+                onClick={() =>
+                  setChunkState({
+                    key: filterKey,
+                    limit: filtered.items.length,
+                  })
+                }
+              >
+                Show all
+              </button>
+            </div>
+          )}
         </>
       )}
     </>
   );
 }
 
-function SegmentRow(props: {
+const SegmentRow = memo(function SegmentRow(props: {
   segment: TranscriptSegment;
   speaker: string;
   color: string;
   speakerSelected: boolean;
-  onToggleSpeaker: () => void;
-  onSave: (text: string) => Promise<void>;
-  onToggle: () => Promise<void>;
-  onRestore: () => Promise<void>;
+  onToggleSpeaker: (speakerId: string) => void;
+  onSave: (segment: TranscriptSegment, text: string) => Promise<void>;
+  onToggle: (segment: TranscriptSegment) => Promise<void>;
+  onRestore: (segment: TranscriptSegment) => Promise<void>;
   onError: (message: string | null) => void;
 }) {
   const {
@@ -412,7 +486,7 @@ function SegmentRow(props: {
       onError("The text of a segment cannot be empty. Exclude the segment instead.");
       return;
     }
-    void onSave(text);
+    void onSave(segment, text);
   };
 
   return (
@@ -424,7 +498,7 @@ function SegmentRow(props: {
         style={{ color }}
         aria-pressed={speakerSelected}
         title={speakerSelected ? `Remove ${speaker} from filter` : `Show only ${speaker}`}
-        onClick={onToggleSpeaker}
+        onClick={() => onToggleSpeaker(segment.speaker)}
       >
         {speaker}
       </button>
@@ -462,7 +536,7 @@ function SegmentRow(props: {
               <button
                 className="link-btn"
                 aria-label={`Restore the original text at ${time}`}
-                onClick={() => void onRestore()}
+                onClick={() => void onRestore(segment)}
               >
                 Restore original
               </button>
@@ -474,19 +548,21 @@ function SegmentRow(props: {
       <button
         className="btn btn-small btn-ghost seg-toggle"
         aria-label={`${segment.excluded ? "Include" : "Exclude"} the segment at ${time}`}
-        onClick={() => void onToggle()}
+        onClick={() => void onToggle(segment)}
       >
         {segment.excluded ? "Include" : "Exclude"}
       </button>
     </>
   );
-}
+});
 
 /** A screenshot at its time position with its (read-only) description and click-to-enlarge lightbox. */
-function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
+const ShotRow = memo(function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
   const { meetingId, shot } = props;
   const backend = useBackend();
   const [src, setSrc] = useState<string | null>(null);
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  const figRef = useRef<HTMLElement | null>(null);
   const shotKey = `${meetingId}:${shot.file}`;
   const [lightboxKey, setLightboxKey] = useState<string | null>(null);
   const lightboxOpen = lightboxKey === shotKey;
@@ -496,6 +572,24 @@ function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
   const alt = `Screenshot taken at ${time}`;
 
   useEffect(() => {
+    if (visible || typeof IntersectionObserver === "undefined") return;
+    const node = figRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
     let cancelled = false;
     let url: string | null = null;
     void backend
@@ -513,7 +607,7 @@ function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
       cancelled = true;
       if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
     };
-  }, [backend, meetingId, shot.file]);
+  }, [backend, meetingId, shot.file, visible]);
 
   const closeLightbox = useCallback(() => {
     setLightboxKey(null);
@@ -541,7 +635,7 @@ function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
     <>
       <span className="seg-time">{time}</span>
       <span className="seg-speaker shot-label">Screenshot</span>
-      <figure className="shot-fig">
+      <figure ref={figRef} className="shot-fig">
         {src ? (
           <button
             ref={triggerRef}
@@ -550,7 +644,7 @@ function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
             aria-label={`Enlarge ${alt.toLowerCase()}`}
             onClick={() => setLightboxKey(shotKey)}
           >
-            <img className="shot-thumb" src={src} alt={alt} />
+            <img className="shot-thumb" src={src} alt={alt} loading="lazy" />
           </button>
         ) : (
           <span className="shot-thumb shot-missing" aria-hidden="true" />
@@ -593,4 +687,4 @@ function ShotRow(props: { meetingId: string; shot: ScreenshotDescription }) {
         )}
     </>
   );
-}
+});
