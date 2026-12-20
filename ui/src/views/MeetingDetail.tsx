@@ -4,7 +4,7 @@ import { BackButton } from "../components/BackButton";
 import { formatDateTimeUtc, formatDuration } from "../format";
 import { useRecordingState } from "../hooks";
 import { lookupProjectName, neutralSummaryFileName, useSaveNote } from "../note-export";
-import type { MeetingDetails } from "../ipc/types";
+import type { JobState, MeetingDetails } from "../ipc/types";
 import type { ContinueTarget } from "../navigation";
 import {
   canShowContinueButton,
@@ -69,11 +69,15 @@ export function MeetingDetailView({
 
   useEffect(() => {
     let cancelled = false;
+    let lastJobState: JobState | null | undefined = undefined;
     const load = () => {
       void backend
         .getMeeting(meetingId)
         .then((d) => {
-          if (!cancelled) setDetails(d);
+          if (!cancelled) {
+            lastJobState = d.summary.job ?? null;
+            setDetails(d);
+          }
         })
         .catch(() => undefined);
     };
@@ -89,17 +93,25 @@ export function MeetingDetailView({
       if (cancelled) u();
       else offOutbox = u;
     });
-    void backend.onQueueChanged(load).then((u) => {
-      if (cancelled) u();
-      else offQueue = u;
-    });
+    void backend
+      .onQueueChanged((q) => {
+        const nextJobState = q.jobs.find((j) => j.meetingId === meetingId)?.state ?? null;
+        if (lastJobState === undefined || nextJobState !== lastJobState) {
+          lastJobState = nextJobState;
+          load();
+        }
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else offQueue = u;
+      });
     return () => {
       cancelled = true;
       offMeetings?.();
       offOutbox?.();
       offQueue?.();
     };
-  }, [backend, meetingId, tab]);
+  }, [backend, meetingId]);
 
   const summary = details?.summary;
   const heading = summary?.shortTitle?.trim() || summary?.title || meetingId;

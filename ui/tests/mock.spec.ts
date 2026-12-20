@@ -434,6 +434,10 @@ test.describe("transcript on the mock backend", () => {
     await expect(legend.getByRole("listitem")).toHaveText(["You", "Alex", "Kasia", "Jan"]);
     const rows = page.getByRole("list", { name: "Transcript" }).getByRole("listitem");
     await expect(rows).toHaveCount(14);
+    // Screenshots load lazily when their row scrolls near the viewport.
+    for (const figure of await page.locator("figure.shot-fig").all()) {
+      await figure.scrollIntoViewIfNeeded();
+    }
     await expect(page.getByText(/Slide titled Thruster test 7/)).toBeVisible();
     await expect(page.getByRole("img", { name: "Screenshot taken at 2:30" })).toBeVisible();
     await expect(page.getByText("edited", { exact: true })).toHaveCount(1);

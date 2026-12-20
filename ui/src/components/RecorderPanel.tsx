@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { formatDuration } from "../format";
 import { errorMessage, useRecordingLevels, useRecordingState, useSources } from "../hooks";
@@ -52,6 +52,11 @@ export interface RecorderPanelProps {
   className?: string;
 }
 
+const LiveWaveformEq = memo(function LiveWaveformEq({ active }: { active: boolean }) {
+  const levels = useRecordingLevels(active);
+  return <WaveformEq levels={levels} active={active} />;
+});
+
 /**
  * Self-contained recording control component ready to embed in both `RecordView.tsx` (Main UI)
  * and `Widget.tsx` (tray). Includes Project picker, Report mode selector, Source checklist
@@ -70,7 +75,6 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
   const backend = useBackend();
   const state = useRecordingState();
   const recording = state.status === "recording";
-  const levels = useRecordingLevels(recording);
   const { sources, refreshing: sourcesRefreshing, refresh: refreshSources } = useSources(recording);
 
   const [lastKeys, setLastKeys] = useState<string[] | null>(null);
@@ -437,7 +441,7 @@ export function RecorderPanel(props: RecorderPanelProps = {}) {
             >
               {formatDuration(state.elapsedMs)}
             </span>
-            <WaveformEq levels={levels} active={recording} />
+            <LiveWaveformEq active={recording} />
           </div>
           {!compact && actionControls}
           {!compact && feedback}
@@ -864,7 +868,7 @@ function PickRow(props: {
           >
             <span
               className="meter-fill"
-              style={{ width: `${Math.round(activeSource.level * 100)}%` }}
+              style={{ transform: `scaleX(${Math.max(0, Math.min(1, activeSource.level))})` }}
             />
           </span>
         )}
