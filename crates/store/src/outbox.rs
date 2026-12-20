@@ -347,6 +347,10 @@ fn enqueue_in(tx: &Transaction<'_>, new: &NewOp, now_ms: i64) -> Result<(OutboxO
     Ok((op, true))
 }
 
+/// One `running` or `done` outbox row reduced to what the publish-lock check needs:
+/// meeting id, kind, state and the stored result.
+pub type LockingOpCandidate = (String, OutboxKind, OpState, Option<String>);
+
 impl Store {
     /// Add an operation. When the meeting already has one with the same `op_key` nothing
     /// changes and the existing row is returned with `false`: enqueueing twice is safe. The
@@ -422,6 +426,33 @@ impl Store {
         let mut out = Vec::new();
         for r in rows {
             out.push(r??);
+        }
+        Ok(out)
+    }
+
+    /// Lightweight projection of `running` and `done` outbox rows (omitting `payload` and error
+    /// text) for computing which meetings have publish-locked drafts in a single query.
+    pub fn list_locking_op_candidates(&self) -> Result<Vec<LockingOpCandidate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT meeting_id, kind, state, result FROM outbox WHERE state IN ('running', 'done')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (meeting_id, kind, state, result) = r?;
+            out.push((
+                meeting_id,
+                OutboxKind::parse(&kind)?,
+                OpState::parse(&state)?,
+                result,
+            ));
         }
         Ok(out)
     }
