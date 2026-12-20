@@ -292,6 +292,44 @@ pub fn issue_links_text_of(
     cycle_store::neutralise_mentions(&cycle_store::defuse_discord_mentions(&text))
 }
 
+/// Maps each task `item_id` to its latest `Done` GitHub issue reference (`number` and `url`)
+/// from the meeting's outbox operations.
+pub fn item_issue_refs(ops: &[OutboxOp]) -> HashMap<String, discord::IssueRef> {
+    let mut map = HashMap::new();
+    for op in ops
+        .iter()
+        .filter(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done)
+    {
+        let Some(item_id) = serde_json::from_str::<Value>(&op.payload)
+            .ok()
+            .and_then(|v| v.get("item_id").and_then(Value::as_str).map(String::from))
+        else {
+            continue;
+        };
+        let Some(result) = op
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<Value>(r).ok())
+        else {
+            continue;
+        };
+        let (Some(number), Some(url)) = (
+            result.get("number").and_then(Value::as_u64),
+            result.get("url").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        map.insert(
+            item_id,
+            discord::IssueRef {
+                number,
+                url: url.to_string(),
+            },
+        );
+    }
+    map
+}
+
 /// A failed Git publication as the outbox sees it: a transient one that is not just a remote
 /// that kept changing means the remote could not be reached.
 fn git_error(e: cycle_store::PublishError) -> OpError {
@@ -1763,13 +1801,14 @@ impl Dispatcher {
         };
         let (draft, template, pub_report_link, default_title) =
             self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
+        let all_ops = self.with_store(|s| s.list_ops(Some(&op.meeting_id)))?;
         let task_ids: std::collections::HashSet<String> = draft
             .items
             .iter()
             .filter(|i| i.item_type == cycle_store::ItemType::Task)
             .map(|i| i.id.clone())
             .collect();
-        let links = self.issue_links_of(&op.meeting_id, Some(&task_ids))?;
+        let links = issue_links_text_of(&all_ops, Some(&task_ids));
         // The text is fixed on the first attempt and stored with the progress: a retry sends
         // exactly the same text, so resuming at `sent_chunks` can never misalign the chunks.
         let stored_text = op
@@ -1781,16 +1820,14 @@ impl Dispatcher {
         let update_text = match stored_text {
             Some(text) => text,
             None => {
-                let update_report_url = self
-                    .with_store(|s| {
-                        s.get_op_by_key(
-                            &op.meeting_id,
-                            &crate::correction::report_update_key(p.seq),
-                        )
-                    })?
-                    .filter(|o| o.state == OpState::Done)
-                    .and_then(|o| o.result)
-                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                let update_report_url = all_ops
+                    .iter()
+                    .find(|o| {
+                        o.op_key == crate::correction::report_update_key(p.seq)
+                            && o.state == OpState::Done
+                    })
+                    .and_then(|o| o.result.as_deref())
+                    .and_then(|r| serde_json::from_str::<Value>(r).ok())
                     .and_then(|v| {
                         v.get("url")
                             .and_then(Value::as_str)
@@ -1805,36 +1842,83 @@ impl Dispatcher {
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| crate::update::meeting_line(&ctx.cycle, &draft));
-                let safe_title = cycle_store::neutralise_mentions(
-                    &cycle_store::defuse_discord_mentions(&p.title),
-                );
-                let safe_mline =
-                    cycle_store::neutralise_mentions(&cycle_store::defuse_discord_mentions(&mline));
-                let rendered = discord::render_text(&discord::TextSpec {
-                    draft: &draft,
-                    participants: &ctx.cycle.participants,
-                    template_body: template.as_deref(),
-                    title: &default_title,
-                    report_link: &report_link,
-                    issue_links: &links,
-                    report_attached: false,
-                })
-                .map_err(|issues| {
-                    OpError::permanent(format!(
-                        "the Discord message cannot be rendered: {}",
-                        issues.first().map_or_else(String::new, ToString::to_string)
-                    ))
-                })?;
-                let mut text = format!(
-                    "**{}**\n{}\n\n{}",
-                    safe_title.trim(),
-                    safe_mline.trim(),
-                    rendered.trim()
-                );
-                if discord::is_absolute_http_url(&report_link) && !text.contains(&report_link) {
-                    text.push_str(&format!("\n\n[Updated report]({report_link})"));
+                let baseline_draft = match p.baseline_snapshot.as_deref().filter(|s| !s.is_empty())
+                {
+                    Some(rel) => {
+                        let path = self.env.snapshot_root().join(rel).join("meeting.json");
+                        match std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|t| Draft::from_json_str(&t).ok())
+                        {
+                            Some(d) => Some(d),
+                            None => {
+                                tracing::warn!(
+                                    meeting = %op.meeting_id,
+                                    snapshot = %rel,
+                                    "baseline snapshot for Discord update is missing; falling back to current summary"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    None => {
+                        tracing::warn!(
+                            meeting = %op.meeting_id,
+                            "Discord update payload has no baseline_snapshot; falling back to current summary"
+                        );
+                        None
+                    }
+                };
+                if let Some(baseline) = baseline_draft {
+                    let item_issues = item_issue_refs(&all_ops);
+                    discord::render_update_changelog(&discord::UpdateChangelogSpec {
+                        baseline: &baseline,
+                        current: &draft,
+                        participants: &ctx.cycle.participants,
+                        title: &p.title,
+                        meeting_line: &mline,
+                        item_issues: &item_issues,
+                        report_changed: p.report_changed,
+                        report_link: &report_link,
+                    })
+                } else {
+                    let safe_title = cycle_store::neutralise_mentions(
+                        &cycle_store::defuse_discord_mentions(&p.title),
+                    );
+                    let safe_mline = cycle_store::neutralise_mentions(
+                        &cycle_store::defuse_discord_mentions(&mline),
+                    );
+                    let rendered = discord::render_text(&discord::TextSpec {
+                        draft: &draft,
+                        participants: &ctx.cycle.participants,
+                        template_body: template.as_deref(),
+                        title: &default_title,
+                        report_link: &report_link,
+                        issue_links: &links,
+                        report_attached: false,
+                    })
+                    .map_err(|issues| {
+                        OpError::permanent(format!(
+                            "the Discord message cannot be rendered: {}",
+                            issues.first().map_or_else(String::new, ToString::to_string)
+                        ))
+                    })?;
+                    let mut text = format!(
+                        "**{}**\n{}\n\n{}",
+                        safe_title.trim(),
+                        safe_mline.trim(),
+                        rendered.trim()
+                    );
+                    if discord::is_absolute_http_url(&report_link) && !text.contains(&report_link) {
+                        let label = if draft.language == cycle_store::Language::Pl {
+                            "Zaktualizowany raport"
+                        } else {
+                            "Updated report"
+                        };
+                        text.push_str(&format!("\n\n[{label}]({report_link})"));
+                    }
+                    text
                 }
-                text
             }
         };
         // An earlier update of this meeting that was cancelled after posting part of this very

@@ -1347,11 +1347,40 @@ describe("W8: unlocked published meetings, update everywhere, and plan preview",
     const posts = hooks().discordPosts();
     expect(posts).toHaveLength(2);
     expect(posts[1].content).toContain("**Update to the meeting from 2026-11-13**");
+    expect(posts[1].content).toContain("**Added tasks**");
+    expect(posts[1].content).toContain("Verify valve telemetry");
+    expect(posts[1].content).toContain(`[#${createdIssue!.number}](`);
+    expect(posts[1].content).toContain("**Updated tasks**");
+    expect(posts[1].content).toContain("Update the ground station schedule for Friday.");
+    expect(posts[1].content).toContain("**Removed tasks**");
+    expect(posts[1].content).toContain("stays open on GitHub");
+    expect(posts[1].content).toContain("[Updated report](");
 
     // Second call with no further edits is up to date and queues nothing.
     const again = await b.publishMeetingUpdate("m5");
     expect(again.upToDate).toBe(true);
     expect(again.queued).toBe(0);
     expect(again.plan.update?.unsentChanges).toBe(false);
+  });
+
+  it("keeps the report edit next to task changes and neutralises untrusted text in the Discord update", async () => {
+    const b = fresh();
+    await publishAll(b);
+    await settled(b);
+
+    await b.updateDraftItem("m5", "i03", {
+      text: "See [the spec](spec.md) **now**\n@everyone <@123>",
+    });
+    await b.saveReportMarkdown("m5", "# Edited report\n");
+    await b.publishMeetingUpdate("m5");
+    await settled(b);
+
+    const posts = hooks().discordPosts();
+    const content = posts[posts.length - 1].content;
+    expect(content).toContain("**Updated tasks**");
+    expect(content).toContain("**Other changes**\n- Report text updated");
+    expect(content).not.toContain("Meeting updated.");
+    expect(content).toContain("See the spec **now** @\u200beveryone <\u200b@123>");
+    expect(content).not.toContain("spec.md");
   });
 });
