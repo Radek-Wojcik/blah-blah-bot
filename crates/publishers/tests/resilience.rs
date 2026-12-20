@@ -378,9 +378,7 @@ fn a_restart_right_after_the_issue_was_created_reuses_it_while_the_lists_lag() {
 #[test]
 fn a_status_change_is_written_once_even_when_answers_are_lost() {
     let lab = Lab::new(LabOptions::default());
-    let number = lab
-        .github
-        .add_issue(REPO, "Mount the camera", &["cycle:NOMAD"]);
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
     let mut d = draft();
     d.status_proposals = vec![proposal(
         "s1",

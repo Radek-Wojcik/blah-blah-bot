@@ -199,7 +199,7 @@ fn a_missing_issue_and_a_bad_id() {
 #[test]
 fn a_pull_request_is_not_an_issue_of_an_item() {
     let gh = fake();
-    let number = gh.add_pull_request(REPO, "Some change", &["cycle:NOMAD"]);
+    let number = gh.add_pull_request(REPO, "Some change", &[]);
     let github = api(&gh);
     let repo = repo();
     let exporter = GithubIssues::new(&github, &repo);

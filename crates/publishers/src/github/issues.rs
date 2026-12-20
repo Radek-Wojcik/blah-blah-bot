@@ -1,7 +1,7 @@
 //! Issues: creating one per task item, writing a status change back, and reading the state of
 //! the cycle's issues.
 //!
-//! * An issue carries the label `cycle:<id>`, the participant's GitHub login as assignee
+//! * An issue carries no label, the participant's GitHub login as assignee
 //!   (GitHub drops a login that cannot be assigned; the outcome says so), the due date, a
 //!   link to the report and to the passage of the transcript, the quote, and a hidden marker
 //!   `<!-- bbb:v1 cycle=.. meeting=.. item=.. t=.. -->` that ties it to its item.
@@ -29,7 +29,9 @@
 
 use std::time::Duration;
 
-use cycle_store::issues::{parse_issue_record, IssueRecord, ItemMarker, StatusMarker, MAX_PAGES};
+use cycle_store::issues::{
+    belongs_to_cycle, parse_issue_record, IssueRecord, ItemMarker, StatusMarker, MAX_PAGES,
+};
 use cycle_store::CorrectionMarker;
 use serde_json::{json, Value};
 
@@ -223,15 +225,15 @@ pub struct IssueOutcome {
     pub due: DueOutcome,
 }
 
-fn label_of(cycle_id: &str) -> Result<String, HttpError> {
+fn validate_cycle_id(cycle_id: &str) -> Result<(), HttpError> {
     let ok = !cycle_id.is_empty()
         && cycle_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if ok {
-        Ok(format!("cycle:{cycle_id}"))
+        Ok(())
     } else {
-        Err(invalid("the project id is not usable as a label"))
+        Err(invalid("the project id is not usable"))
     }
 }
 
@@ -250,50 +252,84 @@ impl Github {
 
     // ----- reading ---------------------------------------------------------------------------
 
-    /// The cycle's issues of every state, most recently updated first, over at most
-    /// `max_pages` pages of 100 (never more than [`MAX_PAGES`]). Pull requests are left out.
+    /// The cycle's issues of every state: the open ones first, then the closed ones, each
+    /// most recently updated first, over at most `max_pages` pages of 100 per state (never
+    /// more than [`MAX_PAGES`]). Pull requests are left out.
+    ///
+    /// Open and closed issues are queried separately, so closed issues and merged pull
+    /// requests can never push an open issue out of the budget. Issues are queried without
+    /// a `labels=` filter and matched client-side: an issue is kept when its hidden
+    /// [`ItemMarker`] belongs to `cycle_id`, or when it has no marker at all and no
+    /// `cycle:<other>` label of an earlier version (so hand-made issues remain visible in
+    /// briefings). Known limit: a state with more than `MAX_PAGES` pages of issues is
+    /// read only in part (the 500 most recently updated).
     pub fn list_cycle_issues(
         &self,
         repo: &RepoRef,
         cycle_id: &str,
         max_pages: u32,
     ) -> Result<Vec<IssueRecord>, HttpError> {
-        let label = label_of(cycle_id)?;
+        self.scan_cycle_issues(repo, cycle_id, max_pages, &|_| false)
+    }
+
+    /// [`Github::list_cycle_issues`] that stops reading as soon as `stop` accepts a record,
+    /// which is then the last one returned.
+    fn scan_cycle_issues(
+        &self,
+        repo: &RepoRef,
+        cycle_id: &str,
+        max_pages: u32,
+        stop: &dyn Fn(&IssueRecord) -> bool,
+    ) -> Result<Vec<IssueRecord>, HttpError> {
+        validate_cycle_id(cycle_id)?;
         let mut out = Vec::new();
-        for page in 1..=max_pages.clamp(1, MAX_PAGES) {
-            let url = format!(
-                "{}/issues?state=all&labels={}&sort=updated&direction=desc&per_page={PER_PAGE}&page={page}",
-                self.repo_path(repo),
-                label.replace(':', "%3A")
-            );
-            let value = self.send_json(Request::get(url))?;
-            let list = value
-                .as_array()
-                .ok_or_else(|| invalid("the list of issues is malformed"))?;
-            out.extend(list.iter().filter_map(parse_issue_record));
-            if list.len() < PER_PAGE {
-                break;
+        for state in ["open", "closed"] {
+            for page in 1..=max_pages.clamp(1, MAX_PAGES) {
+                let url = format!(
+                    "{}/issues?state={state}&sort=updated&direction=desc&per_page={PER_PAGE}&page={page}",
+                    self.repo_path(repo),
+                );
+                let value = self.send_json(Request::get(url))?;
+                let list = value
+                    .as_array()
+                    .ok_or_else(|| invalid("the list of issues is malformed"))?;
+                for entry in list {
+                    let Some(record) = parse_issue_record(entry) else {
+                        continue;
+                    };
+                    if !belongs_to_cycle(entry, record.marker.as_ref(), cycle_id) {
+                        continue;
+                    }
+                    let done = stop(&record);
+                    out.push(record);
+                    if done {
+                        return Ok(out);
+                    }
+                }
+                if list.len() < PER_PAGE {
+                    break;
+                }
             }
         }
         Ok(out)
     }
 
-    /// The issue made from this item, found by its marker among the most recent issues of
-    /// the cycle. A list can miss an issue that was created seconds ago.
+    /// The issue made from this item, found by its marker among the issues of the
+    /// repository (up to [`MAX_PAGES`] pages per state, most recently updated first; the
+    /// scan ends at the first match). A list can miss an issue that was created seconds
+    /// ago; a caller that knows the number should use [`Github::find_known_issue`].
     pub fn find_issue_by_marker(
         &self,
         repo: &RepoRef,
         marker: &ItemMarker,
     ) -> Result<Option<IssueRecord>, HttpError> {
-        let found = self
-            .list_cycle_issues(repo, &marker.cycle, 2)?
-            .into_iter()
-            .find(|r| {
-                r.marker.as_ref().is_some_and(|m| {
-                    m.cycle == marker.cycle && m.meeting == marker.meeting && m.item == marker.item
-                })
-            });
-        Ok(found)
+        let is_it = |r: &IssueRecord| {
+            r.marker.as_ref().is_some_and(|m| {
+                m.cycle == marker.cycle && m.meeting == marker.meeting && m.item == marker.item
+            })
+        };
+        let scanned = self.scan_cycle_issues(repo, &marker.cycle, MAX_PAGES, &is_it)?;
+        Ok(scanned.into_iter().find(|r| is_it(r)))
     }
 
     /// The issue with this number, when it carries the marker of this item; `None` when it
@@ -411,7 +447,7 @@ impl Github {
         update_existing: bool,
         on_created: &mut dyn FnMut(u64),
     ) -> Result<IssueOutcome, HttpError> {
-        let label = label_of(&spec.cycle_id)?;
+        validate_cycle_id(&spec.cycle_id)?;
         let title = one_line(&defuse_mentions(&spec.title), TITLE_CHARS);
         if title.is_empty() {
             return Err(invalid("the issue has no title"));
@@ -529,7 +565,6 @@ impl Github {
         let mut body = json!({
             "title": title,
             "body": issue_body(spec, due_line)?,
-            "labels": [label],
         });
         if !requested_logins.is_empty() {
             body["assignees"] = json!(requested_logins);

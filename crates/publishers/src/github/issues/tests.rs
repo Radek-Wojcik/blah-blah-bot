@@ -123,7 +123,7 @@ fn mentions_in_spoken_text_do_not_notify_anybody() {
 // ----- creating -----------------------------------------------------------------------------------
 
 #[test]
-fn an_issue_gets_the_label_the_assignee_the_due_line_and_the_marker() {
+fn an_issue_gets_no_label_the_assignee_the_due_line_and_the_marker() {
     let gh = fake();
     let out = api(&gh).publish_issue(&repo(), &spec("i3"), false).unwrap();
     assert!(out.created);
@@ -134,7 +134,11 @@ fn an_issue_gets_the_label_the_assignee_the_due_line_and_the_marker() {
 
     let issue = gh.issue(REPO, out.number).unwrap();
     assert_eq!(issue.title, "Order the battery");
-    assert_eq!(issue.labels, ["cycle:NOMAD"]);
+    assert!(
+        issue.labels.is_empty(),
+        "no label should be added: {:?}",
+        issue.labels
+    );
     assert_eq!(issue.assignees, ["alex-example"]);
     assert!(
         issue.body.starts_with("Due: 2026-11-20\n"),
@@ -151,12 +155,17 @@ fn an_issue_gets_the_label_the_assignee_the_due_line_and_the_marker() {
         ),
         ("NOMAD", "20261113-140501", "i3")
     );
-    // The request went out with the token in the header only.
+    // The request went out with the token in the header only and omitted labels.
     let sent = gh.requests_to("POST", "/repos/owner/rover/issues");
     assert_eq!(sent.len(), 1);
     assert_eq!(
         sent[0].header("authorization"),
         Some(format!("Bearer {TOKEN}").as_str())
+    );
+    let sent_body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert!(
+        sent_body.get("labels").is_none(),
+        "POST payload must omit labels: {sent_body}"
     );
     assert!(!sent[0].body_text().contains(TOKEN));
 }
@@ -855,39 +864,43 @@ fn the_list_has_every_state_links_and_no_pull_requests() {
         .publish_issue(&repo(), &spec("i2"), false)
         .unwrap()
         .number;
-    gh.add_issue(REPO, "By hand", &["cycle:NOMAD"]);
-    gh.add_pull_request(REPO, "A pull request", &["cycle:NOMAD"]);
-    gh.add_issue(REPO, "Another cycle", &["cycle:ROVER"]);
+    let by_hand = gh.add_issue(REPO, "By hand", &[]);
+    gh.add_pull_request(REPO, "A pull request", &[]);
+    let mut other_spec = spec("i9");
+    other_spec.cycle_id = "ROVER".into();
+    github.publish_issue(&repo(), &other_spec, false).unwrap();
     gh.close_issue(REPO, b);
 
     let records = github.list_cycle_issues(&repo(), "NOMAD", 5).unwrap();
-    // Most recently updated first: b was closed last.
+    // Open issues first, then closed ones, each most recently updated first. Another cycle's
+    // marked issue is excluded; unmarked hand-made issues remain visible.
     assert_eq!(
         records.iter().map(|r| r.number).collect::<Vec<_>>(),
-        [b, 3, a]
+        [by_hand, a, b]
     );
-    assert!(!records[0].open && records[1].open);
-    assert_eq!(records[0].marker.as_ref().unwrap().item, "i2");
-    assert_eq!(records[1].marker, None);
+    assert!(records[0].open && !records[2].open);
+    assert_eq!(records[2].marker.as_ref().unwrap().item, "i2");
+    assert_eq!(records[0].marker, None);
 
-    let cache = cycle_store::IssueCache::from_records(REPO, "cycle:NOMAD", "NOMAD", 1, &records);
+    let cache = cycle_store::IssueCache::from_records(REPO, "", "NOMAD", 1, &records);
     assert_eq!(cache.closed, [b]);
     assert_eq!(cache.links.len(), 2);
     assert!(cache.links.iter().any(|l| l.item == "i2" && !l.open));
 
-    let request = gh
-        .requests_to("GET", "/repos/owner/rover/issues")
-        .pop()
-        .unwrap();
-    assert_eq!(request.query_param("state"), Some("all"));
-    assert_eq!(request.query_param("labels"), Some("cycle%3ANOMAD"));
+    let requests = gh.requests_to("GET", "/repos/owner/rover/issues");
+    let states: Vec<_> = requests.iter().map(|r| r.query_param("state")).collect();
+    assert_eq!(states, [Some("open"), Some("closed")]);
+    let request = requests.last().unwrap();
+    assert_eq!(request.query_param("labels"), None);
+    assert_eq!(request.query_param("sort"), Some("updated"));
+    assert_eq!(request.query_param("direction"), Some("desc"));
 }
 
 #[test]
 fn the_list_is_paged_and_capped() {
     let gh = fake();
     for n in 0..230 {
-        gh.add_issue(REPO, &format!("Issue {n}"), &["cycle:NOMAD"]);
+        gh.add_issue(REPO, &format!("Issue {n}"), &[]);
     }
     let github = api(&gh);
     assert_eq!(
@@ -901,11 +914,12 @@ fn the_list_is_paged_and_capped() {
     // Never more than MAX_PAGES requests, whatever is asked.
     gh.clear_requests();
     for n in 0..300 {
-        gh.add_issue(REPO, &format!("More {n}"), &["cycle:NOMAD"]);
+        gh.add_issue(REPO, &format!("More {n}"), &[]);
     }
     let all = github.list_cycle_issues(&repo(), "NOMAD", 99).unwrap();
     assert_eq!(all.len(), 500);
-    assert_eq!(gh.requests_to("GET", "/repos/owner/rover/issues").len(), 5);
+    // Five pages of open issues, then the (empty) first page of closed ones.
+    assert_eq!(gh.requests_to("GET", "/repos/owner/rover/issues").len(), 6);
 }
 
 #[test]
@@ -927,6 +941,52 @@ fn offline_is_reported_as_such() {
         .publish_issue(&repo(), &spec("i3"), false)
         .unwrap_err();
     assert!(err.is_offline());
+}
+
+#[test]
+fn legacy_labelled_issue_is_found_by_marker_and_its_labels_are_not_mutated() {
+    let gh = fake();
+    let github = api(&gh);
+    // Simulate an issue created by an older version that attached `cycle:NOMAD` and a marker.
+    let marker = ItemMarker {
+        cycle: "NOMAD".into(),
+        meeting: "20261113-140501".into(),
+        item: "i3".into(),
+        t_ms: Some(745_000),
+    }
+    .to_comment()
+    .unwrap();
+    let number = gh.add_issue_with_body(
+        REPO,
+        "Old title",
+        &format!("Old body\n\n{marker}\n"),
+        &["cycle:NOMAD", "priority"],
+    );
+
+    // Discovery finds it by marker without querying labels=.
+    let found = github
+        .find_issue_by_marker(
+            &repo(),
+            &ItemMarker {
+                cycle: "NOMAD".into(),
+                meeting: "20261113-140501".into(),
+                item: "i3".into(),
+                t_ms: Some(745_000),
+            },
+        )
+        .unwrap()
+        .expect("legacy issue found");
+    assert_eq!(found.number, number);
+
+    // Updating in place preserves its existing labels untouched.
+    let out = github
+        .publish_issue_tracked_with_update(&repo(), &spec("i3"), true, None, true, &mut |_| {})
+        .unwrap();
+    assert!(!out.created);
+    assert_eq!(out.number, number);
+    let after = gh.issue(REPO, number).unwrap();
+    assert_eq!(after.title, "Order the battery");
+    assert_eq!(after.labels, ["cycle:NOMAD", "priority"]);
 }
 
 #[test]
@@ -959,4 +1019,88 @@ fn partial_silent_drop_and_trimmed_logins_are_handled() {
         body["assignees"],
         serde_json::json!(["alex-gh", "outsider-gh"])
     );
+}
+
+fn marker_comment(cycle: &str, item: &str) -> String {
+    ItemMarker {
+        cycle: cycle.into(),
+        meeting: "20261113-140501".into(),
+        item: item.into(),
+        t_ms: None,
+    }
+    .to_comment()
+    .unwrap()
+}
+
+#[test]
+fn the_marker_scan_reads_past_200_foreign_items_and_stops_at_the_first_hit() {
+    let gh = fake();
+    let github = api(&gh);
+    let ours = gh.add_issue_with_body(REPO, "Ours", &marker_comment("NOMAD", "i9"), &[]);
+    let foreign = marker_comment("ROVER", "i9");
+    for n in 0..250 {
+        gh.add_issue_with_body(REPO, &format!("Other {n}"), &foreign, &[]);
+    }
+    let wanted = ItemMarker {
+        cycle: "NOMAD".into(),
+        meeting: "20261113-140501".into(),
+        item: "i9".into(),
+        t_ms: None,
+    };
+    gh.clear_requests();
+    let found = github.find_issue_by_marker(&repo(), &wanted).unwrap();
+    assert_eq!(found.expect("found on page 3").number, ours);
+    assert_eq!(gh.requests_to("GET", "/repos/owner/rover/issues").len(), 3);
+
+    // A fresh issue is on the first page: one request is enough.
+    let newest = gh.add_issue_with_body(REPO, "Newest", &marker_comment("NOMAD", "i10"), &[]);
+    gh.clear_requests();
+    let wanted = ItemMarker {
+        item: "i10".into(),
+        ..wanted
+    };
+    let found = github.find_issue_by_marker(&repo(), &wanted).unwrap();
+    assert_eq!(found.unwrap().number, newest);
+    assert_eq!(gh.requests_to("GET", "/repos/owner/rover/issues").len(), 1);
+}
+
+#[test]
+fn closed_issues_and_pull_requests_cannot_push_open_issues_out_of_the_listing() {
+    let gh = fake();
+    let github = api(&gh);
+    let open = gh.add_issue_with_body(REPO, "Open task", &marker_comment("NOMAD", "i1"), &[]);
+    for n in 0..110 {
+        let closed = gh.add_issue(REPO, &format!("Done {n}"), &[]);
+        gh.close_issue(REPO, closed);
+        let pr = gh.add_pull_request(REPO, &format!("Merged {n}"), &[]);
+        gh.close_issue(REPO, pr);
+    }
+    let listed = github.list_cycle_issues(&repo(), "NOMAD", 1).unwrap();
+    let numbers: Vec<u64> = listed.iter().map(|r| r.number).collect();
+    assert!(numbers.contains(&open), "the open issue is listed");
+    assert!(listed.iter().find(|r| r.number == open).unwrap().open);
+    // Open ones come first and pull requests are never listed.
+    assert_eq!(numbers[0], open);
+    assert_eq!(
+        listed.len(),
+        1 + 50,
+        "the closed issues of the first closed page follow, its pull requests are skipped"
+    );
+}
+
+#[test]
+fn a_legacy_issue_labelled_for_another_cycle_is_not_listed_but_unlabelled_ones_are() {
+    let gh = fake();
+    let github = api(&gh);
+    let other = gh.add_issue(REPO, "Rover task", &["cycle:ROVER"]);
+    let own = gh.add_issue(REPO, "Nomad task", &["cycle:NOMAD"]);
+    let plain = gh.add_issue(REPO, "By hand", &["bug"]);
+    let numbers: Vec<u64> = github
+        .list_cycle_issues(&repo(), "NOMAD", 1)
+        .unwrap()
+        .iter()
+        .map(|r| r.number)
+        .collect();
+    assert!(numbers.contains(&own) && numbers.contains(&plain));
+    assert!(!numbers.contains(&other));
 }

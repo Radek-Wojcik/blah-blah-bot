@@ -9,7 +9,7 @@ Cycle history and open tasks are shared with a team that already works on GitHub
 ## Decision
 
 - A GitHub repository holds cycle configuration, topics, reports, transcripts, structured meeting data and screenshots.
-- Tasks are GitHub Issues labeled with the cycle. Closing an issue marks the task done.
+- Tasks are GitHub Issues linked to the cycle by a hidden marker in the body (earlier versions used a `cycle:<id>` label; see ADR 0018). Closing an issue marks the task done.
 - The application works on a local clone: pull with rebase before a briefing, commit only new files per meeting, push with retry.
 - Issue state is read through the API at pull time and written through the API after approval.
 - Offline: cached clone and issues with a visible date; writes queue in an outbox.
