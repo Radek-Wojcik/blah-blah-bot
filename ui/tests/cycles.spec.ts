@@ -514,7 +514,7 @@ test.describe("draft editor on the mock backend", () => {
     await expect(browseBtn).toBeVisible();
     await browseBtn.click();
 
-    const panel = page.getByRole("region", { name: "Browse all items" });
+    const panel = page.getByRole("dialog", { name: "Browse all items" });
     await expect(panel).toBeVisible();
 
     // Narrow to Follow-ups via the section picker -> all 8 items are listed.
@@ -534,11 +534,9 @@ test.describe("draft editor on the mock backend", () => {
     await expect(exportBox).toBeVisible();
     await expect(exportBox.getByRole("button", { name: "Save Excel (.xlsx)" })).toBeVisible();
 
-    // Return to Items view.
-    await page
-      .getByRole("group", { name: "View" })
-      .getByRole("button", { name: "Items", exact: true })
-      .click();
+    // Escape closes the modal and returns to the editor.
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
     await expect(followUps).toBeVisible();
   });
 
