@@ -209,8 +209,8 @@ describe("W8 UI: N-10 unlocked published meetings and N-14 update everywhere", (
   });
 });
 
-describe("W8 UI: N-15 unified not-connected block and Discord message preview", () => {
-  it("shows ONE combined Not connected block, drops duplicate connect hints, and renders Discord messages[] preview", async () => {
+describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish plan", () => {
+  it("shows ONE combined Not connected block, drops duplicate connect hints, and renders concise Discord block without message text preview", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     const mockedPlan: PublishPlan = {
       meetingId: "m5",
@@ -300,12 +300,210 @@ describe("W8 UI: N-15 unified not-connected block and Discord message preview", 
     expect(host.textContent).not.toMatch(/configure a Notion database first/i);
     expect(host.textContent).toContain("Custom non-duplicate note");
 
-    // Discord message preview renders destination, pending link note, and messages[].
-    const preview = host.querySelector('[aria-label="Discord message preview"]')!;
-    expect(preview).not.toBeNull();
-    expect(preview.textContent).toContain("#222222222222222222");
-    expect(preview.textContent).toContain("Report link added after publishing.");
-    const pres = [...preview.querySelectorAll("pre")].map((p) => p.textContent);
-    expect(pres).toEqual(["Summary message body", "Issues: #13"]);
+    // N-19: concise single Discord block, no exact message preview or <pre>.
+    const blocks = host.querySelectorAll<HTMLLIElement>("li[data-plan-target]");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].dataset.planTarget).toBe("discord");
+    expect(blocks[0].textContent).toContain("Discord:");
+    expect(blocks[0].textContent).toContain("summary + thread");
+    expect(host.querySelector('[aria-label="Discord message preview"]')).toBeNull();
+    expect(host.querySelector("pre")).toBeNull();
+    expect(host.textContent).not.toContain("Summary message body");
+  });
+
+  it("N-19: renders one concise block per target with counts and omits verbose per-item lists and before/after boxes", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const mockedPlan: PublishPlan = {
+      meetingId: "m5",
+      cycleId: "NOMAD",
+      targets: [
+        {
+          target: "github",
+          mode: "on-approval",
+          source: "project",
+          global: "on-approval",
+          available: true,
+          configured: true,
+        },
+        {
+          target: "notion",
+          mode: "on-approval",
+          source: "project",
+          global: "on-approval",
+          available: true,
+          configured: true,
+        },
+        {
+          target: "discord",
+          mode: "on-approval",
+          source: "project",
+          global: "on-approval",
+          available: true,
+          configured: true,
+        },
+      ],
+      notConnected: [],
+      discordPreview: {
+        mode: "webhook",
+        destination: "discord.com webhook 1234...5678",
+        text: "Exact Discord body text that should not appear",
+        messages: ["Exact Discord body text that should not appear"],
+        thread: false,
+        reportLinkPending: false,
+      },
+      summary: {
+        commit: true,
+        pushes: true,
+        files: ["meeting.json", "report.md", "transcript.md", "img/0001.png", "img/0002.png"],
+        issues: [
+          { itemId: "i1", title: "Order spare thruster valves", assignee: "kasia", due: null },
+          { itemId: "i2", title: "Verify antenna mount", assignee: null, due: "2026-12-01" },
+          { itemId: "i3", title: "Update ground schedule", assignee: "jan", due: null },
+        ],
+        statuses: [
+          { proposalId: "s1", target: "#12", open: false },
+          { proposalId: "s2", target: "#14", open: true },
+        ],
+        topicsAdded: ["Battery supplier"],
+        topicsSet: [{ id: "t-1", open: false }],
+        topics: {
+          againstRemote: true,
+          unchanged: 2,
+          changes: [
+            {
+              id: "m5-i07",
+              change: "added",
+              before: null,
+              after: {
+                text: "Battery supplier",
+                status: "open",
+                openedIn: "2026-11-13",
+                closedIn: null,
+              },
+              overridesRemote: false,
+            },
+            {
+              id: "t-1",
+              change: "changed",
+              before: {
+                text: "Wheel size",
+                status: "open",
+                openedIn: "2026-11-06",
+                closedIn: null,
+              },
+              after: {
+                text: "Wheel size",
+                status: "closed",
+                openedIn: "2026-11-06",
+                closedIn: "2026-11-13",
+              },
+              overridesRemote: true,
+            },
+          ],
+        },
+        discord: true,
+        discordMode: "webhook",
+        discordThread: false,
+        notion: [
+          { itemId: "i1", title: "Order spare thruster valves", existingUrl: null },
+          {
+            itemId: "i2",
+            title: "Verify antenna mount",
+            existingUrl: "https://www.notion.so/00000000000000000000000000000001",
+          },
+        ],
+        proposalsPending: 1,
+      },
+      blocks: [
+        {
+          code: "public_repo_unconfirmed",
+          message: "Public repo unconfirmed",
+          visibility: "public",
+        },
+      ],
+      notes: [],
+      repo: {
+        key: "r1",
+        github: "demo-org/nomad-cycles",
+        hasRemote: true,
+        visibility: "public",
+        confirmed: false,
+      },
+      locked: false,
+      newDraftPending: false,
+      ops: [],
+      update: null,
+    };
+    vi.spyOn(backend, "publishPlan").mockResolvedValue(mockedPlan);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <PublishPanel meetingId="m5" cycleId="NOMAD" draftVersion={1} hasNewDraft={false} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const blocks = [...host.querySelectorAll<HTMLLIElement>("li[data-plan-target]")];
+    expect(blocks.map((b) => b.dataset.planTarget)).toEqual(["github", "notion", "discord"]);
+
+    expect(blocks[0].textContent).toContain("GitHub:");
+    expect(blocks[0].textContent).toContain("3 issues, report, transcript, 2 screenshots");
+    expect(blocks[0].textContent).toContain(
+      "2 status changes · topics: 1 added, 1 changed (1 overriding remote)",
+    );
+
+    expect(blocks[1].textContent).toContain("Notion:");
+    expect(blocks[1].textContent).toContain("2 tasks (1 new, 1 updated)");
+    expect(blocks[1].textContent).toContain("Existing pages keep their current status.");
+
+    expect(blocks[2].textContent).toContain("Discord:");
+    expect(blocks[2].textContent).toContain("summary");
+
+    // Verbose elements are removed.
+    expect(host.querySelector(".plan-lines")).toBeNull();
+    expect(host.querySelector(".notion-plan")).toBeNull();
+    expect(host.querySelector(".topics-plan")).toBeNull();
+    expect(host.querySelector('[aria-label="Discord message preview"]')).toBeNull();
+    expect(host.textContent).not.toContain("Exact Discord body text");
+    expect(host.textContent).not.toContain("topics.yaml: before and after");
+    expect(host.textContent).not.toContain("Planned Notion tasks");
+    expect(host.textContent).not.toContain("Order spare thruster valves");
+
+    // Warnings, public-repo confirmation notice, and Publish button remain intact.
+    expect(host.textContent).toContain(
+      "1 status change is not approved and will not be written back.",
+    );
+    expect(host.textContent).toContain("demo-org/nomad-cycles is public");
+    const publishBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Publish",
+    );
+    expect(publishBtn).toBeDefined();
+    expect(publishBtn!.disabled).toBe(false);
+
+    // The remote-override warning is visible as a status notice.
+    const warn = host.querySelector('li[data-plan-target="github"] .notice-warn');
+    expect(warn?.getAttribute("role")).toBe("status");
+    expect(warn?.textContent).toContain("colleague");
+
+    // A blocker that a confirmation does not solve keeps Publish disabled.
+    vi.spyOn(backend, "publishPlan").mockResolvedValue({
+      ...mockedPlan,
+      blocks: [{ code: "notion_token_missing", message: "Notion token missing", visibility: null }],
+    });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <PublishPanel meetingId="m5" cycleId="NOMAD" draftVersion={2} hasNewDraft={false} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(host.textContent).toContain("Notion token missing");
+    const blockedBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (x) => x.textContent?.trim() === "Publish",
+    );
+    expect(blockedBtn!.disabled).toBe(true);
   });
 });
