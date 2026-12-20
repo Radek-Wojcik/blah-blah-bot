@@ -139,9 +139,34 @@ fn merge(
     let mut merged = merge_tasks_with_closed(&issues, Some(&closed), meeting, topics);
     let covered: HashSet<u64> = merged.done.iter().filter_map(|t| t.issue).collect();
     for closed in dto.done.iter().filter(|d| !covered.contains(&d.number)) {
+        // Carry draft and folder aliases from matching marker links so ticks recorded under
+        // those keys still match the synthesized closed issue.
+        let mut aliases = Vec::new();
+        for link in links.iter().filter(|l| l.number == closed.number) {
+            let dk = cycle_store::draft_key(&link.meeting, &link.item);
+            if !aliases.contains(&dk) {
+                aliases.push(dk);
+            }
+            if let Some(folder) = folders.get(&link.meeting) {
+                let fk = format!("{folder}/{}", link.item);
+                if !aliases.contains(&fk) {
+                    aliases.push(fk);
+                }
+            }
+        }
+        let meeting_folder = closed
+            .meeting
+            .as_ref()
+            .or_else(|| {
+                links
+                    .iter()
+                    .find(|l| l.number == closed.number)
+                    .map(|l| &l.meeting)
+            })
+            .and_then(|id| folders.get(id).cloned());
         merged.done.push(TaskItem {
             id: format!("#{}", closed.number),
-            aliases: Vec::new(),
+            aliases,
             text: closed.title.clone(),
             origin: TaskOrigin::Issue,
             github: closed.assignee.clone(),
@@ -151,10 +176,7 @@ fn merge(
             issue: Some(closed.number),
             relates_to: None,
             url: closed.url.clone(),
-            meeting: closed
-                .meeting
-                .as_ref()
-                .and_then(|id| folders.get(id).cloned()),
+            meeting: meeting_folder,
         });
     }
     merged
@@ -674,5 +696,68 @@ mod tests {
             !issue.aliases.contains(&"2026-12-10-2/i1".to_string()),
             "marking the fresh task done must not close #1"
         );
+    }
+
+    #[test]
+    fn closed_github_issue_ticked_under_issue_key_is_archived_after_next_meeting() {
+        let gh = FakeGithub::start();
+        gh.add_repo(REPO, Visibility::Private);
+        gh.require_token(TOKEN);
+        let lab = linked(&gh);
+        write_meeting(&lab);
+        let secrets = Arc::new(MemorySecrets::default());
+        set_github_token(secrets.as_ref(), Some(&gh.api_base()), TOKEN).unwrap();
+        let api = Github::with_client(client(), &gh.api_base(), TOKEN).unwrap();
+        let _open_issue = publish(&api, "i1", Some("sam-sample"));
+        let closed_issue = publish(&api, "i2", None);
+        gh.close_issue(REPO, closed_issue);
+        let src = source(secrets, lab.repos().to_vec());
+
+        // User ticked the issue locally under `#<number>` before the next meeting started.
+        const T_CLOSE: i64 = 1_794_000_000_000;
+        const T_REC2: i64 = 1_794_500_000_000;
+        lab.store
+            .set_task_done("NOMAD", &format!("#{closed_issue}"), true, None, T_CLOSE)
+            .unwrap();
+
+        let mut b = briefing(&src, &lab, true);
+        assert_eq!(b.open_count, 1);
+        assert_eq!(b.done.len(), 1);
+        assert_eq!(b.done[0].id, "2026-11-06/i2");
+        assert_eq!(b.done[0].issue, Some(closed_issue));
+        assert!(
+            b.done[0].keys.contains(&format!("#{closed_issue}")),
+            "closed meeting task should carry #N key: {:?}",
+            b.done[0].keys
+        );
+
+        let rows = lab.store.list_task_completion_rows("NOMAD").unwrap();
+        crate::briefing::apply_task_completions(&mut b, &rows, Some(T_REC2));
+        assert!(
+            b.done[0].archived,
+            "tick stored under #N before T_REC2 must archive the closed meeting task"
+        );
+    }
+
+    #[test]
+    fn synthesized_closed_issue_carries_draft_and_folder_aliases_from_links() {
+        let d = dto(Vec::new(), vec![task(5, "Design the mount", None)]);
+        let links = [link(5, "i3", false)];
+        let m = merge(&d, &links, &folders(), Vec::new(), &[]);
+        assert_eq!(m.done.len(), 1);
+        assert_eq!(m.done[0].id, "#5");
+        assert!(
+            m.done[0]
+                .aliases
+                .contains(&format!("draft:{MEETING_ID}/i3")),
+            "{:?}",
+            m.done[0].aliases
+        );
+        assert!(
+            m.done[0].aliases.contains(&"2026-11-06/i3".to_string()),
+            "{:?}",
+            m.done[0].aliases
+        );
+        assert_eq!(m.done[0].meeting.as_deref(), Some("2026-11-06"));
     }
 }

@@ -207,6 +207,34 @@ impl Store {
         Ok(out)
     }
 
+    /// Latest continuation start timestamp (`meeting_continuations.started_unix_ms`) of a
+    /// meeting, or `None` when the meeting was never continued.
+    pub fn latest_continuation_start_ms(&self, meeting_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT MAX(started_unix_ms) FROM meeting_continuations WHERE meeting_id = ?1",
+                params![meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// The continuation start before the latest one (the newest continuation that was already
+    /// processed while the latest one still waits to be), or `None` when there is no such one.
+    pub fn previous_continuation_start_ms(&self, meeting_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT started_unix_ms FROM meeting_continuations WHERE meeting_id = ?1
+                 ORDER BY started_unix_ms DESC LIMIT 1 OFFSET 1",
+                params![meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     // ----- language-model backend of a meeting -----
 
     /// Record the backend chosen for a meeting. Choosing again, or changing the endpoint
@@ -810,6 +838,20 @@ mod tests {
             output_language: Some("pl".into()),
             detail_level: Some("detailed".into()),
         }
+    }
+
+    #[test]
+    fn continuation_start_queries_give_latest_and_previous() {
+        let s = store();
+        assert_eq!(s.latest_continuation_start_ms("m1").unwrap(), None);
+        assert_eq!(s.previous_continuation_start_ms("m1").unwrap(), None);
+        s.add_continuation("m1", 1000.0, 5_000).unwrap();
+        assert_eq!(s.latest_continuation_start_ms("m1").unwrap(), Some(5_000));
+        assert_eq!(s.previous_continuation_start_ms("m1").unwrap(), None);
+        s.add_continuation("m1", 2000.0, 9_000).unwrap();
+        assert_eq!(s.latest_continuation_start_ms("m1").unwrap(), Some(9_000));
+        assert_eq!(s.previous_continuation_start_ms("m1").unwrap(), Some(5_000));
+        assert_eq!(s.previous_continuation_start_ms("m2").unwrap(), None);
     }
 
     #[test]
