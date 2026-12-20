@@ -16,7 +16,6 @@ import type {
   PlanBlock,
   PlanBlockCode,
   PlanSummary,
-  PlannedTopicView,
   ProposedStatus,
   PublishMode,
   PublishPlan,
@@ -722,62 +721,141 @@ export function repoWarning(visibility: string | null | undefined, repo: string 
     : `${name} is public: everybody can read what is published to it.`;
 }
 
-/** The lines of "what will happen" for a plan, in the order the operations run. */
-export function planLines(plan: PublishPlan, topics: Topic[] = []): string[] {
-  const s: PlanSummary = plan.summary;
-  const lines: string[] = [];
-  const repo = plan.repo.github ?? "the repository";
-  if (s.commit) {
-    const count = s.files.length;
-    lines.push(
-      `${s.pushes ? "Commit and push" : "Commit"} ${count === 1 ? "1 file" : `${count} files`} to ${repo}: ${summarizeFiles(s.files)}.`,
-    );
-  }
-  for (const i of s.issues) {
-    const who = i.assignee ? `, assigned to ${i.assignee}` : "";
-    const due = i.due ? `, due ${i.due}` : "";
-    lines.push(`Create the issue "${i.title}"${who}${due}.`);
-  }
-  for (const st of s.statuses) {
-    lines.push(
-      `${st.open ? "Reopen" : "Close"} issue ${st.target} (approved status change ${st.proposalId}).`,
-    );
-  }
-  // The names of the topics; with the difference worked out, the panel also shows each topic
-  // before and after under this list.
-  for (const text of s.topicsAdded) lines.push(`Add the topic "${text}" to topics.yaml.`);
-  for (const t of s.topicsSet) {
-    const text = topics.find((x) => x.id === t.id)?.text;
-    lines.push(
-      `${t.open ? "Reopen" : "Close"} the topic ${t.id}${text ? ` (${text})` : ""} in topics.yaml.`,
-    );
-  }
-  if (s.notion.length > 0) {
-    const there = s.notion.filter((n) => n.existingUrl !== null).length;
-    const count = s.notion.length === 1 ? "1 task" : `${s.notion.length} tasks`;
-    lines.push(
-      `Export ${count} to Notion${there > 0 ? `, ${there} already there (updated, the status is kept)` : ""}.`,
-    );
-  }
-  if (s.discord) {
-    lines.push(
-      s.discordMode === "bot"
-        ? s.discordThread
-          ? "Post the summary to Discord through the bot, with the issue links and the screenshots in a thread."
-          : "Post the summary to Discord through the bot, with links to the report and the issues."
-        : "Post the summary to Discord, with links to the report and the issues.",
-    );
-  }
-  return lines;
+export type PlanTargetBlockId = "github" | "local" | "discord" | "notion";
+
+/** One concise block per target for the "What will be published" section (N-19). */
+export interface PlanTargetBlock {
+  id: PlanTargetBlockId;
+  target: string;
+  summary: string;
+  details: string | null;
+  /** Visible warning (role=status), e.g. a remote topic edit that will be overridden. */
+  warning?: string | null;
 }
 
-function summarizeFiles(files: string[]): string {
-  const images = files.filter((f) => f.startsWith("img/"));
-  const rest = files.filter((f) => !f.startsWith("img/"));
-  const parts = [...rest];
-  if (images.length > 0)
-    parts.push(images.length === 1 ? "1 screenshot" : `${images.length} screenshots`);
-  return parts.join(", ");
+/** Concise one-block-per-target summary of what a publish plan will send. */
+export function planTargetBlocks(plan: PublishPlan): PlanTargetBlock[] {
+  const s: PlanSummary = plan.summary;
+  const blocks: PlanTargetBlock[] = [];
+  const hasTopics = s.topics
+    ? s.topics.changes.length > 0
+    : s.topicsAdded.length > 0 || s.topicsSet.length > 0;
+  const hasRepoWork = s.commit || s.issues.length > 0 || s.statuses.length > 0 || hasTopics;
+
+  if (hasRepoWork) {
+    const isLocalOnly =
+      s.commit &&
+      !s.pushes &&
+      !plan.repo.github &&
+      s.issues.length === 0 &&
+      s.statuses.length === 0;
+    const parts: string[] = [];
+    if (s.issues.length > 0) {
+      parts.push(s.issues.length === 1 ? "1 issue" : `${s.issues.length} issues`);
+    }
+    if (s.commit) {
+      const fileParts = conciseFileParts(s.files);
+      // The real backend previews with an empty file list: still say files are committed.
+      parts.push(...(fileParts.length > 0 ? fileParts : ["meeting files"]));
+      if (!s.pushes && !isLocalOnly) {
+        parts.push("local commit only");
+      }
+    }
+    const detailParts: string[] = [];
+    if (s.statuses.length > 0) {
+      detailParts.push(
+        s.statuses.length === 1 ? "1 status change" : `${s.statuses.length} status changes`,
+      );
+    }
+    const overrides = s.topics ? s.topics.changes.filter((c) => c.overridesRemote).length : 0;
+    const topicsLine = conciseTopicsCount(s);
+    if (topicsLine) {
+      detailParts.push(topicsLine);
+    }
+    blocks.push({
+      id: isLocalOnly ? "local" : "github",
+      target: isLocalOnly ? "Local export" : "GitHub",
+      summary: parts.length > 0 ? parts.join(", ") : "repository update",
+      details: detailParts.length > 0 ? detailParts.join(" · ") : null,
+      ...(overrides > 0
+        ? {
+            warning:
+              "Publishing replaces a topic edit a colleague made remotely (last write wins).",
+          }
+        : {}),
+    });
+  }
+
+  if (s.notion.length > 0) {
+    const total = s.notion.length;
+    const existing = s.notion.filter((n) => n.existingUrl !== null).length;
+    const created = total - existing;
+    let summary: string;
+    if (existing === 0) {
+      summary = total === 1 ? "1 new task" : `${total} new tasks`;
+    } else if (created === 0) {
+      summary = total === 1 ? "1 task (updated)" : `${total} tasks (all updated)`;
+    } else {
+      summary = `${total} tasks (${created} new, ${existing} updated)`;
+    }
+    blocks.push({
+      id: "notion",
+      target: "Notion",
+      summary,
+      details: existing > 0 ? "Existing pages keep their current status." : null,
+    });
+  }
+
+  if (s.discord) {
+    const summary =
+      s.discordMode === "bot"
+        ? s.discordThread
+          ? "summary + thread"
+          : "summary (bot)"
+        : "summary";
+    blocks.push({
+      id: "discord",
+      target: "Discord",
+      summary,
+      details: null,
+    });
+  }
+
+  return blocks;
+}
+
+function conciseFileParts(files: string[]): string[] {
+  const parts: string[] = [];
+  let screenshots = 0;
+  const other: string[] = [];
+  for (const f of files) {
+    if (f === "report.md") parts.push("report");
+    else if (f === "transcript.md") parts.push("transcript");
+    else if (f.startsWith("img/")) screenshots += 1;
+    else if (f !== "meeting.json") other.push(f);
+  }
+  if (screenshots > 0) {
+    parts.push(screenshots === 1 ? "1 screenshot" : `${screenshots} screenshots`);
+  }
+  if (other.length === 1) parts.push(other[0]);
+  else if (other.length > 1) parts.push(`${other.length} other files`);
+  if (parts.length === 0 && files.length > 0) {
+    parts.push(files.length === 1 ? "1 file" : `${files.length} files`);
+  }
+  return parts;
+}
+
+function conciseTopicsCount(s: PlanSummary): string | null {
+  if (s.topics) {
+    const base = planTopicsSummary(s.topics);
+    if (!base) return null;
+    const overrides = s.topics.changes.filter((c) => c.overridesRemote).length;
+    return overrides > 0 ? `topics: ${base} (${overrides} overriding remote)` : `topics: ${base}`;
+  }
+  const parts: string[] = [];
+  if (s.topicsAdded.length > 0) parts.push(`${s.topicsAdded.length} added`);
+  if (s.topicsSet.length > 0) parts.push(`${s.topicsSet.length} changed`);
+  return parts.length > 0 ? `topics: ${parts.join(", ")}` : null;
 }
 
 /** The note about status changes that are not approved, or null when none is waiting. */
@@ -959,11 +1037,6 @@ export function planTopicsSummary(plan: TopicsPlan): string | null {
   for (const kind of ["added", "changed", "removed"] as const)
     if (count(kind) > 0) parts.push(`${count(kind)} ${kind}`);
   return parts.length === 0 ? null : parts.join(", ");
-}
-
-/** One planned topic version as a line, `[closed] Decide the rover wheel size`, or `(not there)`. */
-export function plannedTopicLine(v: PlannedTopicView | null): string {
-  return topicLine(v);
 }
 
 /** The topic changes the commit made, in words (`1 added, 1 changed`), or null when none. */

@@ -10,7 +10,6 @@ import type {
   PublishPlan,
   PublishTargetName,
   Topic,
-  TopicsPlan,
   UpdatePreview,
 } from "../ipc/types";
 import {
@@ -24,6 +23,7 @@ import {
   conflictRows,
   filterConnectNotes,
   isCorrectionOp,
+  notConnectedLine,
   offlineText,
   opBadgeClass,
   opLink,
@@ -32,13 +32,10 @@ import {
   otherBlocks,
   outboxHeadline,
   pendingStatusNote,
-  planLines,
-  plannedTopicLine,
-  planTopicsSummary,
+  planTargetBlocks,
   publicRepoBlock,
   publishedByOps,
   repoWarning,
-  safeHttpsUrl,
   sendingByOps,
   targetsSent,
   targetsStarted,
@@ -46,7 +43,6 @@ import {
   topicLine,
   topicsSummary,
 } from "../publish";
-import { DiscordMessagePreview, NotConnectedBlock } from "./DiscordMessagePreview";
 import { Modal } from "./Modal";
 import { UpdateConfirmDialog, UpdatePublishedSection } from "./UpdatePublishedSection";
 
@@ -217,7 +213,7 @@ export function PublishPanel(props: {
   const updatePublicBlock =
     plan?.update?.blocks.find((b) => b.code === "public_repo_unconfirmed") ?? null;
   const blockers = otherBlocks(plan);
-  const lines = plan ? planLines(plan, topics) : [];
+  const planBlocks = plan ? planTargetBlocks(plan) : [];
   const filteredNotes = plan ? filterConnectNotes(plan.notes, plan.notConnected) : [];
   const offline = offlineText(outbox);
   const pending = pendingStatusNote(plan);
@@ -285,47 +281,27 @@ export function PublishPanel(props: {
               )}
             </div>
             <NotConnectedBlock notConnected={plan.notConnected} />
-            {lines.length === 0 ? (
+            {planBlocks.length === 0 ? (
               <p className="empty">
                 Nothing: there is nothing to publish with these rules. Turn a target on in the
                 project settings, under Integrations.
               </p>
             ) : (
-              <ul className="plan-lines" aria-label={heading}>
-                {lines.map((l, i) => (
-                  <li key={i}>{l}</li>
+              <ul className="targets-list" aria-label={heading}>
+                {planBlocks.map((b) => (
+                  <li key={b.id} className="target-row" data-plan-target={b.id}>
+                    <span>
+                      <strong>{b.target}:</strong> {b.summary}
+                    </span>
+                    {b.details && <p className="target-rule-help">{b.details}</p>}
+                    {b.warning && (
+                      <p className="notice notice-warn" role="status">
+                        {b.warning}
+                      </p>
+                    )}
+                  </li>
                 ))}
               </ul>
-            )}
-            {plan.discordPreview && <DiscordMessagePreview preview={plan.discordPreview} />}
-            {/* Once the commit is done the result below shows what it changed. */}
-            {!committedOp(ops) && <TopicsPlanView plan={plan.summary.topics ?? null} />}
-            {plan.summary.notion.length > 0 && (
-              <div className="notion-plan">
-                <h4 className="sub-head tight">Planned Notion tasks</h4>
-                <ul className="plan-lines" aria-label="Planned Notion tasks">
-                  {plan.summary.notion.map((n) => {
-                    const existingHref = safeHttpsUrl(n.existingUrl);
-                    return (
-                      <li key={n.itemId}>
-                        {n.title}{" "}
-                        {existingHref ? (
-                          <span className="person-meta">
-                            (<ExternalLink href={existingHref}>existing page</ExternalLink> —
-                            updated, status kept)
-                          </span>
-                        ) : n.existingUrl ? (
-                          <span className="person-meta">
-                            (existing page — updated, status kept)
-                          </span>
-                        ) : (
-                          <span className="person-meta">(new page)</span>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
             )}
             {pending && <p className="section-hint">{pending}</p>}
             {filteredNotes.map((n, i) => (
@@ -545,69 +521,15 @@ function OpRow(props: {
 }
 
 /**
- * `topics.yaml` before and after the commit, per topic, before anything is published: what the
- * remote has (as of the last fetch) against what the commit will write. A topic the remote
- * changed since the last pull and this meeting changes too is marked: the last write wins, so
- * the remote's version is replaced.
+ * Single combined block listing enabled integrations that are not connected yet (N-15).
  */
-function TopicsPlanView(props: { plan: TopicsPlan | null }) {
-  const { plan } = props;
-  if (!plan || plan.changes.length === 0) return null;
-  const others =
-    plan.unchanged === 0
-      ? ""
-      : `; ${plan.unchanged === 1 ? "1 other topic stays" : `${plan.unchanged} other topics stay`} as it is`;
+function NotConnectedBlock(props: { notConnected?: PublishTargetName[] }) {
+  const line = notConnectedLine(props.notConnected);
+  if (!line) return null;
   return (
-    <div className="topics-diff topics-plan">
-      <h4 className="sub-head tight">topics.yaml: before and after</h4>
-      <p className="section-hint">
-        {planTopicsSummary(plan)}
-        {others}.{" "}
-        {plan.againstRemote
-          ? "Compared with the remote as of the last time it was fetched."
-          : "Compared with this clone only."}
-      </p>
-      <ul className="conflicts" aria-label="Planned topic changes">
-        {plan.changes.map((c) => (
-          <li
-            key={c.id}
-            className={c.overridesRemote ? "conflict" : "conflict conflict-plain"}
-            aria-label={`Topic ${c.id} ${c.change}`}
-          >
-            <p className="conflict-id">
-              Topic {c.id}
-              <span className="badge badge-job-queued">{c.change}</span>
-              {c.change === "changed" &&
-                topicDifference(c.before, c.after).map((d) => (
-                  <span key={d} className="badge badge-job-queued">
-                    {d} differs
-                  </span>
-                ))}
-            </p>
-            {c.before && (
-              <p className="diff diff-del">
-                <span className="diff-label">On the remote</span>
-                {"− "}
-                {plannedTopicLine(c.before)}
-              </p>
-            )}
-            {c.after && (
-              <p className="diff diff-add">
-                <span className="diff-label">After the commit</span>
-                {"+ "}
-                {plannedTopicLine(c.after)}
-              </p>
-            )}
-            {c.overridesRemote && (
-              <p className="notice notice-warn" role="status">
-                Someone else changed this topic since your last pull. The last write wins: the
-                remote version above is replaced.
-              </p>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
+    <p className="notice" role="status" aria-label="Not connected integrations">
+      {line}
+    </p>
   );
 }
 

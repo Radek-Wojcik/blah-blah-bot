@@ -157,10 +157,10 @@
 }
 @keyframes setup-busy {
   from {
-    margin-left: 0;
+    transform: translateX(0);
   }
   to {
-    margin-left: 60%;
+    transform: translateX(150%);
   }
 }
 .setup-token {
