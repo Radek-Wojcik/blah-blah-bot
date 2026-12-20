@@ -177,8 +177,10 @@ function useSetupTasks(backend: Backend, reload: () => Promise<void>): SetupTask
         setTasks((cur) => {
           const prev = cur[p.task];
           const trimmed = p.message.trim();
+          // Structured progress events already render their status line above; do not echo
+          // the same status text into the log list.
           const lines =
-            trimmed !== "" && prev.lines[prev.lines.length - 1] !== trimmed
+            !p.stage && trimmed !== "" && prev.lines[prev.lines.length - 1] !== trimmed
               ? [...prev.lines.slice(-5), trimmed]
               : prev.lines;
           const error = p.phase === "failed" ? formatFailureMessage(p.message) : null;
@@ -568,6 +570,10 @@ function SetupTaskPanel(props: {
     : working
       ? "Working..."
       : null;
+  const latestMsg = state.latest?.message.trim() ?? "";
+  const visibleLines = state.lines.filter(
+    (l) => l !== statusText && (latestMsg === "" || l !== latestMsg),
+  );
 
   return (
     <>
@@ -579,9 +585,9 @@ function SetupTaskPanel(props: {
               {statusText}
             </p>
           )}
-          {showLog && state.lines.length > 0 && (
+          {showLog && visibleLines.length > 0 && (
             <ul className="setup-log" aria-label="Progress" aria-live="polite">
-              {state.lines.map((l, n) => (
+              {visibleLines.map((l, n) => (
                 <li key={n}>{l}</li>
               ))}
             </ul>

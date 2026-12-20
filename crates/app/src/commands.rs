@@ -55,69 +55,74 @@ pub fn emit_auto_process_failed(app: &AppHandle, payload: &AutoProcessFailedDto)
     }
 }
 
+/// Async with `spawn_blocking` so SQLite reads, cached `draft.json` stat checks, and
+/// per-cycle auto-target lookups never block the Tauri UI thread; disk/git checks run
+/// outside the `Store` mutex.
 #[tauri::command]
-pub fn list_meetings(state: State<'_, AppState>) -> IpcResult<Vec<MeetingSummary>> {
-    let jobs = state.processing().job_states();
-    let root = state.recordings_root().unwrap_or_default();
-    let threshold = state
-        .settings()
-        .map(|s| s.speaker_recognition_threshold)
-        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
-    let publishing = state.publishing();
-    let mut auto_target_cache: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
-    state.with_store(|s| {
-        let summaries = s.list_summaries()?;
-        let speech_by_meeting = match s.list_all_track_speech() {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not query track speech totals");
-                Default::default()
-            }
-        };
-        Ok(summaries
-            .into_iter()
-            .map(|row| {
-                let dir = row.meeting.dir.clone();
-                let mut summary: MeetingSummary = row.into();
-                summary.job = jobs.get(&summary.id).copied();
-                let speech = speech_by_meeting.get(&summary.id).map(Vec::as_slice);
-                ipc::enrich_meeting_summary_with_speech(s, &root, &dir, speech, &mut summary);
-                ipc::populate_speakers_confirmation_needed(s, &mut summary, threshold, |cid| {
-                    *auto_target_cache
-                        .entry(cid.to_string())
-                        .or_insert_with(|| publishing.cycle_has_auto_target(cid))
-                });
-                summary
-            })
-            .collect())
+pub async fn list_meetings(app: AppHandle) -> IpcResult<Vec<MeetingSummary>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let jobs = state.processing().job_states();
+        let root = state.recordings_root().unwrap_or_default();
+        let threshold = state
+            .settings()
+            .map(|s| s.speaker_recognition_threshold)
+            .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+        let publishing = state.publishing();
+        let snapshot = state.with_store(|s| ipc::load_meeting_list_snapshot(s, threshold))?;
+        Ok(ipc::assemble_meeting_summaries(
+            snapshot,
+            &root,
+            &jobs,
+            |cid| publishing.cycle_has_auto_target(cid),
+        ))
     })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
+/// Async with `spawn_blocking`; keeps `draft.json` and per-cycle auto-target lookups outside
+/// the `Store` mutex.
 #[tauri::command]
-pub fn get_meeting(state: State<'_, AppState>, id: String) -> IpcResult<MeetingDetails> {
-    let root = state.recordings_root().unwrap_or_default();
-    let jobs = state.processing().job_states();
-    let threshold = state
-        .settings()
-        .map(|s| s.speaker_recognition_threshold)
-        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
-    let publishing = state.publishing();
-    state
-        .with_store(|s| {
-            let Some(details) = s.get_meeting(&id)? else {
-                return Ok(None);
-            };
-            let dir = details.meeting.dir.clone();
-            let mut dto = MeetingDetails::from_store(s, details);
-            dto.summary.job = jobs.get(&dto.summary.id).copied();
-            ipc::enrich_meeting_summary(s, &root, &dir, &mut dto.summary);
-            ipc::populate_speakers_confirmation_needed(s, &mut dto.summary, threshold, |cid| {
-                publishing.cycle_has_auto_target(cid)
-            });
-            Ok(Some(dto))
-        })?
-        .ok_or_else(|| IpcError::new("internal", "meeting not found"))
+pub async fn get_meeting(app: AppHandle, id: String) -> IpcResult<MeetingDetails> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let root = state.recordings_root().unwrap_or_default();
+        let jobs = state.processing().job_states();
+        let threshold = state
+            .settings()
+            .map(|s| s.speaker_recognition_threshold)
+            .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+        let publishing = state.publishing();
+        let (mut dto, dir, needs_auto_target_check) = state
+            .with_store(|s| {
+                let Some(details) = s.get_meeting(&id)? else {
+                    return Ok(None);
+                };
+                let dir = details.meeting.dir.clone();
+                let mut dto = MeetingDetails::from_store(s, details);
+                dto.summary.job = jobs.get(&dto.summary.id).copied();
+                ipc::enrich_meeting_summary_from_store(s, &mut dto.summary);
+                let needs_auto_target_check = !dto.summary.publish_locked
+                    && dto.summary.cycle_id.is_some()
+                    && s.list_meeting_voices(&dto.summary.id)
+                        .map(|voices| !store::voices_confirmed_at_threshold(&voices, threshold))
+                        .unwrap_or(false);
+                Ok(Some((dto, dir, needs_auto_target_check)))
+            })?
+            .ok_or_else(|| IpcError::new("internal", "meeting not found"))?;
+        let (has_draft, short_title) = ipc::read_draft_short_title_cached(&root.join(&dir));
+        dto.summary.has_draft = has_draft;
+        dto.summary.short_title = short_title;
+        if needs_auto_target_check {
+            if let Some(cid) = dto.summary.cycle_id.as_deref() {
+                dto.summary.speakers_confirmation_needed = publishing.cycle_has_auto_target(cid);
+            }
+        }
+        Ok(dto)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]

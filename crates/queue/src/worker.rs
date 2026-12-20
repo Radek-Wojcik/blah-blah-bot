@@ -53,6 +53,9 @@ pub struct WorkerConfig {
     pub env_dir: PathBuf,
     /// Dedicated `uv` cache folder under Local AppData (never `%TEMP%`).
     pub uv_cache_dir: Option<PathBuf>,
+    /// Managed CPython folder (`UV_PYTHON_INSTALL_DIR`); must match the one used when the
+    /// environment was created, so later `uv` calls never fall back to `%APPDATA%\uv\python`.
+    pub uv_python_dir: Option<PathBuf>,
     /// Cache folder for downloaded models; `None` uses the Hugging Face default cache.
     pub models_dir: Option<PathBuf>,
     /// `llama-server` executable for the managed vision model.
@@ -75,6 +78,7 @@ impl fmt::Debug for WorkerConfig {
             .field("worker_dir", &self.worker_dir)
             .field("env_dir", &self.env_dir)
             .field("uv_cache_dir", &self.uv_cache_dir)
+            .field("uv_python_dir", &self.uv_python_dir)
             .field("models_dir", &self.models_dir)
             .field("llama_server", &self.llama_server)
             .field(
@@ -382,6 +386,9 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
         .stderr(Stdio::piped());
     if let Some(cache_dir) = &cfg.uv_cache_dir {
         cmd.env("UV_CACHE_DIR", cache_dir);
+    }
+    if let Some(python_dir) = &cfg.uv_python_dir {
+        cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
     if let Some(dir) = &cfg.models_dir {
         cmd.env("BBB_MODELS_DIR", dir);
@@ -708,6 +715,9 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
         .stderr(Stdio::piped());
     if let Some(cache_dir) = &cfg.uv_cache_dir {
         cmd.env("UV_CACHE_DIR", cache_dir);
+    }
+    if let Some(python_dir) = &cfg.uv_python_dir {
+        cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
     #[cfg(windows)]
     {
@@ -1684,6 +1694,7 @@ mod tests {
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             uv_cache_dir: None,
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -1707,6 +1718,7 @@ mod tests {
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             uv_cache_dir: None,
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -1984,6 +1996,7 @@ mod tests {
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             uv_cache_dir: None,
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: Some("hf_SECRETTOKEN".into()),
@@ -2029,6 +2042,7 @@ mod tests {
         let cfg = WorkerConfig {
             uv: "uv".into(),
             uv_cache_dir: None,
+            uv_python_dir: None,
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             models_dir: None,
@@ -2145,6 +2159,7 @@ mod tests {
             worker_dir: "C:/app/worker".into(),
             env_dir: "C:/Users/test/AppData/Local/BlahBlahBot/worker-venv".into(),
             uv_cache_dir: Some(cache.clone()),
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -2173,6 +2188,23 @@ mod tests {
             "asr",
         );
         assert_eq!(env_of(&step_cmd, "UV_CACHE_DIR"), expected);
+
+        // The managed CPython folder reaches every uv command (sync and run).
+        let mut cfg = cfg.clone();
+        let py = PathBuf::from("C:/Users/test/AppData/Local/BlahBlahBot/uv-python");
+        cfg.uv_python_dir = Some(py.clone());
+        let expected_py = Some(Some(py.to_string_lossy().into_owned()));
+        assert_eq!(
+            env_of(&ensure_environment_command(&cfg), "UV_PYTHON_INSTALL_DIR"),
+            expected_py
+        );
+        assert_eq!(
+            env_of(
+                &ensure_models_command(&cfg, &["whisper-turbo"]),
+                "UV_PYTHON_INSTALL_DIR"
+            ),
+            expected_py
+        );
     }
 
     #[test]
@@ -2237,6 +2269,7 @@ mod tests {
             worker_dir: dir.to_path_buf(),
             env_dir: dir.join("env"),
             uv_cache_dir: None,
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: None,

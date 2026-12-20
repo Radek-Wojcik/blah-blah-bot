@@ -6,8 +6,9 @@
 //! and plain values, so every rule is tested against a temporary repository. The commands in
 //! `cycle_commands.rs` are thin wrappers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use cycle_store::schema::is_identifier;
 use cycle_store::{
@@ -819,6 +820,122 @@ fn sort_by_saved_order(items: &mut [CycleListItem], order: &[String]) {
     );
 }
 
+#[derive(Debug, Clone)]
+struct CycleNamesCache {
+    repo_paths: Vec<String>,
+    names: HashMap<String, String>,
+    loaded_at: std::time::Instant,
+}
+
+/// The cached map plus a generation counter bumped by every invalidation. Both live under one
+/// mutex so a scan that raced with an invalidation can detect it and not store a stale map.
+#[derive(Debug, Default)]
+struct CycleNamesState {
+    generation: u64,
+    cache: Option<CycleNamesCache>,
+}
+
+/// How long a scanned map is trusted. A refresh only reads `cycle.yaml` files (no git), so it
+/// is cheap and also picks up external edits, external pulls and re-cloned repositories.
+const CYCLE_NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn cycle_names_cache() -> &'static Mutex<CycleNamesState> {
+    static CACHE: OnceLock<Mutex<CycleNamesState>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CycleNamesState::default()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scans (cache misses) performed by the current thread; thread-local so parallel tests
+    /// do not disturb each other.
+    static CYCLE_NAMES_MISS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn cycle_names_miss_count() -> usize {
+    CYCLE_NAMES_MISS_COUNT.with(std::cell::Cell::get)
+}
+
+/// Serialises tests that depend on the single global cache slot.
+#[cfg(test)]
+pub(crate) fn cycle_names_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Drop the cached `cycle_id -> project name` map. Called when `cycles-changed` is emitted
+/// or when cycles/repositories are modified.
+pub fn invalidate_cycle_names_cache() {
+    if let Ok(mut guard) = cycle_names_cache().lock() {
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.cache = None;
+    }
+}
+
+/// Cached `cycle_id -> project name` map for hot paths like `Processing::queue_state`.
+/// Reads only `cycle.yaml` on cache miss (never calls `Repo::state()` / `git rev-parse`)
+/// and reuses the cached map until `repos` change, [`invalidate_cycle_names_cache`] is called
+/// or [`CYCLE_NAMES_TTL`] elapses.
+pub fn cycle_names_cached(repos: &[CycleRepoSetting]) -> HashMap<String, String> {
+    let repo_paths: Vec<String> = repos.iter().map(|r| r.path.clone()).collect();
+    let generation = {
+        let Ok(guard) = cycle_names_cache().lock() else {
+            return scan_cycle_names(repos);
+        };
+        if let Some(entry) = guard.cache.as_ref() {
+            if entry.repo_paths == repo_paths && entry.loaded_at.elapsed() < CYCLE_NAMES_TTL {
+                return entry.names.clone();
+            }
+        }
+        guard.generation
+    };
+    let names = scan_cycle_names(repos);
+    store_cycle_names(generation, repo_paths, &names);
+    names
+}
+
+/// Stores a scan only when nothing invalidated the cache since `generation` was read, so a
+/// scan that raced with a mutation cannot pin the pre-mutation names.
+fn store_cycle_names(generation: u64, repo_paths: Vec<String>, names: &HashMap<String, String>) {
+    if let Ok(mut guard) = cycle_names_cache().lock() {
+        if guard.generation == generation {
+            guard.cache = Some(CycleNamesCache {
+                repo_paths,
+                names: names.clone(),
+                loaded_at: std::time::Instant::now(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+fn cycle_names_generation() -> u64 {
+    cycle_names_cache().lock().map_or(0, |g| g.generation)
+}
+
+fn scan_cycle_names(repos: &[CycleRepoSetting]) -> HashMap<String, String> {
+    #[cfg(test)]
+    CYCLE_NAMES_MISS_COUNT.with(|c| c.set(c.get() + 1));
+    let mut names = HashMap::new();
+    for setting in repos {
+        let Ok(repo) = Repo::open(&setting.path) else {
+            continue;
+        };
+        let Ok(entries) = repo.list_cycles() else {
+            continue;
+        };
+        for e in entries {
+            let name = e
+                .cycle
+                .as_ref()
+                .map_or_else(|| e.dir_name.clone(), |c| c.name.clone());
+            names.insert(e.dir_name, name);
+        }
+    }
+    names
+}
+
 /// Every cycle of every registered repository.
 pub fn list_cycles(repos: &[CycleRepoSetting]) -> Vec<CycleListItem> {
     let mut out = Vec::new();
@@ -968,6 +1085,7 @@ pub fn create_cycle(
         cycle.enforce_inbox_rules();
     }
     repo.create_cycle(&cycle)?;
+    invalidate_cycle_names_cache();
     get_cycle(std::slice::from_ref(target), id)
 }
 
@@ -988,6 +1106,7 @@ pub fn ensure_inbox(settings: &mut Settings, data_dir: &Path) -> IpcResult<bool>
                         cycle.enforce_inbox_rules();
                         match located.repo.save_cycle(&cycle) {
                             Ok(()) => {
+                                invalidate_cycle_names_cache();
                                 settings.inbox_name_migrated = true;
                             }
                             Err(e) => {
@@ -1156,6 +1275,7 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
             e.message
         )),
     }
+    invalidate_cycle_names_cache();
     let refreshed = locate_or_err(repos, &cycle.id)?;
     Ok(SaveCycleResult {
         saved: true,
@@ -1877,6 +1997,7 @@ pub fn load_cycle_data(
     };
     if pull_first && located.setting.kind == RepoKind::Clone {
         log_pull(cycle_id, located.repo.pull_rebase());
+        invalidate_cycle_names_cache();
     }
     // The pull may have changed the files: read them afresh.
     let repo = &located.repo;
@@ -2129,6 +2250,7 @@ pub fn pull_for_briefing(
     if let Ok(Some(found)) = locate(repos, cycle_id) {
         if found.setting.kind == RepoKind::Clone {
             log_pull(cycle_id, found.repo.pull_rebase());
+            invalidate_cycle_names_cache();
         }
         // The state of the cycle's issues: what was closed since the last meeting is done.
         if let Some(list) = crate::issue_sync::refresh_cycle_issues(
@@ -2160,7 +2282,9 @@ pub fn pull_for_briefing(
 pub fn pull_repo(setting: &CycleRepoSetting) -> IpcResult<PullResult> {
     let repo = Repo::open(&setting.path)
         .map_err(|_| IpcError::new("not_found", "the folder of this repository is missing"))?;
-    let report = repo.pull_rebase()?;
+    let pulled = repo.pull_rebase();
+    invalidate_cycle_names_cache();
+    let report = pulled?;
     let (outcome, error) = match report.outcome {
         cycle_store::PullOutcome::Updated => ("updated", None),
         cycle_store::PullOutcome::UpToDate => ("upToDate", None),
@@ -2842,6 +2966,7 @@ pub fn finish_project_deletion(
             tracing::warn!(error = %e, "could not remove the project memory");
         }
     }
+    invalidate_cycle_names_cache();
     Ok(())
 }
 
@@ -5210,5 +5335,50 @@ mod inbox_tests {
 
         assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
         assert!(!settings.inbox_name_migrated);
+    }
+
+    #[test]
+    fn cycle_names_cache_ignores_scan_that_raced_with_invalidation() {
+        let _guard = cycle_names_test_lock();
+        invalidate_cycle_names_cache();
+        let generation = cycle_names_generation();
+        // A mutation invalidates while the scan (started at `generation`) is reading files.
+        invalidate_cycle_names_cache();
+        let stale = HashMap::from([("X".to_string(), "Old".to_string())]);
+        store_cycle_names(generation, vec!["p".into()], &stale);
+        assert!(cycle_names_cache().lock().unwrap().cache.is_none());
+        // An unraced scan is stored.
+        store_cycle_names(cycle_names_generation(), vec!["p".into()], &stale);
+        assert!(cycle_names_cache().lock().unwrap().cache.is_some());
+        invalidate_cycle_names_cache();
+    }
+
+    #[test]
+    fn cycle_names_cache_refreshes_after_ttl_without_invalidation() {
+        let _guard = cycle_names_test_lock();
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        invalidate_cycle_names_cache();
+        let repos = lab.repos();
+        let first = cycle_names_cached(repos);
+        let id = "NOMAD".to_string();
+        assert!(first.contains_key(&id));
+        // Fake a stale entry for the same repo set: it is served while fresh ...
+        {
+            let mut g = cycle_names_cache().lock().unwrap();
+            let entry = g.cache.as_mut().unwrap();
+            entry.names.insert(id.clone(), "Stale".into());
+        }
+        assert_eq!(cycle_names_cached(repos)[&id], "Stale");
+        // ... and rescanned from cycle.yaml once the TTL has passed.
+        {
+            let mut g = cycle_names_cache().lock().unwrap();
+            let entry = g.cache.as_mut().unwrap();
+            entry.loaded_at = std::time::Instant::now()
+                .checked_sub(CYCLE_NAMES_TTL + std::time::Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(cycle_names_cached(repos)[&id], first[&id]);
+        invalidate_cycle_names_cache();
     }
 }

@@ -5,6 +5,7 @@ import type {
   CycleListItem,
   CycleRepoView,
   CycleTasks,
+  JobState,
   MeetingSummary,
   OutboxState,
   QueueState,
@@ -84,11 +85,23 @@ export function useRecordingLevels(active = true): RecordingLevels {
   return active ? levels : idleLevels;
 }
 
+/** Canonical signature of `(meetingId, state)` pairs in a queue snapshot, ignoring progress/ETA/messages. */
+export function queueJobStatesSignature(queue: QueueState): string {
+  return queue.jobs
+    .map((j) => `${j.meetingId}:${j.state}`)
+    .sort()
+    .join("|");
+}
+
 export function useMeetings(): { meetings: MeetingSummary[]; reload: () => void } {
   const backend = useBackend();
   const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
+  const meetingsJobMapRef = useRef<Map<string, JobState | null> | null>(null);
   const reload = useCallback(() => {
-    void backend.listMeetings().then(setMeetings);
+    void backend.listMeetings().then((list) => {
+      meetingsJobMapRef.current = new Map(list.map((m) => [m.id, m.job ?? null]));
+      setMeetings(list);
+    });
   }, [backend]);
   useEffect(() => {
     reload();
@@ -96,15 +109,38 @@ export function useMeetings(): { meetings: MeetingSummary[]; reload: () => void 
     let cancelled = false;
     let offQueue: (() => void) | undefined;
     let offOutbox: (() => void) | undefined;
+    let lastQueueSig: string | null = null;
     void backend.onMeetingsChanged(reload).then((u) => {
       if (cancelled) u();
       else off = u;
     });
-    // The job chip of a meeting follows the queue.
-    void backend.onQueueChanged(reload).then((u) => {
-      if (cancelled) u();
-      else offQueue = u;
-    });
+    // The job chip of a meeting follows the queue, but progress/ETA/message ticks do not change it.
+    void backend
+      .onQueueChanged((q) => {
+        const sig = queueJobStatesSignature(q);
+        if (lastQueueSig === sig) return;
+        const isFirst = lastQueueSig === null;
+        lastQueueSig = sig;
+        const loadedMap = meetingsJobMapRef.current;
+        if (isFirst && loadedMap !== null) {
+          const qMap = new Map(q.jobs.map((j) => [j.meetingId, j.state]));
+          let matchesLoaded = q.jobs.every((j) => loadedMap.get(j.meetingId) === j.state);
+          if (matchesLoaded) {
+            for (const [id, state] of loadedMap) {
+              if (state && state !== "done" && state !== "failed" && qMap.get(id) !== state) {
+                matchesLoaded = false;
+                break;
+              }
+            }
+          }
+          if (matchesLoaded) return;
+        }
+        reload();
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else offQueue = u;
+      });
     // Publish lock, reportUrl, and speaker confirmation warnings follow the outbox.
     void backend.onOutboxChanged(reload).then((u) => {
       if (cancelled) u();

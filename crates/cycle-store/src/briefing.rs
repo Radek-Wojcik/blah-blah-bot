@@ -433,7 +433,7 @@ fn merge_tasks_inner(
         .collect();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut done = Vec::new();
-    for task in meeting {
+    for mut task in meeting {
         if !seen.insert(same_task_key(&task)) {
             continue;
         }
@@ -442,6 +442,12 @@ fn merge_tasks_inner(
             .as_deref()
             .is_some_and(|r| closed_topics.contains(r.trim()))
         {
+            if let Some(n) = task.issue {
+                let issue_key = format!("#{n}");
+                if task.id != issue_key && !task.aliases.contains(&issue_key) {
+                    task.aliases.push(issue_key);
+                }
+            }
             done.push(task);
             continue;
         }
@@ -464,7 +470,15 @@ fn merge_tasks_inner(
                         issue.meeting = task.meeting;
                     }
                 }
-                None if closed_issues.map_or(issues_known, |c| c.contains(&n)) => done.push(task),
+                None if closed_issues.map_or(issues_known, |c| c.contains(&n)) => {
+                    // Keep the `#N` key in aliases so local ticks written under `#N` still match
+                    // after the issue closes and the task is represented by its meeting item.
+                    let issue_key = format!("#{n}");
+                    if task.id != issue_key && !task.aliases.contains(&issue_key) {
+                        task.aliases.push(issue_key);
+                    }
+                    done.push(task);
+                }
                 None => open.push(task),
             },
             None => open.push(task),
@@ -1193,5 +1207,10 @@ mod tests {
         assert_eq!(merged.open[0].id, "2026-12-10-2/i1");
         assert_eq!(merged.done.len(), 1);
         assert_eq!(merged.done[0].id, "2026-11-06/i1");
+        assert!(
+            merged.done[0].aliases.contains(&"#2".to_string()),
+            "closed meeting task must retain #N alias: {:?}",
+            merged.done[0].aliases
+        );
     }
 }

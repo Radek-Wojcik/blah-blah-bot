@@ -291,6 +291,7 @@ fn lab_inner(
         move || RunnerSettings {
             worker: WorkerConfig {
                 uv_cache_dir: None,
+                uv_python_dir: None,
                 uv: PathBuf::from("uv-is-not-used"),
                 worker_dir: PathBuf::from("worker"),
                 env_dir: PathBuf::from("env"),

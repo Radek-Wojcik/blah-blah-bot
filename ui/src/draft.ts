@@ -240,6 +240,7 @@ export function describeLayout(draft: Draft): string {
 // ----- "Show all" section modal filtering, sorting, and pagination -----------------------
 
 export const SHOW_ALL_PAGE_SIZE = 50;
+export const MEETINGS_DROPDOWN_CHUNK_SIZE = 40;
 
 export type ShowAllSort = "default" | "tag" | "date" | "meeting";
 

@@ -527,7 +527,9 @@ pub fn build_briefing_scoped(
     let mut pull = None;
     let mut pull_error = None;
     if refresh && has_git_remote {
-        match located.repo.pull_rebase() {
+        let pulled = located.repo.pull_rebase();
+        cycles::invalidate_cycle_names_cache();
+        match pulled {
             Ok(report) => {
                 if let PullOutcome::Failed(why) = &report.outcome {
                     pull_error = Some(why.clone());
@@ -618,10 +620,37 @@ pub fn build_briefing_scoped(
     })
 }
 
+/// Start of a UTC calendar date (`YYYY-MM-DD 00:00:00 UTC`) in Unix milliseconds.
+fn utc_date_start_ms(date: &str) -> Option<i64> {
+    if !cycle_store::time::is_iso_date(date) {
+        return None;
+    }
+    let y: i64 = date[0..4].parse().ok()?;
+    let m: i64 = date[5..7].parse().ok()?;
+    let d: i64 = date[8..10].parse().ok()?;
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days.checked_mul(86_400_000)
+}
+
 /// Applies local `task_completions` records to a built briefing: moves ticked open tasks into
-/// `done` and attaches `closed_by_meeting` where present. A done task whose deciding row is older
-/// than `boundary_ms` (see `latest_processed_start_ms`) is marked `archived`; tasks without a row
-/// have no known date and are never archived.
+/// `done` and attaches `closed_by_meeting` where present.
+///
+/// Archiving rule:
+/// * Done ticks made BEFORE the start of the latest recording that has been processed
+///   (`updated_unix_ms < boundary_ms`) are archived after it is processed.
+/// * Ticks made while a recording runs (or after it starts, `updated_unix_ms >= boundary_ms`)
+///   belong to that period and get archived once a LATER recording is processed.
+/// * Done tasks without a local completion row (closed externally on GitHub, by a closed topic
+///   or by a status proposal) are NEVER archived here. The briefing has no close time for them,
+///   and the only date at hand (the meeting a task was raised in, a local calendar day) says
+///   nothing about when it was closed, nor can it be compared safely with a UTC instant.
+///   Known limitation: such tasks stay in the recently done list.
+/// * An explicit `done == false` row (reopened task) is never archived.
 pub fn apply_task_completions(
     briefing: &mut Briefing,
     completions: &[store::TaskCompletion],
@@ -631,18 +660,24 @@ pub fn apply_task_completions(
         return;
     }
     // Every row counts, ticked or not: unticking a task under the id it has now must win over
-    // an older tick under another key it is known by (its draft key).
+    // an older tick under another key it is known by (its draft key or `#N`).
     let by_key: std::collections::HashMap<&str, &store::TaskCompletion> = completions
         .iter()
         .map(|c| (c.task_key.as_str(), c))
         .collect();
 
-    // A task is ticked under its id or under any other key it is known by; the newest row of
-    // those keys decides (on equal timestamps the task's current id beats an alias), and a row
-    // with `done == false` leaves the task open.
-    let tick = |task: &BriefingTask| {
+    // A task is ticked under its id, any alias in `keys`, or `#<issue>` when backed by a GitHub
+    // issue; the newest row of those keys decides (on equal timestamps the task's current id
+    // beats an alias), and a row with `done == false` leaves the task open.
+    // `#N` is looked up only for tasks that are already done (`with_issue`): on a fresh open
+    // task `issue` may come from `relates_to` alone, and a stale tick of `#N` must not close it.
+    let tick = |task: &BriefingTask, with_issue: bool| {
+        let issue_key = with_issue
+            .then(|| task.issue.map(|n| format!("#{n}")))
+            .flatten();
         std::iter::once(task.id.as_str())
             .chain(task.keys.iter().map(String::as_str))
+            .chain(issue_key.as_deref())
             .filter_map(|k| by_key.get(k).copied())
             .max_by_key(|c| (c.updated_unix_ms, c.task_key == task.id))
             .filter(|c| c.done)
@@ -652,7 +687,7 @@ pub fn apply_task_completions(
         |c: &store::TaskCompletion| boundary_ms.is_some_and(|b| c.updated_unix_ms < b);
 
     for task in &mut briefing.done {
-        if let Some(c) = tick(task) {
+        if let Some(c) = tick(task, true) {
             if task.closed_by_meeting.is_none() {
                 task.closed_by_meeting = c.closed_by_meeting.clone();
             }
@@ -663,7 +698,7 @@ pub fn apply_task_completions(
     for group in &mut briefing.groups {
         let mut remaining = Vec::with_capacity(group.tasks.len());
         for mut task in std::mem::take(&mut group.tasks) {
-            if let Some(c) = tick(&task) {
+            if let Some(c) = tick(&task, false) {
                 task.closed_by_meeting = c.closed_by_meeting.clone();
                 task.archived = is_archived(c);
                 briefing.done.push(task);
@@ -888,14 +923,139 @@ pub struct LocalDraftFile {
     pub started_unix_ms: i64,
 }
 
-/// The start of the newest processed meeting among `files` (one whose `work/draft.json` exists):
-/// done tasks older than it are archived. `None` when no meeting was processed.
+/// The start of the newest processed recording among `files` (one whose `work/draft.json`
+/// exists): done ticks made BEFORE this timestamp are archived after the recording is processed,
+/// while ticks made while the recording runs (at or after its start) belong to that period and
+/// are archived once a LATER recording is processed. `None` when no local meeting was processed.
+///
+/// For continuation recordings that have finished reprocessing (`needs_reprocess == false`),
+/// `started_unix_ms` is advanced to the latest continuation start by [`apply_continuation_starts`].
 pub fn latest_processed_start_ms(files: &[LocalDraftFile]) -> Option<i64> {
     files
         .iter()
         .filter(|f| f.file.is_file())
         .map(|f| f.started_unix_ms)
         .max()
+}
+
+/// The start instant (Unix ms) encoded in a meeting id `YYYYMMDD-HHMMSS` (UTC, see
+/// `recording::meeting_id`), or `None` when `id` is not in that form.
+fn meeting_id_start_ms(id: &str) -> Option<i64> {
+    let b = id.as_bytes();
+    if b.len() != 15
+        || b[8] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let date = format!("{}-{}-{}", &id[0..4], &id[4..6], &id[6..8]);
+    let hour: i64 = id[9..11].parse().ok()?;
+    let min: i64 = id[11..13].parse().ok()?;
+    let sec: i64 = id[13..15].parse().ok()?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    utc_date_start_ms(&date)?.checked_add((hour * 3600 + min * 60 + sec) * 1000)
+}
+
+/// The start of the newest meeting that exists only in the cycle repository
+/// (`<folder>/meeting.json`; one whose id is in `local_ids` is covered by the local files and
+/// skipped), or `None` when there is none. `draft.date` is a LOCAL calendar day, so it is not a
+/// usable instant; the start is read from the meeting id (`YYYYMMDD-HHMMSS`, UTC) and only a
+/// meeting with an id of another form falls back to the start of its date in UTC. A candidate
+/// later than `now_ms` (east of UTC, or a wrong clock) is ignored, never clamped to now.
+pub fn latest_repo_meeting_start_ms(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    local_ids: &std::collections::HashSet<&str>,
+    now_ms: i64,
+) -> Option<i64> {
+    let located = cycles::locate(repos, cycle_id).ok().flatten()?;
+    let meetings_dir = match located
+        .entry
+        .cycle
+        .as_ref()
+        .and_then(|c| c.targets.github.as_ref())
+    {
+        Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id).ok()?,
+        None => located.repo.meetings_dir(cycle_id).ok()?,
+    };
+    let entries = std::fs::read_dir(meetings_dir).ok()?;
+    let mut latest: Option<i64> = None;
+    for entry in entries.flatten() {
+        let file = entry.path().join("meeting.json");
+        if !file.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(draft) = Draft::from_json_str(&text) else {
+            continue;
+        };
+        if local_ids.contains(draft.meeting_id.as_str()) {
+            continue;
+        }
+        let Some(ms) =
+            meeting_id_start_ms(&draft.meeting_id).or_else(|| utc_date_start_ms(&draft.date))
+        else {
+            continue;
+        };
+        if ms > now_ms {
+            continue;
+        }
+        latest = Some(latest.map_or(ms, |cur| cur.max(ms)));
+    }
+    latest
+}
+
+/// The instant before which done ticks are archived: the newest of the local processed meetings
+/// (clamped to now, a meeting dated in the future by a wrong clock must not archive what is
+/// ticked now) and the repository-only meetings (see [`latest_repo_meeting_start_ms`]).
+pub fn archive_boundary_ms(
+    files: &[LocalDraftFile],
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    let local_ids: std::collections::HashSet<&str> = files
+        .iter()
+        .filter(|f| f.file.is_file())
+        .map(|f| f.meeting_id.as_str())
+        .collect();
+    latest_processed_start_ms(files)
+        .map(|b| b.min(now_ms))
+        .into_iter()
+        .chain(latest_repo_meeting_start_ms(
+            repos, cycle_id, &local_ids, now_ms,
+        ))
+        .max()
+}
+
+/// Advances each meeting's `started_unix_ms` to its latest continuation start when the
+/// continuation has already been processed (`needs_reprocess == false`). A meeting that waits
+/// to be reprocessed uses the start of its previous continuation (the newest processed one),
+/// or keeps its original start when there is none, so the boundary never moves back and ticks
+/// made before the continuation stay visible until reprocessing finishes.
+pub fn apply_continuation_starts(store: &store::Store, files: &mut [LocalDraftFile]) {
+    for f in files {
+        let pending = store
+            .meeting_needs_reprocess(&f.meeting_id)
+            .unwrap_or(false);
+        let cont = if pending {
+            store.previous_continuation_start_ms(&f.meeting_id)
+        } else {
+            store.latest_continuation_start_ms(&f.meeting_id)
+        };
+        if let Ok(Some(cont_ms)) = cont {
+            if cont_ms > f.started_unix_ms {
+                f.started_unix_ms = cont_ms;
+            }
+        }
+    }
 }
 
 /// Fills `skip_tasks` of `files` from the store.
@@ -970,6 +1130,7 @@ pub async fn get_briefing(
                     let meetings = s.list_meetings_by_cycle(&cycle_id)?;
                     let mut files = local_draft_files(&root, &meetings);
                     mark_skip_tasks(s, &mut files);
+                    apply_continuation_starts(s, &mut files);
                     Ok::<_, store::StoreError>(files)
                 })
                 .ok()
@@ -986,10 +1147,7 @@ pub async fn get_briefing(
             Some(o) => TaskScope::Owner(o.as_deref()),
             None => TaskScope::All,
         };
-        // A meeting dated in the future (a wrong clock) must not archive what is ticked now.
-        let boundary_ms = latest_processed_start_ms(&draft_files)
-            .map(|b| b.min(i64::try_from(now_unix_ms()).unwrap_or(i64::MAX)));
-        build_briefing_scoped(
+        let result = build_briefing_scoped(
             source.as_ref(),
             &repos,
             &id,
@@ -997,8 +1155,11 @@ pub async fn get_briefing(
             now_unix_ms(),
             LocalDrafts::Files(&draft_files),
             scope,
-        )
-        .map(|b| (b, boundary_ms))
+        )?;
+        // After the build: a refresh pulls first and may bring repository-only meetings.
+        let now_ms = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+        let boundary_ms = archive_boundary_ms(&draft_files, &repos, &id, now_ms);
+        Ok::<_, IpcError>((result, boundary_ms))
     })
     .await
     .map_err(|e| crate::ipc::background_task_error(&e))??;
@@ -1576,10 +1737,11 @@ mod tests {
         apply_task_completions(&mut b, &[row(2000)], Some(2000));
         assert!(!b.done[0].archived);
 
-        // An entry that is done without a local row has no date and is never archived.
+        // An entry that is done without a local row and without a meeting date is never archived.
         let mut b = base;
         let mut orphan = b.groups[0].tasks[0].clone();
         orphan.id = "#99".into();
+        orphan.issue = Some(99);
         orphan.keys.clear();
         b.done.push(orphan);
         apply_task_completions(&mut b, &[row(1000)], Some(2000));
@@ -1587,6 +1749,55 @@ mod tests {
             b.done.iter().map(|t| (t.id.as_str(), t.archived)).collect();
         assert!(archived.contains(&("#99", false)), "{archived:?}");
         assert!(archived.contains(&(task_id.as_str(), true)), "{archived:?}");
+    }
+
+    #[test]
+    fn issue_key_only_closes_done_entries_and_reopened_or_dateless_rows_are_not_archived() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let base = build_briefing(&FixedSource, lab.repos(), "NOMAD", false, NOW_MS).unwrap();
+        let row = |key: &str, done: bool, at: i64| store::TaskCompletion {
+            cycle_id: "NOMAD".into(),
+            task_key: key.into(),
+            done,
+            closed_by_meeting: None,
+            updated_unix_ms: at,
+        };
+
+        // A fresh open task that only relates to #5 is not closed by a stale tick of "#5".
+        let mut b = base.clone();
+        b.groups[0].tasks[0].issue = Some(5);
+        apply_task_completions(&mut b, &[row("#5", true, 1000)], Some(2000));
+        assert_eq!(b.open_count, 1);
+        assert!(b.done.is_empty());
+
+        // An entry that is already done and backed by #5 does take the "#5" tick.
+        let mut b = base.clone();
+        let mut done = b.groups[0].tasks[0].clone();
+        done.id = "2026-11-06/i9".into();
+        done.issue = Some(5);
+        done.meeting = Some("2026-11-06".into());
+        b.done.push(done.clone());
+        apply_task_completions(&mut b, &[row("#5", true, 1000)], Some(2000));
+        assert!(b.done[0].archived);
+
+        // An explicit reopened row (stale cache still lists the task as done) is not archived.
+        let mut b = base.clone();
+        b.done.push(done.clone());
+        apply_task_completions(
+            &mut b,
+            &[row("#5", true, 500), row("2026-11-06/i9", false, 1500)],
+            Some(2000),
+        );
+        assert!(!b.done[0].archived);
+
+        // A done entry without any row is never archived by its creation date (it may have been
+        // closed after the newest meeting, or belong to it).
+        let mut b = base;
+        b.done.push(done);
+        apply_task_completions(&mut b, &[row("other", true, 1000)], Some(2000));
+        assert!(!b.done[0].archived);
     }
 
     #[test]
@@ -2525,5 +2736,496 @@ mod tests {
         assert_eq!(b4.open_count, 0);
         assert_eq!(b4.done.len(), 1);
         assert_eq!(b4.done[0].id, task_id);
+    }
+
+    #[test]
+    fn owner_scenario_unpublished_drafts_and_reprocess_archives_old_done_tasks() {
+        const T1: i64 = 1_794_500_000_000;
+        const T_CLOSE: i64 = T1 + 60_000;
+        const T2: i64 = T_CLOSE + 60_000;
+
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let recordings = lab.dir.path().join("recordings");
+
+        let register_meeting = |id: &str, started: i64, state: store::MeetingState| {
+            lab.store
+                .create_meeting(&store::Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: started,
+                    duration_ms: None,
+                    state,
+                    dir: id.into(),
+                })
+                .unwrap();
+            lab.store
+                .set_report_settings(
+                    id,
+                    &store::ReportSettings {
+                        cycle_id: Some("NOMAD".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        let write_draft = |id: &str, draft: &Draft| {
+            let work = recordings.join(id).join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(
+                work.join(queue::draft::DRAFT_FILE),
+                serde_json::to_vec(&draft.to_value()).unwrap(),
+            )
+            .unwrap();
+        };
+        let load_briefing = || {
+            let meetings = lab.store.list_meetings_by_cycle("NOMAD").unwrap();
+            let mut files = local_draft_files(&recordings, &meetings);
+            mark_skip_tasks(&lab.store, &mut files);
+            apply_continuation_starts(&lab.store, &mut files);
+            let boundary_ms = archive_boundary_ms(&files, lab.repos(), "NOMAD", NOW_MS as i64);
+            let mut b = build_briefing_with(
+                &source_of(lab.repos().to_vec()),
+                lab.repos(),
+                "NOMAD",
+                false,
+                NOW_MS,
+                LocalDrafts::Files(&files),
+            )
+            .unwrap();
+            let completions = lab.store.list_task_completion_rows("NOMAD").unwrap();
+            apply_task_completions(&mut b, &completions, boundary_ms);
+            b
+        };
+
+        // Recording 1 finishes with 7 tasks.
+        register_meeting("m1", T1, store::MeetingState::Stopped);
+        let rec1_items: Vec<_> = (1..=7)
+            .map(|i| fx::task(&format!("i00{i}"), &format!("Task {i}"), Some("alex"), None))
+            .collect();
+        let rec1 = local_draft("m1", "2026-11-12", rec1_items, vec![]);
+        write_draft("m1", &rec1);
+
+        // Owner closes 5 tasks at T_close.
+        for i in 1..=5 {
+            lab.store
+                .set_task_done("NOMAD", &format!("draft:m1/i00{i}"), true, None, T_CLOSE)
+                .unwrap();
+        }
+
+        // Recording 2 starts later: while recording, briefing shows 2 open + 5 non-archived done.
+        register_meeting("m2", T2, store::MeetingState::Recording);
+        let while_recording = load_briefing();
+        assert_eq!(while_recording.open_count, 2);
+        assert_eq!(
+            while_recording.done.iter().filter(|t| !t.archived).count(),
+            5,
+            "5 closed tasks stay visible while recording 2 runs"
+        );
+        assert_eq!(
+            while_recording.done.iter().filter(|t| t.archived).count(),
+            0
+        );
+
+        // Recording 2 stops and is processed with 1 new task.
+        lab.store
+            .set_meeting_state("m2", store::MeetingState::Stopped, Some(30_000))
+            .unwrap();
+        let rec2 = local_draft(
+            "m2",
+            "2026-11-12",
+            vec![fx::task("i001", "New task from rec 2", Some("sam"), None)],
+            vec![],
+        );
+        write_draft("m2", &rec2);
+
+        let after_process = load_briefing();
+        assert_eq!(after_process.open_count, 3);
+        assert_eq!(
+            after_process.done.iter().filter(|t| !t.archived).count(),
+            0,
+            "zero non-archived done after rec 2 is processed"
+        );
+        assert_eq!(after_process.done.iter().filter(|t| t.archived).count(), 5);
+
+        // Reprocess recording 2 (item id renumbered) and remap ticks.
+        let rec2_reprocessed = local_draft(
+            "m2",
+            "2026-11-12",
+            vec![fx::task("i002", "New task from rec 2", Some("sam"), None)],
+            vec![],
+        );
+        crate::draft_commands::remap_unpublished_draft_ticks(
+            lab.repos(),
+            Some(&rec2),
+            &rec2_reprocessed,
+            |c, p, m| {
+                lab.store
+                    .remap_task_completions(c, p, m)
+                    .map_err(Into::into)
+            },
+        );
+        write_draft("m2", &rec2_reprocessed);
+
+        let after_reprocess = load_briefing();
+        assert_eq!(after_reprocess.open_count, 3);
+        assert_eq!(
+            after_reprocess.done.iter().filter(|t| !t.archived).count(),
+            0
+        );
+        assert_eq!(
+            after_reprocess.done.iter().filter(|t| t.archived).count(),
+            5
+        );
+    }
+
+    #[test]
+    fn continuation_recording_advances_boundary_only_after_reprocess() {
+        const T1: i64 = 1_794_500_000_000;
+        const T_CLOSE: i64 = T1 + 60_000;
+        const T_CONT: i64 = T_CLOSE + 60_000;
+        const T_DURING_CONT: i64 = T_CONT + 5_000;
+
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        set_people(&lab.repo());
+        let recordings = lab.dir.path().join("recordings");
+
+        lab.store
+            .create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Standup".into(),
+                started_unix_ms: T1,
+                duration_ms: Some(30_000),
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        lab.store
+            .set_report_settings(
+                "m1",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let write_draft = |draft: &Draft| {
+            let work = recordings.join("m1").join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(
+                work.join(queue::draft::DRAFT_FILE),
+                serde_json::to_vec(&draft.to_value()).unwrap(),
+            )
+            .unwrap();
+        };
+        let draft1 = local_draft(
+            "m1",
+            "2026-11-12",
+            vec![
+                fx::task("i001", "Task 1", Some("alex"), None),
+                fx::task("i002", "Task 2", Some("alex"), None),
+                fx::task("i003", "Task 3", Some("sam"), None),
+            ],
+            vec![],
+        );
+        write_draft(&draft1);
+
+        // Close two tasks after initial processing, before continuation.
+        lab.store
+            .set_task_done("NOMAD", "draft:m1/i001", true, None, T_CLOSE)
+            .unwrap();
+        lab.store
+            .set_task_done("NOMAD", "draft:m1/i002", true, None, T_CLOSE)
+            .unwrap();
+
+        // User continues m1 at T_CONT, stops, and m1 awaits reprocessing.
+        lab.store.add_continuation("m1", 30_000.0, T_CONT).unwrap();
+        lab.store.set_meeting_needs_reprocess("m1", true).unwrap();
+
+        let load_briefing = || {
+            let meetings = lab.store.list_meetings_by_cycle("NOMAD").unwrap();
+            let mut files = local_draft_files(&recordings, &meetings);
+            mark_skip_tasks(&lab.store, &mut files);
+            apply_continuation_starts(&lab.store, &mut files);
+            let boundary_ms = archive_boundary_ms(&files, lab.repos(), "NOMAD", NOW_MS as i64);
+            let mut b = build_briefing_with(
+                &source_of(lab.repos().to_vec()),
+                lab.repos(),
+                "NOMAD",
+                false,
+                NOW_MS,
+                LocalDrafts::Files(&files),
+            )
+            .unwrap();
+            let completions = lab.store.list_task_completion_rows("NOMAD").unwrap();
+            apply_task_completions(&mut b, &completions, boundary_ms);
+            b
+        };
+
+        // While awaiting reprocess, boundary is still T1 so tasks closed before T_CONT stay visible.
+        let before_reprocess = load_briefing();
+        assert_eq!(before_reprocess.open_count, 1);
+        assert_eq!(
+            before_reprocess.done.iter().filter(|t| !t.archived).count(),
+            2
+        );
+
+        // Tick task 3 during the continuation period (at or after T_CONT).
+        lab.store
+            .set_task_done("NOMAD", "draft:m1/i003", true, None, T_DURING_CONT)
+            .unwrap();
+
+        // Continuation is reprocessed: needs_reprocess becomes false, draft gains a 4th task.
+        lab.store.set_meeting_needs_reprocess("m1", false).unwrap();
+        let draft2 = local_draft(
+            "m1",
+            "2026-11-12",
+            vec![
+                fx::task("i001", "Task 1", Some("alex"), None),
+                fx::task("i002", "Task 2", Some("alex"), None),
+                fx::task("i003", "Task 3", Some("sam"), None),
+                fx::task("i004", "Task 4", Some("sam"), None),
+            ],
+            vec![],
+        );
+        write_draft(&draft2);
+
+        let after_reprocess = load_briefing();
+        assert_eq!(after_reprocess.open_count, 1);
+        assert_eq!(
+            after_reprocess.done.iter().filter(|t| t.archived).count(),
+            2,
+            "tasks ticked before continuation start are archived"
+        );
+        let recent: Vec<&str> = after_reprocess
+            .done
+            .iter()
+            .filter(|t| !t.archived)
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(
+            recent,
+            ["draft:m1/i003"],
+            "task ticked during continuation stays visible until a later recording is processed"
+        );
+    }
+
+    /// Rewrites the `meeting_id` of the `meeting.json` in `folder`.
+    fn set_repo_meeting_id(repo: &Repo, folder: &str, meeting_id: &str) {
+        let file = repo
+            .meetings_dir("NOMAD")
+            .unwrap()
+            .join(folder)
+            .join("meeting.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        doc["meeting_id"] = json!(meeting_id);
+        std::fs::write(&file, doc.to_string()).unwrap();
+    }
+
+    #[test]
+    fn meeting_id_start_ms_reads_the_utc_instant_of_a_meeting_id() {
+        // 2026-11-12 22:30:15 UTC.
+        let day = utc_date_start_ms("2026-11-12").unwrap();
+        assert_eq!(
+            meeting_id_start_ms("20261112-223015"),
+            Some(day + (22 * 3600 + 30 * 60 + 15) * 1000)
+        );
+        for bad in [
+            "m-2026-11-12",
+            "20261112-246015",
+            "20261312-000000",
+            "20261112_223015",
+        ] {
+            assert_eq!(meeting_id_start_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn repo_only_meeting_advances_the_boundary_by_its_own_start_not_by_closed_topics() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+
+        write_meeting(
+            &repo,
+            "2026-11-06",
+            &[
+                ("i1", "Closed by topic", Some("alex"), None, Some("t1")),
+                ("i2", "Ticked before next meeting", Some("sam"), None, None),
+            ],
+        );
+        set_repo_meeting_id(&repo, "2026-11-06", "20261106-090000");
+        repo.save_topics(
+            "NOMAD",
+            &[Topic {
+                id: "t1".into(),
+                text: "Topic 1".into(),
+                status: TopicStatus::Closed,
+                opened_in: "2026-11-01".into(),
+                closed_in: Some("2026-11-06".into()),
+            }],
+        )
+        .unwrap();
+        // Meeting 2 exists only in the repo (no local work/draft.json).
+        write_meeting(
+            &repo,
+            "2026-11-13",
+            &[("i1", "New task", Some("alex"), None, None)],
+        );
+        set_repo_meeting_id(&repo, "2026-11-13", "20261113-080000");
+
+        let boundary = archive_boundary_ms(&[], lab.repos(), "NOMAD", NOW_MS as i64);
+        assert_eq!(boundary, meeting_id_start_ms("20261113-080000"));
+
+        let tick_nov_7 = utc_date_start_ms("2026-11-07").unwrap() + 3_600_000;
+        lab.store
+            .set_task_done("NOMAD", "2026-11-06/i2", true, None, tick_nov_7)
+            .unwrap();
+        let mut b = build_briefing(
+            &source_of(lab.repos().to_vec()),
+            lab.repos(),
+            "NOMAD",
+            false,
+            NOW_MS,
+        )
+        .unwrap();
+        let rows = lab.store.list_task_completion_rows("NOMAD").unwrap();
+        apply_task_completions(&mut b, &rows, boundary);
+        assert_eq!(b.open_count, 1);
+        let ticked = b.done.iter().find(|t| t.id == "2026-11-06/i2").unwrap();
+        assert!(ticked.archived, "{:?}", b.done);
+        // Known limitation: done tasks without a local row (closed topic) are not archived.
+        let topic_closed = b.done.iter().find(|t| t.id == "2026-11-06/i1").unwrap();
+        assert!(!topic_closed.archived);
+    }
+
+    #[test]
+    fn boundary_east_of_utc_uses_the_real_start_and_ignores_future_candidates() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        set_people(&repo);
+        let recordings = lab.dir.path().join("recordings");
+
+        // Local meeting at 2026-11-12 22:30 UTC = 2026-11-13 00:30 in UTC+2: its draft date
+        // (a local day) is "2026-11-13", so 00:00 UTC of that date is still in the future.
+        let started = meeting_id_start_ms("20261112-223000").unwrap();
+        let now = started + 30 * 60_000; // 23:00 UTC, before UTC midnight.
+        lab.store
+            .create_meeting(&store::Meeting {
+                id: "20261112-223000".into(),
+                title: "m".into(),
+                started_unix_ms: started,
+                duration_ms: Some(1000),
+                state: store::MeetingState::Stopped,
+                dir: "20261112-223000".into(),
+            })
+            .unwrap();
+        lab.store
+            .set_report_settings(
+                "20261112-223000",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let work = recordings.join("20261112-223000").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(queue::draft::DRAFT_FILE), "{}").unwrap();
+        // The same meeting is published in the repo, with the local date in `date`.
+        write_meeting(
+            &repo,
+            "2026-11-13",
+            &[("i1", "T", Some("alex"), None, None)],
+        );
+        set_repo_meeting_id(&repo, "2026-11-13", "20261112-223000");
+
+        let meetings = lab.store.list_meetings_by_cycle("NOMAD").unwrap();
+        let files = local_draft_files(&recordings, &meetings);
+        // The repo copy is covered by the local file: the boundary is the real start, not now
+        // and not 00:00 UTC of the local date.
+        assert_eq!(
+            archive_boundary_ms(&files, lab.repos(), "NOMAD", now),
+            Some(started)
+        );
+
+        // A repo-only meeting whose start lies in the future is ignored, not clamped to now.
+        write_meeting(
+            &repo,
+            "2026-11-14",
+            &[("i1", "F", Some("alex"), None, None)],
+        );
+        set_repo_meeting_id(&repo, "2026-11-14", "20261113-120000");
+        assert_eq!(
+            archive_boundary_ms(&files, lab.repos(), "NOMAD", now),
+            Some(started)
+        );
+        // Without the local file the same repo meeting counts, by its id-derived start.
+        assert_eq!(
+            archive_boundary_ms(&[], lab.repos(), "NOMAD", now),
+            Some(started)
+        );
+        // A tick made after the meeting start is therefore not archived.
+        let mut b = build_briefing(
+            &source_of(lab.repos().to_vec()),
+            lab.repos(),
+            "NOMAD",
+            false,
+            NOW_MS,
+        )
+        .unwrap();
+        let task = b.groups[0].tasks[0].id.clone();
+        lab.store
+            .set_task_done("NOMAD", &task, true, None, now - 60_000)
+            .unwrap();
+        let rows = lab.store.list_task_completion_rows("NOMAD").unwrap();
+        apply_task_completions(
+            &mut b,
+            &rows,
+            archive_boundary_ms(&files, lab.repos(), "NOMAD", now),
+        );
+        assert!(b.done.iter().all(|t| !t.archived), "{:?}", b.done);
+    }
+
+    #[test]
+    fn second_continuation_awaiting_reprocess_keeps_the_previous_continuation_start() {
+        let lab = Lab::new();
+        let recordings = lab.dir.path().join("recordings");
+        let (t1, t_c1, t_c2) = (1_794_500_000_000_i64, 1_794_500_100_000, 1_794_500_200_000);
+        let meeting = store::Meeting {
+            id: "m1".into(),
+            title: "m1".into(),
+            started_unix_ms: t1,
+            duration_ms: Some(1000),
+            state: store::MeetingState::Stopped,
+            dir: "m1".into(),
+        };
+        lab.store.create_meeting(&meeting).unwrap();
+        let work = recordings.join("m1").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(queue::draft::DRAFT_FILE), "{}").unwrap();
+        lab.store.add_continuation("m1", 1000.0, t_c1).unwrap();
+        let start_ms = |lab: &Lab| {
+            let mut files = local_draft_files(&recordings, std::slice::from_ref(&meeting));
+            apply_continuation_starts(&lab.store, &mut files);
+            files[0].started_unix_ms
+        };
+        // First continuation pending: the original start.
+        lab.store.set_meeting_needs_reprocess("m1", true).unwrap();
+        assert_eq!(start_ms(&lab), t1);
+        // First continuation processed.
+        lab.store.set_meeting_needs_reprocess("m1", false).unwrap();
+        assert_eq!(start_ms(&lab), t_c1);
+        // Second continuation recorded, awaiting reprocess: the boundary does not regress.
+        lab.store.add_continuation("m1", 2000.0, t_c2).unwrap();
+        lab.store.set_meeting_needs_reprocess("m1", true).unwrap();
+        assert_eq!(start_ms(&lab), t_c1);
+        lab.store.set_meeting_needs_reprocess("m1", false).unwrap();
+        assert_eq!(start_ms(&lab), t_c2);
     }
 }

@@ -302,6 +302,11 @@ fn uv_cache_dir_for(local_data_dir: &Path) -> PathBuf {
     local_data_dir.join("uv-cache")
 }
 
+/// Dedicated `uv` managed Python installation folder under Local AppData (never `%TEMP%`).
+pub(crate) fn uv_python_dir_for(local_data_dir: &Path) -> PathBuf {
+    local_data_dir.join("uv-python")
+}
+
 // ----- GPU gate with live settings -----------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,20 +524,15 @@ impl ProcessingHooks for TauriProcessingHooks {
 
     fn on_reduce_completed(&self, meeting_id: &str) {
         if let Some(state) = self.0.try_state::<crate::state::AppState>() {
-            match crate::briefing::auto_close_covered_topics(&state, meeting_id) {
-                Ok(closed) if !closed.is_empty() => {
-                    if let Err(e) = self.0.emit(crate::cycle_commands::EVENT_CYCLES, ()) {
-                        tracing::warn!(error = %e, "could not emit the projects change");
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        meeting = %meeting_id,
-                        error = %e,
-                        "automatic topic closing failed"
-                    );
-                }
+            if let Err(e) = crate::briefing::auto_close_covered_topics(&state, meeting_id) {
+                tracing::warn!(
+                    meeting = %meeting_id,
+                    error = %e,
+                    "automatic topic closing failed"
+                );
+            }
+            if let Err(e) = self.0.emit(crate::cycle_commands::EVENT_CYCLES, ()) {
+                tracing::warn!(error = %e, "could not emit the projects change");
             }
             state.publishing().draft_completed(meeting_id);
             if let Err(e) = crate::local_export::auto_export_if_enabled(&state, meeting_id) {
@@ -679,6 +679,9 @@ impl Processing {
         speaker_threshold: impl Fn() -> f32 + Send + Sync + 'static,
     ) -> Arc<Self> {
         let resource_dir = app.path().resource_dir().ok();
+        tauri::Listener::listen(&app, crate::cycle_commands::EVENT_CYCLES, |_| {
+            crate::cycles::invalidate_cycle_names_cache();
+        });
         Self::new_with_hooks(
             Arc::new(TauriProcessingHooks(app)),
             store,
@@ -717,6 +720,7 @@ impl Processing {
             let settings = settings.clone();
             let env_dir = env_dir.clone();
             let uv_cache_dir = uv_cache_dir.clone();
+            let uv_python_dir = uv_python_dir_for(local_data_dir);
             let resource_dir = resource_dir.clone();
             let meeting_root = meeting_root.clone();
             move || {
@@ -727,6 +731,7 @@ impl Processing {
                         &s,
                         &env_dir,
                         &uv_cache_dir,
+                        &uv_python_dir,
                         resource_dir.as_deref(),
                         None,
                     ),
@@ -1047,6 +1052,7 @@ impl Processing {
             &s,
             &self.env_dir,
             &self.uv_cache_dir,
+            &uv_python_dir_for(&self.local_data_dir),
             self.resource_dir.as_deref(),
             None,
         )
@@ -1071,6 +1077,10 @@ impl Processing {
 
     pub(crate) fn uv_cache_dir(&self) -> &Path {
         &self.uv_cache_dir
+    }
+
+    pub(crate) fn uv_python_dir(&self) -> PathBuf {
+        uv_python_dir_for(&self.local_data_dir)
     }
 
     pub(crate) fn resource_dir(&self) -> Option<&Path> {
@@ -2443,10 +2453,7 @@ impl Processing {
         }
         drop(store);
         let cycle_names: HashMap<String, String> = if jobs.iter().any(|(cid, _)| cid.is_some()) {
-            crate::cycles::list_cycles(&(self.cycle_repos)())
-                .into_iter()
-                .map(|c| (c.id, c.name))
-                .collect()
+            crate::cycles::cycle_names_cached(&(self.cycle_repos)())
         } else {
             HashMap::new()
         };
@@ -2624,6 +2631,8 @@ impl Processing {
                 let mut cfg = this.worker_config();
                 cfg.hf_token = secrets::get(secrets::HF_TOKEN);
                 let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let mut last_progress_emit: Option<Instant> = None;
+                const MODEL_PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
                 let result = worker::ensure_environment_cancellable(&cfg, &cancel).and_then(|ok| {
                     if !ok {
                         return Ok(false);
@@ -2633,6 +2642,15 @@ impl Processing {
                             fraction, message, ..
                         } = ev
                         {
+                            let now = Instant::now();
+                            let should_emit = *fraction >= 1.0
+                                || last_progress_emit.is_none_or(|prev| {
+                                    now.duration_since(prev) >= MODEL_PROGRESS_THROTTLE
+                                });
+                            if !should_emit {
+                                return;
+                            }
+                            last_progress_emit = Some(now);
                             this.hooks.emit_models_progress(serde_json::json!({
                                 "key": refs.first().copied().unwrap_or(""),
                                 "fraction": fraction,
@@ -3020,6 +3038,7 @@ fn worker_config(
     s: &ProcessingSettings,
     env_dir: &Path,
     uv_cache_dir: &Path,
+    uv_python_dir: &Path,
     resource_dir: Option<&Path>,
     llm_api_key: Option<worker::Secret>,
 ) -> WorkerConfig {
@@ -3032,6 +3051,7 @@ fn worker_config(
         worker_dir: find_worker_dir(&s.worker_dir, resource_dir),
         env_dir: env_dir.to_path_buf(),
         uv_cache_dir: Some(uv_cache_dir.to_path_buf()),
+        uv_python_dir: Some(uv_python_dir.to_path_buf()),
         models_dir: non_empty(&s.models_dir),
         llama_server: setup::resolve_llama(&s.llama_server_path, &setup::DetectEnv::from_process())
             .path(),
@@ -3559,6 +3579,7 @@ mod tests {
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             uv_cache_dir: None,
+            uv_python_dir: None,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -3861,12 +3882,17 @@ mod tests {
             &ProcessingSettings::default(),
             &env_dir,
             &cache_dir,
+            &uv_python_dir_for(&local),
             Some(&res),
             None,
         );
         assert_eq!(cfg.uv, bundled_uv);
         assert_eq!(cfg.env_dir, local.join("worker-venv"));
         assert_eq!(cfg.uv_cache_dir.as_deref(), Some(cache_dir.as_path()));
+        assert_eq!(
+            cfg.uv_python_dir.as_deref(),
+            Some(local.join("uv-python").as_path())
+        );
     }
 
     #[test]
@@ -6260,5 +6286,118 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("partial reprocess job did not reach Done");
+    }
+
+    #[test]
+    fn queue_state_caches_cycle_names_and_avoids_git_per_call() {
+        struct AllowGate;
+        impl GpuGate for AllowGate {
+            fn check(&self, _stage: Stage) -> GateDecision {
+                GateDecision::Go
+            }
+        }
+        struct OkRunner;
+        impl queue::StageRunner for OkRunner {
+            fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
+                Ok(())
+            }
+        }
+
+        let _cache_guard = crate::cycles::cycle_names_test_lock();
+        let dir = test_tmp::TestDir::new("bug45-queue-state-cache");
+        let repo_dir = dir.join("repo");
+        let repo = cycle_store::Repo::init_local(&repo_dir).unwrap();
+        let cycle = cycle_store::Cycle::new("NOMAD", "Nomad Team");
+        repo.create_cycle(&cycle).unwrap();
+        // Configure a remote so `cycles::list_cycles()` would have called `Repo::state()` -> git.
+        let repo_setting = CycleRepoSetting {
+            id: "r1".into(),
+            path: repo_dir.to_string_lossy().into_owned(),
+            remote: Some("https://example.invalid/nomad.git".into()),
+            kind: crate::settings::RepoKind::Clone,
+            github_repo: None,
+            github_api: None,
+        };
+
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        {
+            let s = store.lock().unwrap();
+            s.create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "Standup".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+            s.set_report_settings(
+                "m1",
+                &store::ReportSettings {
+                    cycle_id: Some("NOMAD".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let proc = Processing::new_for_test_with_repos(
+            store,
+            dir.path(),
+            Arc::new(OkRunner),
+            Arc::new(AllowGate),
+            Arc::new(move || vec![repo_setting.clone()]),
+        );
+        proc.enqueue_only("m1", JobOptions::default()).unwrap();
+        // `enqueue_only` triggers an initial `emit_queue()`, so invalidate right before measuring.
+        crate::cycles::invalidate_cycle_names_cache();
+
+        let misses_before = crate::cycles::cycle_names_miss_count();
+        let first = proc.queue_state().unwrap();
+        assert_eq!(first.jobs[0].project_name.as_deref(), Some("Nomad Team"));
+        let misses_after_first = crate::cycles::cycle_names_miss_count();
+        assert!(
+            misses_after_first > misses_before,
+            "first queue_state should populate the cycle_names cache"
+        );
+
+        // Repeated calls (simulating 250ms ticks) must hit the cache with zero reloads/git spawns.
+        for _ in 0..25 {
+            let q = proc.queue_state().unwrap();
+            assert_eq!(q.jobs[0].project_name.as_deref(), Some("Nomad Team"));
+        }
+        // The cache slot is process-global: a parallel test that mutates a cycle may evict it
+        // once or twice, so allow a few scans, but never one per call.
+        let extra_scans = crate::cycles::cycle_names_miss_count() - misses_after_first;
+        assert!(
+            extra_scans <= 3,
+            "repeated queue_state calls must reuse cached cycle names, got {extra_scans} rescans in 25 calls"
+        );
+
+        // After a cycle rename + invalidation (as triggered by `cycles-changed`), the new name appears.
+        // Rename through the real mutation path so its invalidation is what is tested.
+        let mut renamed = crate::cycles::CycleDto::from(&repo.load_cycle("NOMAD").unwrap());
+        renamed.name = "Nomad Renamed".into();
+        let sync_store = Store::open_in_memory().unwrap();
+        let saved = crate::cycles::save_cycle(
+            &[CycleRepoSetting {
+                id: "r1".into(),
+                path: repo_dir.to_string_lossy().into_owned(),
+                remote: Some("https://example.invalid/nomad.git".into()),
+                kind: crate::settings::RepoKind::Clone,
+                github_repo: None,
+                github_api: None,
+            }],
+            &sync_store,
+            renamed,
+        )
+        .unwrap();
+        assert!(saved.saved, "{:?}", saved.issues);
+
+        let refreshed = proc.queue_state().unwrap();
+        assert_eq!(
+            refreshed.jobs[0].project_name.as_deref(),
+            Some("Nomad Renamed")
+        );
     }
 }

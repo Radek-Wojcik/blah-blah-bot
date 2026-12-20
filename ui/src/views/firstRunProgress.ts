@@ -239,6 +239,41 @@ function structuredDetail(p: SetupProgress): string | null {
   return d ? d : null;
 }
 
+const GIB = 1024 * 1024 * 1024;
+
+/** Formats a byte count cleanly in GB (>= 1 GiB) or MB for structured setup progress. */
+export function formatSetupSize(bytes: number): string {
+  const clamped = Math.max(0, bytes);
+  if (clamped >= GIB) {
+    return `${(clamped / GIB).toFixed(1)} GB`;
+  }
+  return formatMb(clamped);
+}
+
+function formatByteProgress(
+  downloadedBytes: number | null,
+  totalBytes: number | null,
+): string | null {
+  if (
+    typeof downloadedBytes === "number" &&
+    Number.isFinite(downloadedBytes) &&
+    downloadedBytes >= 0 &&
+    typeof totalBytes === "number" &&
+    Number.isFinite(totalBytes) &&
+    totalBytes > 0
+  ) {
+    return `${formatSetupSize(downloadedBytes)} / ${formatSetupSize(totalBytes)}`;
+  }
+  if (
+    typeof downloadedBytes === "number" &&
+    Number.isFinite(downloadedBytes) &&
+    downloadedBytes > 0
+  ) {
+    return `${formatSetupSize(downloadedBytes)} downloaded`;
+  }
+  return null;
+}
+
 /** Item counter such as `(37/120)` or `(42 so far)`, or `null` when no count is known. */
 function formatItems(p: SetupProgress): string | null {
   const done = p.itemsDone;
@@ -295,6 +330,8 @@ export function formatSetupProgress(p: SetupProgress): string {
     const items = formatItems(p);
     if (items) head += ` ${items}`;
     if (detail) head += `: ${detail}`;
+    const bytes = formatByteProgress(p.downloadedBytes, p.totalBytes);
+    if (bytes) head += ` · ${bytes}`;
     return p.elapsedSecs > 0 ? `${head} · ${formatElapsed(p.elapsedSecs)}` : head;
   }
 
