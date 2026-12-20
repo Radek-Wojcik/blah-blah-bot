@@ -142,6 +142,7 @@ fn build_with(
         baseline_draft,
         baseline_report,
         original_date: Some(&baseline_draft.date),
+        original_snapshot: Some("20261113-140501/work/publish/0"),
         current_draft,
         current_report,
         snapshot_dir: "20261113-140501/work/publish/2",
@@ -801,6 +802,7 @@ fn skipped_tasks_leave_a_note() {
         baseline_draft: &base,
         baseline_report: "# Old\n",
         original_date: Some(&base.date),
+        original_snapshot: Some("x/work/publish/0"),
         current_draft: &current,
         current_report: "# Old\n",
         snapshot_dir: "x/work/publish/2",
@@ -878,6 +880,7 @@ fn plan_with(
         baseline_draft: baseline,
         baseline_report: "# Old\n",
         original_date: Some(&baseline.date),
+        original_snapshot: Some("x/work/publish/0"),
         current_draft: current,
         current_report,
         snapshot_dir: if report_only { "" } else { "x/work/publish/2" },
@@ -1039,5 +1042,135 @@ fn another_running_operation_is_reported_as_sending_not_publishing() {
     assert_eq!(
         check_busy(&[publishing]),
         Err(BusyReason::PublicationInProgress)
+    );
+}
+
+#[test]
+fn discord_update_baseline_uses_last_delivered_snapshot_not_superseded() {
+    let cycle = full_cycle();
+    let base = base_draft();
+    let mut g1_draft = base.clone();
+    g1_draft.items[0].text = "First edit".into();
+
+    // Group 1 queued (not delivered) with report_changed=true.
+    let mut existing = published_ops();
+    let mut queued_discord = op(
+        20,
+        OutboxTarget::Discord,
+        OutboxKind::EditDiscord,
+        "discord-update:1",
+        OpState::Queued,
+    );
+    queued_discord.payload = serde_json::to_string(&DiscordUpdatePayload {
+        cycle: cycle.id.clone(),
+        meeting_date: base.date.clone(),
+        seq: 1,
+        snapshot: "x/work/publish/1".into(),
+        baseline_snapshot: Some("x/work/publish/0".into()),
+        report_changed: true,
+        title: "Update".into(),
+        meeting_line: None,
+        template: None,
+    })
+    .unwrap();
+    existing.push(queued_discord.clone());
+
+    let mut g2_draft = g1_draft.clone();
+    g2_draft.items[1].text = "Second edit".into();
+    let plan = plan_with(
+        &cycle, &existing, &g1_draft, &g2_draft, "# Old\n", true, false,
+    );
+    let dp: DiscordUpdatePayload = serde_json::from_str(
+        &plan
+            .ops
+            .iter()
+            .find(|o| o.op_key == "discord-update:2")
+            .expect("discord-update:2")
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(
+        dp.baseline_snapshot.as_deref(),
+        Some("x/work/publish/0"),
+        "superseded queued update must not advance the Discord baseline"
+    );
+    assert!(
+        dp.report_changed,
+        "report_changed from superseded update must carry forward"
+    );
+
+    // Once discord-update:1 is Done, the next update uses its snapshot as baseline.
+    let mut done_existing = published_ops();
+    queued_discord.state = OpState::Done;
+    done_existing.push(queued_discord);
+    let plan2 = plan_with(
+        &cycle,
+        &done_existing,
+        &g1_draft,
+        &g2_draft,
+        "# Old\n",
+        true,
+        false,
+    );
+    let dp2: DiscordUpdatePayload = serde_json::from_str(
+        &plan2
+            .ops
+            .iter()
+            .find(|o| o.op_key == "discord-update:2")
+            .expect("discord-update:2")
+            .payload,
+    )
+    .unwrap();
+    assert_eq!(dp2.baseline_snapshot.as_deref(), Some("x/work/publish/1"));
+    assert!(!dp2.report_changed);
+}
+
+#[test]
+fn legacy_discord_update_payload_deserializes_with_defaults() {
+    let legacy = r#"{
+        "cycle": "NOMAD",
+        "meeting_date": "2026-11-13",
+        "seq": 1,
+        "snapshot": "20261113-140501/work/publish/1",
+        "title": "Update to the meeting from 2026-11-13"
+    }"#;
+    let dp: DiscordUpdatePayload = serde_json::from_str(legacy).unwrap();
+    assert_eq!(dp.baseline_snapshot, None);
+    assert!(!dp.report_changed);
+}
+
+#[test]
+fn delivered_discord_snapshot_ignores_skipped_ops_and_ops_without_snapshot() {
+    let mk = |id: i64, key: &str, snapshot: Option<&str>, result: Option<&str>| {
+        let mut o = op(
+            id,
+            OutboxTarget::Discord,
+            OutboxKind::EditDiscord,
+            key,
+            OpState::Done,
+        );
+        o.payload = match snapshot {
+            Some(s) => json!({ "snapshot": s }).to_string(),
+            None => "{}".to_string(),
+        };
+        o.result = result.map(String::from);
+        o
+    };
+    let delivered = mk(
+        10,
+        "discord-update:1",
+        Some("snap/1"),
+        Some("{\"sent_chunks\":1}"),
+    );
+    let skipped = mk(
+        11,
+        "discord-update:2",
+        Some("snap/2"),
+        Some("{\"skipped\":\"Discord target is not configured\"}"),
+    );
+    let no_snapshot = mk(12, "discord-update:3", None, None);
+    assert_eq!(
+        delivered_discord_snapshot(&[delivered, skipped, no_snapshot]).as_deref(),
+        Some("snap/1")
     );
 }

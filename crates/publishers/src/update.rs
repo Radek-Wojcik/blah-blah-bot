@@ -46,6 +46,13 @@ pub struct DiscordUpdatePayload {
     pub seq: u32,
     /// Light snapshot directory of this update group, relative to the snapshot root.
     pub snapshot: String,
+    /// Snapshot directory of the last delivered Discord state (the newest `done`
+    /// `discord-update:<n>` snapshot, or the original publication snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_snapshot: Option<String>,
+    /// Whether the hand-edited report text changed relative to the last delivered Discord state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_changed: bool,
     /// Title line built once at enqueue time (so retries send the same text).
     pub title: String,
     /// Meeting identification line built once at enqueue time.
@@ -444,6 +451,40 @@ pub fn baseline_snapshot(existing: &[OutboxOp]) -> Option<String> {
     baseline_snapshot_op(existing).map(|(_, snap)| snap)
 }
 
+/// Snapshot directory of the newest delivered (`done`) `discord-update:<n>` operation, if any.
+pub fn delivered_discord_snapshot(existing: &[OutboxOp]) -> Option<String> {
+    existing
+        .iter()
+        .filter(|o| {
+            o.state == OpState::Done && is_discord_update_key(&o.op_key) && !result_is_skipped(o)
+        })
+        .filter_map(|o| op_snapshot(o).map(|snap| (o.id, snap)))
+        .max_by_key(|(id, _)| *id)
+        .map(|(_, snap)| snap)
+}
+
+/// Whether a done operation did nothing (`{"skipped": ...}`, e.g. Discord was not configured
+/// when it ran): it delivered nothing, so it cannot be a baseline of what the people saw.
+fn result_is_skipped(op: &OutboxOp) -> bool {
+    op.result
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+        .is_some_and(|v| v.get("skipped").is_some())
+}
+
+/// Whether the items of one type (ids, order, text, people, dates, sections) differ between two
+/// drafts. Used to name what changed in a Discord update.
+pub(crate) fn items_of_type_changed(baseline: &Draft, current: &Draft, kind: ItemType) -> bool {
+    let sigs = |d: &Draft| -> Vec<(String, ItemSignature)> {
+        d.items
+            .iter()
+            .filter(|i| i.item_type == kind)
+            .map(|i| (i.id.clone(), ItemSignature::of(i)))
+            .collect()
+    };
+    sigs(baseline) != sigs(current)
+}
+
 /// For report-only `report-update:<n>` operations that have no `snapshot` field (older ones, and
 /// those of the report-only command), the id and `report_markdown` of the newest live one.
 pub fn legacy_report_baseline_op(existing: &[OutboxOp]) -> Option<(i64, String)> {
@@ -493,6 +534,9 @@ pub struct UpdatePlanInput<'a> {
     /// Date of the original publication snapshot (`publication.snapshot_dir/meeting.json`),
     /// used to detect whether the date itself was corrected.
     pub original_date: Option<&'a str>,
+    /// Snapshot directory of the original publication (`publication.snapshot_dir`), used as the
+    /// Discord changelog baseline when no earlier `discord-update:<n>` has been delivered.
+    pub original_snapshot: Option<&'a str>,
     pub current_draft: &'a Draft,
     pub current_report: &'a str,
     /// Relative path to the light snapshot frozen for this update (empty string during preview).
@@ -1038,6 +1082,18 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                 Some(_) => "discord is off in project settings: Discord is not updated".into(),
             });
         } else {
+            let discord_baseline_snapshot = delivered_discord_snapshot(existing).or_else(|| {
+                input
+                    .original_snapshot
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+            let discord_report_changed = plan.diff.report_changed
+                || superseded.iter().any(|o| {
+                    is_discord_update_key(&o.op_key)
+                        && serde_json::from_str::<DiscordUpdatePayload>(&o.payload)
+                            .is_ok_and(|dp| dp.report_changed)
+                });
             let mode = input
                 .cycle
                 .targets
@@ -1056,6 +1112,8 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                             meeting_date: input.current_draft.date.clone(),
                             seq,
                             snapshot: input.snapshot_dir.to_string(),
+                            baseline_snapshot: discord_baseline_snapshot,
+                            report_changed: discord_report_changed,
                             title: title.clone(),
                             meeting_line: Some(mline.clone()),
                             template: target.template.clone(),
@@ -1079,6 +1137,8 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                             meeting_date: input.current_draft.date.clone(),
                             seq,
                             snapshot: input.snapshot_dir.to_string(),
+                            baseline_snapshot: discord_baseline_snapshot,
+                            report_changed: discord_report_changed,
                             title: title.clone(),
                             meeting_line: Some(mline.clone()),
                             template: target.template.clone(),

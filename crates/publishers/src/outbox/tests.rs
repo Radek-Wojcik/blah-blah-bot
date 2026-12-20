@@ -1157,3 +1157,272 @@ fn a_superseded_partly_posted_update_continues_where_it_stopped_when_the_text_is
         "chunk 1 (injected, not recorded) was posted once, the rest by the second update"
     );
 }
+
+#[test]
+fn discord_update_large_meeting_shows_newly_added_task_and_issue_link() {
+    let lab = Lab::new(LabOptions::default());
+    let mut items = Vec::new();
+    for idx in 1..=13 {
+        let who = if idx % 2 == 1 { "alex" } else { "sam" };
+        items.push(task(
+            &format!("t{idx:02}"),
+            &format!(
+                "Long engineering task number {idx:02} with detailed verification requirements and acceptance criteria for the rover subsystem"
+            ),
+            Some(who),
+            Some("2026-11-25"),
+        ));
+    }
+    let mut initial = lab_draft(items, vec![]);
+    initial.summary = "Detailed engineering review covering thirteen workstreams across mechanical, electrical, and firmware subsystems for the rover.".into();
+    let ctx = lab.env.context("NOMAD").unwrap();
+    // Prove the 13-task summary exceeds Discord's 2000 UTF-16 unit limit before truncation.
+    let rendered_full = cycle_store::render(
+        &initial,
+        &ctx.cycle.participants,
+        cycle_store::SHORT_TEMPLATE_TEXT,
+        &cycle_store::RenderOptions {
+            title: discord::meeting_title(&initial),
+            variant: cycle_store::Variant::Chat,
+            report_link:
+                "https://github.com/owner/rover/blob/main/meetings/NOMAD/2026-11-13/report.md"
+                    .into(),
+            discord_mentions: true,
+            ..cycle_store::RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        discord::content_units(&rendered_full) > discord::MAX_CONTENT_UNITS,
+        "fixture must exceed 2000 UTF-16 units (was {})",
+        discord::content_units(&rendered_full)
+    );
+
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &BTreeMap::new())
+        .unwrap();
+    lab.run_until_settled(5);
+    assert_eq!(lab.github.issues("owner/rover").len(), 13);
+    let before = lab.discord.messages().len();
+
+    // Append 1 new task at the end of draft.items (where fit_in_one_message used to cut it).
+    let mut updated = initial.clone();
+    updated.items.push(task(
+        "t14",
+        "Inspect rover solar array wiring",
+        Some("alex"),
+        Some("2026-11-30"),
+    ));
+    publish_update_in_lab(&lab, &updated, "# Updated report\n");
+    lab.run_until_settled(5);
+
+    assert_eq!(state_of(&lab, "issue:t14"), OpState::Done);
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Done);
+    let issue_result: Value =
+        serde_json::from_str(lab.op("issue:t14").result.as_deref().unwrap()).unwrap();
+    let issue_num = issue_result["number"].as_u64().unwrap();
+    let issue_url = issue_result["url"].as_str().unwrap();
+    let sent = lab.discord.messages();
+    assert!(sent.len() > before);
+    let posted_body: String = sent[before..]
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(posted_body.contains("**Added tasks**"), "{posted_body}");
+    assert!(
+        posted_body.contains("Inspect rover solar array wiring"),
+        "new task text must appear in Discord update: {posted_body}"
+    );
+    assert!(
+        posted_body.contains("<@111111111111111111>"),
+        "assignee mention must be preserved: {posted_body}"
+    );
+    assert!(
+        posted_body.contains("due 2026-11-30"),
+        "due date must appear: {posted_body}"
+    );
+    assert!(
+        posted_body.contains(&format!("[#{issue_num}]({issue_url})")),
+        "inline issue link must appear: {posted_body}"
+    );
+    assert!(
+        !posted_body.contains("Long engineering task number 01"),
+        "unchanged tasks must not bloat the changelog: {posted_body}"
+    );
+    for msg in &sent[before..] {
+        assert!(discord::content_units(&msg.content) <= discord::MAX_CONTENT_UNITS);
+        assert_eq!(msg.allowed_mentions, Some(json!({"parse": []})));
+    }
+}
+
+#[test]
+fn discord_update_reports_edited_and_removed_tasks_with_open_issue_note() {
+    let lab = Lab::new(LabOptions::default());
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages().len();
+
+    let mut updated = initial.clone();
+    updated.items[0].text = "Design the reinforced mount".into();
+    updated.items[0].due = Some("2026-11-28".into());
+    updated.items.retain(|i| i.id != "i2");
+    publish_update_in_lab(&lab, &updated, "# Updated report\n");
+    lab.run_until_settled(5);
+
+    let sent = lab.discord.messages();
+    assert_eq!(sent.len(), before + 1);
+    let body = &sent[before].content;
+    assert!(body.contains("**Updated tasks**"), "{body}");
+    assert!(body.contains("Design the reinforced mount"), "{body}");
+    assert!(body.contains("<@111111111111111111>"), "{body}");
+    assert!(body.contains("[#1]("), "{body}");
+    assert!(body.contains("**Removed tasks**"), "{body}");
+    assert!(body.contains("Order the wheels"), "{body}");
+    assert!(body.contains("[#2]("), "{body}");
+    assert!(body.contains("stays open on GitHub"), "{body}");
+    assert_eq!(sent[before].allowed_mentions, Some(json!({"parse": []})));
+}
+
+#[test]
+fn discord_update_superseded_queued_group_includes_both_changes() {
+    let lab = Lab::new(LabOptions::default());
+    let initial = draft();
+    lab.publish(&initial, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages().len();
+
+    // Group 1 queued (not dispatched yet): edits i1.
+    let mut first = initial.clone();
+    first.items[0].text = "Design the reinforced mount".into();
+    publish_update_in_lab(&lab, &first, "# Report\n");
+
+    // Group 2 supersedes group 1: adds i9.
+    let mut second = first.clone();
+    second.items.push(task(
+        "i9",
+        "Calibrate wheel encoders",
+        Some("sam"),
+        Some("2026-12-01"),
+    ));
+    let outcome = publish_update_in_lab(&lab, &second, "# Report\n");
+    assert_eq!(outcome.plan.seq, 2);
+    assert_eq!(state_of(&lab, "discord-update:1"), OpState::Cancelled);
+
+    lab.run_until_settled(5);
+    assert_eq!(state_of(&lab, "discord-update:2"), OpState::Done);
+
+    let sent = lab.discord.messages();
+    assert_eq!(sent.len(), before + 1);
+    let body = &sent[before].content;
+    assert!(
+        body.contains("Design the reinforced mount"),
+        "group 1 edit must not be lost when superseded: {body}"
+    );
+    assert!(
+        body.contains("Calibrate wheel encoders"),
+        "group 2 added task must appear: {body}"
+    );
+    assert!(body.contains("**Added tasks**"), "{body}");
+    assert!(body.contains("**Updated tasks**"), "{body}");
+    assert_eq!(sent[before].allowed_mentions, Some(json!({"parse": []})));
+}
+
+#[test]
+fn discord_update_without_baseline_snapshot_falls_back_to_current_summary() {
+    let body = fallback_update_body(cycle_store::Language::En, &DISCORD, false);
+    assert!(body.starts_with("**Update to the meeting from"), "{body}");
+    assert!(body.contains("Fallback mount text"), "{body}");
+    // An unchanged task shows only in the full summary, not in a changelog.
+    assert!(body.contains("Order the wheels"), "{body}");
+    assert!(!body.contains("**Updated tasks**"), "{body}");
+}
+
+#[test]
+fn discord_update_fallback_link_text_is_polish_for_a_polish_meeting() {
+    let body = fallback_update_body(cycle_store::Language::Pl, &BOTH, true);
+    assert!(body.contains("[Zaktualizowany raport]("), "{body}");
+    assert!(!body.contains("[Updated report]("), "{body}");
+}
+
+fn fallback_update_body(
+    language: cycle_store::Language,
+    targets: &[PublishTarget],
+    template_without_link: bool,
+) -> String {
+    let lab = Lab::new(LabOptions {
+        discord: Some(cycle_store::PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    if template_without_link {
+        // A template that never prints the report link: the update adds it itself.
+        let ctx = lab.env.context("NOMAD").unwrap();
+        ctx.repo
+            .write_template(
+                "NOMAD",
+                &cycle_store::Template {
+                    name: "no-link".into(),
+                    body: "{summary}\n".into(),
+                    sections: Vec::new(),
+                },
+            )
+            .unwrap();
+        let mut cycle = ctx.cycle.clone();
+        cycle.targets.discord.as_mut().unwrap().template = Some("no-link".into());
+        ctx.repo.save_cycle(&cycle).unwrap();
+    }
+    let mut initial = draft();
+    initial.language = language;
+    lab.publish(&initial, Trigger::Explicit, targets, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let before = lab.discord.messages().len();
+
+    let mut updated = initial.clone();
+    updated.items[0].text = "Fallback mount text".into();
+    publish_update_in_lab(&lab, &updated, "# Report\n");
+
+    // Enqueue a pre-fix style discord-update payload with baseline_snapshot = None using the
+    // snapshot written by publish_update_in_lab, and cancel the newly queued discord-update:1.
+    let snap_rel = {
+        let op = lab.op("discord-update:1");
+        let p: crate::update::DiscordUpdatePayload = serde_json::from_str(&op.payload).unwrap();
+        let store = lab.store.lock().unwrap();
+        store.cancel_op(op.id, 1).unwrap();
+        p.snapshot
+    };
+    {
+        let legacy_payload = json!({
+            "cycle": "NOMAD",
+            "meeting_date": initial.date,
+            "seq": 99,
+            "snapshot": snap_rel,
+            "title": format!("Update to the meeting from {}", initial.date),
+            "template": template_without_link.then_some("no-link"),
+        })
+        .to_string();
+        let store = lab.store.lock().unwrap();
+        store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: MEETING.into(),
+                    target: store::OutboxTarget::Discord,
+                    kind: store::OutboxKind::EditDiscord,
+                    op_key: "discord-update:99".into(),
+                    payload: legacy_payload,
+                    after_op_key: None,
+                },
+                2,
+            )
+            .unwrap();
+    }
+
+    lab.run_until_settled(5);
+    assert_eq!(state_of(&lab, "discord-update:99"), OpState::Done);
+    let sent = lab.discord.messages();
+    assert_eq!(sent.len(), before + 1);
+    assert_eq!(sent[before].allowed_mentions, Some(json!({"parse": []})));
+    sent[before].content.clone()
+}

@@ -1198,3 +1198,257 @@ fn sanitize_relative_links_handles_parentheses_and_unattached_report() {
         "[tag] note ](something)"
     );
 }
+
+#[test]
+fn update_changelog_renders_added_updated_removed_tasks_and_other_changes() {
+    let people = people();
+    let baseline = draft(
+        json!([
+            item("t1", "task", "Design the mount", Some("alex")),
+            item("t2", "task", "Order the wheels", Some("sam")),
+            item("d1", "decision", "Use six wheels", None),
+        ]),
+        "Initial summary.",
+    );
+    let mut current = baseline.clone();
+    current.items[0].text = "Design the reinforced mount".into();
+    current.items[0].due = Some("2026-11-20".into());
+    current.items.remove(1); // t2 removed
+    let mut added = baseline.items[0].clone();
+    added.id = "t3".into();
+    added.text = "Verify valve telemetry".into();
+    added.assignee = Some("alex".into());
+    added.due = Some("2026-11-25".into());
+    current.items.push(added);
+    current.items[1].text = "Use eight wheels".into(); // d1 changed
+    current.summary = "Updated summary.".into();
+
+    let mut issues = HashMap::new();
+    issues.insert(
+        "t1".into(),
+        IssueRef {
+            number: 1,
+            url: "https://github.com/owner/rover/issues/1".into(),
+        },
+    );
+    issues.insert(
+        "t2".into(),
+        IssueRef {
+            number: 2,
+            url: "https://github.com/owner/rover/issues/2".into(),
+        },
+    );
+    issues.insert(
+        "t3".into(),
+        IssueRef {
+            number: 3,
+            url: "https://github.com/owner/rover/issues/3".into(),
+        },
+    );
+
+    let out = render_update_changelog(&UpdateChangelogSpec {
+        baseline: &baseline,
+        current: &current,
+        participants: &people,
+        title: "Update to the meeting from 2026-11-13",
+        meeting_line: "NOMAD - Wheel review",
+        item_issues: &issues,
+        report_changed: false,
+        report_link:
+            "https://github.com/owner/rover/blob/main/meetings/2026-11-13/report-update.md",
+    });
+
+    assert!(out.starts_with("**Update to the meeting from 2026-11-13**\nNOMAD - Wheel review"));
+    assert!(out.contains("**Added tasks**"), "{out}");
+    assert!(
+        out.contains(
+            "- Verify valve telemetry (<@111111111111111111>, due 2026-11-25) [#3](https://github.com/owner/rover/issues/3)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("**Updated tasks**"), "{out}");
+    assert!(
+        out.contains(
+            "- Design the reinforced mount (<@111111111111111111>, due 2026-11-20) [#1](https://github.com/owner/rover/issues/1)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("**Removed tasks**"), "{out}");
+    assert!(
+        out.contains(
+            "- Order the wheels (<@&222222222222222222>) (issue [#2](https://github.com/owner/rover/issues/2) stays open on GitHub)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("**Other changes**"), "{out}");
+    assert!(out.contains("- Summary: Updated summary."), "{out}");
+    assert!(out.contains("- Decisions updated"), "{out}");
+    assert!(
+        out.contains("[Updated report](https://github.com/owner/rover/blob/main/meetings/2026-11-13/report-update.md)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn update_changelog_localises_polish_and_report_only_updates() {
+    let people = people();
+    let mut baseline = draft(json!([]), "Podsumowanie.");
+    baseline.language = Language::Pl;
+    let current = baseline.clone();
+
+    let out = render_update_changelog(&UpdateChangelogSpec {
+        baseline: &baseline,
+        current: &current,
+        participants: &people,
+        title: "Aktualizacja spotkania z 2026-11-13",
+        meeting_line: "NOMAD - Spotkanie NOMAD 2026-11-13",
+        item_issues: &HashMap::new(),
+        report_changed: true,
+        report_link:
+            "https://github.com/owner/rover/blob/main/meetings/2026-11-13/report-update.md",
+    });
+
+    assert!(out.contains("Zaktualizowano treść raportu."), "{out}");
+    assert!(out.contains("[Zaktualizowany raport]("), "{out}");
+    assert!(!out.contains("**Added tasks**"), "{out}");
+}
+
+fn changelog(baseline: &Draft, current: &Draft, report_changed: bool) -> String {
+    render_update_changelog(&UpdateChangelogSpec {
+        baseline,
+        current,
+        participants: &people(),
+        title: "Update",
+        meeting_line: "NOMAD - Review",
+        item_issues: &HashMap::new(),
+        report_changed,
+        report_link: "",
+    })
+}
+
+#[test]
+fn update_changelog_keeps_report_text_updated_next_to_other_changes() {
+    let baseline = draft(json!([item("t1", "task", "Design the mount", None)]), "S.");
+    let mut current = baseline.clone();
+    current.items[0].text = "Design the new mount".into();
+    let out = changelog(&baseline, &current, true);
+    assert!(out.contains("**Updated tasks**"), "{out}");
+    assert!(
+        out.contains("**Other changes**\n- Report text updated"),
+        "{out}"
+    );
+    assert!(!out.contains("Meeting updated."), "{out}");
+
+    // With a summary change the bullet joins the same block.
+    current.summary = "Changed.".into();
+    let out = changelog(&baseline, &current, true);
+    assert_eq!(out.matches("**Other changes**").count(), 1, "{out}");
+    assert!(
+        out.contains("- Summary: Changed.\n- Report text updated"),
+        "{out}"
+    );
+
+    // Alone it stays a sentence; with nothing at all it is the generic line.
+    assert!(changelog(&baseline, &baseline, true).contains("\n\nReport text updated."));
+    assert!(changelog(&baseline, &baseline, false).contains("Meeting updated."));
+}
+
+#[test]
+fn update_changelog_names_a_reorder_or_metadata_edit_of_notes() {
+    let baseline = draft(
+        json!([
+            item("d1", "decision", "Use six wheels", None),
+            item("n1", "note", "Mind the cable", None),
+        ]),
+        "S.",
+    );
+    // Reordered across types: no single type changed.
+    let mut current = baseline.clone();
+    current.items.swap(0, 1);
+    let out = changelog(&baseline, &current, false);
+    assert!(
+        out.contains("**Other changes**\n- Items reordered or edited"),
+        "{out}"
+    );
+    assert!(!out.contains("Meeting updated."), "{out}");
+
+    // Only the due date of a note changed.
+    let mut current = baseline.clone();
+    current.items[1].due = Some("2026-12-01".into());
+    let out = changelog(&baseline, &current, false);
+    assert!(out.contains("- Notes updated"), "{out}");
+}
+
+#[test]
+fn update_changelog_neutralises_untrusted_text() {
+    let baseline = draft(json!([item("t1", "task", "Old", None)]), "S.");
+    let mut current = baseline.clone();
+    current.summary = "Line one\n# heading **bold** @everyone [notes](spec.md)\n- x".into();
+    current.items[0].text = "See [the spec](spec.md) now".into();
+    let out = render_update_changelog(&UpdateChangelogSpec {
+        baseline: &baseline,
+        current: &current,
+        participants: &people(),
+        title: "Ti**tle**\n# injected",
+        meeting_line: "NOMAD",
+        item_issues: &HashMap::new(),
+        report_changed: false,
+        report_link: "",
+    });
+    assert!(out.starts_with("**Title # injected**\nNOMAD"), "{out}");
+    assert!(
+        out.contains("- Summary: Line one # heading bold @\u{200b}everyone notes - x"),
+        "{out}"
+    );
+    assert!(out.contains("- See the spec now"), "{out}");
+    assert!(!out.contains("spec.md"), "{out}");
+}
+
+#[test]
+fn split_keeps_section_headings_with_their_items() {
+    let mut text = String::from("**Intro**\n");
+    text.push_str(&"a ".repeat(900));
+    text.push_str("\n\n**Added tasks**\n- one\n- two");
+    for piece in split_content(&text, 1810) {
+        assert!(!piece.trim_end().ends_with("**Added tasks**"), "{piece}");
+    }
+    let pieces = split_content(&text, 1810);
+    assert!(pieces.last().unwrap().starts_with("**Added tasks**"));
+}
+
+#[test]
+fn split_does_not_cut_inside_links_or_emoji() {
+    // A long line with a link whose label has a space, straddling the limit.
+    let link = "[long label here](https://example.com/a/b)";
+    let text = format!("{} {link} tail", "x".repeat(1975));
+    for piece in split_content(&text, 2000) {
+        assert!(
+            piece.matches('[').count() == piece.matches("](").count(),
+            "{piece}"
+        );
+    }
+    assert!(split_content(&text, 2000).iter().any(|p| p.contains(link)));
+
+    // No space at all: the cut stays out of a ZWJ sequence, a flag and a skin tone.
+    let family = "\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    for lead in 1990..2000 {
+        let text = format!("{}{family}{}", "x".repeat(lead), "y".repeat(30));
+        let pieces = split_content(&text, 2000);
+        assert!(pieces.iter().all(|p| content_units(p) <= 2000));
+        assert!(pieces.iter().any(|p| p.contains(family)), "lead {lead}");
+        let text = format!("{}\u{1F1F5}\u{1F1F1}{}", "x".repeat(lead), "y".repeat(30));
+        assert!(
+            split_content(&text, 2000)
+                .iter()
+                .any(|p| p.contains("\u{1F1F5}\u{1F1F1}")),
+            "flag {lead}"
+        );
+        let text = format!("{}\u{1F44D}\u{1F3FD}{}", "x".repeat(lead), "y".repeat(30));
+        assert!(
+            split_content(&text, 2000)
+                .iter()
+                .any(|p| p.contains("\u{1F44D}\u{1F3FD}")),
+            "tone {lead}"
+        );
+    }
+}

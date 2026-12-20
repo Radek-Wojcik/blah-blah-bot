@@ -302,6 +302,8 @@ type Payload =
       kind: "discord-update";
       seq: number;
       snapshot: string;
+      baselineSnapshot?: string | null;
+      reportChanged?: boolean;
       title: string;
       meetingLine: string;
       reference: string;
@@ -871,12 +873,238 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     return { edited: true, replied: false };
   }
 
+  /** Defuses `<@` mentions and `@everyone` / `@here` in untrusted text (zero-width space). */
+  function defuseDiscordText(text: string): string {
+    return text.replace(/<@/g, "<\u200b@").replace(/@(everyone|here)/gi, "@\u200b$1");
+  }
+
+  /** Reduces relative or empty Markdown links `[label](target)` to their label. */
+  function dropRelativeLinks(text: string): string {
+    return text.replace(/\[([^\][\n]*)\]\(([^()\n]*)\)/g, (whole, label: string, target: string) =>
+      /^https?:\/\//i.test(target.trim()) ? whole : label,
+    );
+  }
+
+  /** Untrusted title, summary or date as one plain line (mirrors `safe_inline` in Rust). */
+  function safeInline(text: string): string {
+    const oneLine = text.trim().replace(/\s+/g, " ");
+    return defuseDiscordText(dropRelativeLinks(oneLine).replace(/\*\*/g, ""));
+  }
+
+  function formatDiscordTaskBullet(
+    item: DraftItem,
+    participants: {
+      id: string;
+      name: string;
+      discord?: { userId?: string | null; roleId?: string | null } | null;
+    }[],
+  ): string {
+    const text = defuseDiscordText(item.text.trim().replace(/\s+/g, " "));
+    const meta: string[] = [];
+    if (item.assignEveryone) {
+      meta.push("Everyone");
+    } else {
+      const ids =
+        item.assignees && item.assignees.length > 0
+          ? item.assignees
+          : item.assignee
+            ? [item.assignee]
+            : [];
+      const labels: string[] = ids.map((id) => {
+        const person = participants.find((p) => p.id === id);
+        if (person?.discord?.userId) return `<@${person.discord.userId}>`;
+        if (person?.discord?.roleId) return `<@&${person.discord.roleId}>`;
+        return `@${person?.name ?? id}`;
+      });
+      if (item.assigneeName?.trim()) labels.push(`@${item.assigneeName.trim()}`);
+      if (labels.length > 0) meta.push(labels.join(", "));
+    }
+    if (item.due) meta.push(`due ${item.due}`);
+    const line = meta.length > 0 ? `- ${text} (${meta.join(", ")})` : `- ${text}`;
+    return dropRelativeLinks(line).replace(/@(everyone|here)/gi, "@\u200b$1");
+  }
+
+  function renderDiscordUpdateChangelog(
+    meetingId: string,
+    baselineDraft: Draft,
+    currentDraft: Draft,
+    participants: {
+      id: string;
+      name: string;
+      discord?: { userId?: string | null; roleId?: string | null } | null;
+    }[],
+    title: string,
+    meetingLine: string,
+    reportChanged: boolean,
+    reportLink: string | null,
+  ): string {
+    const pl = currentDraft.language === "pl";
+    const issueByItem = new Map<string, { number: number; url: string }>();
+    for (const o of ops) {
+      if (o.meetingId !== meetingId || o.kind !== "create_issue" || o.state !== "done") continue;
+      const pload = payloads.get(o.id);
+      if (pload?.kind !== "issue") continue;
+      const num = o.result?.number;
+      const url = o.result?.url;
+      if (typeof num === "number" && typeof url === "string") {
+        issueByItem.set(pload.itemId, { number: num, url });
+      }
+    }
+    const formatIssue = (ref: { number: number; url: string }) =>
+      /^https?:\/\//.test(ref.url.trim())
+        ? `[#${ref.number}](${ref.url.trim()})`
+        : `#${ref.number}`;
+
+    const baseTasks = new Map(
+      baselineDraft.items.filter((i) => i.type === "task").map((i) => [i.id, i]),
+    );
+    const currTasks = new Map(
+      currentDraft.items.filter((i) => i.type === "task").map((i) => [i.id, i]),
+    );
+    const added: DraftItem[] = [];
+    const updated: DraftItem[] = [];
+    for (const item of currentDraft.items.filter((i) => i.type === "task")) {
+      const prev = baseTasks.get(item.id);
+      if (!prev) added.push(item);
+      else if (itemSignature(prev) !== itemSignature(item)) updated.push(item);
+    }
+    const removed: DraftItem[] = baselineDraft.items.filter(
+      (i) => i.type === "task" && !currTasks.has(i.id),
+    );
+
+    const sections: string[] = [`**${safeInline(title)}**\n${safeInline(meetingLine)}`];
+
+    if (added.length > 0) {
+      const lines = [pl ? "**Dodane zadania**" : "**Added tasks**"];
+      for (const item of added) {
+        let line = formatDiscordTaskBullet(item, participants);
+        const ref = issueByItem.get(item.id);
+        if (ref) line += ` ${formatIssue(ref)}`;
+        lines.push(line);
+      }
+      sections.push(lines.join("\n"));
+    }
+
+    if (updated.length > 0) {
+      const lines = [pl ? "**Zaktualizowane zadania**" : "**Updated tasks**"];
+      for (const item of updated) {
+        let line = formatDiscordTaskBullet(item, participants);
+        const ref = issueByItem.get(item.id);
+        if (ref) line += ` ${formatIssue(ref)}`;
+        lines.push(line);
+      }
+      sections.push(lines.join("\n"));
+    }
+
+    if (removed.length > 0) {
+      const lines = [pl ? "**Usunięte zadania**" : "**Removed tasks**"];
+      for (const item of removed) {
+        let line = formatDiscordTaskBullet(item, participants);
+        const ref = issueByItem.get(item.id);
+        if (ref) {
+          const link = formatIssue(ref);
+          line += pl
+            ? ` (zgłoszenie ${link} pozostaje otwarte na GitHubie)`
+            : ` (issue ${link} stays open on GitHub)`;
+        }
+        lines.push(line);
+      }
+      sections.push(lines.join("\n"));
+    }
+
+    const otherLines: string[] = [];
+    const nonTaskSig = (d: Draft) =>
+      JSON.stringify(d.items.filter((i) => i.type !== "task").map((i) => [i.id, itemSignature(i)]));
+    const otherChanged =
+      baselineDraft.date !== currentDraft.date ||
+      baselineDraft.summary !== currentDraft.summary ||
+      JSON.stringify(baselineDraft.sections) !== JSON.stringify(currentDraft.sections) ||
+      baselineDraft.mode !== currentDraft.mode ||
+      nonTaskSig(baselineDraft) !== nonTaskSig(currentDraft);
+    if (baselineDraft.date !== currentDraft.date) {
+      otherLines.push(
+        pl
+          ? `- Zmieniono datę: ${safeInline(baselineDraft.date)} -> ${safeInline(currentDraft.date)}`
+          : `- Date changed: ${safeInline(baselineDraft.date)} -> ${safeInline(currentDraft.date)}`,
+      );
+    }
+    if (baselineDraft.summary !== currentDraft.summary) {
+      const s = currentDraft.summary.trim();
+      if (!s) {
+        otherLines.push(pl ? "- Usunięto podsumowanie" : "- Summary cleared");
+      } else {
+        const safe = safeInline(s);
+        otherLines.push(pl ? `- Podsumowanie: ${safe}` : `- Summary: ${safe}`);
+      }
+    }
+    const nonTaskTypes: [DraftItem["type"], string, string][] = [
+      ["decision", "Decisions updated", "Zaktualizowano decyzje"],
+      ["topic", "Open topics updated", "Zaktualizowano otwarte tematy"],
+      ["note", "Notes updated", "Zaktualizowano notatki"],
+      ["idea", "Ideas updated", "Zaktualizowano pomysły"],
+      ["budget", "Budgets updated", "Zaktualizowano budżety"],
+    ];
+    for (const [kind, enLabel, plLabel] of nonTaskTypes) {
+      const b = baselineDraft.items
+        .filter((i) => i.type === kind)
+        .map((i) => `${i.id}:${itemSignature(i)}`);
+      const c = currentDraft.items
+        .filter((i) => i.type === kind)
+        .map((i) => `${i.id}:${itemSignature(i)}`);
+      if (JSON.stringify(b) !== JSON.stringify(c)) {
+        otherLines.push(`- ${pl ? plLabel : enLabel}`);
+      }
+    }
+    if (
+      JSON.stringify(baselineDraft.sections) !== JSON.stringify(currentDraft.sections) ||
+      baselineDraft.mode !== currentDraft.mode
+    ) {
+      otherLines.push(pl ? "- Zaktualizowano sekcje" : "- Sections updated");
+    }
+    if (otherChanged && otherLines.length === 0) {
+      // Only the order of the items, or who or when of a note, changed.
+      otherLines.push(
+        pl ? "- Zmieniono kolejność lub szczegóły pozycji" : "- Items reordered or edited",
+      );
+    }
+    const reportLine = pl ? "Zaktualizowano treść raportu" : "Report text updated";
+    // A report edit alone is a sentence of its own; next to other changes it is a bullet.
+    const reportAlone = reportChanged && otherLines.length === 0 && sections.length === 1;
+    if (reportChanged && !reportAlone) otherLines.push(`- ${reportLine}`);
+    if (otherLines.length > 0) {
+      sections.push([pl ? "**Inne zmiany**" : "**Other changes**", ...otherLines].join("\n"));
+    }
+
+    if (sections.length === 1) {
+      sections.push(
+        reportAlone
+          ? `${reportLine}.`
+          : pl
+            ? "Spotkanie zostało zaktualizowane."
+            : "Meeting updated.",
+      );
+    }
+
+    if (reportLink && /^https?:\/\//.test(reportLink.trim())) {
+      const label = pl ? "Zaktualizowany raport" : "Updated report";
+      sections.push(`[${label}](${reportLink.trim()})`);
+    }
+
+    return sections.join("\n\n");
+  }
+
   function postDiscordUpdate(
     op: OutboxOp,
     snap: Snapshot,
     p: Extract<Payload, { kind: "discord-update" }>,
   ): OpResult {
     const updateSnap = updateSnapshots.get(p.snapshot) ?? snap;
+    const baselineSnap =
+      p.baselineSnapshot === undefined
+        ? null
+        : p.baselineSnapshot === null
+          ? snap
+          : (updateSnapshots.get(p.baselineSnapshot) ?? null);
     const reportUpdateOp = ops.find(
       (o) =>
         o.meetingId === op.meetingId && o.opKey === `report-update:${p.seq}` && o.state === "done",
@@ -885,9 +1113,28 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       (o) => o.meetingId === op.meetingId && o.kind === "commit_meeting" && o.state === "done",
     );
     const link = reportUpdateOp?.result?.url ?? commitOp?.result?.report_url ?? null;
-    const lines = [`**${p.title}**`, p.meetingLine, "", updateSnap.chat.trimEnd()];
-    if (link) lines.push("", `Full report: ${link}`);
-    const content = lines.join("\n");
+    const participants = cycles.cycle(snap.cycleId)?.participants ?? [];
+    let content: string;
+    if (baselineSnap) {
+      content = renderDiscordUpdateChangelog(
+        op.meetingId,
+        baselineSnap.draft,
+        updateSnap.draft,
+        participants,
+        p.title,
+        p.meetingLine,
+        Boolean(p.reportChanged),
+        link,
+      );
+    } else {
+      const lines = [`**${p.title}**`, p.meetingLine, "", updateSnap.chat.trimEnd()];
+      if (link) {
+        const label =
+          updateSnap.draft.language === "pl" ? "Zaktualizowany raport" : "Updated report";
+        lines.push("", `[${label}](${link})`);
+      }
+      content = lines.join("\n");
+    }
     if (p.bot !== null) {
       const refused = integrations.bot.refusal(p.bot);
       if (refused) return refuse(refused);
@@ -1860,6 +2107,29 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         "Discord was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
       );
     } else if (discordDone && (differs || carried.discord)) {
+      // The newest really delivered update that has a snapshot: an operation that did nothing
+      // (`skipped`, Discord was not configured when it ran) delivered nothing.
+      const discordBaselineSnapshot =
+        mine
+          .filter(
+            (o) =>
+              o.opKey.startsWith("discord-update:") &&
+              o.state === "done" &&
+              !(o.result && "skipped" in o.result),
+          )
+          .sort((a, b) => b.id - a.id)
+          .map((o) => {
+            const dp = payloads.get(o.id);
+            return dp && "snapshot" in dp && dp.snapshot ? dp.snapshot : null;
+          })
+          .find((snapshot) => snapshot !== null) ?? null;
+      const discordReportChanged =
+        reportChanged ||
+        superseded.some((o) => {
+          if (!o.opKey.startsWith("discord-update:")) return false;
+          const sp = payloads.get(o.id);
+          return sp?.kind === "discord-update" && Boolean(sp.reportChanged);
+        });
       const discord = cycle?.targets.discord;
       if (!discordView.available || !discord) {
         notes.push(
@@ -1885,6 +2155,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
               kind: "discord-update",
               seq,
               snapshot: snapKey,
+              baselineSnapshot: discordBaselineSnapshot,
+              reportChanged: discordReportChanged,
               title,
               meetingLine: mline,
               reference: "",
@@ -1910,6 +2182,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
             kind: "discord-update",
             seq,
             snapshot: snapKey,
+            baselineSnapshot: discordBaselineSnapshot,
+            reportChanged: discordReportChanged,
             title,
             meetingLine: mline,
             reference: discord.webhook.trim(),

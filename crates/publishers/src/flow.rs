@@ -945,6 +945,7 @@ struct UpdateBaseline {
     draft: Draft,
     report: String,
     original_date: String,
+    original_snapshot: String,
 }
 
 fn load_update_baseline(
@@ -966,6 +967,7 @@ fn load_update_baseline(
     };
     let orig_report = fs::read_to_string(orig_dir.join("report.md")).unwrap_or_default();
     let original_date = orig_draft.date.clone();
+    let original_snapshot = pub_row.snapshot_dir;
 
     let legacy = update::legacy_report_baseline_op(existing);
     if let Some((snap_id, snap_rel)) = update::baseline_snapshot_op(existing) {
@@ -985,6 +987,7 @@ fn load_update_baseline(
             draft,
             report,
             original_date,
+            original_snapshot,
         }));
     }
 
@@ -993,6 +996,7 @@ fn load_update_baseline(
         draft: orig_draft,
         report,
         original_date,
+        original_snapshot,
     }))
 }
 
@@ -1036,6 +1040,7 @@ fn build_update_plan(
         baseline_draft: &baseline.draft,
         baseline_report: &baseline.report,
         original_date: Some(&baseline.original_date),
+        original_snapshot: Some(&baseline.original_snapshot),
         current_draft: p.draft,
         current_report: p.report_md,
         snapshot_dir,
