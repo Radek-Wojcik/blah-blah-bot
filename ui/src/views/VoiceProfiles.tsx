@@ -18,6 +18,10 @@ type SortMode = "name" | "project";
 const MAX_VISIBLE_PROJECT_TAGS = 3;
 const DEFAULT_VOICE_SAMPLES_PER_PERSON = 5;
 const VOICE_SAMPLE_LIMIT_OPTIONS = [3, 4, 5] as const;
+const EMPTY_PROJECT_META: { availableProjects: CycleListItem[]; orderedProjects: string[] } = {
+  availableProjects: [],
+  orderedProjects: [],
+};
 
 function normalizeSampleLimit(value: number | undefined): number {
   return value === 3 || value === 4 || value === 5 ? value : DEFAULT_VOICE_SAMPLES_PER_PERSON;
@@ -382,6 +386,33 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
     return list;
   }, [profiles, projectLabel, sortBy]);
 
+  const nameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of sortedProfiles) {
+      const key = p.name.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [sortedProfiles]);
+
+  const validCycles = useMemo(() => cycles.filter((c) => c.valid), [cycles]);
+
+  const profileProjectMeta = useMemo(() => {
+    const map = new Map<
+      string,
+      { availableProjects: CycleListItem[]; orderedProjects: string[] }
+    >();
+    for (const p of sortedProfiles) {
+      const assigned = new Set(p.projects);
+      const availableProjects = validCycles.filter((c) => !assigned.has(c.id));
+      const orderedProjects = [...p.projects].sort((a, b) =>
+        projectLabel(a).localeCompare(projectLabel(b), undefined, { sensitivity: "base" }),
+      );
+      map.set(p.id, { availableProjects, orderedProjects });
+    }
+    return map;
+  }, [sortedProfiles, validCycles, projectLabel]);
+
   const openProjectMenu = (
     e: React.MouseEvent<HTMLButtonElement>,
     profile: GlobalVoiceProfile,
@@ -576,14 +607,9 @@ export function VoiceProfiles({ onDirtyChange, registerHandle }: Partial<Editabl
           <ul className="people" aria-label="Voice profiles">
             {sortedProfiles.map((p) => {
               const isPlaying = player.playingId === p.id;
-              const nameKey = p.name.trim().toLowerCase();
-              const isDuplicateName =
-                sortedProfiles.filter((other) => other.name.trim().toLowerCase() === nameKey)
-                  .length > 1;
-              const availableProjects = cycles.filter((c) => c.valid && !p.projects.includes(c.id));
-              const orderedProjects = [...p.projects].sort((a, b) =>
-                projectLabel(a).localeCompare(projectLabel(b), undefined, { sensitivity: "base" }),
-              );
+              const isDuplicateName = (nameCounts.get(p.name.trim().toLowerCase()) ?? 0) > 1;
+              const { availableProjects, orderedProjects } =
+                profileProjectMeta.get(p.id) ?? EMPTY_PROJECT_META;
               const isExpanded = expandedTags.has(p.id);
               const visibleProjects =
                 isExpanded || orderedProjects.length <= MAX_VISIBLE_PROJECT_TAGS
