@@ -321,6 +321,22 @@ describe("FirstRun wizard: env retry status and folder scan", () => {
     expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
       "Downloading packages 25% (10/40): torch 2.4 GB · 5s",
     );
+    // Structured progress events must not duplicate the status line in the log list.
+    expect(host.querySelector(".setup-log")).toBeNull();
+
+    await send({
+      stage: "downloading",
+      percent: 40,
+      itemsDone: 20,
+      itemsTotal: 40,
+      downloadedBytes: 1024 * 1024 * 1024,
+      totalBytes: 2 * 1024 * 1024 * 1024,
+      elapsedSecs: 7,
+    });
+    expect(host.querySelector(".setup-progress-text")?.textContent).toBe(
+      "Downloading packages 40% (20/40) · 1.0 GB / 2.0 GB · 7s",
+    );
+    expect(host.querySelector(".setup-log")).toBeNull();
 
     await send({ stage: "installing", percent: 85, itemsDone: 34, itemsTotal: 40, elapsedSecs: 9 });
     expect(bar()?.getAttribute("aria-valuenow")).toBe("85");

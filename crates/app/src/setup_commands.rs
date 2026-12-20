@@ -375,6 +375,8 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
     cancel.store(false, Ordering::SeqCst);
     let env_dir = processing.env_dir().to_path_buf();
     let uv_cache_dir = processing.uv_cache_dir().to_path_buf();
+    let uv_python_dir = processing.uv_python_dir();
+    let diag_log_dir = crate::logging::log_dir().map(PathBuf::from);
     let spawned = std::thread::Builder::new()
         .name("worker-env".into())
         .spawn(move || {
@@ -389,18 +391,20 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                 stage: Some(UvStage::Planning),
                 ..Default::default()
             });
-            let result = setup::run_uv_sync(
+            let result = setup::run_uv_sync_with_dirs(
                 &uv,
                 &worker_dir,
                 &env_dir,
                 &uv_cache_dir,
+                Some(&uv_python_dir),
+                diag_log_dir.as_deref(),
                 &cancel,
                 |update| {
                     processing.emit_setup_event(SetupProgressEvent {
                         task: SetupTask::UvSync,
                         phase: SetupPhase::Progress,
-                        downloaded_bytes: None,
-                        total_bytes: None,
+                        downloaded_bytes: update.downloaded_bytes,
+                        total_bytes: update.total_bytes,
                         elapsed_secs: update.elapsed_secs,
                         message: update.message,
                         stage: update.stage,
