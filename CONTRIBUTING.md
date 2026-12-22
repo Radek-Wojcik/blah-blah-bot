@@ -30,9 +30,9 @@ uv run pytest
 Build from source with Rust 1.85 or newer and Node.js 22 or newer (commands in the README). `scripts/test-all.ps1` runs the checks and tests of every part in turn and cleans up after itself. Its suites are `rust` (format, clippy, tests), `worker` (pytest), `benchmarks` (pytest) and `ui` (typecheck, lint, format, unit tests and the mock end-to-end tests):
 
 ```powershell
-scripts	est-all.ps1 -List                   # show the steps, run nothing
-scripts	est-all.ps1 -Suite worker,benchmarks
-scripts	est-all.ps1 -Skip ui
+scripts\test-all.ps1 -List                   # show the steps, run nothing
+scripts\test-all.ps1 -Suite worker,benchmarks
+scripts\test-all.ps1 -Skip ui
 ```
 
 Tests that need a GPU or models, and the end-to-end tests against the real application, are not part of that script; run them only when a change calls for it (see [docs/TESTING.md](docs/TESTING.md)). Run each suite once per change. Before pushing, run `python scripts/check_files.py` and `python scripts/check_commits.py origin/main..HEAD`.

@@ -29,7 +29,7 @@ The installer assumes the Microsoft Edge WebView2 runtime is already present (`w
 
 | Data | Location |
 |---|---|
-| Installed application and bundled worker payload | `%LOCALAPPDATA%\Programs\Blah Blah Bot` |
+| Installed application and bundled worker payload | `%LOCALAPPDATA%\Blah Blah Bot` |
 | Python worker environment | Local AppData (`worker-venv`) |
 | Python interpreter managed by `uv` | Local AppData (`uv-python`) |
 | `uv` download cache | Local AppData (`uv-cache`) |
@@ -115,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 
 Needs Rust, Node 22, Python 3 (for the version check) and 7-Zip (to inspect the result). Output is under `target\installer\`: the installer, `SHA256SUMS.txt` and `CONTENTS.txt`. The release workflow (`.github/workflows/release.yml`) runs the same script when a tag `vX.Y.Z` is pushed and creates a **draft** release; publishing it is a manual step.
 
-Before tagging, the version must be identical in `Cargo.toml`, `Cargo.lock`, `crates/app/tauri.conf.json`, `ui/package.json` and `ui/package-lock.json` (`python scripts/check_versions.py --tag vX.Y.Z`), and `CHANGELOG.md` needs a non-empty `## [X.Y.Z]` section (`python scripts/release_notes.py X.Y.Z`).
+Before tagging, the version must be identical in `Cargo.toml`, `Cargo.lock`, `crates/app/tauri.conf.json`, `ui/package.json` and `ui/package-lock.json` (`python scripts/check_versions.py --tag vX.Y.Z`), and `CHANGELOG.md` needs a non-empty `## [X.Y.Z]` section (`python scripts/release_notes.py X.Y.Z`). Note that `extension/package.json`, `extension/manifest.json`, and `worker/pyproject.toml` carry separate package versions and are not currently checked by `scripts/check_versions.py`.
 
 Only an NSIS installer is built. An MSI installs per machine into Program Files, which is read-only for the user; the worker environment has not been tested from there, so MSI is not offered.
 

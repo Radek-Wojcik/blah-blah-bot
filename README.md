@@ -6,7 +6,7 @@ Local meeting recorder and notes assistant for Windows that turns calls and reco
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-green)
 
-> **Project status:** Version 1.0.0, the first stable release, with the projects workspace, first-run setup, Notion and Discord bot publishing, and a per-user Windows installer (unsigned). Verified on Windows 10 (build 19045; Windows 11 is untested). GitHub publishing and Discord webhooks were run once against a real test repository and webhook and otherwise tested against fake servers and local Git clones; browser tab capture, call detection, and extraction benchmarks rest on synthetic recordings, scripted traces, and mock E2E suites (see [Limitations](docs/LIMITATIONS.md) and [Installing on Windows](docs/INSTALL.md)).
+> **Project status:** Version 1.0.0, the first stable release, with the projects workspace, first-run setup, Notion and Discord bot publishing, and a per-user Windows installer (unsigned). Verified on Windows 10 (build 19045; Windows 11 is untested). GitHub publishing and Discord webhooks were run once against a real test repository and webhook and otherwise tested against fake servers and local Git clones; Notion export and Discord bot publishing have been tested against fake servers only; browser tab capture, call detection, and extraction benchmarks rest on synthetic recordings, scripted traces, and mock E2E suites (see [Limitations](docs/LIMITATIONS.md) and [Installing on Windows](docs/INSTALL.md)).
 
 ![Animated tour in demo mode: first-run setup, processing a meeting, naming voices and the report](docs/img/hero.gif)
 
@@ -18,8 +18,8 @@ Local meeting recorder and notes assistant for Windows that turns calls and reco
 - **Smart processing queue:** Staged local pipeline (Whisper `large-v3-turbo`, pyannote speaker diarization, Qwen3-VL vision, Gemma 4 extraction) that waits when the GPU is busy, supports temporary queue GPU overrides, scheduled start times, `Force process`, and crash resume.
 - **Speakers & voice profiles:** Play short sample clips for detected voices, assign or merge participants, confirm automatic matches, and enroll voices manually from 15–30 s audio/video samples under `Settings > Voice Profiles`.
 - **Transcript & draft editing:** Correct or exclude transcript segments (edits survive re-processing), inspect verified source quotes and uncertainty flags, switch report modes (`fixed`, `template`, `auto`, `by-type`), review AI-proposed status changes, and export standalone `.md` notes locally.
-- **GitHub & Discord publishing:** Commit reports and transcripts to the project Git repository, create and close GitHub issues with assignees and due dates, post Discord webhook summaries with mentions and screenshots, and retry offline via a persistent outbox.
-- **5-tab Settings & First-Run Wizard:** Guided first-run setup checks `uv`, speech/vision models, `llama-server`, and GGUF files; tabbed `Settings` covers `AI Models` (with disk auto-detection), `Connectors`, `Preferences`, `Processing`, and `Voice Profiles`.
+- **GitHub, Discord & Notion publishing:** Commit reports and transcripts to the project Git repository, create and close GitHub issues with assignees and due dates, post Discord summaries via webhooks or a REST-only Discord bot (zero privileged intents, threads per meeting, member search, and message edits after corrections), export tasks idempotently to Notion databases (Notion and Discord bot are tested against fake servers only), and retry offline via a persistent outbox.
+- **6-tab Settings & First-Run Wizard:** Guided 7-step first-run setup prepares the `uv` worker environment, speech/vision models, pinned `llama-server` (`b12774` + `cudart`), and Gemma 4 12B GGUF (or local files); tabbed `Settings` covers `AI Models` (with disk auto-detection), `Connectors`, `When to publish`, `Preferences`, `Processing`, and `Voice Profiles`.
 - **Private & offline after setup:** Managed `llama-server` or external OpenAI-compatible LAN servers run locally; per-meeting cloud inference requires explicit confirmation. Tokens and API keys stay in the Windows Credential Manager.
 
 ## How it works
@@ -27,14 +27,15 @@ Local meeting recorder and notes assistant for Windows that turns calls and reco
 ```mermaid
 flowchart LR
     A["Record or Import<br/>mic + apps + tabs / media"] --> B["Queue<br/>GPU guard & schedule"]
-    B --> C["Transcribe & Diarize<br/>Whisper + pyannote"]
-    C --> D["Describe Slides<br/>vision model"]
-    D --> E["Extract Draft<br/>quotes, tasks, topics"]
-    E --> F["Review<br/>transcript, voices, draft"]
-    F --> G["Publish<br/>GitHub, Discord, local .md"]
+    B --> C["Transcribe, Diarize & Merge<br/>Whisper + pyannote"]
+    C --> D["Speaker ID & Clips<br/>voice profiles + sample clips"]
+    D --> E["Describe Slides<br/>vision model"]
+    E --> F["Extract & Reduce<br/>quotes, tasks, topics, draft"]
+    F --> G["Audio Cleanup<br/>remove or keep source audio"]
+    G --> H["Review & Publish<br/>GitHub, Discord, Notion, .md"]
 ```
 
-A Tauri + Rust desktop application manages audio capture, the SQLite store, the job queue, and publishing; Python workers run one stage at a time via `uv` so models never compete for VRAM. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+A Tauri + Rust desktop application manages audio capture, the SQLite store, the 9-stage job queue (`asr`, `diarize`, `merge`, `speaker_id`, `clips`, `vision`, `extract`, `reduce`, `audio_cleanup`), and publishing; Python workers run one stage at a time via `uv` so models never compete for VRAM. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Report modes & LLM backends
 
@@ -76,7 +77,7 @@ cd ui && npm ci && npm run build && cd ..
 cargo run -p app --release --features custom-protocol
 ```
 
-On first launch, the setup wizard guides you through preparing the Python environment, storing a Hugging Face token (for gated speaker diarization weights), locating `llama-server`, and picking local `.gguf` models. Full setup instructions for Projects, Queue controls, 5-tab Settings, GitHub/Discord credentials, and the Chrome extension live in [docs/USER-GUIDE.md](docs/USER-GUIDE.md) and [docs/guides/extension.md](docs/guides/extension.md).
+On first launch, the 7-step setup wizard guides you through preparing the Python environment, storing a Hugging Face token (for gated speaker diarization weights), downloading the pinned `llama.cpp` `b12774` + CUDA 12.4 runtime (`cudart`) and Gemma 4 12B Q4_K_M model (or locating an existing `llama-server` and local `.gguf` files), and optionally enabling screenshot analysis. Full setup instructions for Projects, Queue controls, 6-tab Settings, GitHub/Discord/Notion credentials, and the Chrome extension live in [docs/USER-GUIDE.md](docs/USER-GUIDE.md) and [docs/guides/extension.md](docs/guides/extension.md).
 
 ### Demo mode & test suites
 
@@ -112,20 +113,22 @@ Measurements were collected on the reference machine (RTX 3080 12 GB, Windows 10
 | Stage 1 · 10 h recording soak (`stage1-soak-10h.json`) | 0.017% CPU, 10.1 MB peak RAM, 0 app track drops | Target <=3% CPU, <=200 MB; mic logged 194 continuity flags (audio continuous) |
 | Stage 2 · 2 h pipeline (`stage2-pipeline-2h.json`) | 6.1 min total (ASR 234 s, diarize 106 s, vision 22 s), 8.5 GB VRAM | Target <=45 min, <=11.5 GB VRAM; VRAM returned to idle after every stage |
 | Stage 3 · Speaker recognition (`stage3-speaker-recognition.json`) | 100% of 3,302 s enrolled speech named; 0/16 false accepts | Target >=90% recall, <=2% false accepts (clean synthetic voices) |
-| Stage 4 · Extraction, Gemma 4 12B Q4 (`stage4-extraction-*.json`) | 100% schema & quote validity; 86.0% task recall, 89.3% precision, 92.8% assignee, 92.2% due date; 8,867 MiB VRAM above baseline | Met all targets (Qwen3 14B missed recall, assignee, and due date on the same 10 meetings) |
-| Stage 4 · 10 h transcript extraction (`stage4-long-gemma-4-12b-q4.json`) | 51.4 min (43 windows), 9,743 MiB absolute VRAM, 1,431 valid items | Combined 10 h ASR + diarize + extract estimate ~86 min (target <=4 h) |
+| Stage 4 · Extraction, Gemma 4 12B Q4 (`stage4-extraction-*.json`) | 100% schema & quote validity; 86.0% task recall, 89.3% precision, 92.8% assignee, 92.2% due date; 49.9% decision recall, 54.3% budget recall; 8,867 MiB VRAM above baseline | Met task/schema/quote targets; decision and budget recall are ~50–54% (Qwen3 14B missed task recall, assignee, and due date on the same 10 meetings) |
+| Stage 4 · 10 h transcript extraction (`stage4-long-gemma-4-12b-q4.json`) | 51.4 min (43 windows), 9,743 MiB absolute VRAM, 1,431 valid items | Separate-stage 10 h estimate ~86 min; see Stage 8 full 10 h E2E run below |
 | Stage 6 · Tab stream & detection (`stage6-tab-30min-synthetic.json`, `stage6-detection-balanced.json`) | 5,978 frames over 120 s (0 lost, 46.3 ms max gap); 6/6 synthetic calls prompted, 0 false prompts on 4 min real idle trace | Reduced 2 min continuity run (`full_run: false`); 30 min real tab, real calls, and 8 h day unverified |
+| Stage 8 · Regression & 10 h E2E (`stage8-regression.md`) | Mixed-set term recall 35.1%, worst-meeting DER (2–4 speakers) 29.4%, worst-meeting translation rate 5.0%; 10 h full pipeline E2E 1.86 h (peak 9,813 MiB VRAM) | Targets missed and accepted for 1.0: term recall (target >=85%), DER 2–4 speakers (target <=15%), translation rate (target <=1%); 10 h E2E within <=4 h target (above ~86 min / 0.97 h estimate) |
 
 ## Documentation
 
-- [User guide](docs/USER-GUIDE.md) — projects, recording, media import, queue controls, 5-tab settings, voice enrollment, GitHub/Discord publishing
+- [User guide](docs/USER-GUIDE.md) — projects, recording, media import, queue controls, 6-tab settings, voice enrollment, GitHub/Discord/Notion publishing
 - [Installing on Windows](docs/INSTALL.md) — NSIS installer payload, SHA-256 verification, SmartScreen, clean-machine checklist
 - [Browser extension guide](docs/guides/extension.md) — unpacked Chrome installation, pairing, and tab capture
 - [Projects & templates](docs/CYCLES.md) — `cycle.yaml`, glossary, report modes, and Markdown template placeholders
 - [Architecture](docs/ARCHITECTURE.md) — crate structure, IPC boundary, worker lifecycle, and security model
-- [Testing](docs/TESTING.md) & [Requirements traceability](docs/TRACEABILITY.md) — test suites, 52 requirements, and known gaps (G1–G13)
+- [Testing](docs/TESTING.md), [Regression](docs/REGRESSION.md) & [Requirements traceability](docs/TRACEABILITY.md) — test suites, release regression gate, 52 requirements, and known gaps (G1–G13)
 - [Limitations](docs/LIMITATIONS.md) & [Troubleshooting](docs/TROUBLESHOOTING.md) — honest scope boundaries and error recovery
-- [Roadmap](docs/ROADMAP.md) & [Decision records](docs/decisions/README.md) — release history and ADRs
+- [Security policy](SECURITY.md), [Security review](docs/SECURITY-REVIEW.md) & [Dependency audit](docs/DEPENDENCY-AUDIT.md) — vulnerability reporting, threat model, and license/advisory audit
+- [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md), [Roadmap](docs/ROADMAP.md) & [Decision records](docs/decisions/README.md) — contribution rules, release history, and ADRs
 
 ## License & Author
 
