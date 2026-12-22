@@ -602,3 +602,82 @@ fn a_queued_issue_of_a_task_ticked_in_the_app_is_cancelled() {
     assert_eq!(state_of("issue:i1"), Some(store::OpState::Cancelled));
     assert_eq!(state_of("commit"), Some(store::OpState::Queued));
 }
+
+// ----- the visibility cache ---------------------------------------------------------------------
+
+mod visibility_cache {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::testing::lab::{Lab, LabOptions};
+
+    fn probe_counting<'a>(
+        calls: &'a Cell<u32>,
+        answer: RepoVisibility,
+    ) -> impl Fn(&dyn Env, &RepoContext) -> RepoVisibility + 'a {
+        move |_, _| {
+            calls.set(calls.get() + 1);
+            answer
+        }
+    }
+
+    #[test]
+    fn an_answer_is_kept_within_the_ttl_and_asked_again_after_it() {
+        let lab = Lab::new(LabOptions::default());
+        let ctx = lab.env.context("NOMAD").unwrap();
+        assert!(probe_needs_network(&ctx));
+        let cache = VisibilityCache::with_ttl_ms(1_000);
+        let calls = Cell::new(0);
+        let env: &dyn Env = lab.env.as_ref();
+        let ask = |answer| cache.visibility(env, &ctx, probe_counting(&calls, answer));
+
+        assert_eq!(ask(RepoVisibility::NotPublic), RepoVisibility::NotPublic);
+        lab.env.advance(999);
+        // Within the TTL the old answer stands, whatever the probe would say now.
+        assert_eq!(ask(RepoVisibility::Public), RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 1);
+        lab.env.advance(1);
+        assert_eq!(ask(RepoVisibility::Public), RepoVisibility::Public);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn invalidating_a_changed_token_or_a_refresh_asks_again() {
+        let lab = Lab::new(LabOptions::default());
+        let ctx = lab.env.context("NOMAD").unwrap();
+        let cache = VisibilityCache::default();
+        let calls = Cell::new(0);
+        let env: &dyn Env = lab.env.as_ref();
+        let ask = |answer| cache.visibility(env, &ctx, probe_counting(&calls, answer));
+
+        ask(RepoVisibility::NotPublic);
+        ask(RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 1);
+        cache.invalidate();
+        ask(RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 2);
+        // Another token is another key.
+        *lab.env.token.lock().unwrap() = Some("another-token".into());
+        ask(RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 3);
+        // A refresh asks although the answer is fresh, and keeps the new answer.
+        let fresh = cache.refresh(env, &ctx, probe_counting(&calls, RepoVisibility::Public));
+        assert_eq!((fresh, calls.get()), (RepoVisibility::Public, 4));
+        assert_eq!(ask(RepoVisibility::NotPublic), RepoVisibility::Public);
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn an_unknown_answer_is_never_kept() {
+        let lab = Lab::new(LabOptions::default());
+        let ctx = lab.env.context("NOMAD").unwrap();
+        let cache = VisibilityCache::default();
+        let calls = Cell::new(0);
+        let env: &dyn Env = lab.env.as_ref();
+        for _ in 0..2 {
+            let v = cache.visibility(env, &ctx, probe_counting(&calls, RepoVisibility::Unknown));
+            assert_eq!(v, RepoVisibility::Unknown);
+        }
+        assert_eq!(calls.get(), 2);
+    }
+}

@@ -18,7 +18,8 @@ use std::time::Duration;
 use cycle_store::issues::IssueCache;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::{Draft, Variant};
-use publishers::flow::{self, Prepared, StartError};
+use publishers::flow::{self, Prepared, StartError, VisibilityCache};
+use publishers::gate::RepoVisibility;
 use publishers::http::HttpClient;
 use publishers::outbox::{Dispatcher, Env, RepoContext, TICK_MS};
 use publishers::plan::{GithubIdentity, PlanSummary, PublishPlan};
@@ -560,10 +561,20 @@ struct Material {
     anchors: BTreeMap<String, String>,
 }
 
+/// How the visibility of a repository is found out (replaced in tests).
+type ProbeFn = Arc<dyn Fn(&dyn Env, &RepoContext) -> RepoVisibility + Send + Sync>;
+
 pub struct Publishing {
     store: Arc<Mutex<Store>>,
     env: Arc<AppEnv>,
     dispatcher: Dispatcher,
+    /// What GitHub said about the visibility of a repository in the last 30 seconds, so that
+    /// the publish panel asking for its plan again does not ask GitHub again. Only previews
+    /// read it: whatever queues or confirms asks GitHub afresh. The dispatcher
+    /// keeps its own memory for the check before sending; it is not shared (it lives inside
+    /// the outbox, and keeps transient failures apart).
+    visibility: VisibilityCache,
+    probe: Mutex<ProbeFn>,
     tx: Mutex<Option<Sender<Command>>>,
     /// Serialises reading and writing the corrections file of a meeting.
     corrections_lock: Mutex<()>,
@@ -580,6 +591,8 @@ impl Publishing {
             store,
             env,
             dispatcher,
+            visibility: VisibilityCache::default(),
+            probe: Mutex::new(Arc::new(|env, ctx| flow::probe_visibility(env, ctx))),
             tx: Mutex::new(None),
             corrections_lock: Mutex::new(()),
         })
@@ -723,6 +736,41 @@ impl Publishing {
 
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> store::Result<T>) -> IpcResult<T> {
         Ok(f(&lock(&self.store))?)
+    }
+
+    /// The visibility of the repository, from the 30-second memory or from GitHub. For
+    /// previews only: anything that queues or confirms uses [`Self::visibility_now`]. Never
+    /// call this with the store locked: the answer may take the network's time.
+    fn visibility_of(&self, ctx: &RepoContext) -> RepoVisibility {
+        let probe = lock(&self.probe).clone();
+        self.visibility
+            .visibility(self.env.as_ref(), ctx, |env, ctx| probe(env, ctx))
+    }
+
+    /// Asks GitHub now (something is about to be queued or confirmed: a repository that just
+    /// became public must be seen), and remembers the answer. Never call this with the store
+    /// locked.
+    fn visibility_now(&self, ctx: &RepoContext) -> RepoVisibility {
+        let probe = lock(&self.probe).clone();
+        self.visibility
+            .refresh(self.env.as_ref(), ctx, |env, ctx| probe(env, ctx))
+    }
+
+    /// The plan of publishing `loaded` for a repository of the given `visibility`, with the
+    /// store locked for its database reads only (the files of the repository and git run
+    /// without it). Returns the facts of the repository too, for the screen.
+    fn preview_plan(
+        &self,
+        loaded: &Loaded,
+        material: &Material,
+        trigger: Trigger,
+        targets: &[PublishTarget],
+        visibility: RepoVisibility,
+    ) -> IpcResult<(PublishPlan, publishers::plan::RepoFacts)> {
+        let prepared = self.prepared(loaded, material, trigger, targets);
+        let data = self.with_store(|s| flow::gather_preview(s, &prepared, visibility))?;
+        let plan = flow::build_preview(&prepared, &data);
+        Ok((plan, data.facts))
     }
 
     fn load(&self, meeting_id: &str) -> IpcResult<Loaded> {
@@ -1027,8 +1075,13 @@ impl Publishing {
         })
     }
 
-    fn plan_dto(&self, loaded: &Loaded, plan: &PublishPlan) -> IpcResult<PlanDto> {
-        let facts = self.with_store(|s| flow::repo_facts(self.env.as_ref(), s, &loaded.ctx))?;
+    fn plan_dto(
+        &self,
+        loaded: &Loaded,
+        material: &Material,
+        plan: &PublishPlan,
+        facts: &publishers::plan::RepoFacts,
+    ) -> IpcResult<PlanDto> {
         let meeting_id = loaded.draft.meeting_id.clone();
         let (ops, publication) = self.with_store(|s| {
             Ok((
@@ -1038,7 +1091,7 @@ impl Publishing {
         })?;
         let locked = flow::ops_lock_draft(&ops);
         let update = if locked {
-            self.build_update_preview(loaded, &facts, &ops)
+            self.build_update_preview(loaded, material, facts, &ops)
         } else {
             None
         };
@@ -1082,16 +1135,10 @@ impl Publishing {
     fn build_update_preview(
         &self,
         loaded: &Loaded,
+        material: &Material,
         facts: &publishers::plan::RepoFacts,
         ops: &[OutboxOp],
     ) -> Option<UpdatePreviewDto> {
-        let material = match self.material(loaded) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(error = %e.message, "the update preview of a published meeting was not built");
-                return None;
-            }
-        };
         let prepared = flow::PreparedMeetingUpdate {
             meeting_id: &loaded.draft.meeting_id,
             meeting_rel: &loaded.meeting_rel,
@@ -1104,20 +1151,18 @@ impl Publishing {
                 .unwrap_or(false),
             report_only: false,
         };
-        let plan = match self.with_store(|s| {
-            flow::preview_meeting_update_with_facts(self.env.as_ref(), s, &prepared, facts)
-        }) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                tracing::warn!(
-                    "the update preview of a published meeting has no publication snapshot"
-                );
-                return None;
-            }
+        // The store is locked for the database reads only; the snapshot files are read after.
+        let data = match self.with_store(|s| flow::gather_update(s, &prepared)) {
+            Ok(data) => data,
             Err(e) => {
                 tracing::warn!(error = %e.message, "the update preview of a published meeting was not built");
                 return None;
             }
+        };
+        let Some(plan) = flow::build_update_preview(self.env.as_ref(), &prepared, facts, data)
+        else {
+            tracing::warn!("the update preview of a published meeting has no publication snapshot");
+            return None;
         };
         let (busy_code, busy_message) = match publishers::update::check_busy(ops) {
             Ok(()) => (None, None),
@@ -1139,7 +1184,8 @@ impl Publishing {
     }
 
     /// What publishing to `targets` (all the cycle's targets when empty) would do. Asks GitHub
-    /// for the visibility of the repository; nothing is changed.
+    /// for the visibility of the repository (or remembers it for 30 seconds); nothing is
+    /// changed.
     pub fn plan(&self, meeting_id: &str, targets: &[String]) -> IpcResult<PlanDto> {
         let loaded = self.load(meeting_id)?;
         let mut wanted = parse_targets(targets)?;
@@ -1151,13 +1197,10 @@ impl Publishing {
             ];
         }
         let material = self.material(&loaded)?;
-        let plan = self.with_store(|s| {
-            flow::preview(
-                s,
-                &self.prepared(&loaded, &material, Trigger::Explicit, &wanted),
-            )
-        })?;
-        self.plan_dto(&loaded, &plan)
+        let visibility = self.visibility_of(&loaded.ctx);
+        let (plan, facts) =
+            self.preview_plan(&loaded, &material, Trigger::Explicit, &wanted, visibility)?;
+        self.plan_dto(&loaded, &material, &plan, &facts)
     }
 
     /// Queues the publication of the meeting to `targets`. A repository that is public, or
@@ -1173,20 +1216,20 @@ impl Publishing {
         }
         let material = self.material(&loaded)?;
         // The command's own check, with the same rule as the plan and the dispatcher.
-        let preview = self.with_store(|s| {
-            flow::preview(
-                s,
-                &self.prepared(&loaded, &material, Trigger::Explicit, &wanted),
-            )
-        })?;
+        let visibility = self.visibility_now(&loaded.ctx);
+        let (preview, facts) =
+            self.preview_plan(&loaded, &material, Trigger::Explicit, &wanted, visibility)?;
         if let Some(block) = preview.blocks.first() {
             return Err(start_error(StartError::Blocked(vec![block.clone()])));
         }
+        // Freezing the snapshot and comparing topics.yaml still happen under the store lock,
+        // together with the queueing. GitHub is not asked in there.
         let outcome = {
             let store = lock(&self.store);
-            flow::publish(
+            flow::publish_with_visibility(
                 &store,
                 &self.prepared(&loaded, &material, Trigger::Explicit, &wanted),
+                facts.visibility,
             )
             .map_err(start_error)?
         };
@@ -1195,7 +1238,7 @@ impl Publishing {
         self.env.outbox_changed();
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         Ok(PublishResultDto {
-            plan: self.plan_dto(&loaded, &outcome.plan)?,
+            plan: self.plan_dto(&loaded, &material, &outcome.plan, &facts)?,
             queued,
         })
     }
@@ -1214,20 +1257,18 @@ impl Publishing {
         self.ensure_publishable(meeting_id, &loaded)?;
         let wanted = [PublishTarget::Notion];
         let material = self.material(&loaded)?;
-        let preview = self.with_store(|s| {
-            flow::preview(
-                s,
-                &self.prepared(&loaded, &material, Trigger::Explicit, &wanted),
-            )
-        })?;
+        let visibility = self.visibility_now(&loaded.ctx);
+        let (preview, facts) =
+            self.preview_plan(&loaded, &material, Trigger::Explicit, &wanted, visibility)?;
         if let Some(block) = preview.blocks.first() {
             return Err(start_error(StartError::Blocked(vec![block.clone()])));
         }
         let outcome = {
             let store = lock(&self.store);
-            flow::reexport_notion(
+            flow::reexport_notion_with_visibility(
                 &store,
                 &self.prepared(&loaded, &material, Trigger::Explicit, &wanted),
+                facts.visibility,
             )
             .map_err(start_error)?
         };
@@ -1235,7 +1276,7 @@ impl Publishing {
         self.env.outbox_changed();
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         Ok(PublishResultDto {
-            plan: self.plan_dto(&loaded, &outcome.plan)?,
+            plan: self.plan_dto(&loaded, &material, &outcome.plan, &facts)?,
             queued,
         })
     }
@@ -1285,12 +1326,9 @@ impl Publishing {
         }
         let material = self.material(&loaded)?;
         let targets: &[PublishTarget] = &[];
-        let preview = self.with_store(|s| {
-            flow::preview(
-                s,
-                &self.prepared(&loaded, &material, Trigger::Auto, targets),
-            )
-        })?;
+        let visibility = self.visibility_now(&loaded.ctx);
+        let (preview, facts) =
+            self.preview_plan(&loaded, &material, Trigger::Auto, targets, visibility)?;
         if let Some(block) = preview.blocks.first() {
             tracing::info!(
                 meeting = meeting_id,
@@ -1309,9 +1347,10 @@ impl Publishing {
         }
         let outcome = {
             let store = lock(&self.store);
-            flow::publish(
+            flow::publish_with_visibility(
                 &store,
                 &self.prepared(&loaded, &material, Trigger::Auto, targets),
+                facts.visibility,
             )
             .map_err(start_error)?
         };
@@ -1370,8 +1409,11 @@ impl Publishing {
             .env
             .context(cycle_id)
             .map_err(|m| IpcError::new("not_found", m))?;
-        let (visibility, released) =
-            self.with_store(|s| flow::confirm_public_repo(s, self.env.as_ref(), &ctx))?;
+        // What the user confirms is what GitHub says now, asked without the store locked.
+        let found = self.visibility_now(&ctx);
+        let (visibility, released) = self.with_store(|s| {
+            flow::confirm_public_repo_with_visibility(s, self.env.as_ref(), &ctx, found)
+        })?;
         self.wake();
         self.env.outbox_changed();
         Ok(ConfirmDto {
@@ -1444,29 +1486,29 @@ impl Publishing {
                 format!("the project {cycle_id} is not in any registered repository"),
             )
         })?;
-        let mut dto = tasks_of(&located, cycle_id)?;
-        let cache = located
-            .repo
-            .issue_cache_path(cycle_id)
-            .map(|p| IssueCache::load(&p))
-            .unwrap_or_default();
-        let meetings_dir = match located
-            .entry
-            .cycle
-            .as_ref()
-            .and_then(|c| c.targets.github.as_ref())
-        {
-            Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id).ok(),
-            None => located.repo.meetings_dir(cycle_id).ok(),
-        };
-        let folders = meetings_dir
-            .as_deref()
-            .filter(|_| !cache.links.is_empty())
-            .map(folders_by_meeting_id)
-            .unwrap_or_default();
         let completions = self.with_store(|s| s.list_task_completion_rows(cycle_id))?;
-        apply_local_completions(&mut dto, &completions, &cache.links, &folders);
-        Ok(dto)
+        // The folder names of the meetings only matter to a task ticked in the application.
+        let meetings_dir = if completions.is_empty() {
+            None
+        } else {
+            match located
+                .entry
+                .cycle
+                .as_ref()
+                .and_then(|c| c.targets.github.as_ref())
+            {
+                Some(g) => located.repo.meetings_dir_at(&g.path, cycle_id).ok(),
+                None => located.repo.meetings_dir(cycle_id).ok(),
+            }
+        };
+        let mut built = build_tasks(&located, cycle_id, meetings_dir.as_deref());
+        apply_local_completions(
+            &mut built.dto,
+            &completions,
+            &built.links,
+            &built.scan.folders,
+        );
+        Ok(built.dto)
     }
 
     /// Queues a `SetIssueState` outbox operation to close (when `done == true`) or reopen
@@ -1622,23 +1664,6 @@ impl Publishing {
     }
 }
 
-fn folders_by_meeting_id(dir: &std::path::Path) -> std::collections::HashMap<String, String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return std::collections::HashMap::new();
-    };
-    let mut found = std::collections::HashMap::new();
-    for entry in entries.flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("meeting.json")) else {
-            continue;
-        };
-        if let Ok(draft) = Draft::from_json_str(&text) {
-            let folder = entry.file_name().to_string_lossy().into_owned();
-            found.entry(draft.meeting_id).or_insert(folder);
-        }
-    }
-    found
-}
-
 /// Moves the open issues the user ticked off in the application (kept in
 /// `task_completions` under `#<number>`, `draft:<meeting>/<item>`, or `<folder>/<item>`) to
 /// the done list, using the newest completion row when multiple keys exist.
@@ -1677,8 +1702,72 @@ fn apply_local_completions(
     dto.done.extend(done_now);
 }
 
+/// The meeting folders of a cycle, read once: the drafts by meeting id (for the text of
+/// done tasks) and the folder names by meeting id (for the ticks made in the application).
+#[derive(Default)]
+struct MeetingScan {
+    drafts: std::collections::HashMap<String, Draft>,
+    folders: std::collections::HashMap<String, String>,
+    /// How many `meeting.json` files were read.
+    reads: usize,
+}
+
+/// Reads each `meeting.json` below `draft_dirs` and `folder_dir` once. For a meeting id found
+/// twice the first one wins, as it did when each lookup scanned the folders by itself.
+fn scan_meetings(draft_dirs: &[PathBuf], folder_dir: Option<&std::path::Path>) -> MeetingScan {
+    let mut scan = MeetingScan::default();
+    let mut dirs: Vec<&std::path::Path> = draft_dirs.iter().map(PathBuf::as_path).collect();
+    if let Some(dir) = folder_dir {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
+        let for_drafts = draft_dirs.iter().any(|d| d == dir);
+        let for_folders = folder_dir == Some(dir);
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("meeting.json")) else {
+                continue;
+            };
+            scan.reads += 1;
+            let Ok(draft) = Draft::from_json_str(&text) else {
+                continue;
+            };
+            if for_folders {
+                let folder = entry.file_name().to_string_lossy().into_owned();
+                scan.folders
+                    .entry(draft.meeting_id.clone())
+                    .or_insert(folder);
+            }
+            if for_drafts {
+                scan.drafts.entry(draft.meeting_id.clone()).or_insert(draft);
+            }
+        }
+    }
+    scan
+}
+
+struct TasksBuild {
+    dto: CycleTasksDto,
+    links: Vec<cycle_store::issues::IssueLink>,
+    scan: MeetingScan,
+}
+
 /// The tasks of a cycle from the issue cache next to its clone.
 pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
+    Ok(build_tasks(located, cycle_id, None).dto)
+}
+
+/// [`tasks_of`], also scanning the meeting folders for `folder_dir` (once, together with the
+/// scan for the done tasks) and returning what the scan found.
+fn build_tasks(
+    located: &Located,
+    cycle_id: &str,
+    folder_dir: Option<&std::path::Path>,
+) -> TasksBuild {
     // The Inbox is never linked to GitHub, even when its repository is.
     let identity = if cycle_store::is_inbox(cycle_id) {
         None
@@ -1701,27 +1790,26 @@ pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
     }
     let link_of = |number: u64| cache.links.iter().find(|l| l.number == number);
     // The text of an item that was made an issue, for the done list: the cache only knows
-    // the numbers of closed issues.
+    // the numbers of closed issues. The meeting folders are read once for all of them.
+    let wants_drafts = cache.closed.iter().any(|&n| link_of(n).is_some());
+    let wants_folders = folder_dir.is_some() && !cache.links.is_empty();
+    let scan = if wants_drafts || wants_folders {
+        let dirs = if wants_drafts {
+            cycles::previous_meeting_dirs(std::slice::from_ref(&located.setting), cycle_id)
+        } else {
+            Vec::new()
+        };
+        scan_meetings(&dirs, folder_dir.filter(|_| wants_folders))
+    } else {
+        MeetingScan::default()
+    };
     let item_text = |meeting: &str, item: &str| -> Option<String> {
-        let dirs = cycles::previous_meeting_dirs(std::slice::from_ref(&located.setting), cycle_id);
-        for dir in dirs {
-            for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-                let Ok(text) = std::fs::read_to_string(entry.path().join("meeting.json")) else {
-                    continue;
-                };
-                let Ok(draft) = Draft::from_json_str(&text) else {
-                    continue;
-                };
-                if draft.meeting_id == meeting {
-                    return draft
-                        .items
-                        .iter()
-                        .find(|i| i.id == item)
-                        .map(|i| i.text.clone());
-                }
-            }
-        }
-        None
+        scan.drafts
+            .get(meeting)?
+            .items
+            .iter()
+            .find(|i| i.id == item)
+            .map(|i| i.text.clone())
     };
     let open = cache
         .issues
@@ -1751,13 +1839,18 @@ pub fn tasks_of(located: &Located, cycle_id: &str) -> IpcResult<CycleTasksDto> {
             }
         })
         .collect();
-    Ok(CycleTasksDto {
+    let dto = CycleTasksDto {
         cycle_id: cycle_id.to_string(),
         repo: identity.map(|(r, _)| r.full_name()),
         as_of: cache.fetched_unix_ms.map(format_utc_date),
         open,
         done,
-    })
+    };
+    TasksBuild {
+        dto,
+        links: cache.links,
+        scan,
+    }
 }
 
 mod corrections;

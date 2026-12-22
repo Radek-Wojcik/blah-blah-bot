@@ -12,6 +12,7 @@ use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::Correction;
 use publishers::correction::{comment_key, discord_edit_key, file_key};
 use publishers::flow::{self, PreparedCorrection, PreparedMeetingUpdate, UpdateError};
+use publishers::gate::RepoVisibility;
 use publishers::outbox::Env;
 use publishers::rules::{PublishTarget, Trigger};
 use serde::Serialize;
@@ -311,7 +312,8 @@ impl Publishing {
             .is_some_and(|b| b.edit_on_correction)
             && rules.allows(PublishTarget::Discord, Trigger::Auto);
         if rules.allows(PublishTarget::Github, Trigger::Auto) || discord_auto {
-            if let Err(e) = self.queue_correction(&loaded, &correction, Trigger::Auto) {
+            let visibility = self.visibility_now(&loaded.ctx);
+            if let Err(e) = self.queue_correction(&loaded, &correction, Trigger::Auto, visibility) {
                 // A write that cannot go out yet is not an error of writing it.
                 tracing::info!(meeting = meeting_id, code = %e.code, "an automatic correction is waiting for the user");
             }
@@ -320,12 +322,13 @@ impl Publishing {
     }
 
     /// Plans and queues one correction; returns the notes of the plan and how many operations
-    /// are new.
+    /// are new. `visibility` is what GitHub just said ([`Publishing::visibility_now`]).
     fn queue_correction(
         &self,
         loaded: &Loaded,
         correction: &Correction,
         trigger: Trigger,
+        visibility: RepoVisibility,
     ) -> IpcResult<(usize, Vec<String>)> {
         let prepared = PreparedCorrection {
             meeting_id: &loaded.draft.meeting_id,
@@ -336,14 +339,21 @@ impl Publishing {
             trigger,
         };
         // The command's own check (the same rule as the plan and the dispatcher).
-        let preview =
-            self.with_store(|s| flow::preview_correction(self.env.as_ref(), s, &prepared))?;
+        let preview = self.with_store(|s| {
+            flow::preview_correction_with_visibility(self.env.as_ref(), s, &prepared, visibility)
+        })?;
         if let Some(block) = preview.blocks.first() {
             return Err(start_error(flow::StartError::Blocked(vec![block.clone()])));
         }
         let outcome = {
             let store = super::lock(&self.store);
-            flow::publish_correction(self.env.as_ref(), &store, &prepared).map_err(start_error)?
+            flow::publish_correction_with_visibility(
+                self.env.as_ref(),
+                &store,
+                &prepared,
+                visibility,
+            )
+            .map_err(start_error)?
         };
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         if queued > 0 {
@@ -400,8 +410,11 @@ impl Publishing {
         }
         let mut queued = 0;
         let mut notes = Vec::new();
+        // Asked once for all of them, now.
+        let visibility = self.visibility_now(&loaded.ctx);
         for correction in wanted {
-            let (n, more) = self.queue_correction(&loaded, correction, Trigger::Explicit)?;
+            let (n, more) =
+                self.queue_correction(&loaded, correction, Trigger::Explicit, visibility)?;
             queued += n;
             notes.extend(more);
         }
@@ -458,20 +471,23 @@ impl Publishing {
             report_edited: crate::draft_commands::load_report_override(&loaded.dir)?.is_some(),
             report_only,
         };
+        let visibility = self.visibility_now(&loaded.ctx);
         let outcome = {
             let store = super::lock(&self.store);
-            flow::publish_meeting_update(self.env.as_ref(), &store, &prepared).map_err(
-                |e| match e {
-                    UpdateError::UpdateInProgress => {
-                        IpcError::new("update_in_progress", e.to_string())
-                    }
-                    UpdateError::PublicationInProgress => {
-                        IpcError::new("publication_in_progress", e.to_string())
-                    }
-                    UpdateError::Sending => IpcError::new("publishing_now", e.to_string()),
-                    UpdateError::Start(s) => start_error(s),
-                },
-            )?
+            flow::publish_meeting_update_with_visibility(
+                self.env.as_ref(),
+                &store,
+                &prepared,
+                visibility,
+            )
+            .map_err(|e| match e {
+                UpdateError::UpdateInProgress => IpcError::new("update_in_progress", e.to_string()),
+                UpdateError::PublicationInProgress => {
+                    IpcError::new("publication_in_progress", e.to_string())
+                }
+                UpdateError::Sending => IpcError::new("publishing_now", e.to_string()),
+                UpdateError::Start(s) => start_error(s),
+            })?
         };
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         if queued > 0 {
@@ -483,13 +499,16 @@ impl Publishing {
             PublishTarget::Discord,
             PublishTarget::Notion,
         ];
-        let publish_preview = self.with_store(|s| {
-            flow::preview(
-                s,
-                &self.prepared(&loaded, &material, Trigger::Explicit, &all_targets),
-            )
-        })?;
-        let plan = self.plan_dto(&loaded, &publish_preview)?;
+        // Only what the screen shows next: the remembered answer will do.
+        let visibility = self.visibility_of(&loaded.ctx);
+        let (publish_preview, facts) = self.preview_plan(
+            &loaded,
+            &material,
+            Trigger::Explicit,
+            &all_targets,
+            visibility,
+        )?;
+        let plan = self.plan_dto(&loaded, &material, &publish_preview, &facts)?;
         Ok(MeetingUpdateDto {
             queued,
             // Nothing was queued and nothing more can be: either nothing differs, or the targets
