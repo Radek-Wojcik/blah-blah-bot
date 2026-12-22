@@ -1036,6 +1036,45 @@ pub fn extract_archives_atomic(
     result
 }
 
+/// File stem of the llama-server the app downloads itself. It is renamed after extraction so
+/// Task Manager shows which program belongs to Blah Blah Bot. A llama-server the user installed
+/// or configured keeps its own name and is never renamed.
+pub const MANAGED_LLAMA_STEM: &str = "blah-blah-bot-llm";
+
+/// Whether a file stem (any case) names a llama-server: `llama-server*` or the managed name.
+pub fn is_llama_server_stem(stem: &str) -> bool {
+    let s = stem.to_ascii_lowercase();
+    s.starts_with("llama-server") || s == MANAGED_LLAMA_STEM
+}
+
+/// Finds `llama-server.exe` under `root` (the managed extraction folder) and renames it, in
+/// place, to `blah-blah-bot-llm.exe`, so its sibling DLLs keep loading. Returns the path to
+/// use. An already renamed exe is returned as is; `None` when neither exists. If the rename
+/// fails the original path is returned, which still works.
+pub fn rename_managed_llama(root: &Path) -> Option<PathBuf> {
+    let renamed_name = format!("{MANAGED_LLAMA_STEM}.exe");
+    if let Some(done) = find_file_in_tree(root, &renamed_name, 3) {
+        return Some(done);
+    }
+    let original = find_file_in_tree(root, "llama-server.exe", 3)?;
+    let target = original.with_file_name(renamed_name);
+    // Antivirus scanners often hold a freshly extracted exe for a moment: retry briefly.
+    let mut last_err = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        match fs::rename(&original, &target) {
+            Ok(()) => return Some(target),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Some(e) = last_err {
+        tracing::warn!(error = %e, "could not rename the managed llama-server");
+    }
+    Some(original)
+}
+
 /// Searches `root` for a file named `target_name` (case-insensitive) up to `max_depth`
 /// directory levels deep without following symlinks.
 pub fn find_file_in_tree(root: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
@@ -1935,6 +1974,93 @@ mod tests {
         extract_archives_atomic(&[z], &final_dir, 10_000, &cancel).expect("extract");
         assert!(final_dir.join("new.txt").is_file());
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn llama_stem_helper_accepts_managed_and_upstream_names_only() {
+        for ok in [
+            "llama-server",
+            "Llama-Server",
+            "blah-blah-bot-llm",
+            "BLAH-BLAH-BOT-LLM",
+        ] {
+            assert!(is_llama_server_stem(ok), "{ok}");
+        }
+        for bad in [
+            "python",
+            "uv",
+            "llama-cli",
+            "blah-blah-bot",
+            "blah-blah-bot-llm2",
+        ] {
+            assert!(!is_llama_server_stem(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rename_managed_llama_renames_exe_and_keeps_siblings() {
+        let dir = TestDir::new("dl-rename-llama");
+        let bin = dir.path().join("b1").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("llama-server.exe"), b"MZ").unwrap();
+        fs::write(bin.join("ggml.dll"), b"dll").unwrap();
+        let got = rename_managed_llama(dir.path()).expect("found");
+        assert_eq!(got, bin.join("blah-blah-bot-llm.exe"));
+        assert!(got.is_file());
+        assert!(!bin.join("llama-server.exe").exists());
+        assert_eq!(fs::read(bin.join("ggml.dll")).unwrap(), b"dll");
+        // A second run (re-extraction already renamed) is a no-op that returns the same path.
+        assert_eq!(rename_managed_llama(dir.path()), Some(got));
+    }
+
+    #[test]
+    fn rename_managed_llama_does_not_touch_a_folder_without_the_exe() {
+        let dir = TestDir::new("dl-rename-none");
+        fs::write(dir.path().join("other.exe"), b"x").unwrap();
+        assert_eq!(rename_managed_llama(dir.path()), None);
+        assert!(dir.path().join("other.exe").is_file());
+    }
+
+    #[test]
+    fn rename_managed_llama_only_touches_the_given_folder() {
+        let dir = TestDir::new("dl-rename-scope");
+        let managed = dir.path().join("managed");
+        let sibling = dir.path().join("sibling");
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(managed.join("llama-server.exe"), b"MZ").unwrap();
+        fs::write(sibling.join("llama-server.exe"), b"MZ").unwrap();
+        rename_managed_llama(&managed).expect("found");
+        assert!(managed.join("blah-blah-bot-llm.exe").is_file());
+        assert!(sibling.join("llama-server.exe").is_file());
+        assert!(!sibling.join("blah-blah-bot-llm.exe").exists());
+    }
+
+    #[test]
+    fn extract_archives_atomic_restores_a_backup_with_the_renamed_exe() {
+        let dir = TestDir::new("dl-atomic-recover-renamed");
+        let root = dir.path().join("llama");
+        let final_dir = root.join("b1");
+        let backup = root.join(".b1.old");
+        fs::create_dir_all(&backup).expect("backup");
+        fs::write(backup.join("blah-blah-bot-llm.exe"), b"working").expect("exe");
+        let z1 = dir.path().join("a.zip");
+        write_test_zip(&z1, &[("bin/llama-server.exe", b"new")]);
+        // A failed extraction (missing archive) must leave the renamed install usable.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = extract_archives_atomic(
+            &[dir.path().join("missing.zip")],
+            &final_dir,
+            MAX_UNPACKED_BYTES,
+            &cancel,
+        );
+        assert!(final_dir.join("blah-blah-bot-llm.exe").is_file());
+        assert!(!backup.exists());
+        // A re-download replaces the whole folder; the new exe is then renamed again.
+        extract_archives_atomic(&[z1], &final_dir, MAX_UNPACKED_BYTES, &cancel).expect("swap");
+        let got = rename_managed_llama(&final_dir).expect("found");
+        assert_eq!(got, final_dir.join("bin").join("blah-blah-bot-llm.exe"));
+        assert!(!final_dir.join("blah-blah-bot-llm.exe").exists());
     }
 
     #[test]

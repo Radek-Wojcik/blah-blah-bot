@@ -578,7 +578,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
             }
 
             if outcome.is_ok() {
-                match downloads::find_file_in_tree(&extract_dir, "llama-server.exe", 3) {
+                match downloads::rename_managed_llama(&extract_dir) {
                     Some(exe_path) => {
                         if let Err(e) = processing.set_llama_server_path(&exe_path) {
                             outcome = Err(DownloadError::Failed(format!(

@@ -9,6 +9,7 @@ pub mod cleanup;
 pub mod context;
 pub mod draft;
 pub mod gpu;
+mod job;
 pub mod runner;
 pub mod stage;
 mod supervisor;

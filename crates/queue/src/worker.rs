@@ -545,6 +545,8 @@ fn run_process_watched(
     let mut child = cmd
         .spawn()
         .map_err(|e| RunError::new(format!("could not start the worker: {e}")))?;
+    // The child runs briefly unattached; a crash of the app in that window is accepted.
+    crate::job::attach(&child);
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
@@ -731,8 +733,13 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
 /// first run (several GB). `on_event` receives progress lines of the installer as messages.
 pub fn ensure_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
     let mut cmd = ensure_environment_command(cfg);
-    let out = cmd
-        .output()
+    let child = cmd
+        .spawn()
+        .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
+    // A process that exits before this call is not covered (accepted race window).
+    crate::job::attach(&child);
+    let out = child
+        .wait_with_output()
         .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
     if out.status.success() {
         Ok(())
@@ -804,6 +811,8 @@ fn ensure_environment_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
+    // The child runs briefly unattached; a crash of the app in that window is accepted.
+    crate::job::attach(&child);
     let stderr = child.stderr.take();
     let err_tail = std::thread::spawn(move || {
         let mut tail = std::collections::VecDeque::new();
