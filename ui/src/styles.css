@@ -1707,7 +1707,8 @@ body.overlay-body::after {
   line-height: 1;
 }
 .modal-title {
-  flex: 0 0 auto;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
   min-width: 0;
   margin: 0 0 8px;
   font-size: 1.1em;
