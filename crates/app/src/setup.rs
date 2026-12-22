@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use queue::environment::env_ready;
+use queue::environment::{self, env_files_present, mark_sync_finished, mark_sync_started};
 use serde::{Deserialize, Serialize};
 use store::LlmKind;
 
@@ -2095,52 +2097,6 @@ pub fn legacy_venv_migration_notice(
     ))
 }
 
-/// Path of the "sync in progress" marker for `env_dir`. It lives next to the environment (not in
-/// it) because `uv sync` refuses to reuse a non-empty folder that is not yet a virtual environment.
-fn sync_marker_path(env_dir: &Path) -> Option<PathBuf> {
-    let name = env_dir.file_name()?;
-    let mut marker = name.to_os_string();
-    marker.push(".sync-incomplete");
-    Some(env_dir.parent()?.join(marker))
-}
-
-/// Records that a `uv sync` into `env_dir` has started. The marker stays until the sync finishes
-/// successfully, so a cancelled, failed, or killed sync never leaves a half-installed environment
-/// that looks ready (`uv` creates `pyvenv.cfg` and the interpreter before installing packages).
-/// Environments created earlier have no marker and keep counting as ready.
-fn mark_sync_started(env_dir: &Path) {
-    if let Some(marker) = sync_marker_path(env_dir) {
-        if let Some(parent) = marker.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(marker, b"uv sync started\n");
-    }
-}
-
-fn mark_sync_finished(env_dir: &Path) {
-    if let Some(marker) = sync_marker_path(env_dir) {
-        let _ = std::fs::remove_file(marker);
-    }
-}
-
-/// Whether a complete Python environment exists in `env_dir`: the interpreter is there and the
-/// last `uv sync` into it did not stop half way.
-pub fn env_ready(env_dir: &Path) -> bool {
-    let sync_interrupted = sync_marker_path(env_dir).is_some_and(|m| m.exists());
-    !sync_interrupted
-        && env_dir.join("pyvenv.cfg").is_file()
-        && (env_dir.join("Scripts").join("python.exe").is_file()
-            || env_dir.join("bin").join("python").is_file())
-}
-
-/// Interpreter check without the interrupted-sync marker (used right after a successful sync,
-/// before the marker is cleared).
-fn env_files_present(env_dir: &Path) -> bool {
-    env_dir.join("pyvenv.cfg").is_file()
-        && (env_dir.join("Scripts").join("python.exe").is_file()
-            || env_dir.join("bin").join("python").is_file())
-}
-
 /// Task identifier in the `setup-progress` Tauri event contract.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum SetupTask {
@@ -2322,6 +2278,10 @@ fn is_file_lock_error(message: &str) -> bool {
 /// Returns true when a `uv sync` failure message looks like a transient network or server error
 /// that is worth retrying automatically.
 pub fn is_transient_network_error(message: &str) -> bool {
+    // Before the list below: a replacement blocked by an open file reports "access is denied".
+    if environment::environment_in_use(message) {
+        return true;
+    }
     let lower = message.to_ascii_lowercase();
     const NON_TRANSIENT: &[&str] = &[
         "could not be started",
@@ -2599,6 +2559,7 @@ fn uv_sync_command(
     env_dir: &Path,
     cache_dir: &Path,
     python_dir: Option<&Path>,
+    managed_python: bool,
     dry_run: bool,
 ) -> Command {
     let mut cmd = Command::new(uv);
@@ -2632,13 +2593,48 @@ fn uv_sync_command(
     if let Some(py_dir) = python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", py_dir);
     }
-    queue::worker::set_python_preference(&mut cmd, python_dir);
+    environment::set_python_preference(&mut cmd, managed_python);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
     cmd
+}
+
+/// The plan of the dry run, or else the one of the lock file. The latter does not say that the
+/// environment is replaced: every package is then written again, so progress must count it.
+fn effective_plan(
+    dry_run: Option<UvPlan>,
+    baseline: Option<UvPlan>,
+    replaces: bool,
+) -> Option<UvPlan> {
+    let fallback = dry_run.is_none();
+    let mut plan = merge_dry_run_with_baseline(dry_run, baseline);
+    if fallback && replaces {
+        if let Some(p) = &mut plan {
+            p.install.iter_mut().for_each(|pkg| pkg.reinstall = true);
+        }
+    }
+    plan
+}
+
+/// Whether a sync with managed Python replaces the environment in `env_dir`: it was built from
+/// an interpreter outside `python_dir`.
+fn replaces_environment(env_dir: &Path, python_dir: Option<&Path>) -> bool {
+    let normal = |p: &str| p.replace('\\', "/").to_lowercase();
+    let Some(python_dir) = python_dir else {
+        return false;
+    };
+    let Ok(config) = std::fs::read_to_string(env_dir.join("pyvenv.cfg")) else {
+        return false;
+    };
+    let managed = format!("{}/", normal(&python_dir.to_string_lossy()));
+    config
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "home")
+        .is_some_and(|(_, home)| !normal(home.trim()).starts_with(&managed))
 }
 
 /// Terminates `child` and any descendant processes it spawned.
@@ -2801,6 +2797,7 @@ pub fn run_uv_sync(
         env_dir,
         cache_dir,
         None,
+        false,
         None,
         cancel,
         on_progress,
@@ -2816,6 +2813,7 @@ pub fn run_uv_sync_with_dirs(
     env_dir: &Path,
     cache_dir: &Path,
     python_dir: Option<&Path>,
+    managed_python: bool,
     diag_log_dir: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     on_progress: impl FnMut(UvProgressUpdate),
@@ -2832,8 +2830,23 @@ pub fn run_uv_sync_with_dirs(
         None => diag.append("uv-sync start baseline=none"),
     }
 
+    // No process may run from the environment while it is changed or replaced.
+    let lock = environment::env_lock(env_dir);
+    let Some(_exclusive) = lock.exclusive(Some(cancel)) else {
+        diag.append("uv-sync cancelled while waiting for the environment");
+        return Ok(UvSyncOutcome::Cancelled);
+    };
+
     // The dry run changes nothing, so the incomplete marker is set only after it.
-    let dry_cmd = uv_sync_command(uv, worker_dir, env_dir, cache_dir, python_dir, true);
+    let dry_cmd = uv_sync_command(
+        uv,
+        worker_dir,
+        env_dir,
+        cache_dir,
+        python_dir,
+        managed_python,
+        true,
+    );
     diag.append(&format!("dry-run cmd={}", format_command_line(&dry_cmd)));
     let dry_run_plan = match run_uv_capture(
         dry_cmd,
@@ -2899,7 +2912,8 @@ pub fn run_uv_sync_with_dirs(
         }
     };
 
-    let plan = merge_dry_run_with_baseline(dry_run_plan, baseline);
+    let replaces = managed_python && replaces_environment(env_dir, python_dir);
+    let plan = effective_plan(dry_run_plan, baseline, replaces);
     if let Some(p) = &plan {
         tracing::info!(
             download = p.download,
@@ -2920,7 +2934,17 @@ pub fn run_uv_sync_with_dirs(
     mark_sync_started(env_dir);
     let mut sampler = FsSampler::with_python_dir(cache_dir, python_dir, env_dir, plan.clone());
     let outcome = run_uv_sync_with_retries_and_verify_diag(
-        |_| uv_sync_command(uv, worker_dir, env_dir, cache_dir, python_dir, false),
+        |_| {
+            uv_sync_command(
+                uv,
+                worker_dir,
+                env_dir,
+                cache_dir,
+                python_dir,
+                managed_python,
+                false,
+            )
+        },
         uv,
         UV_SYNC_MAX_ATTEMPTS,
         &UV_SYNC_RETRY_BACKOFF,
@@ -2933,6 +2957,13 @@ pub fn run_uv_sync_with_dirs(
         cancel,
         on_progress,
     );
+    let outcome = outcome.map_err(|e| {
+        if environment::environment_in_use(&e) {
+            format!("{}: {e}", environment::IN_USE_MESSAGE)
+        } else {
+            e
+        }
+    });
     match &outcome {
         Ok(UvSyncOutcome::Done) => {
             mark_sync_finished(env_dir);
@@ -3119,7 +3150,7 @@ fn run_uv_sync_with_retries_and_verify_diag(
                 );
                 let retry_msg = if err.contains("processing environment was not created") {
                     format!("Environment incomplete, retrying ({next}/{attempts})...")
-                } else if is_file_lock_error(&err) {
+                } else if is_file_lock_error(&err) || environment::environment_in_use(&err) {
                     format!("File in use, retrying ({next}/{attempts})...")
                 } else {
                     format!("Network error, retrying ({next}/{attempts})...")
@@ -4324,6 +4355,7 @@ mod tests {
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
             Some(Path::new("C:/local/uv-python")),
+            true,
             false,
         );
         let args_of = |c: &Command| -> Vec<String> {
@@ -4372,10 +4404,7 @@ mod tests {
             env_of("PYTHONDONTWRITEBYTECODE"),
             Some(Some("1".to_string()))
         );
-        assert_eq!(
-            env_of("UV_MANAGED_PYTHON"),
-            Some((!queue::worker::shared_worker_env_configured()).then(|| "1".to_string()))
-        );
+        assert_eq!(env_of("UV_MANAGED_PYTHON"), Some(Some("1".to_string())));
         for removed in [
             "UV_NO_MANAGED_PYTHON",
             "UV_PYTHON_PREFERENCE",
@@ -4397,6 +4426,67 @@ mod tests {
     }
 
     #[test]
+    fn uv_sync_command_leaves_a_shared_environment_interpreter_alone() {
+        let cmd = uv_sync_command(
+            Path::new("uv"),
+            Path::new("worker"),
+            Path::new("env"),
+            Path::new("cache"),
+            None,
+            false,
+            false,
+        );
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("UV_MANAGED_PYTHON") && v.is_none()));
+    }
+
+    #[test]
+    fn only_an_environment_from_another_python_is_replaced() {
+        let d = scratch("replace");
+        let python = d.path().join("uv-python");
+        let env = d.path().join("env");
+        fs::create_dir_all(&env).unwrap();
+        assert!(!replaces_environment(&env, Some(&python)));
+        let cfg = |home: &Path| {
+            fs::write(
+                env.join("pyvenv.cfg"),
+                format!("home = {}\n", home.display()),
+            )
+            .unwrap();
+        };
+        cfg(&d.path().join("WindowsApps"));
+        assert!(replaces_environment(&env, Some(&python)));
+        cfg(&python.join("cpython-3.11"));
+        assert!(!replaces_environment(&env, Some(&python)));
+        assert!(is_transient_network_error(
+            "error: failed to remove directory `x`: Access is denied. (os error 5)"
+        ));
+    }
+
+    #[test]
+    fn progress_counts_packages_written_again_after_a_replacement() {
+        let d = scratch("replace-progress");
+        let env = d.path().join("env");
+        let dist = env
+            .join("Lib")
+            .join("site-packages")
+            .join("a-1.0.dist-info");
+        fs::create_dir_all(&dist).unwrap();
+        let lock_plan = parse_uv_dry_run("Would install 1 package\n + a==1.0\n");
+        for (replaces, expected) in [(false, 0), (true, 1)] {
+            fs::create_dir_all(&dist).unwrap();
+            let plan = effective_plan(None, lock_plan.clone(), replaces);
+            let mut sampler = FsSampler::with_python_dir(&d.path().join("cache"), None, &env, plan);
+            sampler.begin_attempt();
+            // uv removes the environment and writes the same version again.
+            fs::remove_dir_all(&dist).unwrap();
+            fs::create_dir_all(&dist).unwrap();
+            assert_eq!(sampler.sample().installed_done, expected, "{replaces}");
+        }
+    }
+
+    #[test]
     fn uv_dry_run_command_adds_the_flag_and_keeps_the_environment() {
         let real = uv_sync_command(
             Path::new("C:/app/bin/uv.exe"),
@@ -4404,6 +4494,7 @@ mod tests {
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
             Some(Path::new("C:/local/uv-python")),
+            true,
             false,
         );
         let dry = uv_sync_command(
@@ -4412,6 +4503,7 @@ mod tests {
             Path::new("C:/local/worker-venv"),
             Path::new("C:/local/uv-cache"),
             Some(Path::new("C:/local/uv-python")),
+            true,
             true,
         );
         let args: Vec<String> = dry

@@ -284,11 +284,15 @@ fn find_worker_dir_in(
     PathBuf::from("worker")
 }
 
-/// The Python environment of the worker: `BBB_WORKER_ENV_DIR` when it is set to a folder
+/// The Python environment of the worker: `BBB_WORKER_ENV_DIR` (`shared`) when it is set to a folder
 /// (a shared environment, used by the end-to-end tests so that none of them installs its own
 /// copy), otherwise `worker-venv` in Local AppData.
-fn worker_env_dir(local_data_dir: &Path) -> PathBuf {
-    env_dir_from(local_data_dir, std::env::var_os("BBB_WORKER_ENV_DIR"))
+/// The application builds its own environment from `uv`-managed CPython; a shared one is left
+/// as it is.
+fn managed_python_from(shared: Option<std::ffi::OsString>) -> bool {
+    shared
+        .and_then(|p| non_empty(&p.to_string_lossy()))
+        .is_none()
 }
 
 fn env_dir_from(local_data_dir: &Path, shared: Option<std::ffi::OsString>) -> PathBuf {
@@ -637,6 +641,8 @@ pub struct Processing {
     local_data_dir: PathBuf,
     env_dir: PathBuf,
     uv_cache_dir: PathBuf,
+    /// `false` with a shared environment (`BBB_WORKER_ENV_DIR`).
+    managed_python: bool,
     /// The folder the installer puts its resources in (the bundled `uv` and `worker/`).
     resource_dir: Option<PathBuf>,
     live: Arc<Mutex<HashMap<String, Live>>>,
@@ -710,7 +716,9 @@ impl Processing {
         let settings_path = config_dir.join("processing.json");
         let settings = Arc::new(Mutex::new(ProcessingSettings::load(&settings_path)));
         let gpu_override: Arc<Mutex<Option<QueueGpuOverrideDto>>> = Arc::default();
-        let env_dir = worker_env_dir(local_data_dir);
+        let shared_env = std::env::var_os("BBB_WORKER_ENV_DIR");
+        let managed_python = managed_python_from(shared_env.clone());
+        let env_dir = env_dir_from(local_data_dir, shared_env);
         let uv_cache_dir = uv_cache_dir_for(local_data_dir);
         let live: Arc<Mutex<HashMap<String, Live>>> = Arc::default();
         let meeting_root: MeetingRootFn = Arc::new(meeting_root);
@@ -732,6 +740,7 @@ impl Processing {
                         &env_dir,
                         &uv_cache_dir,
                         &uv_python_dir,
+                        managed_python,
                         resource_dir.as_deref(),
                         None,
                     ),
@@ -809,6 +818,7 @@ impl Processing {
             local_data_dir: local_data_dir.to_path_buf(),
             env_dir,
             uv_cache_dir,
+            managed_python,
             resource_dir,
             live,
             pulls: PullLedger::default(),
@@ -884,6 +894,7 @@ impl Processing {
             local_data_dir: dir.join("local"),
             env_dir: dir.join("local").join("worker-venv"),
             uv_cache_dir: dir.join("local").join("uv-cache"),
+            managed_python: false,
             resource_dir: None,
             live: Arc::default(),
             pulls: PullLedger::default(),
@@ -1053,6 +1064,7 @@ impl Processing {
             &self.env_dir,
             &self.uv_cache_dir,
             &uv_python_dir_for(&self.local_data_dir),
+            self.managed_python,
             self.resource_dir.as_deref(),
             None,
         )
@@ -3039,6 +3051,7 @@ fn worker_config(
     env_dir: &Path,
     uv_cache_dir: &Path,
     uv_python_dir: &Path,
+    managed_python: bool,
     resource_dir: Option<&Path>,
     llm_api_key: Option<worker::Secret>,
 ) -> WorkerConfig {
@@ -3052,6 +3065,7 @@ fn worker_config(
         env_dir: env_dir.to_path_buf(),
         uv_cache_dir: Some(uv_cache_dir.to_path_buf()),
         uv_python_dir: Some(uv_python_dir.to_path_buf()),
+        managed_python,
         models_dir: non_empty(&s.models_dir),
         llama_server: setup::resolve_llama(&s.llama_server_path, &setup::DetectEnv::from_process())
             .path(),
@@ -3072,6 +3086,9 @@ mod tests {
     fn the_worker_environment_is_per_data_folder_unless_a_shared_one_is_given() {
         let data = Path::new("D:/data");
         assert_eq!(env_dir_from(data, None), data.join("worker-venv"));
+        assert!(managed_python_from(None));
+        assert!(managed_python_from(Some("  ".into())));
+        assert!(!managed_python_from(Some("D:/shared/venv".into())));
         assert_eq!(
             env_dir_from(data, Some("".into())),
             data.join("worker-venv")
@@ -3580,6 +3597,7 @@ mod tests {
             env_dir: "env".into(),
             uv_cache_dir: None,
             uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -3883,6 +3901,7 @@ mod tests {
             &env_dir,
             &cache_dir,
             &uv_python_dir_for(&local),
+            true,
             Some(&res),
             None,
         );

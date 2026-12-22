@@ -559,7 +559,8 @@ pub fn enroll_participant_voice(
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<EnrollResponse, RunError> {
     if launcher.is_none() {
-        worker::ensure_environment(cfg)?;
+        // The caller holds the database while this runs: no waiting and no rebuild here.
+        worker::require_current_environment(cfg)?;
     }
     let rel_clip = voices::participant_sample_clip_rel(participant_id);
     let clip_out_path = meeting_root.join(&rel_clip);

@@ -397,6 +397,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                 &env_dir,
                 &uv_cache_dir,
                 Some(&uv_python_dir),
+                cfg.managed_python,
                 diag_log_dir.as_deref(),
                 &cancel,
                 |update| {

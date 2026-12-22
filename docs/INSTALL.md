@@ -61,7 +61,7 @@ Creating the Python environment and downloading the default models takes **10-30
 
 ## One-time rebuild of an older environment
 
-Earlier builds could create `worker-venv` from a Python already installed on the machine, such as the one from the Microsoft Store. Task Manager then listed the processing work as a separate "Python" application. After the update the next processing job (or environment setup) replaces that environment once with one built from the `uv`-managed CPython. This needs an internet connection to download the interpreter, and any package that is no longer in `uv-cache` (up to several GB). If the interpreter cannot be downloaded, the job fails, the old environment is kept, and a later retry with a connection completes the rebuild. No action is needed otherwise.
+Earlier builds could create `worker-venv` from a Python already installed on the machine, such as the one from the Microsoft Store. Task Manager then listed the processing work as a separate "Python" application. After the update the next processing job (or environment setup) replaces that environment once with one built from the `uv`-managed CPython. This needs an internet connection to download the interpreter, and any package that is no longer in `uv-cache` (up to several GB). If the interpreter cannot be downloaded, the job fails and the old files are kept, but the environment counts as not ready until the rebuild succeeds: run the environment setup again with a connection. Adding a voice sample does not start the rebuild; it asks you to run it first. No action is needed otherwise.
 
 With `BBB_WORKER_ENV_DIR` set (development and tests) the shared environment is used as it is and is not rebuilt for this reason.
 

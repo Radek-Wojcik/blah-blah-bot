@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use store::{LlmChoice, LlmKind, MeetingDetails, MeetingState, Screenshot, Segment, Store, Track};
 
+use crate::environment::{self, set_python_preference};
 use crate::stage::Stage;
 use crate::supervisor::RunError;
 
@@ -56,6 +57,9 @@ pub struct WorkerConfig {
     /// Managed CPython folder (`UV_PYTHON_INSTALL_DIR`); must match the one used when the
     /// environment was created, so later `uv` calls never fall back to `%APPDATA%\uv\python`.
     pub uv_python_dir: Option<PathBuf>,
+    /// Build the environment only from `uv`-managed CPython; `false` for a shared development
+    /// environment (`BBB_WORKER_ENV_DIR`) and in tests.
+    pub managed_python: bool,
     /// Cache folder for downloaded models; `None` uses the Hugging Face default cache.
     pub models_dir: Option<PathBuf>,
     /// `llama-server` executable for the managed vision model.
@@ -79,6 +83,7 @@ impl fmt::Debug for WorkerConfig {
             .field("env_dir", &self.env_dir)
             .field("uv_cache_dir", &self.uv_cache_dir)
             .field("uv_python_dir", &self.uv_python_dir)
+            .field("managed_python", &self.managed_python)
             .field("models_dir", &self.models_dir)
             .field("llama_server", &self.llama_server)
             .field(
@@ -353,37 +358,6 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Whether `BBB_WORKER_ENV_DIR` names a shared environment (development and end-to-end tests).
-pub fn shared_worker_env_configured() -> bool {
-    std::env::var_os("BBB_WORKER_ENV_DIR").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-}
-
-/// Sets which Python every `uv` command of the application may use. The environment of the
-/// application is built only from the CPython that `uv` manages in `python_dir`: an interpreter
-/// installed on the machine (for example from the Microsoft Store) makes Windows list the worker
-/// outside the application. `uv` replaces an environment built from another interpreter. A shared
-/// environment, or one without such a folder (tests), is left as it is.
-pub fn set_python_preference(cmd: &mut Command, python_dir: Option<&Path>) {
-    apply_python_preference(cmd, python_dir.is_some() && !shared_worker_env_configured());
-}
-
-fn apply_python_preference(cmd: &mut Command, managed: bool) {
-    // Inherited settings must not override the choice made here.
-    for key in [
-        "UV_NO_MANAGED_PYTHON",
-        "UV_PYTHON_PREFERENCE",
-        "UV_PYTHON",
-        "UV_PYTHON_DOWNLOADS",
-    ] {
-        cmd.env_remove(key);
-    }
-    if managed {
-        cmd.env("UV_MANAGED_PYTHON", "1");
-    } else {
-        cmd.env_remove("UV_MANAGED_PYTHON");
-    }
-}
-
 fn command(cfg: &WorkerConfig, args: &[&str]) -> Command {
     command_with(cfg, None, args)
 }
@@ -421,7 +395,7 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
     if let Some(python_dir) = &cfg.uv_python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
-    set_python_preference(&mut cmd, cfg.uv_python_dir.as_deref());
+    set_python_preference(&mut cmd, cfg.managed_python);
     if let Some(dir) = &cfg.models_dir {
         cmd.env("BBB_MODELS_DIR", dir);
     }
@@ -753,7 +727,7 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
     if let Some(python_dir) = &cfg.uv_python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
-    set_python_preference(&mut cmd, cfg.uv_python_dir.as_deref());
+    set_python_preference(&mut cmd, cfg.managed_python);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -763,28 +737,23 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
 }
 
 /// Create or update the Python environment from the lock file. Needs the network on the
-/// first run (several GB). `on_event` receives progress lines of the installer as messages.
+/// first run (several GB) and waits while another process uses the environment.
 pub fn ensure_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
-    let mut cmd = ensure_environment_command(cfg);
-    let child = cmd
-        .spawn()
-        .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
-    // A process that exits before this call is not covered (accepted race window).
-    crate::job::attach(&child);
-    let out = child
-        .wait_with_output()
-        .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(8).collect();
-        Err(RunError::new(format!(
-            "creating the Python environment failed: {}",
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        )))
-    }
+    ensure_environment_cancellable(cfg, &AtomicBool::new(false)).map(|_| ())
 }
+
+/// Longest `uv sync --check` may take.
+const ENV_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Pauses before a sync that could not remove a file in use is tried again.
+#[cfg(not(test))]
+const IN_USE_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+#[cfg(test)]
+const IN_USE_BACKOFF: [Duration; 3] = [Duration::from_millis(10); 3];
 
 /// Longest an environment preparation (`uv sync`) may run before it is stopped.
 const ENSURE_ENV_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
@@ -840,7 +809,106 @@ fn ensure_environment_with_timeout(
     if cancel.load(Ordering::SeqCst) {
         return Ok(false);
     }
+    let lock = environment::env_lock(&cfg.env_dir);
+    {
+        // Usually there is nothing to do, and other processes can keep using the environment.
+        let Some(_shared) = lock.shared(Some(cancel)) else {
+            return Ok(false);
+        };
+        if environment::env_ready(&cfg.env_dir) {
+            match run_sync(cfg, environment_check_command(cfg), cancel, timeout)? {
+                SyncRun::Ok => return Ok(true),
+                SyncRun::Cancelled => return Ok(false),
+                SyncRun::Failed(_) => {}
+            }
+        }
+    }
+    let Some(_exclusive) = lock.exclusive(Some(cancel)) else {
+        return Ok(false);
+    };
+    // Stays until a sync succeeds: a stopped or failed one leaves the environment not ready.
+    environment::mark_sync_started(&cfg.env_dir);
+    let mut retries = IN_USE_BACKOFF.iter();
+    loop {
+        match run_sync(cfg, ensure_environment_command(cfg), cancel, timeout)? {
+            SyncRun::Ok => {
+                environment::mark_sync_finished(&cfg.env_dir);
+                return Ok(true);
+            }
+            SyncRun::Cancelled => return Ok(false),
+            SyncRun::Failed(tail) if environment::environment_in_use(&tail) => {
+                let Some(delay) = retries.next() else {
+                    return Err(RunError::new(format!(
+                        "{}: {tail}",
+                        environment::IN_USE_MESSAGE
+                    )));
+                };
+                let until = std::time::Instant::now() + *delay;
+                while std::time::Instant::now() < until {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            SyncRun::Failed(tail) => {
+                return Err(RunError::new(format!(
+                    "creating the Python environment failed: {tail}"
+                )));
+            }
+        }
+    }
+}
+
+/// Fails unless the environment can be used as it is. For callers that must not wait or start a
+/// long rebuild (voice enrollment runs while the database is locked).
+pub fn require_current_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let _shared = lock.try_shared().ok_or_else(environment_busy)?;
+    let current = environment::env_ready(&cfg.env_dir)
+        && matches!(
+            run_sync(
+                cfg,
+                environment_check_command(cfg),
+                &AtomicBool::new(false),
+                ENV_CHECK_TIMEOUT,
+            )?,
+            SyncRun::Ok
+        );
+    if current {
+        Ok(())
+    } else {
+        Err(RunError::new(
+            "the processing environment has to be prepared or updated first; process a meeting \
+             or run the environment setup, then try again",
+        ))
+    }
+}
+
+fn environment_busy() -> RunError {
+    RunError::new("the processing environment is being updated; try again when it has finished")
+}
+
+/// `uv sync --check`: succeeds only when a sync would change nothing. It changes nothing itself.
+fn environment_check_command(cfg: &WorkerConfig) -> Command {
     let mut cmd = ensure_environment_command(cfg);
+    cmd.arg("--check");
+    cmd
+}
+
+enum SyncRun {
+    Ok,
+    Cancelled,
+    /// The last lines of the error output.
+    Failed(String),
+}
+
+fn run_sync(
+    cfg: &WorkerConfig,
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<SyncRun, RunError> {
     let mut child = cmd
         .spawn()
         .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
@@ -850,18 +918,19 @@ fn ensure_environment_with_timeout(
     let err_tail = std::thread::spawn(move || {
         let mut tail = std::collections::VecDeque::new();
         if let Some(stderr) = stderr {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            // Read bytes: the system error text may not be UTF-8.
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 if tail.len() == 8 {
                     tail.pop_front();
                 }
-                tail.push_back(line);
+                tail.push_back(String::from_utf8_lossy(&line).trim_end().to_string());
             }
         }
         tail.into_iter().collect::<Vec<_>>().join(" | ")
     });
     let status = match wait_cancellable(&mut child, cancel, timeout)? {
         WaitOutcome::Exited(status) => status,
-        WaitOutcome::Cancelled => return Ok(false),
+        WaitOutcome::Cancelled => return Ok(SyncRun::Cancelled),
         WaitOutcome::TimedOut => {
             return Err(RunError::new(
                 "creating the Python environment timed out; check your connection and retry",
@@ -869,21 +938,19 @@ fn ensure_environment_with_timeout(
         }
     };
     if cancel.load(Ordering::SeqCst) {
-        return Ok(false);
+        return Ok(SyncRun::Cancelled);
     }
     let tail = err_tail.join().unwrap_or_default();
-    if status.success() {
-        Ok(true)
+    Ok(if status.success() {
+        SyncRun::Ok
     } else {
-        Err(RunError::new(format!(
-            "creating the Python environment failed: {tail}"
-        )))
-    }
+        SyncRun::Failed(tail)
+    })
 }
 
 fn ensure_models_command(cfg: &WorkerConfig, keys: &[&str]) -> Command {
     let list = keys.join(",");
-    command(cfg, &["run", "--frozen"]).tap(|c| {
+    command(cfg, &["run", "--frozen", "--no-sync"]).tap(|c| {
         c.args(["python", "-m", "bbb_worker", "models", "--ensure", &list]);
         if let Some(t) = &cfg.hf_token {
             c.env("HF_TOKEN", t);
@@ -897,6 +964,8 @@ pub fn ensure_models(
     keys: &[&str],
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<(), RunError> {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let _env = lock.shared(None);
     let cmd = ensure_models_command(cfg, keys);
     run_process(cmd, Duration::from_secs(6 * 3600), on_event).map(|_| ())
 }
@@ -909,6 +978,10 @@ pub fn ensure_models_cancellable(
     cancel: &AtomicBool,
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<bool, RunError> {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let Some(_env) = lock.shared(Some(cancel)) else {
+        return Ok(false);
+    };
     let cmd = ensure_models_command(cfg, keys);
     run_process_cancellable(cmd, Duration::from_secs(6 * 3600), Some(cancel), on_event)
 }
@@ -945,20 +1018,28 @@ pub fn parse_model_states(
     }
 }
 
-/// The command that asks the worker which models are cached. It has a short time limit, so it
-/// must not replace an existing environment (that downloads gigabytes and would be cut off half
-/// way); the next job or set-up run does that.
+/// The command that asks the worker which models are cached.
 fn model_status_command(cfg: &WorkerConfig) -> Command {
-    command(cfg, &["run", "--frozen"]).tap(|c| {
-        if cfg.env_dir.join("pyvenv.cfg").is_file() {
-            c.env_remove("UV_MANAGED_PYTHON");
-        }
+    command(cfg, &["run", "--frozen", "--no-sync"]).tap(|c| {
         c.args(["python", "-m", "bbb_worker", "models", "--status"]);
     })
 }
 
+/// A status probe never builds or changes the environment and never waits for a rebuild: without
+/// a ready environment `uv` is not started at all (`uv run` would create an empty one).
+fn status_probe_guard(cfg: &WorkerConfig) -> Result<environment::EnvGuard, RunError> {
+    let guard = environment::env_lock(&cfg.env_dir)
+        .try_shared()
+        .ok_or_else(environment_busy)?;
+    if !environment::env_ready(&cfg.env_dir) {
+        return Err(RunError::new("the processing environment is not ready"));
+    }
+    Ok(guard)
+}
+
 /// Which models are cached: `(key, cached)` pairs.
 pub fn model_status(cfg: &WorkerConfig) -> Result<Vec<(String, bool)>, RunError> {
+    let _env = status_probe_guard(cfg)?;
     let cmd = model_status_command(cfg);
     let mut out = Vec::new();
     run_process(cmd, Duration::from_secs(120), |ev| {
@@ -974,6 +1055,7 @@ pub fn model_status(cfg: &WorkerConfig) -> Result<Vec<(String, bool)>, RunError>
 
 /// Cache state (`ready`, `older`, `missing`) for each model known to the worker.
 pub fn model_cache_status(cfg: &WorkerConfig) -> Result<Vec<(String, ModelCacheState)>, RunError> {
+    let _env = status_probe_guard(cfg)?;
     let cmd = model_status_command(cfg);
     let mut out = Vec::new();
     run_process(cmd, Duration::from_secs(120), |ev| {
@@ -1018,7 +1100,7 @@ fn step_command(
     options: &JobOptions,
     step: &str,
 ) -> Command {
-    let mut cmd = command_with(cfg, launcher, &["run", "--frozen"]).tap(|c| {
+    let mut cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
         }
@@ -1267,7 +1349,11 @@ pub fn run_ingest_cancellable(
     )
     .map_err(|e| RunError::new(e.to_string()))?;
 
-    let cmd = command_with(cfg, launcher, &["run", "--frozen"]).tap(|c| {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let Some(_env) = lock.shared(cancel) else {
+        return Ok(None);
+    };
+    let cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
         }
@@ -1437,7 +1523,10 @@ pub fn run_enroll_with(
     )
     .map_err(|e| RunError::new(e.to_string()))?;
 
-    let cmd = command_with(cfg, launcher, &["run", "--frozen"]).tap(|c| {
+    let _env = environment::env_lock(&cfg.env_dir)
+        .try_shared()
+        .ok_or_else(environment_busy)?;
+    let cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
         }
@@ -1750,6 +1839,7 @@ mod tests {
             env_dir,
             uv_cache_dir: None,
             uv_python_dir: Some("uv-python".into()),
+            managed_python: true,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -1758,72 +1848,159 @@ mod tests {
         }
     }
 
-    /// The expected `UV_MANAGED_PYTHON` of an application command; the test run itself may use
-    /// a shared environment.
-    fn managed_value() -> Option<Option<String>> {
-        Some((!shared_worker_env_configured()).then(|| "1".to_string()))
+    /// A stand-in for `uv` that appends its arguments to `calls.txt` and then runs `body`.
+    fn fake_uv(dir: &Path, windows: &str, unix: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let _ = unix;
+            let path = dir.join("uv.cmd");
+            let log = dir.join("calls.txt");
+            std::fs::write(
+                &path,
+                format!(
+                    "@echo off\r\necho %*>>\"{}\"\r\n{windows}\r\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = windows;
+            let path = dir.join("uv.sh");
+            let log = dir.join("calls.txt");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"$@\" >> '{}'\n{unix}\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect()
+    }
+
+    fn make_env(env_dir: &Path) {
+        std::fs::create_dir_all(env_dir.join("Scripts")).unwrap();
+        std::fs::write(env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        std::fs::write(env_dir.join("Scripts").join("python.exe"), "x").unwrap();
     }
 
     #[test]
-    fn every_uv_command_prefers_managed_python() {
-        let cfg = python_cfg("env".into());
-        let step = step_command(
-            None,
-            &cfg,
-            Path::new("m.json"),
-            Path::new("dir"),
-            &JobOptions::default(),
-            "asr",
-        );
-        for cmd in [
-            ensure_environment_command(&cfg),
-            ensure_models_command(&cfg, &["whisper-turbo"]),
-            step,
-        ] {
-            assert_eq!(env_of(&cmd, "UV_MANAGED_PYTHON"), managed_value());
-            for removed in [
-                "UV_NO_MANAGED_PYTHON",
-                "UV_PYTHON_PREFERENCE",
-                "UV_PYTHON",
-                "UV_PYTHON_DOWNLOADS",
-            ] {
-                assert_eq!(env_of(&cmd, removed), Some(None), "{removed}");
+    fn every_uv_command_follows_the_python_setting_and_run_never_syncs() {
+        for (managed, expected) in [(true, Some("1".to_string())), (false, None)] {
+            let mut cfg = python_cfg("env".into());
+            cfg.managed_python = managed;
+            let step = step_command(
+                None,
+                &cfg,
+                Path::new("m.json"),
+                Path::new("dir"),
+                &JobOptions::default(),
+                "asr",
+            );
+            let runs = [
+                ensure_models_command(&cfg, &["whisper-turbo"]),
+                model_status_command(&cfg),
+                step,
+            ];
+            for cmd in &runs {
+                assert!(cmd.get_args().any(|a| a == "--no-sync"));
+            }
+            for cmd in runs.into_iter().chain([ensure_environment_command(&cfg)]) {
+                assert_eq!(env_of(&cmd, "UV_MANAGED_PYTHON"), Some(expected.clone()));
             }
         }
     }
 
     #[test]
-    fn python_preference_is_forced_only_for_the_application_environment() {
-        let mut cmd = Command::new("uv");
-        apply_python_preference(&mut cmd, true);
-        assert_eq!(
-            env_of(&cmd, "UV_MANAGED_PYTHON"),
-            Some(Some("1".to_string()))
-        );
-        apply_python_preference(&mut cmd, false);
-        assert_eq!(env_of(&cmd, "UV_MANAGED_PYTHON"), Some(None));
+    fn an_interrupted_rebuild_is_not_ready_and_the_next_run_repairs_it() {
+        let dir = crate::test_util::TestDir::new("env-interrupted");
+        let mut cfg = python_cfg(dir.join("env"));
+        make_env(&cfg.env_dir);
+        cfg.uv = fake_uv(&dir, "exit /b 2", "exit 2");
+        let never = AtomicBool::new(false);
+        assert!(ensure_environment_cancellable(&cfg, &never).is_err());
+        assert!(!environment::env_ready(&cfg.env_dir));
 
-        // Without the managed Python folder of the application nothing is forced.
-        let mut cfg = python_cfg("env".into());
-        cfg.uv_python_dir = None;
-        let sync = ensure_environment_command(&cfg);
-        assert_eq!(env_of(&sync, "UV_MANAGED_PYTHON"), Some(None));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        std::fs::remove_file(dir.join("calls.txt")).unwrap();
+        assert!(ensure_environment_cancellable(&cfg, &never).unwrap());
+        assert!(environment::env_ready(&cfg.env_dir));
+        // Not ready: synced at once, without asking first.
+        let repair = calls(&dir);
+        assert_eq!(repair.len(), 1, "{repair:?}");
+        assert!(!repair[0].contains("--check"));
+
+        // Ready and current: only the check, which changes nothing.
+        std::fs::remove_file(dir.join("calls.txt")).unwrap();
+        ensure_environment(&cfg).unwrap();
+        require_current_environment(&cfg).unwrap();
+        assert!(calls(&dir).iter().all(|c| c.contains("--check")));
     }
 
     #[test]
-    fn model_status_probe_keeps_an_existing_environment() {
-        let dir = crate::test_util::TestDir::new("worker-probe");
-        let cfg = python_cfg(dir.join("env"));
-        assert_eq!(
-            env_of(&model_status_command(&cfg), "UV_MANAGED_PYTHON"),
-            managed_value()
+    fn a_file_in_use_is_retried_and_explained() {
+        let dir = crate::test_util::TestDir::new("env-in-use");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(
+            &dir,
+            "echo error: failed to remove directory x: denied. (os error 5) 1>&2\r\nexit /b 2",
+            "echo 'error: failed to remove directory x: denied. (os error 5)' >&2; exit 2",
         );
-        std::fs::create_dir_all(&cfg.env_dir).unwrap();
-        std::fs::write(cfg.env_dir.join("pyvenv.cfg"), "home = x").unwrap();
-        assert_eq!(
-            env_of(&model_status_command(&cfg), "UV_MANAGED_PYTHON"),
-            Some(None)
+        let err = ensure_environment(&cfg).unwrap_err();
+        assert!(
+            err.message.starts_with(environment::IN_USE_MESSAGE),
+            "{}",
+            err.message
         );
+        assert_eq!(calls(&dir).len(), 1 + IN_USE_BACKOFF.len());
+    }
+
+    #[test]
+    fn a_rebuild_waits_until_the_environment_is_free() {
+        let dir = crate::test_util::TestDir::new("env-wait");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        let running = environment::env_lock(&cfg.env_dir).try_shared().unwrap();
+        let worker = {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || ensure_environment(&cfg))
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(calls(&dir).is_empty(), "synced under a running process");
+        drop(running);
+        worker.join().unwrap().unwrap();
+        assert_eq!(calls(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_status_probe_without_an_environment_does_not_run_uv() {
+        let dir = crate::test_util::TestDir::new("env-probe");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        assert!(model_status(&cfg).is_err());
+        assert!(model_cache_status(&cfg).is_err());
+        assert!(require_current_environment(&cfg).is_err());
+        // Half built: the files are there, the marker too.
+        make_env(&cfg.env_dir);
+        environment::mark_sync_started(&cfg.env_dir);
+        assert!(model_status(&cfg).is_err());
+        assert!(calls(&dir).is_empty());
+        assert!(!dir.join("env").join("Lib").exists());
+
+        environment::mark_sync_finished(&cfg.env_dir);
+        model_status(&cfg).unwrap();
+        assert!(calls(&dir)[0].contains("--no-sync"));
     }
 
     #[test]
@@ -1834,6 +2011,7 @@ mod tests {
             env_dir: "env".into(),
             uv_cache_dir: None,
             uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -1858,6 +2036,7 @@ mod tests {
             env_dir: "env".into(),
             uv_cache_dir: None,
             uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -2136,6 +2315,7 @@ mod tests {
             env_dir: "env".into(),
             uv_cache_dir: None,
             uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: Some("hf_SECRETTOKEN".into()),
@@ -2182,6 +2362,7 @@ mod tests {
             uv: "uv".into(),
             uv_cache_dir: None,
             uv_python_dir: None,
+            managed_python: false,
             worker_dir: "worker".into(),
             env_dir: "env".into(),
             models_dir: None,
@@ -2299,6 +2480,7 @@ mod tests {
             env_dir: "C:/Users/test/AppData/Local/BlahBlahBot/worker-venv".into(),
             uv_cache_dir: Some(cache.clone()),
             uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: None,
@@ -2409,6 +2591,7 @@ mod tests {
             env_dir: dir.join("env"),
             uv_cache_dir: None,
             uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: None,
