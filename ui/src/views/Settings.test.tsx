@@ -228,6 +228,34 @@ describe("SettingsView", () => {
     expect(inputByLabel("Vision model path (GGUF)").value).toBe("E:\\Models\\detected-vision.gguf");
   });
 
+  it("auto-detect keeps a configured model that is among the results", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    vi.spyOn(backend, "autoDetectModels").mockResolvedValue({
+      llamaServerPath: null,
+      llmModels: ["E:\\Models\\a.gguf", "E:\\Models\\mine.gguf"],
+      visionModels: ["E:\\Models\\a-vl.gguf", "E:\\Models\\mine-vl.gguf"],
+      defaultLocalSaveDir: "Documents\\BlahBlahBot\\notes",
+    });
+    const settings = await backend.getProcessingSettings();
+    await backend.saveProcessingSettings({
+      ...settings,
+      visionModelPath: "E:\\Models\\mine-vl.gguf",
+      llm: settings.llm && {
+        ...settings.llm,
+        managed: { ...settings.llm.managed, modelPath: "E:\\Models\\mine.gguf" },
+      },
+    });
+
+    await mount(backend, "models");
+    await act(async () => {
+      buttonByText("Auto-detect models on disk").click();
+    });
+    await flush();
+
+    expect(inputByLabel("Default language model (GGUF)").value).toBe("E:\\Models\\mine.gguf");
+    expect(inputByLabel("Vision model path (GGUF)").value).toBe("E:\\Models\\mine-vl.gguf");
+  });
+
   it("keeps the Auto-detect button when the language model settings are missing", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     const original = await backend.getProcessingSettings();

@@ -949,10 +949,13 @@ function LlamaStep({ ctx }: { ctx: Ctx }) {
   );
 }
 
+/** A listed model file; the automatic search does not report sizes. */
+type FoundModel = Omit<GgufFile, "size"> & { size: number | null };
+
 function LlmStep({ ctx }: { ctx: Ctx }) {
   const { backend, status, settings, change, act, onOpenSettings, setupTasks } = ctx;
   const item = itemOf(status, "llmModel");
-  const [files, setFiles] = useState<GgufFile[] | null>(null);
+  const [files, setFiles] = useState<FoundModel[] | null>(null);
   const [dir, setDir] = useState("");
   const [path, setPath] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
@@ -961,6 +964,10 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
   const [scanProgress, setScanProgress] = useState<ModelScanProgress | null>(null);
   const [scanCancelled, setScanCancelled] = useState(false);
   const [scanLimit, setScanLimit] = useState<string | null>(null);
+  const [autoScanning, setAutoScanning] = useState(false);
+  const autoDecidedRef = useRef(false);
+  const autoGenRef = useRef(0);
+  const typedRef = useRef(false);
   const mountedRef = useRef(true);
   const scanningRef = useRef(false);
   const scanGenRef = useRef(0);
@@ -997,8 +1004,44 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
     };
   }, [backend]);
 
+  // Once per opening of the step, look in the usual model folders when no model is chosen yet.
+  // It does not walk whole drives; that stays on the button. The effect has no cleanup on purpose:
+  // StrictMode mounts twice, and a result that arrives after unmounting or after a manual scan is
+  // dropped by the checks below.
+  const loaded = status !== null && settings !== null;
+  const wanted = current === "" && !skipped && item?.state !== "ok" && item?.state !== "working";
+  useEffect(() => {
+    if (!loaded || autoDecidedRef.current) return;
+    autoDecidedRef.current = true;
+    if (!wanted) return;
+    const gen = ++autoGenRef.current;
+    const stale = () => !mountedRef.current || autoGenRef.current !== gen;
+    // Started from a microtask so that the effect itself sets no state.
+    void Promise.resolve()
+      .then(() => {
+        if (stale()) return undefined;
+        setAutoScanning(true);
+        return backend.autoDetectModels();
+      })
+      .then((found) => {
+        if (!found || stale() || found.llmModels.length === 0) return;
+        setFiles(found.llmModels.map((p) => ({ path: p, size: null, kind: "llm" })));
+        if (!typedRef.current) setPath((cur) => (cur === "" ? found.llmModels[0] : cur));
+      })
+      // Nobody asked for this search, so a failure is not reported; the buttons still work.
+      .catch(() => undefined)
+      .finally(() => {
+        if (!stale()) setAutoScanning(false);
+      });
+  }, [backend, loaded, wanted]);
+  const supersedeAutoScan = () => {
+    autoGenRef.current += 1;
+    setAutoScanning(false);
+  };
+
   const scan = (overrideDir?: string) => {
     if (scanningRef.current) return;
+    supersedeAutoScan();
     const raw = overrideDir !== undefined ? overrideDir : dir;
     const trimmed = raw.trim();
     const gen = ++scanGenRef.current;
@@ -1026,6 +1069,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
   };
   const chooseFolder = () => {
     if (picking || scanningRef.current) return;
+    supersedeAutoScan();
     setPicking(true);
     void act(
       backend
@@ -1128,6 +1172,14 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
           </p>
         </div>
       )}
+      {autoScanning && (
+        <div className="setup-run">
+          <ProgressBar label="Looking for installed models" />
+          <p className="setup-progress-text" role="status" aria-live="polite">
+            Looking for model files in the usual folders...
+          </p>
+        </div>
+      )}
       {!scanning && scanCancelled && (
         <p className="notice" role="status">
           Scan cancelled.
@@ -1155,6 +1207,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
                   name="llm-file"
                   checked={path === f.path}
                   onChange={() => {
+                    typedRef.current = true;
                     setPath(f.path);
                     setProblem(null);
                     if (dir.trim() === "") setDir(parentDir(f.path));
@@ -1163,7 +1216,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
                 <span className="pick-label" title={f.path}>
                   {fileName(f.path)}
                 </span>
-                <span className="pick-kind">{formatBytes(f.size)}</span>
+                {f.size !== null && <span className="pick-kind">{formatBytes(f.size)}</span>}
               </label>
             ))
           )}
@@ -1184,6 +1237,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
             spellCheck={false}
             aria-invalid={problem !== null}
             onChange={(e) => {
+              typedRef.current = true;
               setPath(e.target.value);
               setProblem(null);
             }}

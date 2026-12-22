@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
@@ -176,7 +176,18 @@ describe("FirstRun wizard: env retry status and folder scan", () => {
 
   it("Cancel scan calls cancelModelScan and shows cancelled status", async () => {
     let resolveScan: ((files: GgufFile[]) => void) | undefined;
-    const backend = await mountWizard("llm");
+    // A configured-nothing machine: the automatic search finds no model, so no list is shown yet.
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    const none = await backend.autoDetectModels();
+    vi.spyOn(backend, "autoDetectModels").mockResolvedValue({ ...none, llmModels: [] });
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="llm" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
     vi.spyOn(backend, "findGgufModels").mockImplementation(
       () =>
         new Promise<GgufFile[]>((resolve) => {
@@ -717,5 +728,114 @@ describe("FirstRun wizard: env retry status and folder scan", () => {
     });
     await flush();
     expect(host.textContent).not.toContain("stopped by limit");
+  });
+});
+
+describe("FirstRun wizard: automatic model search", () => {
+  const FOUND = ["D:\\Models\\first.gguf", "D:\\Models\\second.gguf"];
+
+  async function setupAuto(opts: MockOptions = {}, strict = false) {
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh", ...opts });
+    const base = await backend.autoDetectModels();
+    let resolve: (() => void) | undefined;
+    const spy = vi.spyOn(backend, "autoDetectModels").mockImplementation(
+      () =>
+        new Promise((done) => {
+          resolve = () => done({ ...base, llmModels: FOUND });
+        }),
+    );
+    const scanSpy = vi.spyOn(backend, "findGgufModels");
+    const wizard = (
+      <BackendProvider value={backend}>
+        <FirstRun onClose={() => undefined} initialStep="llm" />
+      </BackendProvider>
+    );
+    await act(async () => {
+      root.render(strict ? <StrictMode>{wizard}</StrictMode> : wizard);
+    });
+    await flush();
+    const finish = async () => {
+      await act(async () => {
+        resolve?.();
+      });
+      await flush();
+    };
+    return { backend, spy, scanSpy, finish };
+  }
+
+  function pathInput(): HTMLInputElement {
+    const label = Array.from(host.querySelectorAll("label")).find((l) =>
+      l.textContent?.startsWith("Path of the model file"),
+    );
+    return label!.querySelector("input")!;
+  }
+
+  async function type(value: string) {
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      set.call(pathInput(), value);
+      pathInput().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  it("searches once, preselects the first model and saves nothing", async () => {
+    const { backend, spy, scanSpy, finish } = await setupAuto();
+    const save = vi.spyOn(backend, "saveProcessingSettings");
+    expect(host.querySelector('[aria-label="Looking for installed models"]')).not.toBeNull();
+    await finish();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(scanSpy).not.toHaveBeenCalled();
+    expect(pathInput().value).toBe(FOUND[0]);
+    expect(host.querySelectorAll("input[name=llm-file]")).toHaveLength(2);
+    expect(save).not.toHaveBeenCalled();
+    expect(host.querySelector('[aria-label="Looking for installed models"]')).toBeNull();
+  });
+
+  it("works under StrictMode and searches only once", async () => {
+    const { spy, finish } = await setupAuto({}, true);
+    await finish();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(pathInput().value).toBe(FOUND[0]);
+  });
+
+  it("does not replace a path the user typed", async () => {
+    const { finish } = await setupAuto();
+    await type("E:\\mine.gguf");
+    await type("");
+    await finish();
+    expect(pathInput().value).toBe("");
+  });
+
+  it.each(["Find model files", "Choose folder to scan"])(
+    "ignores a late result after %s",
+    async (label) => {
+      const { scanSpy, finish } = await setupAuto({ pick: { folder: null } });
+      scanSpy.mockResolvedValue([]);
+      expect(button(label).disabled).toBe(false);
+      await act(async () => {
+        button(label).click();
+      });
+      await flush();
+      await finish();
+      expect(pathInput().value).toBe("");
+      expect(host.querySelectorAll("input[name=llm-file]")).toHaveLength(0);
+      expect(host.querySelector('[aria-label="Looking for installed models"]')).toBeNull();
+    },
+  );
+
+  it("does not search when reports are skipped", async () => {
+    const backend = createMockBackend({ clockRate: 0, setup: "fresh" });
+    const settings = await backend.getProcessingSettings();
+    await backend.saveProcessingSettings({ ...settings, skipReports: true });
+    const spy = vi.spyOn(backend, "autoDetectModels");
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <FirstRun onClose={() => undefined} initialStep="llm" />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(spy).not.toHaveBeenCalled();
   });
 });
