@@ -1116,7 +1116,7 @@ describe("neutral summary of the mock", () => {
     d.summary = "In May we ship. May: said it works.";
     const md = renderNeutralSummary(d, [{ id: "may", name: "May" }]);
     expect(md).toContain("In May we ship.");
-    expect(md).toContain("the team: said it works.");
+    expect(md).toContain("The team: said it works.");
   });
 
   it("strips the Polish attributions without leaving an English word", () => {
@@ -1124,8 +1124,34 @@ describe("neutral summary of the mock", () => {
     d.language = "pl";
     d.summary = "Zespół zapytała czy termin jest realny";
     const md = renderNeutralSummary(d, []);
-    expect(md).toContain("Termin jest realny");
+    expect(md).toContain("Zapytano, czy termin jest realny");
     expect(md).toContain("## Podsumowanie");
     expect(md).not.toContain("Summary");
+  });
+
+  it("writes Polish attributions impersonally without repeating the team", () => {
+    const d = demoDraft("m5");
+    d.language = "pl";
+    d.summary =
+      "Anna zaprezentowała wizualizację modułu, natomiast Tomek zaproponował integrację z czujnikiem. Kasia przedstawiła harmonogram, a Piotr zaplanował montaż stacji z Adam około 28 stycznia. Ola poinformowała, że zespół i zespół ustalili termin.";
+    const people = ["Adam", "Anna", "Tomek", "Kasia", "Piotr", "Ola", "Marek"].map((name) => ({
+      id: name,
+      name,
+    }));
+    expect(renderNeutralSummary(d, people)).toContain(
+      "Zaprezentowano wizualizację modułu, natomiast zaproponowano integrację z czujnikiem. Przedstawiono harmonogram, a zaplanowano montaż stacji około 28 stycznia. Poinformowano, że ustalono termin.",
+    );
+    d.summary = "Zadanie dla Adama czeka na Annę. Ustalono spotkanie z Markiem.";
+    expect(renderNeutralSummary(d, people)).toContain(
+      "Zadanie dla zespołu czeka na kogoś. Ustalono spotkanie z zespołem.",
+    );
+  });
+
+  it("uses the team at most once per English sentence", () => {
+    const d = demoDraft("m5");
+    d.language = "en";
+    d.summary = "Later Anna called Tomek.";
+    const people = ["Anna", "Tomek"].map((name) => ({ id: name, name }));
+    expect(renderNeutralSummary(d, people)).toContain("Later the team called someone.");
   });
 });
