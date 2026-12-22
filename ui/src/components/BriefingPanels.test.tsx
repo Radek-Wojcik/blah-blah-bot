@@ -51,6 +51,13 @@ describe("TopicList", () => {
     expect(more.querySelector(".task-index")!.textContent).toBe("6.");
   });
 
+  it("does not claim there are no topics when the update failed", () => {
+    act(() => root.render(<TopicList topics={[]} offline />));
+    expect(host.textContent).toBe("Could not load discussion topics while offline.");
+    act(() => root.render(<TopicList topics={[]} />));
+    expect(host.textContent).toBe("No open discussion topics right now.");
+  });
+
   it("reports a ticked addressed checkbox with the topic id", () => {
     const calls: [string, boolean][] = [];
     act(() =>

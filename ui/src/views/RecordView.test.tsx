@@ -369,3 +369,37 @@ describe("RecordView layout, Sources checklist, and per-meeting detail level", (
     expect(host.textContent).not.toContain("Done before rec 2");
   });
 });
+
+describe("RecordView briefing after a failed refresh", () => {
+  it("keeps the topics that were already loaded", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const getBriefing = backend.getBriefing.bind(backend);
+    const topic = { id: "t1", text: "Wheel size", status: "open" as const, openedIn: "2026-01-01" };
+    vi.spyOn(backend, "getBriefing").mockImplementation(async (cycleId, refresh) => {
+      const b = await getBriefing(cycleId, false);
+      return refresh
+        ? { ...b, topics: [], offline: true, pull: "failed" as const }
+        : { ...b, topics: [topic] };
+    });
+    await mount(backend);
+    const panel = () => host.querySelector('section[aria-label="Project briefing"]')!;
+    const select = Array.from(host.querySelectorAll("select")).find((s) => s.options.length > 1)!;
+    if (!panel().textContent?.includes("Wheel size")) {
+      await act(async () => {
+        select.value = select.options[1].value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+    }
+    expect(panel().textContent).toContain("Wheel size");
+
+    const refresh = Array.from(panel().querySelectorAll("button")).find(
+      (b) => b.textContent === "Refresh",
+    )!;
+    await act(async () => refresh.click());
+    await flush();
+
+    expect(panel().textContent).toContain("Offline");
+    expect(panel().textContent).toContain("Wheel size");
+  });
+});

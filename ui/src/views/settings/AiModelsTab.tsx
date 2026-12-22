@@ -43,6 +43,13 @@ function normalizeModelSettings(s: ProcessingSettings): ProcessingSettings {
   };
 }
 
+/** The current path when detection found it (Windows paths ignore case and slash direction). */
+function keepOrFirst(current: string, found: string[]): string | undefined {
+  const key = (p: string) => p.trim().replace(/\\/g, "/").toLowerCase();
+  if (current.trim() !== "" && found.some((p) => key(p) === key(current))) return current;
+  return found[0];
+}
+
 /**
  * AI Models settings tab: auto-detection of local binaries/GGUFs, default LLM backend,
  * vision model configuration, and model download/cache status.
@@ -180,14 +187,17 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
               ...cur.llm,
               managed: {
                 ...cur.llm.managed,
-                modelPath: found.llmModels[0] ?? cur.llm.managed.modelPath,
+                modelPath:
+                  keepOrFirst(cur.llm.managed.modelPath, found.llmModels) ??
+                  cur.llm.managed.modelPath,
               },
             }
           : cur.llm;
         return {
           ...cur,
           llamaServerPath: found.llamaServerPath ?? cur.llamaServerPath,
-          visionModelPath: found.visionModels[0] ?? cur.visionModelPath ?? "",
+          visionModelPath:
+            keepOrFirst(cur.visionModelPath ?? "", found.visionModels) ?? cur.visionModelPath ?? "",
           llm: nextLlm,
         };
       });
