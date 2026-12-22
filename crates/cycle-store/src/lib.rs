@@ -64,8 +64,9 @@ pub use issues::{
 };
 pub use memory::ProjectMemory;
 pub use publish::{
-    add_file, preview_topics, publish_meeting, AddFileRequest, FileAdded, LocalSync, PublishError,
-    PublishErrorKind, PublishFile, PublishRequest, Published, TopicsPreview,
+    add_file, preview_topics, publish_meeting, update_meeting, AddFileRequest, FileAdded,
+    LocalSync, MeetingJson, MeetingJsonUpdate, MeetingUpdated, NewFile, PublishError,
+    PublishErrorKind, PublishFile, PublishRequest, Published, TopicsPreview, UpdateMeetingRequest,
 };
 pub use render::{
     defuse_discord_mentions, is_discord_id, item_line, item_line_with, neutralise_mentions, render,

@@ -1383,3 +1383,174 @@ fn a_remote_that_has_not_caught_up_with_the_meeting_is_waited_for() {
     assert!(added.pushed && !added.already_published);
     assert_eq!(added.file, "corrections.md");
 }
+
+// ----- updating a published meeting ---------------------------------------------------------------
+
+const JSON_PATH: &str = "meetings/NOMAD/2026-11-13/meeting.json";
+
+/// A published meeting with its snapshot, the next `meeting.json` and the next report.
+struct Updating {
+    lab: Lab,
+    repo: Repo,
+    known: Vec<PathBuf>,
+    next: PathBuf,
+    report: PathBuf,
+}
+
+impl Updating {
+    fn new() -> Updating {
+        let lab = Lab::new();
+        let repo = lab.clone("clone");
+        let snap = snapshot(lab.tmp.path(), "ab", "A");
+        publish_meeting(&repo, &request(&snap.files, None)).unwrap();
+        let known = vec![snap.files[0].path.clone()];
+        let next = note(lab.tmp.path(), "next.json", "{\"meeting\": \"B\"}\n");
+        let report = note(lab.tmp.path(), "update.md", "what changed\n");
+        Updating {
+            lab,
+            repo,
+            known,
+            next,
+            report,
+        }
+    }
+
+    fn request(&self, with_report: bool) -> UpdateMeetingRequest<'_> {
+        UpdateMeetingRequest {
+            cycle_id: "NOMAD",
+            base_path: "meetings",
+            folder: "2026-11-13",
+            add: with_report.then_some(NewFile {
+                stem: "report-update",
+                ext: "md",
+                path: &self.report,
+            }),
+            meeting_json: Some(MeetingJsonUpdate {
+                path: &self.next,
+                known: &self.known,
+            }),
+            message: "Update the meeting",
+            auth: None,
+        }
+    }
+
+    fn changed(&self) -> String {
+        g(&self.lab.remote, &["diff", "--name-only", "main~1", "main"])
+    }
+}
+
+#[test]
+fn an_update_replaces_meeting_json_and_adds_the_report_in_one_commit() {
+    let u = Updating::new();
+    let report = u.lab.show("meetings/NOMAD/2026-11-13/report.md");
+    let count = u.lab.count();
+
+    let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert_eq!(done.meeting_json, Some(MeetingJson::Updated));
+    assert_eq!(done.file.as_deref(), Some("report-update.md"));
+    assert!(done.pushed && !done.already_published);
+    assert_eq!(done.local, LocalSync::Updated);
+    assert_eq!(u.lab.count(), count + 1);
+    assert_eq!(u.lab.show(JSON_PATH), "{\"meeting\": \"B\"}");
+    assert_eq!(u.lab.show("meetings/NOMAD/2026-11-13/report.md"), report);
+    assert_eq!(
+        u.changed(),
+        "meetings/NOMAD/2026-11-13/meeting.json\nmeetings/NOMAD/2026-11-13/report-update.md"
+    );
+    assert!(status(&u.repo).is_empty(), "{}", status(&u.repo));
+
+    // The answer was lost: the retry commits nothing.
+    let again = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert!(again.already_published);
+    assert_eq!(again.meeting_json, Some(MeetingJson::Unchanged));
+    assert_eq!(again.file.as_deref(), Some("report-update.md"));
+    assert_eq!(again.commit, done.commit);
+    assert_eq!(again.local, LocalSync::Updated);
+    assert_eq!(u.lab.count(), count + 1);
+}
+
+#[test]
+fn a_meeting_json_edited_by_somebody_else_is_never_overwritten() {
+    let u = Updating::new();
+    u.lab
+        .colleague("edit", &[(JSON_PATH, "{\"meeting\": \"by hand\"}\n")]);
+    let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert_eq!(done.meeting_json, Some(MeetingJson::KeptForeign));
+    assert_eq!(u.lab.show(JSON_PATH), "{\"meeting\": \"by hand\"}");
+    assert_eq!(u.changed(), "meetings/NOMAD/2026-11-13/report-update.md");
+
+    // Without a report there is then nothing to commit.
+    let count = u.lab.count();
+    let data = update_meeting(&u.repo, &u.request(false)).unwrap();
+    assert_eq!(data.meeting_json, Some(MeetingJson::KeptForeign));
+    assert!(data.already_published && data.pushed);
+    assert_eq!(data.local, LocalSync::Updated);
+    assert_eq!(u.lab.count(), count);
+}
+
+#[test]
+fn the_guard_is_checked_again_when_the_push_is_refused() {
+    let u = Updating::new();
+    let done = update_meeting_observed(&u.repo, &u.request(true), &mut |attempt| {
+        if attempt == 1 {
+            u.lab
+                .colleague("race", &[(JSON_PATH, "{\"meeting\": \"by hand\"}\n")]);
+        }
+    })
+    .unwrap();
+    assert_eq!(done.attempts, 2);
+    assert_eq!(done.meeting_json, Some(MeetingJson::KeptForeign));
+    assert_eq!(u.lab.show(JSON_PATH), "{\"meeting\": \"by hand\"}");
+
+    let u = Updating::new();
+    let done = update_meeting_observed(&u.repo, &u.request(false), &mut |attempt| {
+        if attempt == 1 {
+            u.lab.colleague("other", &[("notes.txt", "theirs\n")]);
+        }
+    })
+    .unwrap();
+    assert_eq!(done.attempts, 2);
+    assert_eq!(done.meeting_json, Some(MeetingJson::Updated));
+    assert_eq!(u.lab.show("notes.txt"), "theirs");
+    assert_eq!(u.changed(), "meetings/NOMAD/2026-11-13/meeting.json");
+}
+
+#[test]
+fn a_deleted_meeting_json_or_folder_is_not_recreated_but_the_report_is_added() {
+    for whole_folder in [false, true] {
+        let u = Updating::new();
+        let dir = u.lab.tmp.path().join("remover");
+        let repo = Repo::clone(u.lab.remote.to_str().unwrap(), &dir).unwrap();
+        set_identity(repo.root());
+        let gone = if whole_folder {
+            "meetings/NOMAD/2026-11-13"
+        } else {
+            JSON_PATH
+        };
+        g(&dir, &["rm", "-r", "--quiet", gone]);
+        g(&dir, &["commit", "--quiet", "-m", "remove"]);
+        g(&dir, &["push", "--quiet", "origin", "main"]);
+
+        let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+        assert_eq!(done.meeting_json, Some(MeetingJson::Missing));
+        assert!(!u.lab.paths().iter().any(|p| p == JSON_PATH));
+        assert_eq!(u.changed(), "meetings/NOMAD/2026-11-13/report-update.md");
+    }
+}
+
+#[test]
+fn an_uncommitted_edit_of_meeting_json_keeps_the_clone_behind_and_is_not_lost() {
+    let u = Updating::new();
+    write(&u.repo.root().join(JSON_PATH), "my edit\n");
+    let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert_eq!(done.meeting_json, Some(MeetingJson::Updated));
+    assert!(
+        matches!(done.local, LocalSync::Behind(_)),
+        "{:?}",
+        done.local
+    );
+    assert_eq!(
+        fs::read_to_string(u.repo.root().join(JSON_PATH)).unwrap(),
+        "my edit\n"
+    );
+}

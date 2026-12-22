@@ -102,6 +102,8 @@ Nothing here is code that a user has to touch:
 - **Status changes written back under `auto`:** rejected, see rule 1.
 - **Unlocking the draft for edits and republishing:** a second commit that changes `meeting.json` and `report.md` breaks "only new files are added", rewrites what colleagues have pulled and what issues link to, and needs a merge of two versions of one meeting. Rejected.
 - **A correction as an edited `meeting.json`:** the same reasons; a separate file is also what makes the correction visible as such.
+
+A later change, [0028](0028-replace-meeting-json-on-update.md), lets "Update published..." replace `meeting.json`. Correction notes still change no existing file.
 - **One file with all the corrections of a meeting:** it would have to be changed every time. One file per correction is only ever added.
 - **A default that depends on the repository (`auto` for private ones):** the visibility can change, and the rule would then change under the user. The user chooses; the gate for public repositories stays separate.
 
