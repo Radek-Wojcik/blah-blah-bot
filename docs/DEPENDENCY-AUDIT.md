@@ -39,8 +39,9 @@ Tool versions: cargo 1.100.0, npm 11.20.0, node 26.13.1, uv 0.11.15, pip-audit 2
 | 6 | Worker | `setuptools 81.0.0`: PYSEC-2026-3447 (CVE-2026-59890, sdist glob on macOS) and GHSA-xmj3-9gf7-h52w (legacy wheel install path on Windows); fixes in 83.0.0 and 84.1.0 | Low | Accepted. setuptools is a dependency of torch and is not imported at run time. Raising it makes uv downgrade torch to 2.10.0 (`uv lock --upgrade-package "setuptools>=84.1.0" --dry-run`), so torch's pin holds it back. Both paths need building a source distribution or installing an attacker-made legacy wheel, which the application never does. |
 | 7 | Benchmarks | `benchmarks/uv.lock`: no advisories | None | - |
 | 8 | TTS tool (`benchmarks/tools/tts`) | 82 advisories in 7 packages (torch 2.6.0, pillow, transformers 5.2.0, starlette, gradio, diffusers, setuptools) | Not rated | Accepted. Development tooling in a separate environment, pinned by Chatterbox (it needs torch 2.6). It generates synthetic audio from our own text; it is not shipped and processes no untrusted input. Not part of the script. |
+| 9 | Worker | `pillow 13.0.0`: GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940), `ImageMath` integer divide or modulo can trigger a hardware exception; no patched release yet (published 2026-12-22) | Medium (crash only) | Accepted by the owner. The worker never imports `ImageMath`; pillow only resizes and saves slide frames decoded by the worker itself. Remove the entry and upgrade as soon as a patched pillow is released. |
 
-The ignore list for the worker (findings 5 and 6) lives in `$AcceptedPython` at the top of `scripts/audit-deps.ps1`.
+The ignore list for the worker (findings 5, 6 and 9) lives in `$AcceptedPython` at the top of `scripts/audit-deps.ps1`.
 
 ## Licenses
 
