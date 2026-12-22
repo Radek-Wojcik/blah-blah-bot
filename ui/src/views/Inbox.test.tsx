@@ -164,21 +164,23 @@ describe("the Default (no context) project", () => {
     });
     await flush();
 
-    const tabs = Array.from(host.querySelectorAll('[role="tab"]')).map((t) => t.textContent);
+    const tabs = Array.from(document.body.querySelectorAll('[role="tab"]')).map(
+      (t) => t.textContent,
+    );
     expect(tabs).not.toContain("Integrations");
-    expect(host.querySelector("fieldset.danger-zone")).toBeNull();
-    expect(host.textContent).toContain("The default project is for one-off meetings");
-    expect(host.textContent).toContain("cannot be deleted");
+    expect(document.body.querySelector("fieldset.danger-zone")).toBeNull();
+    expect(document.body.textContent).toContain("The default project is for one-off meetings");
+    expect(document.body.textContent).toContain("cannot be deleted");
 
-    const reportTab = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
-      (t) => t.textContent?.includes("Report"),
-    )!;
+    const reportTab = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ).find((t) => t.textContent?.includes("Report"))!;
     await act(async () => {
       reportTab.click();
     });
     await flush();
-    expect(host.querySelector('[aria-label="Project style"]')).toBeNull();
-    expect(host.textContent).not.toContain("Project memory");
+    expect(document.body.querySelector('[aria-label="Project style"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("Project memory");
   });
 
   it("is kept by the mock like the backend: not deletable, no targets or style", async () => {

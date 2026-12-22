@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef } from "react";
+import { createPortal } from "react-dom";
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -10,9 +11,19 @@ export function focusableWithin(root: HTMLElement): HTMLElement[] {
   );
 }
 
+// One Escape press closes one dialog, even if the first one is removed before the next listener runs.
+const handledEscapes = new WeakSet<Event>();
+
+/** The backdrop drawn above all others: the lightbox has a higher z-index, the rest stack in DOM order. */
+function topmostBackdrop(): Element | undefined {
+  const all = Array.from(document.querySelectorAll(".modal-backdrop"));
+  return all.find((el) => el.classList.contains("lightbox-backdrop")) ?? all[all.length - 1];
+}
+
 /**
  * A modal dialog: Escape closes it, Tab stays inside it, the heading names it for screen
  * readers. Focus moves into the dialog on open and returns to the control that opened it.
+ * It is rendered into the document body, so no ancestor can clip it or trap it below the page.
  */
 export function Modal(props: {
   title: string;
@@ -28,13 +39,20 @@ export function Modal(props: {
   const { title, onClose, children, footer, wide, fullscreen } = props;
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     // Start with the first control, not the scrollable body.
     const first = dialog
-      ? focusableWithin(dialog).find((el) => !el.classList.contains("modal-content"))
+      ? focusableWithin(dialog).find(
+          (el) => !el.classList.contains("modal-content") && !el.classList.contains("modal-close"),
+        )
       : undefined;
     (first ?? dialog)?.focus();
     return () => {
@@ -44,11 +62,14 @@ export function Modal(props: {
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || handledEscapes.has(e)) return;
+      if (topmostBackdrop() !== backdropRef.current) return;
+      handledEscapes.add(e);
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "Tab" || !dialogRef.current) return;
@@ -70,8 +91,8 @@ export function Modal(props: {
     }
   };
 
-  return (
-    <div className="modal-backdrop">
+  return createPortal(
+    <div ref={backdropRef} className="modal-backdrop">
       <div
         ref={dialogRef}
         className={
@@ -88,15 +109,27 @@ export function Modal(props: {
         onKeyDown={onKeyDown}
       >
         <div className="panel-body modal-panel-body">
-          <h3 id={titleId} className="modal-title">
-            {title}
-          </h3>
+          <div className="modal-header">
+            <h3 id={titleId} className="modal-title">
+              {title}
+            </h3>
+            <button
+              type="button"
+              className="icon-btn modal-close"
+              aria-label="Close window"
+              title="Close window"
+              onClick={onClose}
+            >
+              ×
+            </button>
+          </div>
           <div className="modal-content" tabIndex={0} aria-label={`${title} content`}>
             {children}
           </div>
           {footer && <div className="modal-footer">{footer}</div>}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

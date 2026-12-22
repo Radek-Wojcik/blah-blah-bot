@@ -80,20 +80,22 @@ describe("RecordView", () => {
     });
     await flush(6);
 
-    expect(host.querySelector(".recorder-panel-full")).not.toBeNull();
-    expect(host.querySelector(".ticker")).toBeNull();
-    expect(host.textContent).toContain("Ctrl+Alt+Shift+F9");
-    expect(host.textContent).toContain("Ctrl+Alt+Shift+F10");
+    expect(document.body.querySelector(".recorder-panel-full")).not.toBeNull();
+    expect(document.body.querySelector(".ticker")).toBeNull();
+    expect(document.body.textContent).toContain("Ctrl+Alt+Shift+F9");
+    expect(document.body.textContent).toContain("Ctrl+Alt+Shift+F10");
 
     // Open briefing is a proper styled button (not link-btn) and calls openBriefing for selected project.
     // "New project…" link is removed from Record view, and project picker shows project names only (no IDs).
-    expect(host.textContent).not.toContain("New project");
-    const projectSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Project"]')!;
+    expect(document.body.textContent).not.toContain("New project");
+    const projectSelect = document.body.querySelector<HTMLSelectElement>(
+      'select[aria-label="Project"]',
+    )!;
     const optionTexts = Array.from(projectSelect.options).map((o) => o.textContent ?? "");
     expect(optionTexts).toContain("Nomad rover");
     expect(optionTexts.some((t) => t.includes("NOMAD"))).toBe(false);
 
-    const openBriefingBtn = Array.from(host.querySelectorAll("button")).find(
+    const openBriefingBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent === "Open briefing",
     ) as HTMLButtonElement;
     expect(openBriefingBtn).not.toBeUndefined();
@@ -105,14 +107,14 @@ describe("RecordView", () => {
     expect(briefingSpy).toHaveBeenCalledWith("NOMAD");
 
     // Separate briefing panel under the recording section shows topics and urgent tasks for the selected project.
-    const briefingSection = host.querySelector('section[aria-label="Project briefing"]');
+    const briefingSection = document.body.querySelector('section[aria-label="Project briefing"]');
     expect(briefingSection).not.toBeNull();
     expect(briefingSection?.textContent).toContain("Briefing · Nomad rover");
     expect(briefingSection?.textContent).toContain("Decide the rover wheel size");
     expect(briefingSection?.textContent).toContain("Order the battery pack");
 
     // Open tip HelpPopover.
-    const helpBtn = host.querySelector(
+    const helpBtn = document.body.querySelector(
       'button.help-popover-btn[aria-label="Help: Main window recorder"]',
     ) as HTMLButtonElement;
     expect(helpBtn).not.toBeNull();
@@ -124,20 +126,20 @@ describe("RecordView", () => {
     );
 
     // Record and stop to trigger ProcessPrompt dialog, then dismiss with Later.
-    const recordBtn = host.querySelector("button.btn-record") as HTMLButtonElement;
+    const recordBtn = document.body.querySelector("button.btn-record") as HTMLButtonElement;
     await act(async () => {
       recordBtn.click();
     });
     await flush();
     expect((await backend.recordingState()).status).toBe("recording");
 
-    const stopBtn = host.querySelector("button.btn-stop") as HTMLButtonElement;
+    const stopBtn = document.body.querySelector("button.btn-stop") as HTMLButtonElement;
     await act(async () => {
       stopBtn.click();
     });
     await flush();
 
-    const dialog1 = host.querySelector('[role="dialog"]') as HTMLElement;
+    const dialog1 = document.body.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog1).not.toBeNull();
     expect(dialog1.textContent).toContain("Process now or later?");
     const laterBtn = Array.from(dialog1.querySelectorAll("button")).find(
@@ -148,20 +150,20 @@ describe("RecordView", () => {
       laterBtn.click();
     });
     await flush();
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(processSpy).not.toHaveBeenCalled();
 
     // Record and stop again, then click Process now.
     await act(async () => {
-      (host.querySelector("button.btn-record") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-record") as HTMLButtonElement).click();
     });
     await flush();
     await act(async () => {
-      (host.querySelector("button.btn-stop") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-stop") as HTMLButtonElement).click();
     });
     await flush();
 
-    const dialog2 = host.querySelector('[role="dialog"]') as HTMLElement;
+    const dialog2 = document.body.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog2).not.toBeNull();
     const processNowBtn = Array.from(dialog2.querySelectorAll("button")).find(
       (b) => b.textContent === "Process now",
@@ -172,7 +174,7 @@ describe("RecordView", () => {
     });
     await flush();
     expect(processSpy).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("opens ProcessPrompt modal with backend selection when stopping in Main Record view", async () => {
@@ -187,7 +189,7 @@ describe("RecordView", () => {
     });
     await flush(6);
 
-    const recordNav = Array.from(host.querySelectorAll("nav button")).find(
+    const recordNav = Array.from(document.body.querySelectorAll("nav button")).find(
       (b) => b.textContent === "Record",
     ) as HTMLButtonElement;
     await act(async () => {
@@ -196,16 +198,16 @@ describe("RecordView", () => {
     await flush(6);
 
     await act(async () => {
-      (host.querySelector("button.btn-record") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-record") as HTMLButtonElement).click();
     });
     await flush();
     await act(async () => {
-      (host.querySelector("button.btn-stop") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-stop") as HTMLButtonElement).click();
     });
     await flush();
 
-    expect(host.querySelector(".recorder-post-stop")).toBeNull();
-    const dialogs = host.querySelectorAll('[role="dialog"]');
+    expect(document.body.querySelector(".recorder-post-stop")).toBeNull();
+    const dialogs = document.body.querySelectorAll('[role="dialog"]');
     expect(dialogs).toHaveLength(1);
     expect(dialogs[0].textContent).toContain("Process now or later?");
     expect(dialogs[0].textContent).toContain("Local model");
@@ -228,18 +230,18 @@ describe("Widget", () => {
     await flush(6);
 
     // No fake .ticker and no static CSS .eq-live class.
-    expect(host.querySelector(".ticker")).toBeNull();
-    expect(host.querySelector(".eq-live")).toBeNull();
-    expect(host.querySelector(".recorder-panel-compact")).not.toBeNull();
+    expect(document.body.querySelector(".ticker")).toBeNull();
+    expect(document.body.querySelector(".eq-live")).toBeNull();
+    expect(document.body.querySelector(".recorder-panel-compact")).not.toBeNull();
 
-    const eq = host.querySelector(".waveform-eq") as HTMLElement;
+    const eq = document.body.querySelector(".waveform-eq") as HTMLElement;
     expect(eq).not.toBeNull();
-    expect(host.querySelectorAll(".waveform-eq-bar")).toHaveLength(12);
+    expect(document.body.querySelectorAll(".waveform-eq-bar")).toHaveLength(12);
     expect(eq.dataset.active).toBe("false");
 
     // Restored selection matches mic + Discord.
     const checkboxes = Array.from(
-      host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+      document.body.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
     );
     expect(checkboxes.filter((c) => c.checked)).toHaveLength(2);
 
@@ -254,11 +256,11 @@ describe("Widget", () => {
 
     // Start recording and confirm WaveformEq transitions to active with non-zero levels.
     await act(async () => {
-      (host.querySelector("button.btn-record") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-record") as HTMLButtonElement).click();
     });
     await flush(6);
 
-    const liveEq = host.querySelector(".waveform-eq") as HTMLElement;
+    const liveEq = document.body.querySelector(".waveform-eq") as HTMLElement;
     expect(liveEq.dataset.active).toBe("true");
     expect(liveEq.classList.contains("waveform-eq-live")).toBe(true);
     expect(Number(liveEq.dataset.peak)).toBeGreaterThan(0);
@@ -267,13 +269,13 @@ describe("Widget", () => {
     expect(firstBar.style.height).toBe("");
 
     await act(async () => {
-      (host.querySelector("button.btn-stop") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-stop") as HTMLButtonElement).click();
     });
     await flush();
 
     // Widget opens ProcessPrompt modal on stop without an inline post-stop banner.
-    expect(host.querySelector(".recorder-post-stop")).toBeNull();
-    const dialog = host.querySelector('[role="dialog"]');
+    expect(document.body.querySelector(".recorder-post-stop")).toBeNull();
+    const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("Process now or later?");
   });
@@ -349,12 +351,12 @@ describe("Automatic post-stop processing", () => {
     await flush(6);
 
     await act(async () => {
-      (host.querySelector("button.btn-record") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-record") as HTMLButtonElement).click();
     });
     await flush(4);
 
     await act(async () => {
-      (host.querySelector("button.btn-stop") as HTMLButtonElement).click();
+      (document.body.querySelector("button.btn-stop") as HTMLButtonElement).click();
     });
     await flush(6);
 
@@ -365,7 +367,7 @@ describe("Automatic post-stop processing", () => {
     expect(added).toHaveLength(1);
     expect(added[0].state).toBe("failed");
 
-    const dialog = host.querySelector('[role="dialog"]');
+    const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("Automatic processing could not start");
     const alert = dialog?.querySelector('[role="alert"]');
@@ -778,9 +780,9 @@ describe("QueueView", () => {
       );
     });
 
-    expect(host.querySelector(".modal-panel-body")).not.toBeNull();
-    expect(host.querySelector(".modal-content")?.textContent).toContain("Dialog body");
-    expect(host.querySelector(".modal-footer")?.textContent).toContain("Confirm");
+    expect(document.body.querySelector(".modal-panel-body")).not.toBeNull();
+    expect(document.body.querySelector(".modal-content")?.textContent).toContain("Dialog body");
+    expect(document.body.querySelector(".modal-footer")?.textContent).toContain("Confirm");
   });
 
   it("displays Waiting reason on head job and Queued, position 2 on following job", async () => {
@@ -909,9 +911,9 @@ describe("QueueView", () => {
     await flush(6);
 
     // Hidden when "Show finished" is off.
-    expect(host.querySelector(".queue-clear-all")).toBeNull();
+    expect(document.body.querySelector(".queue-clear-all")).toBeNull();
 
-    const toggle = host.querySelector(
+    const toggle = document.body.querySelector(
       '.queue-show-finished input[type="checkbox"]',
     ) as HTMLInputElement;
     await act(async () => {
@@ -920,7 +922,7 @@ describe("QueueView", () => {
     await flush();
 
     // Appears to the left of "Show finished" when enabled.
-    const controls = host.querySelector(".page-head-controls") as HTMLElement;
+    const controls = document.body.querySelector(".page-head-controls") as HTMLElement;
     const clearBtn = controls.querySelector(".queue-clear-all") as HTMLButtonElement;
     const showFinishedLabel = controls.querySelector(".queue-show-finished") as HTMLElement;
     expect(clearBtn).not.toBeNull();
@@ -936,7 +938,7 @@ describe("QueueView", () => {
       clearBtn.click();
     });
     await flush();
-    const dialog1 = host.querySelector('[role="dialog"]') as HTMLElement;
+    const dialog1 = document.body.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog1).not.toBeNull();
     expect(dialog1.textContent).toContain("Clear finished jobs");
     const cancelBtn = Array.from(dialog1.querySelectorAll("button")).find(
@@ -946,7 +948,7 @@ describe("QueueView", () => {
       cancelBtn.click();
     });
     await flush();
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(dismissSpy).not.toHaveBeenCalled();
 
     // Confirming dismisses all visible finished and failed jobs, keeping active ones and meetings.
@@ -954,7 +956,7 @@ describe("QueueView", () => {
       clearBtn.click();
     });
     await flush();
-    const dialog2 = host.querySelector('[role="dialog"]') as HTMLElement;
+    const dialog2 = document.body.querySelector('[role="dialog"]') as HTMLElement;
     const confirmBtn = Array.from(dialog2.querySelectorAll("button")).find(
       (b) => b.textContent === "Clear all",
     ) as HTMLButtonElement;
@@ -967,17 +969,17 @@ describe("QueueView", () => {
     expect(dismissSpy).toHaveBeenCalledWith("m2");
     expect(dismissSpy).not.toHaveBeenCalledWith("m4");
     expect(dismissSpy).not.toHaveBeenCalledWith("m3");
-    expect(host.querySelector('article[aria-label="ORBIT weekly sync"]')).toBeNull();
-    expect(host.querySelector('article[aria-label="Ground station planning"]')).toBeNull();
-    expect(host.querySelector('article[aria-label="Thruster review"]')).not.toBeNull();
-    expect(host.querySelector('article[aria-label="Budget check-in"]')).not.toBeNull();
+    expect(document.body.querySelector('article[aria-label="ORBIT weekly sync"]')).toBeNull();
+    expect(document.body.querySelector('article[aria-label="Ground station planning"]')).toBeNull();
+    expect(document.body.querySelector('article[aria-label="Thruster review"]')).not.toBeNull();
+    expect(document.body.querySelector('article[aria-label="Budget check-in"]')).not.toBeNull();
 
     // Turning off "Show finished" hides "Clear all" again.
     await act(async () => {
       toggle.click();
     });
     await flush();
-    expect(host.querySelector(".queue-clear-all")).toBeNull();
+    expect(document.body.querySelector(".queue-clear-all")).toBeNull();
   });
 
   it("excludes finished entries older than 7 days even when Show finished is on (fake clock)", async () => {

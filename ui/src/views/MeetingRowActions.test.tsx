@@ -212,9 +212,9 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
     });
     await flush();
 
-    const reprocessBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
-      (b) => b.textContent?.trim() === "Reprocess",
-    );
+    const reprocessBtn = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((b) => b.textContent?.trim() === "Reprocess");
     expect(reprocessBtn).toBeTruthy();
     expect(reprocessBtn!.disabled).toBe(false);
     expect(reprocessBtn!.getAttribute("title")).toContain("Analyze this meeting again");
@@ -224,12 +224,12 @@ describe("MeetingRowCard (W-3 & W-5)", () => {
     });
     await flush();
 
-    expect(host.textContent).toContain("Reprocess meeting?");
-    expect(host.textContent).toContain("What it does:");
-    expect(host.textContent).toContain("When to use it:");
-    expect(host.textContent).toContain("What is kept:");
+    expect(document.body.textContent).toContain("Reprocess meeting?");
+    expect(document.body.textContent).toContain("What it does:");
+    expect(document.body.textContent).toContain("When to use it:");
+    expect(document.body.textContent).toContain("What is kept:");
     const modalConfirmBtn = Array.from(
-      host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+      document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     ).find((b) => b.textContent?.trim() === "Reprocess");
     expect(modalConfirmBtn).toBeTruthy();
 
