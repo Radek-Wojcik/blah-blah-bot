@@ -87,13 +87,22 @@ export function TopicList({
   topics,
   initialLimit = TOPICS_INITIAL_LIMIT,
   onToggleAddressed,
+  offline = false,
 }: {
   topics: BriefingTopic[];
   initialLimit?: number;
   onToggleAddressed?: (topicId: string, addressed: boolean) => void;
+  /** The last update failed, so an empty list may only mean that nothing could be loaded. */
+  offline?: boolean;
 }) {
   if (topics.length === 0) {
-    return <p className="empty">No open discussion topics right now.</p>;
+    return (
+      <p className="empty">
+        {offline
+          ? "Could not load discussion topics while offline."
+          : "No open discussion topics right now."}
+      </p>
+    );
   }
   const top = topics.slice(0, initialLimit);
   const extra = topics.slice(initialLimit);
