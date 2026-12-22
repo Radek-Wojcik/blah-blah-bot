@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 
 use cycle_store::issues::MAX_PAGES;
 use cycle_store::{
-    apply_fetch, build_context, ContextRequest, Decision, Draft, ItemType, ProposedStatus,
+    apply_fetch, build_context, ContextRequest, Decision, Draft, ItemType, ProposedStatus, Repo,
     TopicStatus,
 };
+use publishers::flow;
 use publishers::github::{Github, RepoRef};
 use publishers::outbox::Env;
 use publishers::rules::{PublishTarget, Trigger};
@@ -413,4 +414,194 @@ fn a_republish_does_not_reopen_an_issue_closed_in_the_cache() {
             .all(|l| !l.open),
         "{cache:?}"
     );
+}
+
+// ----- meeting.json of an updated meeting ----------------------------------------------------------
+
+const MEETING_JSON: &str = "meetings/NOMAD/2026-11-13/meeting.json";
+
+/// A meeting published to the repository and the issues.
+fn published_tasks() -> (Lab, Draft) {
+    let lab = Lab::new(LabOptions::default());
+    let draft = lab_draft(
+        vec![task(
+            "i1",
+            "Design the mount",
+            Some("alex"),
+            Some("2026-11-20"),
+        )],
+        vec![],
+    );
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    (lab, draft)
+}
+
+fn update(lab: &Lab, draft: &Draft) -> flow::UpdateOutcome {
+    let ctx = lab.env.context("NOMAD").unwrap();
+    let store = lab.store.lock().unwrap();
+    flow::publish_meeting_update(
+        lab.env.as_ref(),
+        &store,
+        &flow::PreparedMeetingUpdate {
+            meeting_id: MEETING,
+            meeting_rel: MEETING,
+            draft,
+            ctx: &ctx,
+            report_md: "# Report\n",
+            anchors: &anchors(),
+            report_edited: false,
+            report_only: false,
+        },
+    )
+    .expect("publish the update")
+}
+
+fn meeting_json_result(lab: &Lab, key: &str) -> String {
+    let op = lab.op(key);
+    assert_eq!(op.state, OpState::Done, "{:?}", lab.states());
+    let result: Value = serde_json::from_str(op.result.as_deref().unwrap()).unwrap();
+    result["meeting_json"].as_str().unwrap_or_default().into()
+}
+
+#[test]
+fn an_update_brings_meeting_json_up_to_date_for_a_second_clone() {
+    let (lab, mut draft) = published_tasks();
+    let report = lab.remote_show("meetings/NOMAD/2026-11-13/report.md");
+    let commits = lab.remote_commits();
+    let scratch = test_tmp::TestDir::new("second-clone");
+    let other = Repo::clone(lab.remote.to_str().unwrap(), scratch.path().join("clone")).unwrap();
+
+    for (seq, due) in [(1, "2026-11-27"), (2, "2026-12-04")] {
+        draft.items[0].due = Some(due.into());
+        let outcome = update(&lab, &draft);
+        let file = if seq == 1 {
+            "report-update.md"
+        } else {
+            "report-update-2.md"
+        };
+        assert_eq!(
+            outcome.plan.lines[0].line,
+            format!(
+                "Add {} and update meeting.json in the repository and push",
+                file
+            )
+        );
+        lab.run_until_settled(5);
+        assert_eq!(
+            meeting_json_result(&lab, &format!("report-update:{seq}")),
+            "updated"
+        );
+        assert_eq!(lab.remote_commits(), commits + seq, "one commit per update");
+        other.pull_rebase().unwrap();
+        let text = std::fs::read_to_string(other.root().join(MEETING_JSON)).unwrap();
+        let read = Draft::from_json_str(&text).unwrap();
+        assert_eq!(read.items[0].due.as_deref(), Some(due));
+    }
+    assert_eq!(
+        lab.remote_show("meetings/NOMAD/2026-11-13/report.md"),
+        report
+    );
+}
+
+#[test]
+fn an_update_leaves_a_hand_edited_meeting_json_alone() {
+    let (lab, mut draft) = published_tasks();
+    let edited = lab
+        .remote_show(MEETING_JSON)
+        .replace("Design the mount", "Design it by hand");
+    lab.colleague_pushes("edit", &[(MEETING_JSON, &edited)]);
+
+    draft.items[0].due = Some("2026-11-27".into());
+    update(&lab, &draft);
+    lab.run_until_settled(5);
+    assert_eq!(meeting_json_result(&lab, "report-update:1"), "kept_foreign");
+    assert!(lab.remote_show(MEETING_JSON).contains("Design it by hand"));
+    assert!(lab
+        .remote_paths()
+        .contains(&"meetings/NOMAD/2026-11-13/report-update.md".to_string()));
+}
+
+#[test]
+fn a_report_update_queued_without_the_new_fields_leaves_meeting_json_alone() {
+    let (lab, _) = published_tasks();
+    let before = lab.remote_show(MEETING_JSON);
+    let payload = serde_json::json!({
+        "cycle": "NOMAD",
+        "meeting_date": "2026-11-13",
+        "seq": 1,
+        "out_dir": format!("{MEETING}/work/corrections-out"),
+        "report_markdown": "# Edited\n",
+    });
+    lab.store
+        .lock()
+        .unwrap()
+        .enqueue_ops_superseding(
+            &[],
+            &[store::NewOp {
+                meeting_id: MEETING.into(),
+                target: store::OutboxTarget::Github,
+                kind: store::OutboxKind::CommitCorrection,
+                op_key: "report-update:1".into(),
+                payload: payload.to_string(),
+                after_op_key: None,
+            }],
+            lab.env.now_ms(),
+        )
+        .unwrap();
+    lab.run_until_settled(5);
+    assert_eq!(meeting_json_result(&lab, "report-update:1"), "");
+    assert_eq!(lab.remote_show(MEETING_JSON), before);
+    assert_eq!(
+        lab.remote_show("meetings/NOMAD/2026-11-13/report-update.md"),
+        "# Edited"
+    );
+}
+
+#[test]
+fn a_superseded_update_that_may_have_been_pushed_does_not_count_as_a_hand_edit() {
+    let (lab, mut draft) = published_tasks();
+    draft.items[0].due = Some("2026-11-27".into());
+    let first = update(&lab, &draft);
+    // Its push arrived, the answer did not: it is still queued when the next edit replaces it.
+    let snapshot = lab
+        .env
+        .snapshot_root()
+        .join(first.snapshot_dir.unwrap())
+        .join("meeting.json");
+    let pushed = std::fs::read_to_string(snapshot).unwrap();
+    lab.colleague_pushes("lost-answer", &[(MEETING_JSON, &pushed)]);
+
+    draft.items[0].due = Some("2026-12-04".into());
+    update(&lab, &draft);
+    lab.run_until_settled(5);
+    assert_eq!(lab.op("report-update:1").state, OpState::Cancelled);
+    assert_eq!(meeting_json_result(&lab, "report-update:2"), "updated");
+    assert!(lab.remote_show(MEETING_JSON).contains("2026-12-04"));
+}
+
+#[test]
+fn a_version_of_an_earlier_update_is_replaced_even_when_that_update_did_not_write_it() {
+    let (lab, mut draft) = published_tasks();
+    let original = lab.remote_show(MEETING_JSON);
+    lab.colleague_pushes("edit", &[(MEETING_JSON, "{}\n")]);
+    draft.items[0].due = Some("2026-11-27".into());
+    let first = update(&lab, &draft);
+    lab.run_until_settled(5);
+    assert_eq!(meeting_json_result(&lab, "report-update:1"), "kept_foreign");
+
+    // The repository ends up with the version of that update, which is the application's own.
+    let snapshot = lab
+        .env
+        .snapshot_root()
+        .join(first.snapshot_dir.unwrap())
+        .join("meeting.json");
+    let version = std::fs::read_to_string(snapshot).unwrap();
+    assert_ne!(version, original);
+    lab.colleague_pushes("restore", &[(MEETING_JSON, &version)]);
+    draft.items[0].due = Some("2026-12-04".into());
+    update(&lab, &draft);
+    lab.run_until_settled(5);
+    assert_eq!(meeting_json_result(&lab, "report-update:2"), "updated");
 }

@@ -29,13 +29,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use cycle_store::publish::{
-    AddFileRequest, GitAuth, PublishErrorKind, PublishFile, PublishRequest,
+    AddFileRequest, GitAuth, MeetingJson, MeetingJsonUpdate, MeetingUpdated, NewFile,
+    PublishErrorKind, PublishFile, PublishRequest, UpdateMeetingRequest,
 };
 use cycle_store::{Correction, Cycle, DiscordMode, Draft, Repo};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use store::{ExternalRef, Failure, OpState, OutboxKind, OutboxOp, OutboxTarget, RefTarget, Store};
+use store::{
+    ExternalRef, Failure, OpState, OutboxKind, OutboxOp, OutboxTarget, Publication, RefTarget,
+    Store,
+};
 
 use crate::addr;
 use crate::correction::{file_key, CorrectionPayload, ReportUpdatePayload};
@@ -48,7 +52,7 @@ use crate::http::{HttpClient, HttpError};
 use crate::notion::{self, Notion, NotionTasks};
 use crate::plan::{
     apply_topics, issue_key, notion_ref_key, CommitPayload, DiscordBotPayload, DiscordPayload,
-    GithubIdentity, IssuePayload, NotionPayload, StatusPayload, DISCORD_POST_REF_KEY,
+    GithubIdentity, IssuePayload, NotionPayload, StatusPayload, COMMIT_KEY, DISCORD_POST_REF_KEY,
 };
 use crate::update::DiscordUpdatePayload;
 use crate::webhook::Webhook;
@@ -1008,9 +1012,10 @@ impl Dispatcher {
         }))
     }
 
-    /// Adds the edited report of a published meeting to its folder as a new file
-    /// (`report-update.md`, `report-update-2.md`, ...). The report of the meeting is not
-    /// replaced and nothing is cut: the file holds the whole text that was queued.
+    /// Brings a published meeting up to date in one commit. The edited report goes to its folder
+    /// as a new file (`report-update.md`, `report-update-2.md`, ...): the report of the meeting
+    /// is not replaced and nothing is cut. `meeting.json` is replaced by the one of the
+    /// snapshot of the update, unless somebody edited it by hand.
     fn commit_report_update(&self, op: &OutboxOp) -> OpResult {
         let p: ReportUpdatePayload = payload(op)?;
         let ctx = self.context(&p.cycle)?;
@@ -1030,7 +1035,7 @@ impl Dispatcher {
                     "the meeting is not in the repository yet: publish it first, then retry",
                 )
             })?;
-        let report_url = pub_row.and_then(|row| row.report_url);
+        let report_url = pub_row.as_ref().and_then(|row| row.report_url.clone());
         let out = self.env.snapshot_root().join(&p.out_dir);
         std::fs::create_dir_all(&out).map_err(|e| {
             OpError::permanent(format!("the updated report cannot be written: {e}"))
@@ -1039,97 +1044,194 @@ impl Dispatcher {
         let stem = crate::correction::report_update_stem(p.seq);
         let path = out.join(format!("{stem}.md"));
         let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-        let file_content = match title {
-            Some(t) => {
-                let heading = format!("# {t}");
-                let trimmed = p.report_markdown.trim_start();
-                let already_headed = trimmed.strip_prefix(&heading).is_some_and(|rest| {
-                    rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
-                });
-                if already_headed {
-                    p.report_markdown.clone()
-                } else {
-                    let mline = p
-                        .meeting_line
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .unwrap_or_else(|| {
-                            format!(
-                                "{} - Meeting {} {}",
-                                ctx.cycle.name, p.cycle, p.meeting_date
-                            )
-                        });
-                    let mline = cycle_store::neutralise_mentions(&mline);
-                    let meta = match report_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|u| !u.is_empty())
-                    {
-                        Some(url) => format!("Meeting: {mline}, report: {url}"),
-                        None => format!("Meeting: {mline}"),
-                    };
-                    format!("{heading}\n\n{meta}\n\n{}", p.report_markdown)
+        if p.write_report {
+            let file_content = match title {
+                Some(t) => {
+                    let heading = format!("# {t}");
+                    let trimmed = p.report_markdown.trim_start();
+                    let already_headed = trimmed.strip_prefix(&heading).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
+                    });
+                    if already_headed {
+                        p.report_markdown.clone()
+                    } else {
+                        let mline = p
+                            .meeting_line
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{} - Meeting {} {}",
+                                    ctx.cycle.name, p.cycle, p.meeting_date
+                                )
+                            });
+                        let mline = cycle_store::neutralise_mentions(&mline);
+                        let meta = match report_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                        {
+                            Some(url) => format!("Meeting: {mline}, report: {url}"),
+                            None => format!("Meeting: {mline}"),
+                        };
+                        format!("{heading}\n\n{meta}\n\n{}", p.report_markdown)
+                    }
                 }
-            }
-            None => p.report_markdown.clone(),
-        };
-        std::fs::write(&path, file_content.as_bytes()).map_err(|e| {
-            OpError::permanent(format!("the updated report cannot be written: {e}"))
-        })?;
+                None => p.report_markdown.clone(),
+            };
+            std::fs::write(&path, file_content.as_bytes()).map_err(|e| {
+                OpError::permanent(format!("the updated report cannot be written: {e}"))
+            })?;
+        }
         let auth = self.git_auth(&ctx);
         let base_path = meetings_path(&ctx);
         let message = match title {
             Some(t) => t.to_string(),
             None => format!("Update the report of meeting {}/{folder}", p.cycle),
         };
-        let request = AddFileRequest {
-            cycle_id: &p.cycle,
-            base_path,
-            folder: &folder,
-            stem: &stem,
-            ext: "md",
-            path: &path,
-            message: &message,
-            auth: auth.as_ref(),
+        let data = if p.meeting_json {
+            let data = p
+                .snapshot
+                .as_deref()
+                .map(|s| self.env.snapshot_root().join(s).join("meeting.json"))
+                .filter(|path| path.is_file())
+                .ok_or_else(|| {
+                    OpError::permanent(
+                        "the snapshot of the update is gone: cancel the operation and update again",
+                    )
+                })?;
+            let known = self.known_meeting_json(op, &p, pub_row.as_ref())?;
+            Some((data, known))
+        } else {
+            None
         };
-        let added = cycle_store::publish::add_file_observed(&ctx.repo, &request, &mut |attempt| {
-            self.env.before_push(attempt)
-        })
-        .map_err(git_error)?;
-        if (expects_remote || ctx.has_remote) && !added.pushed {
+        let mut before_push = |attempt| self.env.before_push(attempt);
+        let sent = match &data {
+            // Without `meeting.json` this is the addition of one file, as it always was.
+            None => {
+                let request = AddFileRequest {
+                    cycle_id: &p.cycle,
+                    base_path,
+                    folder: &folder,
+                    stem: &stem,
+                    ext: "md",
+                    path: &path,
+                    message: &message,
+                    auth: auth.as_ref(),
+                };
+                let added =
+                    cycle_store::publish::add_file_observed(&ctx.repo, &request, &mut before_push)
+                        .map_err(git_error)?;
+                MeetingUpdated {
+                    file: Some(added.file),
+                    repo_path: Some(added.repo_path),
+                    meeting_json: None,
+                    commit: added.commit,
+                    branch: added.branch,
+                    remote: added.remote,
+                    pushed: added.pushed,
+                    already_published: added.already_published,
+                    attempts: added.attempts,
+                    local: added.local,
+                }
+            }
+            Some((data, known)) => {
+                let request = UpdateMeetingRequest {
+                    cycle_id: &p.cycle,
+                    base_path,
+                    folder: &folder,
+                    add: p.write_report.then_some(NewFile {
+                        stem: &stem,
+                        ext: "md",
+                        path: &path,
+                    }),
+                    meeting_json: Some(MeetingJsonUpdate { path: data, known }),
+                    message: &message,
+                    auth: auth.as_ref(),
+                };
+                cycle_store::publish::update_meeting_observed(&ctx.repo, &request, &mut before_push)
+                    .map_err(git_error)?
+            }
+        };
+        if (expects_remote || ctx.has_remote) && !sent.pushed {
             return Err(OpError::permanent(
                 "the updated report was not pushed to the remote repository",
             ));
         }
-        let url = match (&ctx.github, added.pushed) {
-            (Some(g), true) => Some(format!(
-                "{}/{}/blob/{}/{}",
+        if sent.meeting_json == Some(MeetingJson::KeptForeign) {
+            tracing::warn!(
+                op = %op.op_key,
+                "meeting.json was changed outside the application and is left as it is"
+            );
+        }
+        let url = match (&ctx.github, sent.pushed, &sent.repo_path) {
+            (Some(g), true, Some(repo_path)) => Some(format!(
+                "{}/{}/blob/{}/{repo_path}",
                 addr::web_base(&g.api),
                 g.repo.full_name(),
-                added.branch,
-                added.repo_path
+                sent.branch,
             )),
             _ => None,
         };
         self.env.repo_changed(&p.cycle);
-        let (local, note) = match &added.local {
+        let (local, note) = match &sent.local {
             cycle_store::LocalSync::Updated => ("updated", None),
             cycle_store::LocalSync::Behind(why) => ("behind", Some(why.clone())),
         };
-        Ok(json!({
-            "file": added.file,
-            "path": added.repo_path,
-            "commit": added.commit,
-            "branch": added.branch,
-            "pushed": added.pushed,
-            "already_published": added.already_published,
-            "attempts": added.attempts,
+        let mut result = json!({
+            "file": sent.file,
+            "path": sent.repo_path,
+            "commit": sent.commit,
+            "branch": sent.branch,
+            "pushed": sent.pushed,
+            "already_published": sent.already_published,
+            "attempts": sent.attempts,
             "local": local,
             "local_note": note,
             "url": url,
-        }))
+        });
+        if let Some(state) = sent.meeting_json {
+            result["meeting_json"] = json!(state.as_str());
+        }
+        Ok(result)
+    }
+
+    /// Every `meeting.json` the application wrote, or may have written, to the folder of the
+    /// meeting of `op`: the publication itself and the updates before this one, whatever their
+    /// outcome. All of these snapshots are the application's own content, and a push may have
+    /// arrived while its answer was lost.
+    fn known_meeting_json(
+        &self,
+        op: &OutboxOp,
+        p: &ReportUpdatePayload,
+        publication: Option<&Publication>,
+    ) -> Result<Vec<PathBuf>, OpError> {
+        let mut snapshots: Vec<String> = publication
+            .map(|row| row.snapshot_dir.clone())
+            .into_iter()
+            .collect();
+        for other in self.with_store(|s| s.list_ops(Some(&op.meeting_id)))? {
+            if other.op_key == COMMIT_KEY && other.state == OpState::Done {
+                snapshots.extend(crate::update::op_snapshot(&other));
+                continue;
+            }
+            if !crate::correction::is_report_update_key(&other.op_key) {
+                continue;
+            }
+            let Ok(earlier) = serde_json::from_str::<ReportUpdatePayload>(&other.payload) else {
+                continue;
+            };
+            if earlier.meeting_json && earlier.seq < p.seq {
+                snapshots.extend(earlier.snapshot);
+            }
+        }
+        let root = self.env.snapshot_root();
+        Ok(snapshots
+            .iter()
+            .map(|s| root.join(s).join("meeting.json"))
+            .collect())
     }
 
     /// The issue a correction is about: the one it names, or the issue made from its item.

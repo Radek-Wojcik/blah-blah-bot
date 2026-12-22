@@ -1522,6 +1522,8 @@ export interface OpResult {
   file?: string;
   /** A correction: the path of the file in the repository. */
   path?: string;
+  /** A meeting update: what happened to `meeting.json` of the meeting folder. */
+  meeting_json?: "updated" | "unchanged" | "kept_foreign" | "missing";
   /** A correction comment: false when an earlier attempt had posted it. */
   commented?: boolean;
   /** A correction comment or a Discord edit that was left out, and why. */

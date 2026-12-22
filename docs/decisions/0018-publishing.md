@@ -138,7 +138,7 @@ Tests never contact a real host. `publishers` provides, behind the `test-support
 - **`git pull --rebase` and `git push` in the user's clone:** requires stashing or refusing when the clone has uncommitted edits, which are common because the application itself writes cycle files there.
 - **A Git hosting API for the commit (the contents API):** one request per file, no atomic multi-file commit, and no support for other remotes.
 - **`reqwest` with an async runtime or an HTTP mocking crate:** a heavier dependency tree for a worker that is one thread.
-- **Linking issues and meetings by editing `meeting.json` afterwards:** breaks the rule that a commit only adds new files and needs a second commit; the hidden marker needs neither.
+- **Linking issues and meetings by editing `meeting.json` afterwards:** breaks the rule that a commit only adds new files and needs a second commit; the hidden marker needs neither. (Updating a published meeting does replace `meeting.json`, see [0028](0028-replace-meeting-json-on-update.md).)
 - **One webhook message with embeds:** embeds have their own length limits and cannot carry mentions that notify.
 - **Retrying only in memory:** a restart or a closed laptop would lose the publication; the outbox survives both.
 - **Editing the published draft and committing the difference:** see 0019; a correction is a new file, which keeps "only new files" true.

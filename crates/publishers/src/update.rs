@@ -363,6 +363,7 @@ pub fn superseded_update_ops(existing: &[OutboxOp]) -> Vec<i64> {
 #[derive(Debug, Default)]
 struct Carried {
     report: bool,
+    meeting_json: bool,
     discord: bool,
     /// Items of superseded `issue-update:<n>:<item>` operations (existing issues to update).
     issues_updated: Vec<String>,
@@ -396,11 +397,20 @@ fn push_unique(list: &mut Vec<String>, id: String) {
     }
 }
 
+/// Whether a `report-update:<n>` operation adds a report file and whether it replaces
+/// `meeting.json`. A payload that cannot be read counts as a report.
+fn report_update_work(op: &OutboxOp) -> (bool, bool) {
+    serde_json::from_str::<ReportUpdatePayload>(&op.payload)
+        .map_or((true, false), |p| (p.write_report, p.meeting_json))
+}
+
 fn carried_from(superseded: &[&OutboxOp]) -> Carried {
     let mut c = Carried::default();
     for op in superseded {
         if is_report_update_key(&op.op_key) {
-            c.report = true;
+            let (report, meeting_json) = report_update_work(op);
+            c.report |= report;
+            c.meeting_json |= meeting_json;
         } else if is_discord_update_key(&op.op_key) {
             c.discord = true;
         } else if is_issue_update_key(&op.op_key) {
@@ -674,8 +684,14 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
         Carried::default()
     };
     if input.report_only {
+        // An operation that also replaces `meeting.json` stays in the outbox and sends its own
+        // report: this group has no snapshot to take that work over with.
+        let report = carried.report
+            && superseded.iter().any(|op| {
+                is_report_update_key(&op.op_key) && report_update_work(op) == (true, false)
+            });
         carried = Carried {
-            report: carried.report,
+            report,
             ..Carried::default()
         };
     }
@@ -692,6 +708,7 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
     carried.issues_created.retain(|id| current_task(id));
     carried.notion.retain(|id| current_task(id));
     diff.pending_ops = carried.report
+        || carried.meeting_json
         || carried.discord
         || !carried.issues_updated.is_empty()
         || !carried.issues_created.is_empty()
@@ -754,21 +771,17 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
     // ----- GitHub repository (report update)
     let mut report_op_key: Option<String> = None;
     let github_allowed = rules.allows(PublishTarget::Github, Trigger::Explicit);
+    let write_report = plan.diff.report_changed
+        || carried.report
+        || (!input.report_only && (plan.diff.tasks_affected() || plan.diff.other_changed));
+    // A report-only update has no snapshot, so it cannot replace `meeting.json`.
+    let meeting_json = !input.report_only;
     if commit_failed {
         plan.notes.push(
             "GitHub was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)"
                 .into(),
         );
-    } else if commit_done
-        && if input.report_only {
-            plan.diff.report_changed || carried.report
-        } else {
-            plan.diff.report_changed
-                || plan.diff.tasks_affected()
-                || plan.diff.other_changed
-                || carried.report
-        }
-    {
+    } else if commit_done && (write_report || carried.meeting_json) {
         if !github_allowed {
             plan.notes
                 .push(if rules.is_configured(PublishTarget::Github) {
@@ -809,6 +822,8 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     meeting_line: Some(mline.clone()),
                     snapshot: (!input.snapshot_dir.is_empty())
                         .then(|| input.snapshot_dir.to_string()),
+                    write_report,
+                    meeting_json,
                 }),
                 after_op_key,
             });
@@ -817,7 +832,17 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             plan.lines.push(UpdateTargetLine {
                 target: "github",
                 line: format!(
-                    "Add {stem}.md to the repository{}",
+                    "{} {} the repository{}",
+                    match (write_report, meeting_json) {
+                        (true, true) => format!("Add {stem}.md and update meeting.json"),
+                        (true, false) => format!("Add {stem}.md"),
+                        (false, _) => "Update meeting.json".to_string(),
+                    },
+                    if write_report && !meeting_json {
+                        "to"
+                    } else {
+                        "in"
+                    },
                     if input.repo.has_remote {
                         " and push"
                     } else {
@@ -1202,14 +1227,21 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             .iter()
             .any(|o| o.target == target && op_item_id_of_new(o).is_some_and(|id| id == item))
     };
-    let has_report = plan.ops.iter().any(|o| is_report_update_key(&o.op_key));
+    let new_report = plan
+        .ops
+        .iter()
+        .find(|o| is_report_update_key(&o.op_key))
+        .and_then(|o| serde_json::from_str::<ReportUpdatePayload>(&o.payload).ok());
     let has_discord = plan.ops.iter().any(|o| is_discord_update_key(&o.op_key));
     let mut cancel_ids = Vec::new();
     let mut partly_posted = false;
     for op in &superseded {
         let item = op_item_id(op);
         let moved = if is_report_update_key(&op.op_key) {
-            has_report
+            let (report, data) = report_update_work(op);
+            new_report
+                .as_ref()
+                .is_some_and(|n| (n.write_report || !report) && (n.meeting_json || !data))
         } else if is_discord_update_key(&op.op_key) {
             has_discord
         } else if op.kind == OutboxKind::CreateIssue {

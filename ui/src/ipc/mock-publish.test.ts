@@ -1353,6 +1353,9 @@ describe("W8: unlocked published meetings, update everywhere, and plan preview",
       "discord",
     ]);
     expect(dirtyPlan.update?.notes.some((n) => /stays open on GitHub/.test(n))).toBe(true);
+    expect(dirtyPlan.update?.lines[0].line).toBe(
+      "Add report-update.md and update meeting.json in the repository and push",
+    );
 
     // Send the update across every published target.
     const res = await b.publishMeetingUpdate("m5");

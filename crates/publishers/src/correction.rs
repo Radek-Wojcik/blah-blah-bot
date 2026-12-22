@@ -164,6 +164,16 @@ pub struct ReportUpdatePayload {
     /// Light snapshot directory of this update group, relative to the snapshot root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    /// A report file is added. Operations queued before this field always add one.
+    #[serde(default = "yes")]
+    pub write_report: bool,
+    /// `meeting.json` of the meeting folder is replaced by the one of `snapshot`.
+    #[serde(default)]
+    pub meeting_json: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub struct CorrectionPlanInput<'a> {

@@ -356,6 +356,8 @@ fn seq_is_shared_across_prefixes_and_superseded_groups_are_detected() {
         title: Some("Update".into()),
         meeting_line: None,
         snapshot: Some("20261113-140501/work/publish/2".into()),
+        write_report: true,
+        meeting_json: false,
     });
 
     assert_eq!(superseded_update_ops(&existing), [5, 6]);
@@ -1173,4 +1175,43 @@ fn delivered_discord_snapshot_ignores_skipped_ops_and_ops_without_snapshot() {
         delivered_discord_snapshot(&[delivered, skipped, no_snapshot]).as_deref(),
         Some("snap/1")
     );
+}
+
+#[test]
+fn a_failed_data_only_update_is_carried_without_creating_a_report_file() {
+    let cycle = full_cycle();
+    let base = base_draft();
+    let mut existing = published_ops();
+    let mut data = op(
+        20,
+        OutboxTarget::Github,
+        OutboxKind::CommitCorrection,
+        "report-update:1",
+        OpState::Failed,
+    );
+    data.payload = serde_json::json!({
+        "cycle": "NOMAD",
+        "meeting_date": "2026-11-13",
+        "seq": 1,
+        "out_dir": "out",
+        "report_markdown": "# R",
+        "write_report": false,
+        "meeting_json": true,
+    })
+    .to_string();
+    existing.push(data);
+
+    let plan = plan_with(&cycle, &existing, &base, &base, "# R", false, false);
+    assert_eq!(keys(&plan), ["report-update:2"]);
+    let payload: ReportUpdatePayload = serde_json::from_str(&plan.ops[0].payload).unwrap();
+    assert!(!payload.write_report && payload.meeting_json);
+    assert_eq!(
+        plan.lines[0].line,
+        "Update meeting.json in the repository and push"
+    );
+    assert_eq!(plan.cancel_ids, [20]);
+
+    // A report-only update cannot write meeting.json: that work stays where it is.
+    let report_only = plan_with(&cycle, &existing, &base, &base, "# Edited", true, true);
+    assert!(!report_only.cancel_ids.contains(&20));
 }

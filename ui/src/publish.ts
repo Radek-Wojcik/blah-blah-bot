@@ -585,6 +585,12 @@ export function opStatusLine(op: OutboxOp, now: number, offline: boolean): strin
   }
   if (op.state === "done" && op.result) {
     const r = op.result;
+    if (op.opKey.startsWith("report-update:")) {
+      if (r.meeting_json === "kept_foreign")
+        return "meeting.json was edited in the repository, so it was left as it is.";
+      if (r.meeting_json === "missing")
+        return "meeting.json is no longer in the repository, so it was not recreated.";
+    }
     if (op.kind === "export_notion") {
       if (r.removed) return "Page was moved to the trash in Notion; left alone and not recreated.";
       if (r.duplicates && r.duplicates > 0)

@@ -161,6 +161,80 @@ pub struct FileAdded {
     pub local: LocalSync,
 }
 
+/// What [`update_meeting`] did with the `meeting.json` of the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingJson {
+    /// Replaced by the new content.
+    Updated,
+    /// It already had the new content.
+    Unchanged,
+    /// It holds content the application did not write (edited by hand): left as it is.
+    KeptForeign,
+    /// The file (or the whole folder) is not in the repository: it is not recreated.
+    Missing,
+}
+
+impl MeetingJson {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Unchanged => "unchanged",
+            Self::KeptForeign => "kept_foreign",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// A file [`update_meeting`] adds, named like the one of [`AddFileRequest`].
+#[derive(Debug, Clone)]
+pub struct NewFile<'a> {
+    pub stem: &'a str,
+    pub ext: &'a str,
+    pub path: &'a Path,
+}
+
+/// The new `meeting.json` of a published meeting.
+#[derive(Debug, Clone)]
+pub struct MeetingJsonUpdate<'a> {
+    /// Where the new content is.
+    pub path: &'a Path,
+    /// Every version the application itself wrote or may have written. The file of the
+    /// remote is replaced only when it equals one of them; a file that is gone is skipped.
+    pub known: &'a [PathBuf],
+}
+
+/// One commit that brings a published meeting up to date: an optional new file and an
+/// optional replacement of `meeting.json`.
+#[derive(Debug, Clone)]
+pub struct UpdateMeetingRequest<'a> {
+    pub cycle_id: &'a str,
+    pub base_path: &'a str,
+    pub folder: &'a str,
+    pub add: Option<NewFile<'a>>,
+    pub meeting_json: Option<MeetingJsonUpdate<'a>>,
+    /// The commit message; `{file}` is replaced by the name of the added file.
+    pub message: &'a str,
+    pub auth: Option<&'a GitAuth>,
+}
+
+/// What [`update_meeting`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingUpdated {
+    /// The name chosen for the added file, when one was asked for.
+    pub file: Option<String>,
+    /// Path of the added file in the repository.
+    pub repo_path: Option<String>,
+    pub meeting_json: Option<MeetingJson>,
+    pub commit: String,
+    pub branch: String,
+    pub remote: Option<String>,
+    pub pushed: bool,
+    /// Nothing had to be committed.
+    pub already_published: bool,
+    pub attempts: u32,
+    pub local: LocalSync,
+}
+
 /// How an attempt failed, for the outbox: transient failures are tried again later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishErrorKind {
@@ -1226,45 +1300,43 @@ fn validate_add(req: &AddFileRequest) -> Result<(), PublishError> {
     Ok(())
 }
 
-struct BuiltFile {
-    file: String,
+/// The added file and the fate of `meeting.json`, as far as one update asked for them.
+type Touched = (Option<String>, Option<MeetingJson>);
+
+/// Builds the commit of one attempt on the tip it is given.
+type Build<'a, T> = dyn Fn(&Git, Option<&str>) -> Result<Change<T>, PublishError> + 'a;
+
+/// The commit one attempt built on the tip.
+struct Change<T> {
     commit: String,
+    /// Nothing had to be committed; `commit` is one the tip already has.
     existing: bool,
+    /// What the local branch is moved to.
+    sync_to: String,
+    value: T,
 }
 
-/// The commit that adds the file to the meeting folder on top of `parent`.
-fn build_file(
+/// Where a change ended up.
+struct Sent {
+    branch: String,
+    remote: Option<String>,
+    pushed: bool,
+    attempts: u32,
+    local: LocalSync,
+}
+
+/// The folder of a meeting on the tip, and a temporary index holding the tip.
+struct FolderOnTip<'a> {
+    names: BTreeSet<String>,
+    gi: Git<'a>,
+    _index: TempIndex,
+}
+
+fn open_index<'a>(
     repo: &Repo,
-    g: &Git,
-    parent: Option<&str>,
-    req: &AddFileRequest,
-) -> Result<BuiltFile, PublishError> {
-    let dir = format!("{}/{}/{}", req.base_path, req.cycle_id, req.folder);
-    let Some(p) = parent else {
-        return Err(PublishError::permanent(
-            "the meeting is not in the repository: it has no commits",
-        ));
-    };
-    let listing = g.ok(&["ls-tree", "--name-only", p, &format!("{dir}/")])?;
-    let names: BTreeSet<String> = listing
-        .lines()
-        .filter_map(|l| l.rsplit('/').next())
-        .map(String::from)
-        .collect();
-    if names.is_empty() {
-        // The clone has the folder (the meeting was published from it) but the remote does not
-        // show it: a remote that has not caught up with a push of a moment ago. It is waited
-        // for, not given up on.
-        let here = g.try_ok(&["ls-tree", "--name-only", "HEAD", &format!("{dir}/")])?;
-        if here.is_some_and(|l| !l.is_empty()) {
-            return Err(PublishError::transient(format!(
-                "the remote does not show the folder {dir} of the meeting yet; it will be tried again"
-            )));
-        }
-        return Err(PublishError::permanent(format!(
-            "the folder {dir} of the meeting is not in the repository (yet): publish the meeting first"
-        )));
-    }
+    g: &Git<'a>,
+    parent: &str,
+) -> Result<(Git<'a>, TempIndex), PublishError> {
     let git_dir = repo
         .git_dir()
         .map_err(|e| PublishError::permanent(e.to_string()))?;
@@ -1281,87 +1353,258 @@ fn build_file(
         auth_env: Vec::new(),
         secrets: g.secrets.clone(),
     };
-    gi.ok(&["read-tree", p])?;
+    gi.ok(&["read-tree", parent])?;
+    Ok((gi, index))
+}
 
+/// The entries of `dir` on `parent`. A folder the tip does not show is an error, except, with
+/// `allow_deleted`, a folder somebody deleted: its listing is then empty.
+fn folder_on_tip<'a>(
+    repo: &Repo,
+    g: &Git<'a>,
+    parent: &str,
+    dir: &str,
+    allow_deleted: bool,
+) -> Result<FolderOnTip<'a>, PublishError> {
+    let listing = g.ok(&["ls-tree", "--name-only", parent, &format!("{dir}/")])?;
+    let names: BTreeSet<String> = listing
+        .lines()
+        .filter_map(|l| l.rsplit('/').next())
+        .map(String::from)
+        .collect();
+    let deleted = names.is_empty()
+        && allow_deleted
+        && g.try_ok(&["log", "-1", "--format=%H", parent, "--", dir])?
+            .is_some_and(|l| !l.is_empty());
+    if names.is_empty() && !deleted {
+        // The clone has the folder (the meeting was published from it) but the remote does not
+        // show it: a remote that has not caught up with a push of a moment ago. It is waited
+        // for, not given up on.
+        let here = g.try_ok(&["ls-tree", "--name-only", "HEAD", &format!("{dir}/")])?;
+        if here.is_some_and(|l| !l.is_empty()) {
+            return Err(PublishError::transient(format!(
+                "the remote does not show the folder {dir} of the meeting yet; it will be tried again"
+            )));
+        }
+        return Err(PublishError::permanent(format!(
+            "the folder {dir} of the meeting is not in the repository (yet): publish the meeting first"
+        )));
+    }
+    let (gi, index) = open_index(repo, g, parent)?;
+    Ok(FolderOnTip {
+        names,
+        gi,
+        _index: index,
+    })
+}
+
+fn require_parent(parent: Option<&str>) -> Result<&str, PublishError> {
+    parent.ok_or_else(|| {
+        PublishError::permanent("the meeting is not in the repository: it has no commits")
+    })
+}
+
+/// The name a new file gets in `dir`: `<stem>.<ext>`, `<stem>-2.<ext>`, ... The second value
+/// is false when a file with these bytes is there already under that name.
+fn free_name(
+    folder: &FolderOnTip,
+    parent: &str,
+    dir: &str,
+    stem: &str,
+    ext: &str,
+    path: &Path,
+) -> Result<(String, String, bool), PublishError> {
     let name_of = |n: u32| {
         if n <= 1 {
-            format!("{}.{}", req.stem, req.ext)
+            format!("{stem}.{ext}")
         } else {
-            format!("{}-{n}.{}", req.stem, req.ext)
+            format!("{stem}-{n}.{ext}")
         }
     };
     let sample_path = format!("{dir}/{}", name_of(1));
-    let path = req.path.to_string_lossy().into_owned();
-    let blob = gi.ok(&["hash-object", "-w", &format!("--path={sample_path}"), &path])?;
+    let path = path.to_string_lossy().into_owned();
+    let blob = folder
+        .gi
+        .ok(&["hash-object", "-w", &format!("--path={sample_path}"), &path])?;
     let mut n = 1;
-    let file = loop {
+    loop {
         let name = name_of(n);
-        if !names.contains(&name) {
-            break name;
+        if !folder.names.contains(&name) {
+            return Ok((name, blob, true));
         }
         // Taken: by this very file (an earlier run whose answer was lost), or by another.
-        let there = gi.try_ok(&["rev-parse", "--verify", "-q", &format!("{p}:{dir}/{name}")])?;
+        let there = folder.gi.try_ok(&[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{parent}:{dir}/{name}"),
+        ])?;
         if there.as_deref() == Some(blob.as_str()) {
-            let commit = last_commit_touching(&gi, p, &format!("{dir}/{name}"))?;
-            return Ok(BuiltFile {
-                file: name,
-                commit,
-                existing: true,
-            });
+            return Ok((name, blob, false));
         }
         n += 1;
         if n > 10_000 {
             return Err(PublishError::permanent("too many files in the folder"));
         }
-    };
-    let repo_path = format!("{dir}/{file}");
-    gi.ok(&[
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        &format!("100644,{blob},{repo_path}"),
-    ])?;
+    }
+}
+
+/// Commits the `(blob, path)` entries of the temporary index of `gi` on top of `parent`.
+fn commit_entries(
+    gi: &Git,
+    parent: &str,
+    entries: &[(String, String)],
+    message: &str,
+) -> Result<String, PublishError> {
+    let mut args: Vec<String> = vec!["update-index".into(), "--add".into()];
+    for (blob, path) in entries {
+        args.push("--cacheinfo".into());
+        args.push(format!("100644,{blob},{path}"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    gi.ok(&refs)?;
     let tree = gi.ok(&["write-tree"])?;
-    let message = req.message.replace("{file}", &file);
-    let commit = gi.ok(&[
+    gi.ok(&[
         "-c",
         "commit.gpgsign=false",
         "commit-tree",
         &tree,
         "-p",
-        p,
+        parent,
         "-m",
-        &message,
-    ])?;
-    Ok(BuiltFile {
-        file,
+        message,
+    ])
+}
+
+/// The commit that adds the file to the meeting folder on top of `parent`.
+fn build_file(
+    repo: &Repo,
+    g: &Git,
+    parent: Option<&str>,
+    req: &AddFileRequest,
+) -> Result<Change<String>, PublishError> {
+    let dir = format!("{}/{}/{}", req.base_path, req.cycle_id, req.folder);
+    let p = require_parent(parent)?;
+    let folder = folder_on_tip(repo, g, p, &dir, false)?;
+    let (file, blob, new) = free_name(&folder, p, &dir, req.stem, req.ext, req.path)?;
+    let repo_path = format!("{dir}/{file}");
+    let commit = if new {
+        let message = req.message.replace("{file}", &file);
+        commit_entries(&folder.gi, p, &[(blob, repo_path)], &message)?
+    } else {
+        last_commit_touching(&folder.gi, p, &repo_path)?
+    };
+    Ok(Change {
+        sync_to: commit.clone(),
         commit,
-        existing: false,
+        existing: !new,
+        value: file,
     })
 }
 
-/// Adds one new file to a meeting folder that is in the repository: the same off-index commit,
-/// push with rebuild-on-a-new-tip and local fast-forward as [`publish_meeting`], without
-/// touching `topics.yaml`. Idempotent: the tip that holds the file already gives the existing
-/// commit.
-pub fn add_file(repo: &Repo, req: &AddFileRequest) -> Result<FileAdded, PublishError> {
-    add_file_observed(repo, req, &mut |_| {})
+/// Which content `meeting.json` of the tip has; an entry is added only when it is replaced.
+fn replace_meeting_json(
+    folder: &FolderOnTip,
+    parent: &str,
+    repo_path: &str,
+    update: &MeetingJsonUpdate,
+    entries: &mut Vec<(String, String)>,
+) -> Result<MeetingJson, PublishError> {
+    let gi = &folder.gi;
+    let Some(there) = gi.try_ok(&[
+        "rev-parse",
+        "--verify",
+        "-q",
+        &format!("{parent}:{repo_path}"),
+    ])?
+    else {
+        return Ok(MeetingJson::Missing);
+    };
+    let filter = format!("--path={repo_path}");
+    let blob = gi.ok(&["hash-object", "-w", &filter, &update.path.to_string_lossy()])?;
+    if there == blob {
+        return Ok(MeetingJson::Unchanged);
+    }
+    for known in update.known.iter().filter(|k| k.is_file()) {
+        if gi.ok(&["hash-object", &filter, &known.to_string_lossy()])? == there {
+            entries.push((blob, repo_path.to_string()));
+            return Ok(MeetingJson::Updated);
+        }
+    }
+    Ok(MeetingJson::KeptForeign)
 }
 
-/// [`add_file`] that calls `before_push(attempt)` right before each push (a test seam).
-pub fn add_file_observed(
+/// The one commit of an update of a published meeting on top of `parent`.
+fn build_update(
     repo: &Repo,
-    req: &AddFileRequest,
+    g: &Git,
+    parent: Option<&str>,
+    req: &UpdateMeetingRequest,
+) -> Result<Change<Touched>, PublishError> {
+    let dir = format!("{}/{}/{}", req.base_path, req.cycle_id, req.folder);
+    let p = require_parent(parent)?;
+    let folder = folder_on_tip(repo, g, p, &dir, true)?;
+    let mut entries = Vec::new();
+    let json_path = format!("{dir}/meeting.json");
+    let meeting_json = match &req.meeting_json {
+        Some(update) => Some(replace_meeting_json(
+            &folder,
+            p,
+            &json_path,
+            update,
+            &mut entries,
+        )?),
+        None => None,
+    };
+    let mut file = None;
+    if let Some(add) = &req.add {
+        let (name, blob, new) = free_name(&folder, p, &dir, add.stem, add.ext, add.path)?;
+        if new {
+            entries.push((blob, format!("{dir}/{name}")));
+        }
+        file = Some(name);
+    }
+    let existing = entries.is_empty();
+    let commit = if existing {
+        let about = match &file {
+            Some(name) => format!("{dir}/{name}"),
+            None => json_path,
+        };
+        last_commit_touching(&folder.gi, p, &about)?
+    } else {
+        let message = req
+            .message
+            .replace("{file}", file.as_deref().unwrap_or_default());
+        commit_entries(&folder.gi, p, &entries, &message)?
+    };
+    Ok(Change {
+        sync_to: if existing {
+            p.to_string()
+        } else {
+            commit.clone()
+        },
+        commit,
+        existing,
+        value: (file, meeting_json),
+    })
+}
+
+/// Builds a commit on the newest tip, pushes it (again on a newer tip when somebody else was
+/// first) and moves the local branch.
+fn send_change<T>(
+    repo: &Repo,
+    req: (&str, &str, Option<&GitAuth>),
     before_push: &mut dyn FnMut(u32),
-) -> Result<FileAdded, PublishError> {
-    validate_add(req)?;
+    build: &Build<'_, T>,
+) -> Result<(Change<T>, Sent), PublishError> {
+    let (cycle_id, base_path, auth) = req;
     if !repo.is_git_repo() {
         return Err(PublishError::permanent(format!(
             "{} is not a Git repository",
             repo.root().display()
         )));
     }
-    let secrets: Vec<String> = req.auth.map(|a| vec![a.token.clone()]).unwrap_or_default();
+    let secrets: Vec<String> = auth.map(|a| vec![a.token.clone()]).unwrap_or_default();
     let mut g = Git {
         root: repo.root(),
         env: Vec::new(),
@@ -1369,7 +1612,7 @@ pub fn add_file_observed(
         secrets,
     };
     let target = target_of(&g)?;
-    if let (Some(auth), Some(remote)) = (req.auth, &target.remote) {
+    if let (Some(auth), Some(remote)) = (auth, &target.remote) {
         let url = g.ok(&["remote", "get-url", remote])?;
         g.auth_env.extend(auth_env(&url, auth));
     }
@@ -1377,7 +1620,7 @@ pub fn add_file_observed(
     loop {
         attempts += 1;
         let parent = tip(&g, &target)?;
-        let built = build_file(repo, &g, parent.as_deref(), req)?;
+        let built = build(&g, parent.as_deref())?;
         let mut pushed = false;
         if let Some(remote) = &target.remote {
             if built.existing && is_on_remote(&g, remote, &target, &built.commit)? {
@@ -1407,33 +1650,126 @@ pub fn add_file_observed(
                 ]);
             }
         }
-        let local = sync_local(
-            repo,
-            &g,
-            &target,
-            &built.commit,
-            None,
-            req.base_path,
-            req.cycle_id,
-        )?;
+        let local = sync_local(repo, &g, &target, &built.sync_to, None, base_path, cycle_id)?;
         if pushed {
             ensure_upstream(repo, &g, &target)?;
         }
-        return Ok(FileAdded {
-            repo_path: format!(
-                "{}/{}/{}/{}",
-                req.base_path, req.cycle_id, req.folder, built.file
-            ),
-            file: built.file,
-            commit: built.commit,
+        let sent = Sent {
             branch: target.branch.clone(),
             remote: target.remote.clone(),
             pushed,
-            already_published: built.existing,
             attempts,
             local,
-        });
+        };
+        return Ok((built, sent));
     }
+}
+
+/// Adds one new file to a meeting folder that is in the repository: the same off-index commit,
+/// push with rebuild-on-a-new-tip and local fast-forward as [`publish_meeting`], without
+/// touching `topics.yaml`. Idempotent: the tip that holds the file already gives the existing
+/// commit.
+pub fn add_file(repo: &Repo, req: &AddFileRequest) -> Result<FileAdded, PublishError> {
+    add_file_observed(repo, req, &mut |_| {})
+}
+
+/// [`add_file`] that calls `before_push(attempt)` right before each push (a test seam).
+pub fn add_file_observed(
+    repo: &Repo,
+    req: &AddFileRequest,
+    before_push: &mut dyn FnMut(u32),
+) -> Result<FileAdded, PublishError> {
+    validate_add(req)?;
+    let (built, sent) = send_change(
+        repo,
+        (req.cycle_id, req.base_path, req.auth),
+        before_push,
+        &|g, parent| build_file(repo, g, parent, req),
+    )?;
+    Ok(FileAdded {
+        repo_path: format!(
+            "{}/{}/{}/{}",
+            req.base_path, req.cycle_id, req.folder, built.value
+        ),
+        file: built.value,
+        commit: built.commit,
+        branch: sent.branch,
+        remote: sent.remote,
+        pushed: sent.pushed,
+        already_published: built.existing,
+        attempts: sent.attempts,
+        local: sent.local,
+    })
+}
+
+fn validate_update(req: &UpdateMeetingRequest) -> Result<(), PublishError> {
+    if !is_identifier(req.cycle_id) {
+        return Err(PublishError::permanent("the project id is not valid"));
+    }
+    if let Some(problem) = crate::cycle::repo_path_problem(req.base_path) {
+        return Err(PublishError::permanent(format!(
+            "the folder for meeting reports ({:?}) is not usable: {problem}",
+            req.base_path
+        )));
+    }
+    let names_ok = req
+        .add
+        .as_ref()
+        .is_none_or(|a| valid_part(a.stem) && valid_part(a.ext));
+    if !valid_part(req.folder) || !names_ok {
+        return Err(PublishError::permanent(
+            "the folder or the file name is not allowed",
+        ));
+    }
+    if req.add.is_none() && req.meeting_json.is_none() {
+        return Err(PublishError::permanent("there is nothing to publish"));
+    }
+    let added = req.add.as_ref().map(|a| a.path);
+    let data = req.meeting_json.as_ref().map(|m| m.path);
+    if [added, data].into_iter().flatten().any(|p| !p.is_file()) {
+        return Err(PublishError::permanent("the file to publish is missing"));
+    }
+    Ok(())
+}
+
+/// Brings a published meeting up to date in one commit: adds a new file and replaces
+/// `meeting.json`, but only a version of it the application wrote itself (see
+/// [`MeetingJsonUpdate::known`]). The guard is checked again on every tip a push is built on.
+pub fn update_meeting(
+    repo: &Repo,
+    req: &UpdateMeetingRequest,
+) -> Result<MeetingUpdated, PublishError> {
+    update_meeting_observed(repo, req, &mut |_| {})
+}
+
+/// [`update_meeting`] that calls `before_push(attempt)` right before each push (a test seam).
+pub fn update_meeting_observed(
+    repo: &Repo,
+    req: &UpdateMeetingRequest,
+    before_push: &mut dyn FnMut(u32),
+) -> Result<MeetingUpdated, PublishError> {
+    validate_update(req)?;
+    let (built, sent) = send_change(
+        repo,
+        (req.cycle_id, req.base_path, req.auth),
+        before_push,
+        &|g, parent| build_update(repo, g, parent, req),
+    )?;
+    let (file, meeting_json) = built.value;
+    Ok(MeetingUpdated {
+        repo_path: file
+            .as_ref()
+            .map(|f| format!("{}/{}/{}/{f}", req.base_path, req.cycle_id, req.folder)),
+        file,
+        meeting_json,
+        commit: built.commit,
+        branch: sent.branch,
+        remote: sent.remote,
+        pushed: sent.pushed,
+        already_published: built.existing,
+        attempts: sent.attempts,
+        local: sent.local,
+    })
 }
 
 /// Whether `commit` is the tip of the remote branch or already contained in it.

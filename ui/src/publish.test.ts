@@ -309,6 +309,19 @@ describe("outbox", () => {
       "no token",
     );
     expect(opStatusLine(op(1, { state: "done" }), 0, false)).toBeNull();
+    const update = (meeting_json: "updated" | "kept_foreign" | "missing") =>
+      opStatusLine(
+        op(1, { opKey: "report-update:1", state: "done", result: { meeting_json } }),
+        0,
+        false,
+      );
+    expect(update("kept_foreign")).toBe(
+      "meeting.json was edited in the repository, so it was left as it is.",
+    );
+    expect(update("missing")).toBe(
+      "meeting.json is no longer in the repository, so it was not recreated.",
+    );
+    expect(update("updated")).toBeNull();
     expect(opStatusLine(op(2, { afterId: 1 }), 0, false)).toBe(
       "Waits for the operations before it.",
     );

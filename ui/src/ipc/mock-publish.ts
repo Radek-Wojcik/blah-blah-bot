@@ -1940,7 +1940,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         pushTarget("github");
         lines.push({
           target: "github",
-          line: `Add ${stem}.md to the repository${info.repo.remote !== null ? " and push" : ""}`,
+          line: `Add ${stem}.md and update meeting.json in the repository${info.repo.remote !== null ? " and push" : ""}`,
         });
       }
     }
