@@ -483,6 +483,204 @@ fn the_tasks_of_a_cycle_come_from_the_last_read_of_its_issues() {
     assert!(ticked.done.iter().any(|t| t.number == 7));
 }
 
+/// A meeting of the cycle published into the clone, with the given task items.
+fn published_meeting(lab: &Lab, folder: &str, meeting_id: &str, tasks: &[(&str, &str)]) {
+    let dir = lab.repo().root().join("meetings/NOMAD").join(folder);
+    std::fs::create_dir_all(&dir).unwrap();
+    let items = tasks
+        .iter()
+        .map(|(id, text)| task(id, text, None, None))
+        .collect();
+    std::fs::write(
+        dir.join("meeting.json"),
+        serde_json::to_vec_pretty(&fixture_draft(meeting_id, items, vec![]).to_value()).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn many_closed_issues_find_their_text_with_one_read_of_each_meeting() {
+    let (rig, lab) = Rig::local(None);
+    published_meeting(
+        &lab,
+        "2026-11-06",
+        "m-one",
+        &[("a", "Order wheels"), ("b", "Paint it")],
+    );
+    published_meeting(&lab, "2026-11-13", "m-two", &[("c", "Test the arm")]);
+    published_meeting(&lab, "2026-11-20", "m-three", &[("d", "Write the manual")]);
+    let link = |number, meeting: &str, item: &str| IssueLink {
+        number,
+        meeting: meeting.into(),
+        item: item.into(),
+        open: false,
+    };
+    IssueCache {
+        repo: "owner/rover".into(),
+        label: String::new(),
+        fetched_unix_ms: Some(1_794_000_000_000),
+        issues: vec![OpenIssue {
+            number: 9,
+            title: "Open one".into(),
+            assignee: None,
+            url: None,
+        }],
+        closed: vec![1, 2, 3, 4, 5],
+        closed_known: true,
+        links: vec![
+            link(1, "m-one", "a"),
+            link(2, "m-one", "b"),
+            link(3, "m-two", "c"),
+            link(4, "m-three", "d"),
+            // An item the meeting does not have, and a meeting that is not in the clone.
+            link(5, "m-two", "zzz"),
+            IssueLink {
+                number: 9,
+                meeting: "m-three".into(),
+                item: "d".into(),
+                open: true,
+            },
+        ],
+    }
+    .save(&lab.repo().issue_cache_path("NOMAD").unwrap())
+    .unwrap();
+
+    let located = cycles::locate(&rig.publishing.env.repos(), "NOMAD")
+        .unwrap()
+        .unwrap();
+    let meetings = located.repo.meetings_dir("NOMAD").unwrap();
+    let built = build_tasks(&located, "NOMAD", Some(&meetings));
+    let done: Vec<_> = built
+        .dto
+        .done
+        .iter()
+        .map(|t| (t.number, t.title.as_str()))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            (1, "Order wheels"),
+            (2, "Paint it"),
+            (3, "Test the arm"),
+            (4, "Write the manual"),
+            (5, "Issue #5"),
+        ]
+    );
+    assert_eq!(built.dto.open[0].meeting.as_deref(), Some("m-three"));
+    // Three meeting files, five closed issues, and the folder names wanted too: three reads.
+    assert_eq!(built.scan.reads, 3);
+    assert_eq!(built.scan.folders["m-two"], "2026-11-13");
+
+    // The public entry points give the same answer, and a tick made under the folder name of
+    // the meeting moves the open issue to the done list.
+    assert_eq!(tasks_of(&located, "NOMAD").unwrap(), built.dto);
+    rig.publishing
+        .with_store(|s| s.set_task_done("NOMAD", "2026-11-20/d", true, None, 1))
+        .unwrap();
+    let ticked = rig.publishing.cycle_tasks("NOMAD").unwrap();
+    assert!(ticked.open.is_empty());
+    assert!(ticked.done.iter().any(|t| t.number == 9));
+}
+
+// ----- the store is free while GitHub is asked ---------------------------------------------------
+
+#[test]
+fn the_store_is_not_locked_while_the_visibility_is_probed_and_the_answer_is_kept() {
+    let (rig, _lab) = gated(Visibility::Private);
+    rig.save_draft(&draft());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    let counted = calls.clone();
+    *lock(&rig.publishing.probe) = Arc::new(move |_, _| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        entered_tx.lock().unwrap().send(()).unwrap();
+        // Waits here, as a slow network would, until the test lets it go.
+        let _ = release_rx.lock().unwrap().recv();
+        RepoVisibility::NotPublic
+    });
+
+    let publishing = rig.publishing.clone();
+    let planning = std::thread::spawn(move || publishing.plan(MEETING, &github_only()));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the plan asks for the visibility");
+    // The plan waits for GitHub now. Every other command must get the store at once.
+    assert!(
+        rig.store.try_lock().is_ok(),
+        "the store is held while GitHub is asked"
+    );
+    assert!(rig.publishing.state().is_ok());
+    release_tx.send(()).unwrap();
+    let plan = planning.join().unwrap().unwrap();
+    assert_eq!(plan.repo.visibility, "private");
+
+    // The second plan, within 30 seconds, does not ask GitHub again.
+    let again = rig.publishing.plan(MEETING, &github_only()).unwrap();
+    assert_eq!(again.repo.visibility, "private");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn queueing_and_confirming_ask_github_again_although_the_plan_remembers_private() {
+    let (rig, lab) = gated(Visibility::Private);
+    rig.save_draft(&draft());
+    let plan = rig.publishing.plan(MEETING, &github_only()).unwrap();
+    assert_eq!(plan.repo.visibility, "private");
+
+    lab.github.set_visibility(REPO, Visibility::Public);
+    // The preview may be up to 30 seconds old.
+    let plan = rig.publishing.plan(MEETING, &github_only()).unwrap();
+    assert_eq!(plan.repo.visibility, "private");
+    // Publishing is not: it sees the repository as it is now and queues nothing.
+    let err = rig.publishing.publish(MEETING, &github_only()).unwrap_err();
+    assert_eq!(err.code, "public_repo_unconfirmed");
+    assert!(rig.ops().is_empty(), "nothing queued");
+    assert!(!rig.meeting_dir().join("work/publish").exists());
+
+    // Neither is the confirmation: the plan remembers private again, GitHub says public.
+    lab.github.set_visibility(REPO, Visibility::Private);
+    rig.publishing.visibility.invalidate();
+    let plan = rig.publishing.plan(MEETING, &github_only()).unwrap();
+    assert_eq!(plan.repo.visibility, "private");
+    lab.github.set_visibility(REPO, Visibility::Public);
+    let confirm = rig.publishing.confirm_public_repo("NOMAD").unwrap();
+    assert_eq!(confirm.visibility, "public");
+}
+
+#[test]
+fn automatic_publishing_does_not_trust_the_remembered_visibility() {
+    let (rig, lab) = gated(Visibility::Private);
+    rig.save_draft(&draft());
+    let repos = rig.repos.lock().unwrap().clone();
+    crate::cycles::set_target_rule(&repos, "NOMAD", "github", Some(PublishMode::Auto)).unwrap();
+    let plan = rig.publishing.plan(MEETING, &github_only()).unwrap();
+    assert_eq!(plan.repo.visibility, "private");
+
+    lab.github.set_visibility(REPO, Visibility::Public);
+    assert_eq!(rig.publishing.auto_publish(MEETING).unwrap(), 0);
+    assert!(rig.ops().is_empty(), "nothing queued");
+}
+
+#[test]
+fn publishing_probes_the_visibility_with_the_store_free() {
+    let (rig, _lab) = gated(Visibility::Private);
+    rig.save_draft(&draft());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, store) = (calls.clone(), rig.store.clone());
+    *lock(&rig.publishing.probe) = Arc::new(move |_, _| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            store.try_lock().is_ok(),
+            "the store is held while GitHub is asked"
+        );
+        RepoVisibility::NotPublic
+    });
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[test]
 fn ticking_a_task_of_a_draft_queues_nothing_even_in_a_project_linked_to_github() {
     let gh = publishers::testing::FakeGithub::start();
