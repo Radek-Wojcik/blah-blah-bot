@@ -53,22 +53,28 @@ fn gather_with(
             "no worker folder was found next to the application",
         ))
     };
-    let env_ready = setup::env_ready(p.env_dir());
     let env_working = p.env_busy().load(Ordering::SeqCst);
     let models_working = p.models_busy();
     let models_active_keys = p.models_active_keys();
     let llama_working = p.llama_busy().load(Ordering::SeqCst);
     let llm_working = p.llm_busy().load(Ordering::SeqCst);
 
-    let models = (probe_models
-        && env_ready
-        && uv.is_ok()
-        && worker_dir.is_ok()
-        && !env_working
-        && !models_working)
-        .then(|| worker::model_status(&cfg).ok())
-        .flatten()
-        .map(|v| v.into_iter().collect::<HashMap<_, _>>());
+    let ((env_ready, models), env_updating) = queue::environment::settled(
+        || queue::environment::env_updating(p.env_dir()),
+        || {
+            let env_ready = setup::env_ready(p.env_dir());
+            let models = (probe_models
+                && env_ready
+                && uv.is_ok()
+                && worker_dir.is_ok()
+                && !env_working
+                && !models_working)
+                .then(|| worker::model_status(&cfg).ok())
+                .flatten()
+                .map(|v| v.into_iter().collect::<HashMap<_, _>>());
+            (env_ready, models)
+        },
+    );
 
     let llama = setup::resolve_llama(&s.llama_server_path, &env);
     let llama_version = match (&llama, probe_llama && !llama_working) {
@@ -92,6 +98,8 @@ fn gather_with(
         worker_dir,
         env_ready,
         env_working,
+        env_updating,
+        env_outdated: false,
         models,
         models_working,
         models_active_keys,
@@ -109,8 +117,32 @@ fn gather_with(
 
 /// The readiness report of the whole setup.
 pub(crate) fn status_of(p: &Processing) -> SetupStatus {
-    let (settings, probe) = gather(p, true);
+    let (settings, mut probe) = gather(p, true);
+    let cfg = p.worker_config();
+    probe.env_outdated = cfg.managed_python
+        && probe.env_ready
+        && !probe.env_working
+        && !probe.env_updating
+        && probe.uv.is_ok()
+        && probe.worker_dir.is_ok()
+        && worker::environment_outdated(&cfg);
     setup::build_status(&settings, &probe)
+}
+
+/// Work that uses the environment waits while it is updated, so the update does not block it.
+fn accept_env_update(probe: &mut Probe) {
+    if !probe.env_updating {
+        return;
+    }
+    probe.env_updating = false;
+    probe.env_working = false;
+    probe.env_ready = true;
+    // They could not be checked; the job does that itself.
+    probe.models.get_or_insert_with(|| {
+        ["whisper-turbo", "diarization", "vision"]
+            .map(|key| (key.to_string(), true))
+            .into()
+    });
 }
 
 /// The IPC error for an item that blocks processing: the code of the item, its message and its
@@ -162,7 +194,8 @@ pub(crate) fn ensure_ready(state: &AppState, meeting_id: &str, job: &JobOptions)
         llm_local: job.llm.as_ref().is_some_and(|l| l.kind == LlmKind::Managed),
         llm_missing: has_cycle && job.llm.is_none() && !settings.skip_reports,
     };
-    let (settings, probe) = gather(p, needs.vision || needs.llm_local);
+    let (settings, mut probe) = gather(p, needs.vision || needs.llm_local);
+    accept_env_update(&mut probe);
     let status = setup::build_status(&settings, &probe);
     check_readiness_for_queue(&status, &needs)
 }
@@ -170,7 +203,8 @@ pub(crate) fn ensure_ready(state: &AppState, meeting_id: &str, job: &JobOptions)
 /// Refuses to import a recording while the worker environment is missing, invalid, or still
 /// being prepared, with the exact same readiness message as [`ensure_ready`].
 pub(crate) fn ensure_import_ready(p: &Processing) -> IpcResult<()> {
-    let (settings, probe) = gather_with(p, false, false);
+    let (settings, mut probe) = gather_with(p, false, false);
+    accept_env_update(&mut probe);
     let status = setup::build_status(&settings, &probe);
     check_readiness_for_import(&status)
 }
@@ -397,6 +431,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                 &env_dir,
                 &uv_cache_dir,
                 Some(&uv_python_dir),
+                cfg.managed_python,
                 diag_log_dir.as_deref(),
                 &cancel,
                 |update| {
@@ -831,6 +866,26 @@ mod tests {
         let i_err = check_readiness_for_import(&st).unwrap_err();
         assert_eq!(i_err.code, q_err.code);
         assert_eq!(i_err.message, q_err.message);
+    }
+
+    #[test]
+    fn an_environment_update_does_not_refuse_work() {
+        let settings = ProcessingSettings::default();
+        let mut probe = Probe::empty();
+        probe.uv = Ok(PathBuf::from("uv"));
+        probe.worker_dir = Ok(PathBuf::from("worker"));
+        probe.env_updating = true;
+        probe.env_working = true;
+        let blocked = setup::build_status(&settings, &probe);
+        assert!(check_readiness_for_import(&blocked).is_err());
+        accept_env_update(&mut probe);
+        let status = setup::build_status(&settings, &probe);
+        check_readiness_for_import(&status).unwrap();
+        assert!(status
+            .items
+            .iter()
+            .filter(|i| i.key.starts_with("model:"))
+            .all(|i| i.state == setup::ItemState::Ok));
     }
 
     #[test]

@@ -648,6 +648,7 @@ function WelcomeStep() {
 function EnvStep({ ctx }: { ctx: Ctx }) {
   const { status, setupTasks } = ctx;
   const item = itemOf(status, "workerEnv");
+  const outdated = item?.code === "setup_env_outdated";
   return (
     <>
       <p>
@@ -659,8 +660,8 @@ function EnvStep({ ctx }: { ctx: Ctx }) {
       <SetupTaskPanel
         task="uv-sync"
         progressLabel="Preparing the environment"
-        startLabel="Prepare environment"
-        ready={item?.state === "ok"}
+        startLabel={outdated ? "Update environment" : "Prepare environment"}
+        ready={item?.state === "ok" && !outdated}
         working={item?.state === "working"}
         state={setupTasks.tasks["uv-sync"]}
         anyActive={setupTasks.anyActive}

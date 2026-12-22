@@ -18,7 +18,7 @@ The installer assumes the Microsoft Edge WebView2 runtime is already present (`w
 
 ### Downloaded on first run (pinned)
 
-- **Python worker environment:** created by the bundled `uv.exe` from `worker/pyproject.toml` and `worker/uv.lock`.
+- **Python worker environment:** created by the bundled `uv.exe` from `worker/pyproject.toml` and `worker/uv.lock`. It is always built from a CPython that `uv` downloads and manages (the `uv-python` folder), never from a Python installed on the machine.
 - **Speech models:** pinned by 40-digit commit hash ([ADR 0025](decisions/0025-model-revision-pinning.md)); the gated speaker diarization model requires your own Hugging Face token.
 - **`llama-server` (Windows CUDA 12.4):** pinned `llama.cpp` release `b12774` (`llama-b12774-bin-win-cuda-12.4-x64.zip`) and its matching CUDA runtime pack (`cudart-llama-bin-win-cuda-12.4-x64.zip`).
 - **Default language model:** Gemma 4 12B Q4_K_M (`gemma-4-12B-it-Q4_K_M.gguf`) from pinned commit `2ae7d41be21ca62de00a2d320ee9cec50daa3aa6` of `bartowski/gemma-4-12B-it-GGUF`, or you can point the wizard to an existing local GGUF file.
@@ -31,6 +31,7 @@ The installer assumes the Microsoft Edge WebView2 runtime is already present (`w
 |---|---|
 | Installed application and bundled worker payload | `%LOCALAPPDATA%\Programs\Blah Blah Bot` |
 | Python worker environment | Local AppData (`worker-venv`) |
+| Python interpreter managed by `uv` | Local AppData (`uv-python`) |
 | `uv` download cache | Local AppData (`uv-cache`) |
 | Pinned first-run downloads (`llama.cpp`, `cudart`, GGUF, `.part` files) | Local AppData (`downloads`) |
 | Speech models cache | Hugging Face cache (or the configured models folder) |
@@ -57,6 +58,12 @@ Creating the Python environment and downloading the default models takes **10-30
 - **Cancel and retry:** Any running setup task can be cancelled. Retrying `uv sync` reuses what is already installed. Retrying a pinned binary or model download resumes from the saved `.part` file using HTTP `Range` requests (or restarts cleanly if the server does not support ranges).
 - **Checksum or size failure:** If verification fails, the `.part` file is deleted and the download stops with an error so you can retry.
 - **Offline behaviour:** If there is no internet connection, setup downloads show a plain offline message and can be retried once connected. After the environment and models are in place, recording and processing run offline.
+
+## One-time rebuild of an older environment
+
+Earlier builds could create `worker-venv` from a Python already installed on the machine, such as the one from the Microsoft Store. Task Manager then listed the processing work as a separate "Python" application. After the update the next processing job (or environment setup) replaces that environment once with one built from the `uv`-managed CPython. This needs an internet connection to download the interpreter, and any package that is no longer in `uv-cache` (up to several GB). The interpreter is downloaded first: while that is not possible (offline), the old environment is left untouched, jobs keep running in it, and the next job tries again. A rebuild that stops after that point leaves the environment not ready until it succeeds. The setup offers "Update environment" for an environment that needs this; adding a voice sample asks for it first. No action is needed otherwise.
+
+With `BBB_WORKER_ENV_DIR` set (development and tests) the shared environment is used as it is and is not rebuilt for this reason.
 
 ## Removing the old Roaming `worker-venv` folder
 

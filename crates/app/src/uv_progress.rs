@@ -102,6 +102,7 @@ pub fn parse_uv_dry_run(output: &str) -> Option<UvPlan> {
     let mut announced_install = 0usize;
     let mut announced_uninstall = 0usize;
     let mut uninstall_lines = 0usize;
+    let mut replaces_env = false;
     for raw in output.split(['\n', '\r']) {
         let clean = strip_ansi(raw);
         let line = clean.trim();
@@ -120,6 +121,8 @@ pub fn parse_uv_dry_run(output: &str) -> Option<UvPlan> {
                 announced_uninstall = n;
                 recognised = true;
             }
+        } else if line.starts_with("Would replace project environment") {
+            replaces_env = true;
         } else if line == "Would make no changes" {
             plan.no_changes = true;
             recognised = true;
@@ -144,6 +147,11 @@ pub fn parse_uv_dry_run(output: &str) -> Option<UvPlan> {
     }
     if !recognised {
         return None;
+    }
+    if replaces_env {
+        // The old environment is removed first: every package is written again, also the
+        // ones it already has in the same version.
+        plan.install.iter_mut().for_each(|p| p.reinstall = true);
     }
     plan.install_count = announced_install.max(plan.install.len());
     plan.uninstall = announced_uninstall.max(uninstall_lines);
@@ -1799,6 +1807,17 @@ Would install 2 packages\n\
         assert_eq!(plan.install[0].name, "torch");
         assert_eq!(plan.install[0].version, "2.11.0+cu128");
         assert_eq!(plan.install[1].name, "new_pkg");
+    }
+
+    #[test]
+    fn dry_run_replaced_environment_installs_every_package_again() {
+        let plan = parse_uv_dry_run(
+            "Using CPython 3.11.15\nWould replace project environment at: C:/work/env1\n\
+             Would install 2 packages\n + a==1.0\n + b==2.0\n",
+        )
+        .unwrap();
+        assert_eq!(plan.install_count, 2);
+        assert!(plan.install.iter().all(|p| p.reinstall));
     }
 
     #[test]

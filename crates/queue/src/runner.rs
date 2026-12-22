@@ -549,6 +549,7 @@ pub fn ingest_meeting(
 /// Run the worker's `"enroll"` command on a 15-30 s user-supplied sample file, save the preview
 /// clip under `<meeting_root>/.voice-samples/<participant_id>.wav`, and store the 256-dim
 /// voice sample and `sample_clip_file` on `participant_id` in `store`.
+#[allow(clippy::too_many_arguments)]
 pub fn enroll_participant_voice(
     store: &Store,
     cfg: &WorkerConfig,
@@ -556,11 +557,10 @@ pub fn enroll_participant_voice(
     participant_id: &str,
     input_path: &Path,
     meeting_root: &Path,
+    // From `worker::require_current_environment`: nothing is waited for or rebuilt here.
+    _env: &crate::environment::EnvGuard,
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<EnrollResponse, RunError> {
-    if launcher.is_none() {
-        worker::ensure_environment(cfg)?;
-    }
     let rel_clip = voices::participant_sample_clip_rel(participant_id);
     let clip_out_path = meeting_root.join(&rel_clip);
     let output_path = meeting_root

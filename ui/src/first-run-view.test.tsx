@@ -116,6 +116,27 @@ describe("first-run wizard", () => {
     expect(button("Prepare environment")?.disabled).toBe(true);
   });
 
+  it("offers to update an outdated environment", async () => {
+    const backend = backendFor("fresh");
+    const status = await backend.setupStatus();
+    vi.spyOn(backend, "setupStatus").mockResolvedValue({
+      ...status,
+      items: status.items.map((item) =>
+        item.key === "workerEnv"
+          ? {
+              key: "workerEnv",
+              state: "ok",
+              code: "setup_env_outdated",
+              message: "The processing environment needs an update.",
+            }
+          : item,
+      ),
+    });
+    await show(backend, { initialStep: "env" });
+    expect(text()).toContain("needs an update");
+    expect(button("Update environment")?.disabled).toBe(false);
+  });
+
   it("downloads a model with a progress bar and then shows it as downloaded", async () => {
     await show(backendFor("fresh"), { initialStep: "models" });
     await click(/^Download Whisper/);
