@@ -115,7 +115,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 
 Needs Rust, Node 22, Python 3 (for the version check) and 7-Zip (to inspect the result). Output is under `target\installer\`: the installer, `SHA256SUMS.txt` and `CONTENTS.txt`. The release workflow (`.github/workflows/release.yml`) runs the same script when a tag `vX.Y.Z` is pushed and creates a **draft** release; publishing it is a manual step.
 
-Before tagging, the version must be identical in `Cargo.toml`, `Cargo.lock`, `crates/app/tauri.conf.json`, `ui/package.json` and `ui/package-lock.json` (`python scripts/check_versions.py --tag vX.Y.Z`), and `CHANGELOG.md` needs a non-empty `## [X.Y.Z]` section (`python scripts/release_notes.py X.Y.Z`). Note that `extension/package.json`, `extension/manifest.json`, and `worker/pyproject.toml` carry separate package versions and are not currently checked by `scripts/check_versions.py`.
+Before tagging, the version must be identical in `Cargo.toml`, `Cargo.lock`, `crates/app/tauri.conf.json`, `ui/package.json`, `ui/package-lock.json`, `extension/package.json`, `extension/package-lock.json` and `extension/manifest.json` (`python scripts/check_versions.py --tag vX.Y.Z`), and `CHANGELOG.md` needs a non-empty `## [X.Y.Z]` section (`python scripts/release_notes.py X.Y.Z`). `worker/pyproject.toml` carries its own package version and is not checked.
 
 Only an NSIS installer is built. An MSI installs per machine into Program Files, which is read-only for the user; the worker environment has not been tested from there, so MSI is not offered.
 
