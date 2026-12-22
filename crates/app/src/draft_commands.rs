@@ -680,9 +680,41 @@ fn participants_of(located: Option<&Located>) -> Vec<Participant> {
         .unwrap_or_default()
 }
 
-fn render_participants(base: &[Participant], store_people: &[ParticipantInfo]) -> Vec<Participant> {
+/// The store ids and cycle ids the items of the draft are assigned to.
+fn referenced_people(draft: &Draft) -> HashSet<&str> {
+    draft
+        .items
+        .iter()
+        .flat_map(|i| i.assignee.iter().chain(&i.assignees))
+        .map(String::as_str)
+        .collect()
+}
+
+/// A project without participants of its own takes them from the voice profiles of the project.
+fn in_draft_cycle(base: &[Participant], person: &ParticipantInfo, draft: &Draft) -> bool {
+    base.is_empty()
+        && (person.cycle_id.as_deref() == Some(draft.cycle.as_str())
+            || person.projects.iter().any(|proj| proj == &draft.cycle))
+}
+
+/// The people the report knows: the project participants plus the voice profiles the draft
+/// needs. Profiles of other people stay out: `{participants}` is published.
+fn render_participants(
+    base: &[Participant],
+    store_people: &[ParticipantInfo],
+    draft: &Draft,
+) -> Vec<Participant> {
     let mut out = base.to_vec();
+    let referenced = referenced_people(draft);
     for p in store_people {
+        let needed = referenced.contains(p.id.as_str())
+            || p.cycle_participant_id
+                .as_deref()
+                .is_some_and(|cid| referenced.contains(cid))
+            || in_draft_cycle(base, p, draft);
+        if !needed {
+            continue;
+        }
         let linked_cycle = p
             .cycle_participant_id
             .as_deref()
@@ -731,15 +763,7 @@ fn view_participants(
         .collect();
     let mut seen: HashSet<String> = out.iter().map(|p| p.id.clone()).collect();
 
-    let mut referenced: HashSet<&str> = HashSet::new();
-    for item in &draft.items {
-        if let Some(a) = item.assignee.as_deref() {
-            referenced.insert(a);
-        }
-        for a in &item.assignees {
-            referenced.insert(a.as_str());
-        }
-    }
+    let referenced = referenced_people(draft);
 
     for p in store_people {
         let linked_cycle = p
@@ -768,10 +792,9 @@ fn view_participants(
             continue;
         }
 
-        let in_draft_cycle = base.is_empty()
-            && (p.cycle_id.as_deref() == Some(draft.cycle.as_str())
-                || p.projects.iter().any(|proj| proj == &draft.cycle));
-        if (referenced.contains(p.id.as_str()) || in_draft_cycle) && seen.insert(p.id.clone()) {
+        if (referenced.contains(p.id.as_str()) || in_draft_cycle(base, p, draft))
+            && seen.insert(p.id.clone())
+        {
             out.push(DraftParticipant {
                 id: p.id.clone(),
                 name: p.name.clone(),
@@ -791,7 +814,7 @@ pub(crate) fn render(
     variant: Variant,
 ) -> IpcResult<(String, Option<String>)> {
     let base = participants_of(located);
-    let participants = render_participants(&base, store_people);
+    let participants = render_participants(&base, store_people, draft);
     render_with_participants(located, &participants, draft, variant)
 }
 
@@ -906,7 +929,7 @@ fn view_of_with_participants(
 ) -> IpcResult<DraftView> {
     let located = cycles::locate(repos, &draft.cycle)?;
     let base = participants_of(located.as_ref());
-    let render_people = render_participants(&base, store_people);
+    let render_people = render_participants(&base, store_people, draft);
     let participants = view_participants(&base, store_people, draft);
     let custom = load_report_override(meeting_dir)?;
     let report_edited = custom.is_some();
@@ -1672,7 +1695,7 @@ pub fn render_variant_with_participants(
     }
     let located = cycles::locate(repos, &draft.cycle)?;
     let base = participants_of(located.as_ref());
-    let participants = render_participants(&base, store_people);
+    let participants = render_participants(&base, store_people, &draft);
     Ok(render_with_participants(located.as_ref(), &participants, &draft, variant)?.0)
 }
 
@@ -1692,7 +1715,7 @@ pub fn save_report_markdown_with_participants(
         match cycles::locate(repos, &draft.cycle) {
             Ok(located) => {
                 let base = participants_of(located.as_ref());
-                let participants = render_participants(&base, store_people);
+                let participants = render_participants(&base, store_people, &draft);
                 match render_with_participants(
                     located.as_ref(),
                     &participants,
@@ -3022,6 +3045,55 @@ mod tests {
     }
 
     #[test]
+    fn report_header_leaves_out_unrelated_voice_profiles() {
+        let (lab, dir) = lab_with_draft();
+        save_template(
+            lab.repos(),
+            "TEAM",
+            &TemplateDto {
+                name: "weekly".into(),
+                sections: Vec::new(),
+                body: "{participants}\n\n{tasks}\n".into(),
+            },
+        )
+        .unwrap();
+        lab.store
+            .create_participant("p-test", "ddddd", 100)
+            .unwrap();
+        lab.store
+            .create_participant_in(Some("OTHER"), "OTHER:x", "Elsewhere Person", 101)
+            .unwrap();
+        lab.store
+            .create_participant("p-guest", "Elena Guest", 102)
+            .unwrap();
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.items[0].assignee = Some("p-guest".into());
+                d.items[0].assignees = vec!["p-guest".into()];
+                Ok(())
+            })
+            .unwrap();
+
+        let store_people = lab.store.list_participants().unwrap();
+        let draft = DraftFiles::new(&dir).load().unwrap();
+        let located = cycles::locate(lab.repos(), "TEAM").unwrap();
+        let preview = load_view_with_participants(lab.repos(), &store_people, &dir)
+            .unwrap()
+            .report_markdown;
+        let export = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        let publish = render(located.as_ref(), &store_people, &draft, Variant::Markdown)
+            .unwrap()
+            .0;
+        for text in [preview, export, publish] {
+            for name in ["Alex Example", "Sam Sample", "Elena Guest"] {
+                assert!(text.contains(name), "{name} is missing: {text}");
+            }
+            assert!(!text.contains("ddddd"), "{text}");
+            assert!(!text.contains("Elsewhere Person"), "{text}");
+        }
+    }
+
+    #[test]
     fn linked_store_participant_resolves_both_store_id_and_cycle_id_with_cycle_priority() {
         let (lab, dir) = lab_with_draft();
         // Give cycle participant `alex` a github handle so we can verify cycle metadata priority.
@@ -3057,7 +3129,9 @@ mod tests {
         );
         // Verify render_participants inherits github handle from cycle participant for the store id alias.
         let located = cycles::locate(lab.repos(), "TEAM").unwrap();
-        let resolved = render_participants(&participants_of(located.as_ref()), &store_people);
+        let draft = DraftFiles::new(&dir).load().unwrap();
+        let resolved =
+            render_participants(&participants_of(located.as_ref()), &store_people, &draft);
         let store_alias = resolved
             .iter()
             .find(|p| p.id == alex_store.id)
