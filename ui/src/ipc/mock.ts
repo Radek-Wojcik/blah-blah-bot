@@ -822,6 +822,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     publishLocked: Boolean(m.publishLocked) || publishing.isLocked(m.id),
     isLatestInProject: isLatestInProject(m),
     hasDraft: m.hasDraft ?? drafts.has(m.id),
+    undecidedStatusChanges: m.undecidedStatusChanges ?? drafts.undecidedStatusChanges(m.id),
     ...(opts.audioWarning && m.id === "m5"
       ? {
           audioWarning:

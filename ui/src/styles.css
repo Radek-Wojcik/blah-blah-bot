@@ -3196,6 +3196,13 @@ textarea {
   color: var(--muted);
   margin-left: auto;
 }
+.proposal-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85em;
+}
 .proposal-reason,
 .proposal-meta,
 .proposal-effect {

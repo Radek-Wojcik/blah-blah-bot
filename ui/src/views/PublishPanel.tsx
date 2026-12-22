@@ -42,6 +42,7 @@ import {
   topicDifference,
   topicLine,
   topicsSummary,
+  undecidedStatusQuestion,
 } from "../publish";
 import { Modal } from "./Modal";
 import { UpdateConfirmDialog, UpdatePublishedSection } from "./UpdatePublishedSection";
@@ -75,6 +76,7 @@ export function PublishPanel(props: {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<null | "publish" | "update">(null);
   const [confirmingUpdate, setConfirmingUpdate] = useState(false);
+  const [confirmingUndecided, setConfirmingUndecided] = useState(false);
   const [lastUpdateResult, setLastUpdateResult] = useState<MeetingUpdateResult | null>(null);
   // Where this meeting goes follows the project's settings; the boxes only narrow it down when
   // more than one target is still waiting.
@@ -268,6 +270,10 @@ export function PublishPanel(props: {
   const unsent = available.filter((t) => !started.has(t));
   const targets = chosenTargets(plan, ticked).filter((t) => !started.has(t));
   const needsConfirm = publicBlock !== null && targets.includes("github");
+  // Once published, the decisions are read-only: asking about them would lead nowhere.
+  const decisionsLocked = Boolean(plan?.locked) || publishedByOutbox;
+  const undecided = decisionsLocked ? 0 : (plan?.summary.proposalsPending ?? 0);
+  const startPublish = () => (needsConfirm ? setConfirming("publish") : publish(targets));
   const allSent = available.length > 0 && available.every((t) => sent.has(t));
   // Something went out (or is going out): a failed or cancelled attempt is still "will be".
   const published = allSent || sent.size > 0 || publishedByOutbox || Boolean(plan?.locked);
@@ -399,7 +405,7 @@ export function PublishPanel(props: {
               <button
                 className="btn btn-record"
                 disabled={!canPublish}
-                onClick={() => (needsConfirm ? setConfirming("publish") : publish(targets))}
+                onClick={() => (undecided > 0 ? setConfirmingUndecided(true) : startPublish())}
               >
                 Publish
               </button>
@@ -444,6 +450,34 @@ export function PublishPanel(props: {
 
         <TopicsDiff ops={ops} topics={topics} />
       </div>
+
+      {confirmingUndecided && undecided > 0 && (
+        <Modal
+          title="Publish with undecided status changes?"
+          onClose={() => setConfirmingUndecided(false)}
+        >
+          <p className="modal-text">{undecidedStatusQuestion(undecided)}</p>
+          <div className="actions">
+            <button
+              className="btn btn-ghost"
+              autoFocus
+              onClick={() => setConfirmingUndecided(false)}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn btn-record"
+              disabled={!canPublish}
+              onClick={() => {
+                setConfirmingUndecided(false);
+                startPublish();
+              }}
+            >
+              Publish anyway
+            </button>
+          </div>
+        </Modal>
+      )}
 
       {confirmingUpdate && plan?.update && (
         <UpdateConfirmDialog

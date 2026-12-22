@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Page, expect, test } from "@playwright/test";
+import { type Page, expect, test, type Locator } from "@playwright/test";
 import { cleanupDirs, freshDir } from "../support/e2e-tmp";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -23,6 +23,13 @@ test.use({ colorScheme: "dark", deviceScaleFactor: 1, launchOptions: { args: ["-
 test.afterEach(() => {
   cleanupDirs();
 });
+
+/** Presses Publish and, when status changes are undecided, confirms publishing anyway. */
+async function pressPublish(scope: Locator) {
+  await scope.getByRole("button", { name: "Publish", exact: true }).click();
+  const anyway = scope.page().getByRole("button", { name: "Publish anyway" });
+  if (await anyway.isVisible()) await anyway.click();
+}
 
 async function settle(page: Page) {
   await page.evaluate(() => document.fonts.ready);
@@ -424,7 +431,7 @@ test.describe("static screenshots", () => {
     for (const target of ["#12", "#11", "t-1"])
       await changes.getByRole("button", { name: `Approve ${target}` }).click();
     const panel = page.getByRole("region", { name: "Publishing" });
-    await panel.getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel);
     const dialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
     await dialog.getByRole("checkbox").check();
     await dialog.getByRole("button", { name: "Publish to a public repository" }).click();
@@ -457,7 +464,7 @@ test.describe("static screenshots", () => {
     await page.setViewportSize({ width: 1280, height: 1900 });
     await page.goto("/?view=main&backend=mock&rate=0&jobms=60&page=draft&meeting=m5");
     const panel = page.getByRole("region", { name: "Publishing" });
-    await panel.getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel);
     const dialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
     await dialog.getByRole("checkbox").check();
     await dialog.getByRole("button", { name: "Publish to a public repository" }).click();
@@ -945,7 +952,7 @@ test("approve statuses and publish GIF", async ({ page }) => {
     2,
   );
   await gif.hold(140);
-  await panel.getByRole("button", { name: "Publish", exact: true }).click();
+  await pressPublish(panel);
   const dialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
   await expect(dialog).toBeVisible();
   await gif.hold(140);

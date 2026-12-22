@@ -1,4 +1,4 @@
-import { type Page, expect, test } from "@playwright/test";
+import { type Page, expect, test, type Locator } from "@playwright/test";
 
 /** A short step makes the simulated outbox fast; the clock is frozen like in the other tests. */
 const MAIN = "/?view=main&backend=mock&rate=0&jobms=80";
@@ -71,6 +71,13 @@ async function openDraftFromProject(page: Page) {
 }
 const statuses = (page: Page) => page.getByRole("region", { name: "Status changes" });
 
+/** Presses Publish and, when status changes are undecided, confirms publishing anyway. */
+async function pressPublish(scope: Locator) {
+  await scope.getByRole("button", { name: "Publish", exact: true }).click();
+  const anyway = scope.page().getByRole("button", { name: "Publish anyway" });
+  if (await anyway.isVisible()) await anyway.click();
+}
+
 async function approveAll(page: Page) {
   for (const target of ["#12", "#11", "t-1"])
     await statuses(page)
@@ -81,7 +88,7 @@ async function approveAll(page: Page) {
 
 /** Presses Publish, ticks the confirmation of the public repository and confirms. */
 async function publishConfirmed(page: Page) {
-  await panel(page).getByRole("button", { name: "Publish", exact: true }).click();
+  await pressPublish(panel(page));
   const dialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
   await expect(dialog).toBeVisible();
   await dialog.getByRole("checkbox").check();
@@ -95,14 +102,18 @@ test.describe("publishing on the mock backend", () => {
     await expect(statuses(page).getByRole("listitem")).toHaveCount(3);
     // Each proposal shows the quote it rests on, the issue link and what approving does.
     const first = statuses(page).getByRole("listitem", { name: "Status change #12" });
-    await expect(first.getByRole("blockquote")).toContainText(
-      "The antenna mount drawings are finished and uploaded.",
-    );
+    await expect(first).toContainText("reported as done");
     await expect(first.getByRole("link", { name: "#12" })).toHaveAttribute(
       "href",
       "https://github.com/demo-org/nomad-cycles/issues/12",
     );
-    await expect(first).toContainText("Closes issue #12 on GitHub");
+    await first.getByRole("button", { name: "Details of #12" }).click();
+    const details = page.getByRole("region", { name: "Details of #12" });
+    await expect(details.getByRole("blockquote")).toContainText(
+      "The antenna mount drawings are finished and uploaded.",
+    );
+    await expect(details).toContainText("Closes issue #12 on GitHub");
+    await page.keyboard.press("Escape");
     await expect(statuses(page).getByRole("listitem", { name: "Status change #11" })).toContainText(
       "unverified quote",
     );
@@ -184,7 +195,7 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page)).toContainText(
       "is public: everybody can read what is published to it",
     );
-    await panel(page).getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel(page));
     const dialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
     const confirm = dialog.getByRole("button", { name: "Publish to a public repository" });
     await expect(confirm).toBeDisabled();
@@ -195,7 +206,7 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page).getByRole("list", { name: "Outbox" })).toHaveCount(0);
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     // Escape closes it too.
-    await panel(page).getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel(page));
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
   });
@@ -206,7 +217,7 @@ test.describe("publishing on the mock backend", () => {
     // The plan is made again when the draft changes.
     await statuses(page).getByRole("button", { name: "Reject t-1" }).click();
     await expect(panel(page)).not.toContainText("is public:");
-    await panel(page).getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel(page));
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(panel(page).getByText("Published: everything was sent.")).toBeVisible({
       timeout: 15_000,
@@ -382,7 +393,7 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page)).toContainText(
       "is public: everybody can read what is published to it",
     );
-    await panel(page).getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel(page));
     const dialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
@@ -531,7 +542,7 @@ test.describe("publishing on the mock backend", () => {
       whatWillHappen.getByRole("list", { name: "What will be published" }),
     ).toBeVisible();
     // Public repo confirmation / manual Publish still works when needed.
-    await whatWillHappen.getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(whatWillHappen);
     const confirmDialog = page.getByRole("dialog", { name: "Publish to a public repository?" });
     await expect(confirmDialog).toBeVisible();
     await confirmDialog.getByRole("button", { name: "Cancel" }).click();
@@ -624,7 +635,7 @@ test.describe("status changes in the draft editor", () => {
     await form.getByLabel("Comment of the new status change").fill("Finished last week");
     await form.getByRole("button", { name: "Add" }).click();
     const card = statuses(page).getByRole("listitem", { name: "Status change #10" });
-    await expect(card).toContainText("Added by hand: there is no quote.");
+    await expect(card).toContainText("Added by hand");
     await expect(card.getByLabel("Comment for #10")).toHaveValue("Finished last week");
     await expect(card).toContainText("Waiting for your decision");
     await expect(statuses(page).getByRole("status")).toContainText("0 of 4 approved");
@@ -636,7 +647,8 @@ test.describe("status changes in the draft editor", () => {
 
   test("the quote jumps to the transcript", async ({ page }) => {
     await page.goto(DRAFT);
-    await statuses(page).getByRole("button", { name: "Jump to the quote of #12" }).click();
+    await statuses(page).getByRole("button", { name: "Details of #12" }).click();
+    await page.getByRole("button", { name: "Jump to the quote of #12" }).click();
     await expect(page.getByRole("heading", { name: "Transcript", level: 2 })).toBeVisible();
   });
 });
@@ -997,7 +1009,7 @@ test.describe("corrections to a published meeting", () => {
     await expect(panel(page)).toContainText("· private");
     await expect(panel(page)).not.toContainText("is public:");
     await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toBeEnabled();
-    await panel(page).getByRole("button", { name: "Publish", exact: true }).click();
+    await pressPublish(panel(page));
     await expect(panel(page).getByText("Published: everything was sent.")).toBeVisible({
       timeout: 15_000,
     });

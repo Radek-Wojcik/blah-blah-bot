@@ -87,6 +87,7 @@ import {
   webBase,
   safeHttpUrl,
   safeHttpsUrl,
+  reportedLine,
 } from "./publish";
 
 const op = (id: number, patch: Partial<OutboxOp> = {}): OutboxOp => ({
@@ -601,6 +602,15 @@ describe("status proposals", () => {
     expect(taskOfTarget(tasks, "#12")?.title).toBe("Finish drawings");
     expect(taskOfTarget(tasks, "t-1")).toBeNull();
     expect(taskOfTarget(null, "#12")).toBeNull();
+  });
+});
+
+describe("the line of a status change card", () => {
+  it("names the speaker, or starts the sentence without one", () => {
+    expect(reportedLine("done", "Alex")).toBe("Alex: reported as done");
+    expect(reportedLine("open", "Alex")).toBe("Alex: reported as not done");
+    expect(reportedLine("done", "  ")).toBe("Reported as done");
+    expect(reportedLine("open", "")).toBe("Reported as not done");
   });
 });
 

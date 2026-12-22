@@ -111,9 +111,10 @@ pub async fn get_meeting(app: AppHandle, id: String) -> IpcResult<MeetingDetails
                 Ok(Some((dto, dir, needs_auto_target_check)))
             })?
             .ok_or_else(|| IpcError::new("internal", "meeting not found"))?;
-        let (has_draft, short_title) = ipc::read_draft_short_title_cached(&root.join(&dir));
+        let (has_draft, facts) = ipc::read_draft_facts_cached(&root.join(&dir));
         dto.summary.has_draft = has_draft;
-        dto.summary.short_title = short_title;
+        dto.summary.short_title = facts.short_title;
+        dto.summary.undecided_status_changes = facts.undecided_status_changes;
         if needs_auto_target_check {
             if let Some(cid) = dto.summary.cycle_id.as_deref() {
                 dto.summary.speakers_confirmation_needed = publishing.cycle_has_auto_target(cid);

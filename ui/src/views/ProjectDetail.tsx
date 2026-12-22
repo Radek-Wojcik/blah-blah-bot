@@ -29,7 +29,13 @@ import {
   isContinuationGapLong,
   jobStateLabel,
 } from "../processing";
-import { taskCounts, tasksAsOf } from "../publish";
+import {
+  DECIDE_STATUS_TAG,
+  DECIDE_STATUS_TITLE,
+  needsStatusDecision,
+  taskCounts,
+  tasksAsOf,
+} from "../publish";
 import { ExternalLink } from "./ExternalLink";
 import { ImportMeetingModal } from "./ImportMeetingModal";
 import { Modal } from "./Modal";
@@ -185,6 +191,11 @@ function MeetingBadges({ meeting }: { meeting: MeetingSummary }) {
           title="Automatic publishing is waiting because some speakers are not confirmed above the recognition threshold. Open Speakers to confirm them."
         >
           <span aria-hidden="true">&#9888;</span> Action needed: confirm speakers
+        </span>
+      )}
+      {needsStatusDecision(meeting) && (
+        <span className="badge badge-warn" title={DECIDE_STATUS_TITLE}>
+          <span aria-hidden="true">&#9888;</span> {DECIDE_STATUS_TAG}
         </span>
       )}
       {meeting.audioWarning && (

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { HelpPopover } from "../components/HelpPopover";
 import { ExternalLink } from "./ExternalLink";
 import { formatClock, formatSourceSpeaker, matchPercent } from "../draft";
 import type {
@@ -16,14 +17,15 @@ import {
   issueUrl,
   proposalEffect,
   safeHttpUrl,
+  reportedLine,
   statusVerb,
   taskOfTarget,
 } from "../publish";
 
 /**
  * The status changes the model found in the meeting: an open issue or topic that was said to be
- * done. Each one shows the quote it rests on and what approving does; nothing is written back
- * before it is approved, and nothing is ever approved by itself. Once the meeting is published
+ * done. Each card says who reported it; the quote, the reason and what approving does are behind
+ * its details button. Nothing is written back before it is approved, and nothing is ever approved by itself. Once the meeting is published
  * the decisions are read-only.
  */
 export function StatusProposals(props: {
@@ -137,47 +139,55 @@ function ProposalCard(props: {
         )}
         <span className={`badge badge-decision-${p.decision}`}>{decisionLabel(p)}</span>
       </div>
-      <p className="proposal-reason">{p.reason}</p>
-      {p.source ? (
-        <>
-          <blockquote className="proposal-quote">{p.source.quote}</blockquote>
-          <p className="proposal-meta">
-            {formatSourceSpeaker(p.source.speaker, {
-              speakerMap: props.speakerMap,
-              track: p.source.track,
-            })}{" "}
-            · {formatClock(p.source.tStartMs)} · match {matchPercent(p.source.match)}
-            {unverified && (
-              <span
-                className="mark mark-unverified"
-                title="The quote was not found in the transcript"
-              >
-                {" "}
-                unverified quote
-              </span>
-            )}
-            {props.transcriptPresent && (
-              <>
-                {" "}
-                <button
-                  className="btn btn-small btn-ghost"
-                  aria-label={`Jump to the quote of ${p.target}`}
-                  onClick={() => props.onJump(p.source!.tStartMs)}
-                >
-                  Jump to transcript
-                </button>
-              </>
-            )}
-          </p>
-        </>
-      ) : (
-        <p className="proposal-meta">Added by hand: there is no quote.</p>
-      )}
-      <p className="proposal-effect">{proposalEffect(p)}</p>
+      <div className="proposal-line">
+        <span>
+          {p.source
+            ? reportedLine(
+                p.status,
+                formatSourceSpeaker(p.source.speaker, {
+                  speakerMap: props.speakerMap,
+                  track: p.source.track,
+                }),
+              )
+            : "Added by hand"}
+        </span>
+        {unverified && (
+          <span className="mark mark-unverified" title="The quote was not found in the transcript">
+            unverified quote
+          </span>
+        )}
+        <HelpPopover title={`Details of ${p.target}`} label={`Details of ${p.target}`}>
+          <p className="proposal-reason">{p.reason}</p>
+          {p.source ? (
+            <>
+              <blockquote className="proposal-quote">{p.source.quote}</blockquote>
+              <p className="proposal-meta">
+                {formatClock(p.source.tStartMs)} · match {matchPercent(p.source.match)}
+                {props.transcriptPresent && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      aria-label={`Jump to the quote of ${p.target}`}
+                      onClick={() => props.onJump(p.source!.tStartMs)}
+                    >
+                      Jump to transcript
+                    </button>
+                  </>
+                )}
+              </p>
+            </>
+          ) : (
+            <p className="proposal-meta">Added by hand: there is no quote.</p>
+          )}
+          <p className="proposal-effect">{proposalEffect(p)}</p>
+        </HelpPopover>
+      </div>
       <label className="proposal-comment">
         Comment for {p.target}
         <textarea
-          rows={2}
+          rows={1}
           value={comment}
           disabled={locked}
           placeholder="Posted with the change (optional)"

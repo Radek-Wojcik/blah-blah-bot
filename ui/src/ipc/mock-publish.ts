@@ -1391,7 +1391,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       discordMode: null,
       discordThread: false,
       notion: [],
-      proposalsPending: 0,
+      proposalsPending: (draft.statusProposals ?? []).filter((p) => p.decision === "proposed")
+        .length,
     };
     if (allowed("github")) {
       summary.commit = true;
@@ -1452,9 +1453,6 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
             );
         }
       }
-      summary.proposalsPending = (draft.statusProposals ?? []).filter(
-        (p) => p.decision === "proposed",
-      ).length;
       if (info.repo.remote !== null && !info.confirmed && info.visibility !== "private") {
         blocks.push({
           code: "public_repo_unconfirmed",
