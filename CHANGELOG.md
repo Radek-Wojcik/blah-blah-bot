@@ -6,20 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-22
+
+First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, published-meeting updates, and the fixes and improvements from stabilization.
+
 ### Added
 
 - Default local **Default (no context)** project (stable id `inbox`) for one-off meetings whose notes do not link to each other, created at startup when it does not exist yet, also for installations that already have projects. Existing installations with the previous default name `"Inbox"` are migrated automatically while keeping user renames. It cannot be deleted, publishes nowhere, carries no style or memory between meetings, has no "What to discuss next" section and lists only the owner's tasks.
-
-### Fixed
-
-- Windows NSIS installer: removed the unconditional `CreateShortcut` call in `crates/app/nsis/hooks.nsh` so unticking "Create a desktop shortcut" on the finish page (default ticked) is honoured (no shortcut is created on fresh install and any existing shortcut is removed on update/reinstall), silent installs (`/S`) keep and update the desktop shortcut only if one already existed, and the uninstaller deletes `"$DESKTOP\${PRODUCTNAME}.lnk"` under the matching `SetShellVarContext`.
-
-## [1.0.0] - 2026-12-02
-
-First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, and the fixes and improvements from the last test rounds.
-
-### Added
-
 - Projects workspace: project list, project detail view (meetings, open tasks, topics), Project Settings, and a multi-step project creation wizard.
 - The project wizard can create a private GitHub repository for a new project (`POST /user/repos`, or `/orgs/{org}/repos` for an organization owner) when a GitHub token is saved: it shows what will be created (name, private, owner), asks for confirmation before any request, links the repository as the project's `origin`, and falls back to a local-only Git folder with a clear message when there is no token or GitHub refuses. Discord stays a manual optional webhook field.
 - GitHub account sign-in via the OAuth device flow in Settings > Connectors (`crates/app/src/github_connect.rs`, `crates/publishers/src/github/device.rs`, `ui/src/views/settings/GithubConnect.tsx`): requests a device code, opens `https://github.com/login/device`, polls until approved, stores the token directly in the Windows Credential Manager without exposing the token or device code to the UI or logs, and supports Disconnect. Requires `BBB_GITHUB_CLIENT_ID` in the build or runtime environment; when unset, sign-in is disabled and the manual token field stays available as a fallback.
@@ -29,7 +22,7 @@ First stable release. It brings the projects workspace, the guided first-run set
 - Global voice profiles with voice sample clip playback and enrollment from audio files, plus key slide extraction in meeting details.
 - Recorder enhancements: `AudioSrv` session filtering, 12-bar live audio metering, and `SystemWakeLock` during active recordings.
 - Windows installer: a per-user NSIS installer with a desktop shortcut hook that needs no administrator rights. It contains the application, the processing worker, the schemas, the license notices and a pinned `uv`; model files are never part of it. A release workflow builds it on a version tag only, writes `SHA256SUMS.txt` and creates a draft release. The installer is not signed, so Windows SmartScreen shows a warning ([docs/INSTALL.md](docs/INSTALL.md), [ADR 0024](docs/decisions/0024-installer-signing.md), status Proposed).
-- First-run setup wizard: welcome, processing environment, speech models and Hugging Face token, `llama-server`, language model, screenshot analysis (download or skip), a summary with a Fix button for every open item, and a first cycle. Every step can be skipped. A readiness banner appears while something that processing needs is missing, and **Run setup again** in Settings reopens the wizard.
+- First-run setup wizard (7 steps): welcome, processing environment, speech models and Hugging Face token, `llama-server`, language model, screenshot analysis (download or skip), and a summary with a Fix button for every open item. Every step can be skipped. A readiness banner appears while something that processing needs is missing, and **Run setup again** in Settings reopens the wizard.
 - Setup readiness check in the application: processing is refused up front with a stable `setup_*` code and a message that says how to fix it, instead of failing inside a job. Paths entered in the settings are checked before they are saved.
 - Option to skip screenshot analysis: with **Describe screenshots** off, the vision stage is skipped and screenshots are kept but not described.
 - Regression runner (`scripts/regression.ps1`) with a CPU part and an opt-in GPU part, a report with per-threshold verdicts and a go/no-go recommendation, and a ten hour end-to-end run script ([docs/REGRESSION.md](docs/REGRESSION.md)).
@@ -56,10 +49,17 @@ First stable release. It brings the projects workspace, the guided first-run set
 - Record tab: the project briefing sits in the right half, the Record button is larger, recording tips are behind a popover, sources can be ticked and unticked live, and a per-meeting **Report detail** setting (Short, Standard, Detailed) overrides the project setting.
 - Voice profiles show a colour-coded recognition confidence percentage, a **Voice samples per person** limit (3, 4 or 5) that only stops profiles from growing, and a **Trim now** button with a confirmation.
 - The queue button shows a small activity indicator while a job is processing.
+- Editable published meetings and multi-target update flow: published meetings stay editable until an update is sent, can be updated across every target where they were published, show a short per-target summary of what will be published, preview the Discord message, and list unconnected targets.
+- Cross-meeting item browsing and filtering: a **Browse all items** modal with paging, lazy meeting loading, and mark-done actions, plus a unified filter panel across meetings that splits done tasks into recent and archived.
+- **No tasks** toggle on the Record tab and per meeting, transcript filtering by clicking speakers, transcript and summary export, an image lightbox, and compact status change cards that flag undecided items.
+
 ### Changed
 
 - Global hotkeys: the defaults are now Ctrl+Alt+Shift+F9 (Record / Stop) and Ctrl+Alt+Shift+F10 (region screenshot); the old Ctrl+Alt+R / Ctrl+Alt+S defaults are migrated once, unless that would give both hotkeys the same shortcut. Both can be recorded by pressing the keys in Settings > Preferences or on the Record tab; the shortcut needs Ctrl, Alt or Super (Shift alone only with F1-F24), global hotkeys are paused while a shortcut is being recorded, and a hotkey that another application has taken is reported on the Record tab.
-- Redesigned main shell with a navigation sidebar, updated Record view, and tabbed Settings (`AI Models`, `Connectors`, `Preferences`, `Processing`, `Voice Profiles`, `Detection & Extension`).
+- Redesigned main shell with a navigation sidebar, updated Record view, and tabbed Settings (`AI Models`, `Connectors`, `When to publish`, `Preferences`, `Processing`, `Voice Profiles`; detection and browser extension settings live under `Preferences`).
+- GitHub issues no longer receive a `cycle:` label.
+- Updating a published meeting replaces `meeting.json` instead of leaving the earlier snapshot untouched; a file that somebody else changed is left alone, with a warning ([ADR 0028](docs/decisions/0028-replace-meeting-json-on-update.md)).
+- Done tasks are archived once a later recording is processed, and manual hand edits are carried to the next meeting.
 - Fluid centered layout for wide screens.
 - The interface says "project" everywhere it said "cycle" (recorder panel, Preferences, speaker header, report mode help, publishing messages); the old Cycles, Cycle editor, Briefing, Publishing, Processing and report gate screens, which nothing opened any more, are removed. Every option they offered lives in Project settings, the project page and the Settings tabs.
 - Missing `llama-server` and missing or incomplete models now produce messages that say what is missing and how to fix it.
@@ -84,6 +84,15 @@ First stable release. It brings the projects workspace, the guided first-run set
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
 - Guarded local note export against path traversal, fixed voice clip cleanup, `cycleId` handling, and vision settings persistence.
 - Fixed the NSIS installer desktop shortcut hook to target the installed executable and use an ASCII publisher name.
+- Windows NSIS installer: removed the unconditional `CreateShortcut` call in `crates/app/nsis/hooks.nsh` so unticking "Create a desktop shortcut" on the finish page (default ticked) is honoured (no shortcut is created on fresh install and any existing shortcut is removed on update/reinstall), silent installs (`/S`) keep and update the desktop shortcut only if one already existed, and the uninstaller deletes `"$DESKTOP\${PRODUCTNAME}.lnk"` under the matching `SetShellVarContext`.
+- Worker environment setup and rebuild: builds only from `uv`-managed Python, guards rebuilds against running processes, keeps the app usable while updating, hardens interpreter download handling, and reports named stages and percent progress during installation.
+- Managed `llama-server` is named after the app and stops child processes when closed; worker steps have an idle watchdog and pyannote telemetry is disabled.
+- Automatic model search cancels on user choice, covers LM Studio locations, and scans deep folders for downloaded language models.
+- Speaker names propagate across drafts, tasks, summaries, and exports; unrelated voice profiles are excluded from report participants; group and placeholder assignees are cleaned up; neutral note export keeps doubtful subjects and companions intact and avoids repeating the team.
+- Reprocessing from a saved transcript uses a single shared confirmation dialog; **Continue recording** is hidden after publishing; status decision tags are dropped and undecided status questions are skipped once a meeting is published.
+- GitHub issue reads retry on failure and explain failed refreshes plainly; repository visibility probes and git/disk work run outside the UI thread and store lock; UI repaint and re-render storms were reduced.
+- Modals render in the document body with a close button and wrapping titles; status change cards lay out side by side; the item browser and the report pane no longer share state.
+- Discord update messages list the real changes.
 - Fixed the NSIS writable-folder check (`crates/app/nsis/hooks.nsh`) by placing `/SD IDOK` after the `MessageBox` text (so `makensis` accepts the hook) and using a literal product name before `PRODUCTNAME` is defined.
 - Target gating for unconfigured publishing targets: targets without configuration (no GitHub remote or linked repository, no stored Discord webhook secret or bot channel, no Notion database) plan no operations and never lock a draft, so local-only projects stay editable. Only sent or running operations lock a draft; stale unsent local commits are cancelled at startup (releasing dependent operations), and a historical local-only commit is superseded only when a newly linked remote plans a commit.
 - The Connectors and Voice Profiles tabs now take part in the unsaved-changes prompt: a token or API key typed but not stored, an edited LLM host or model, an un-enrolled voice entry or a pending rename asks to save or discard before you leave the tab or Settings, and each field says whether it saves immediately (Store, Enroll) or is still unsaved.
@@ -113,7 +122,7 @@ First stable release. It brings the projects workspace, the guided first-run set
 - An external API key is never sent over plain `http` to another machine.
 - Failed stages are logged by stage and message length only; worker schema messages no longer quote model output.
 - CI and release checkouts do not keep the workflow token, and the release workflow has no default permissions.
-- Updated `url` (RUSTSEC-2026-0592) and `typescript-eslint` (minimatch advisory). Remaining advisories and why they are accepted are listed in [docs/DEPENDENCY-AUDIT.md](docs/DEPENDENCY-AUDIT.md).
+- Updated `url` (RUSTSEC-2026-0592) and `typescript-eslint` (minimatch advisory). Remaining advisories and why they are accepted (including `pillow 13.0.0` GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940, where `ImageMath` is never imported) are listed in [docs/DEPENDENCY-AUDIT.md](docs/DEPENDENCY-AUDIT.md).
 - Added [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md).
 
 ### Known limitations
