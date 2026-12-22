@@ -2,6 +2,26 @@ name: Bug report
 description: Report something that does not work as expected
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        Please do **not** report security vulnerabilities here — use the repository's **Security** tab (**Report a vulnerability**) instead.
+        Remove any real meeting content, personal data, tokens, or webhook URLs before submitting.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the application is affected?
+      options:
+        - Recorder / Audio capture
+        - Processing & local models
+        - Speakers & voice profiles
+        - Projects & draft editor
+        - Publishing (GitHub / Discord / Notion)
+        - Browser extension
+        - Installer & first-run setup
+        - UI / Other
   - type: textarea
     id: what-happened
     attributes:
@@ -19,9 +39,15 @@ body:
     validations:
       required: true
   - type: input
+    id: error-code
+    attributes:
+      label: Error code or message
+      description: Optional stable error code (for example `setup_*`) or exact error message.
+  - type: input
     id: version
     attributes:
       label: Application version
+      placeholder: 1.0.0
     validations:
       required: true
   - type: input
@@ -40,5 +66,14 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Remove anything that identifies people or meetings before pasting.
+      description: Remove anything that identifies people, meetings, or credentials before pasting.
       render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked docs/TROUBLESHOOTING.md and existing issues.
+          required: false
+        - label: I removed personal data, real recordings, tokens, and webhook URLs.
+          required: true

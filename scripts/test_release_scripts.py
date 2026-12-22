@@ -149,6 +149,27 @@ class BundleGuard(unittest.TestCase):
         )
 
 
+class ReleaseExtensionZip(unittest.TestCase):
+    """The extension zip promised by docs/decisions/0021 is part of the release."""
+
+    WORKFLOW = (check_versions.ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+
+    def test_zip_is_packed_checksummed_and_attached(self) -> None:
+        text = self.WORKFLOW
+        installer = text.index("./scripts/build-installer.ps1")
+        pack = text.find("npm run pack")
+        verify = text.index("Get-Content SHA256SUMS.txt")
+        # build-installer.ps1 empties target/installer, so the zip is added after it and
+        # before the checksum file is verified.
+        self.assertTrue(installer < pack < verify, "extension zip is not packed in order")
+        self.assertIn("blah-blah-bot-extension-$version.zip", text)
+        self.assertRegex(text, r"AppendAllText\(\$sums,")
+        create = text[text.index("gh release create") :]
+        self.assertIn("$extension.FullName", create)
+
+
 class SigningHookContract(unittest.TestCase):
     SCRIPT = Path(__file__).resolve().parent / "build-installer.ps1"
 
