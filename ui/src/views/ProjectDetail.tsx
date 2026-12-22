@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
-import { plural, recentDone, statusLine } from "../briefing";
+import { keepTopics, plural, recentDone, statusLine, updateFailed } from "../briefing";
 import { BackButton } from "../components/BackButton";
 import {
   BriefingTaskRow,
@@ -401,7 +401,7 @@ export function ProjectDetailView({
           });
       void run
         .then((fresh) => {
-          if (current()) setBriefing(fresh);
+          if (current()) setBriefing((shown) => keepTopics(shown, fresh));
         })
         .catch((e) => {
           if (current()) setError(errorMessage(e));
@@ -424,7 +424,7 @@ export function ProjectDetailView({
         return backend.getBriefing(cycleId, true);
       })
       .then((fresh) => {
-        if (current()) setBriefing(fresh);
+        if (current()) setBriefing((shown) => keepTopics(shown, fresh));
       })
       .catch((e) => {
         if (current()) setError(errorMessage(e));
@@ -742,7 +742,11 @@ export function ProjectDetailView({
               {!briefing && !error && <p className="empty">Loading project briefing…</p>}
 
               {briefing && (
-                <TopicList topics={briefing.topics} onToggleAddressed={toggleTopicAddressed} />
+                <TopicList
+                  topics={briefing.topics}
+                  offline={updateFailed(briefing)}
+                  onToggleAddressed={toggleTopicAddressed}
+                />
               )}
             </div>
           </section>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
-import { recentDone, statusLine } from "../briefing";
+import { keepTopics, recentDone, statusLine, updateFailed } from "../briefing";
 import {
   BriefingTaskRow,
   CollapsibleDoneList,
@@ -103,7 +103,8 @@ export function RecordView(props: RecordViewProps = {}) {
       void backend
         .getBriefing(cycleId, forcePull)
         .then((b) => {
-          if (seq === requestSeq.current) setBriefing(b);
+          if (seq !== requestSeq.current) return;
+          setBriefing((shown) => (forcePull ? keepTopics(shown, b) : b));
         })
         .catch((e) => {
           if (seq === requestSeq.current) setBriefingError(errorMessage(e));
@@ -437,6 +438,7 @@ export function RecordView(props: RecordViewProps = {}) {
                           </h4>
                           <TopicList
                             topics={briefing.topics}
+                            offline={updateFailed(briefing)}
                             onToggleAddressed={toggleTopicAddressed}
                           />
                         </div>

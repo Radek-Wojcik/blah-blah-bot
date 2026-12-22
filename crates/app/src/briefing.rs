@@ -532,6 +532,7 @@ pub fn build_briefing_scoped(
         match pulled {
             Ok(report) => {
                 if let PullOutcome::Failed(why) = &report.outcome {
+                    tracing::warn!(cycle = cycle_id, detail = %why, "pull for the briefing failed");
                     pull_error = Some(why.clone());
                 }
                 pull = Some(pull_name(&report.outcome));
@@ -615,9 +616,34 @@ pub fn build_briefing_scoped(
         from_cache: (tasks.from_cache && !(issues_fresh && !repo.offline))
             || issues_error.is_some(),
         pull,
-        error: pull_error.or(repo.last_error).or(issues_error),
+        error: pull_error
+            .or(repo.last_error)
+            .map(human_pull_error)
+            .or(issues_error),
         warnings,
     })
+}
+
+/// Replaces what Git prints for a server error (5xx) with a short sentence; other messages
+/// stay as they are.
+fn human_pull_error(raw: String) -> String {
+    let status = ["returned error: ", "HTTP "].iter().find_map(|marker| {
+        let code = raw.split_once(marker)?.1.get(..3)?;
+        code.parse::<u16>().ok().filter(|s| (500..600).contains(s))
+    });
+    let Some(status) = status else {
+        return raw;
+    };
+    let server = if raw.contains("github.com") {
+        "GitHub"
+    } else {
+        "The Git server"
+    };
+    if status == 503 {
+        format!("{server} is temporarily unavailable (HTTP 503).")
+    } else {
+        format!("{server} had a server error (HTTP {status}).")
+    }
 }
 
 /// Start of a UTC calendar date (`YYYY-MM-DD 00:00:00 UTC`) in Unix milliseconds.
@@ -1570,6 +1596,47 @@ mod tests {
         assert!(again.offline && again.error.is_some());
         assert_eq!(again.state_as_of, Some(as_of));
         assert_eq!(again.open_count, 1);
+    }
+
+    #[test]
+    fn a_server_error_of_git_is_told_in_plain_words() {
+        let tmp = test_tmp::TestDir::new("briefing-app");
+        let (_origin, repos, clone) = origin_and_clone(tmp.path());
+        let server = publishers::testing::FakeGithub::start();
+        server.inject(
+            publishers::testing::Fault::Reply(publishers::testing::Reply::empty(503)),
+            10,
+        );
+        let url = format!("{}/owner/rover.git", server.api_base());
+        let status = std::process::Command::new("git")
+            .args(["-C", clone.root().to_str().unwrap()])
+            .args(["remote", "set-url", "origin", &url])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let expected = Some("The Git server is temporarily unavailable (HTTP 503).");
+        let b = briefing(&repos, true);
+        assert_eq!(b.pull, Some("failed"));
+        assert_eq!(b.error.as_deref(), expected);
+        // The remembered failure is shown the same way.
+        assert_eq!(briefing(&repos, false).error.as_deref(), expected);
+    }
+
+    #[test]
+    fn only_server_errors_of_git_are_rewritten() {
+        let raw = "fatal: unable to access 'https://github.com/o/r.git/': The requested URL \
+                   returned error: 502";
+        assert_eq!(
+            human_pull_error(raw.into()),
+            "GitHub had a server error (HTTP 502)."
+        );
+        for other in [
+            "could not resolve the host",
+            "The requested URL returned error: 403",
+        ] {
+            assert_eq!(human_pull_error(other.into()), other);
+        }
     }
 
     /// A source that is not the cycle repository: the screen does not care where tasks come

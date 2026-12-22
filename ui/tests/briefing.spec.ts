@@ -96,7 +96,7 @@ test.describe("project briefing on the mock backend", () => {
       "State as of 2026-11-13. Could not update: could not resolve the host",
     );
     await expect(status).toHaveClass(/brief-stale/);
-    await expect(page.getByText("No open discussion topics right now.")).toBeVisible();
+    await expect(page.getByText("Could not load discussion topics while offline.")).toBeVisible();
     await expect(page.getByText("No open tasks for this project.")).toBeVisible();
   });
 

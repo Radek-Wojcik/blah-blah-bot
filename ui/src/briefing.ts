@@ -56,6 +56,21 @@ export function recentDone(
   );
 }
 
+/** Whether the last update of the briefing did not reach the remote. */
+export function updateFailed(b: Pick<Briefing, "offline" | "pull">): boolean {
+  return b.offline || b.pull === "failed";
+}
+
+/**
+ * The answer of a refresh, with the topics already on screen for the same project kept when the
+ * refresh failed and brought none.
+ */
+export function keepTopics(previous: Briefing | null, next: Briefing): Briefing {
+  if (!updateFailed(next) || next.topics.length > 0) return next;
+  if (previous?.cycleId !== next.cycleId || previous.topics.length === 0) return next;
+  return { ...next, topics: previous.topics };
+}
+
 /** `7 open tasks, 2 overdue · 3 open topics` */
 export function summaryLine(b: Pick<Briefing, "openCount" | "overdueCount" | "topics">): string {
   const tasks = plural(b.openCount, "open task", "open tasks");
@@ -79,7 +94,7 @@ export function statusLine(
     return { text: `Local repository, nothing to update.${issues}`, tone: "ok" };
   }
   const asOf = b.stateAsOf ? `State as of ${b.stateAsOf}` : "State as of an unknown date";
-  if (b.offline || b.pull === "failed") {
+  if (updateFailed(b)) {
     const why = b.error ? `: ${b.error}` : "";
     return { text: `${asOf}. Could not update${why}`, tone: "stale" };
   }
