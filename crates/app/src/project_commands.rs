@@ -985,6 +985,7 @@ fn auto_detect_search_dirs(
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let base = PathBuf::from(home);
         search_dirs.push(base.join("models"));
+        search_dirs.push(base.join(".lmstudio").join("models"));
         search_dirs.push(base.join(".cache").join("lm-studio").join("models"));
     }
     search_dirs
@@ -1706,6 +1707,22 @@ mod tests {
 
         let detected = auto_detect_models_in(&proc_settings, &data_dir, &app_dirs, None);
         assert_eq!(detected.llm_models.len(), 2, "{:?}", detected.llm_models);
+    }
+
+    #[test]
+    fn auto_detect_searches_both_lm_studio_folders() {
+        let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+            return;
+        };
+        let search = auto_detect_search_dirs(
+            &processing::ProcessingSettings::default(),
+            Path::new("data"),
+            &[],
+        );
+        for folder in [".lmstudio", ".cache/lm-studio"] {
+            let expected = home.join(folder).join("models");
+            assert!(search.contains(&expected), "{search:?}");
+        }
     }
 
     #[test]

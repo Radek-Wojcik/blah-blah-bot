@@ -1009,7 +1009,13 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
   // StrictMode mounts twice, and a result that arrives after unmounting or after a manual scan is
   // dropped by the checks below.
   const loaded = status !== null && settings !== null;
-  const wanted = current === "" && !skipped && item?.state !== "ok" && item?.state !== "working";
+  const downloading = isTaskActive(setupTasks.tasks["language-model"].latest?.phase);
+  const wanted =
+    current.trim() === "" &&
+    !skipped &&
+    !downloading &&
+    item?.state !== "ok" &&
+    item?.state !== "working";
   useEffect(() => {
     if (!loaded || autoDecidedRef.current) return;
     autoDecidedRef.current = true;
@@ -1026,7 +1032,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
       .then((found) => {
         if (!found || stale() || found.llmModels.length === 0) return;
         setFiles(found.llmModels.map((p) => ({ path: p, size: null, kind: "llm" })));
-        if (!typedRef.current) setPath((cur) => (cur === "" ? found.llmModels[0] : cur));
+        if (!typedRef.current) setPath((cur) => (cur.trim() === "" ? found.llmModels[0] : cur));
       })
       // Nobody asked for this search, so a failure is not reported; the buttons still work.
       .catch(() => undefined)
@@ -1034,7 +1040,9 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
         if (!stale()) setAutoScanning(false);
       });
   }, [backend, loaded, wanted]);
+  // Any choice of the user ends the automatic search, also one that has not started yet.
   const supersedeAutoScan = () => {
+    autoDecidedRef.current = true;
     autoGenRef.current += 1;
     setAutoScanning(false);
   };
@@ -1090,6 +1098,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
     void backend.cancelModelScan().catch(() => undefined);
   };
   const use = () => {
+    supersedeAutoScan();
     setProblem(null);
     void act(
       backend.checkSetupPath("llmModel", path).then((check) => {
@@ -1117,7 +1126,7 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
         model below, or choose an existing model file in the GGUF format on this computer.
       </p>
       <ItemNote item={item} />
-      {current !== "" && (
+      {current.trim() !== "" && (
         <p className="setup-help">
           In use: <code title={current}>{current}</code>
         </p>
@@ -1130,7 +1139,10 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
         working={item?.state === "working"}
         state={setupTasks.tasks["language-model"]}
         anyActive={setupTasks.anyActive}
-        onStart={() => setupTasks.start("language-model")}
+        onStart={() => {
+          supersedeAutoScan();
+          setupTasks.start("language-model");
+        }}
         onCancel={setupTasks.cancel}
       />
       <form
@@ -1279,7 +1291,10 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
           <button
             type="button"
             className="btn btn-ghost btn-small"
-            onClick={() => void act(change((s) => ({ ...s, skipReports: true })))}
+            onClick={() => {
+              supersedeAutoScan();
+              void act(change((s) => ({ ...s, skipReports: true })));
+            }}
           >
             Skip reports for now
           </button>

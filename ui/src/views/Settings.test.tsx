@@ -256,6 +256,32 @@ describe("SettingsView", () => {
     expect(inputByLabel("Vision model path (GGUF)").value).toBe("E:\\Models\\mine-vl.gguf");
   });
 
+  it("auto-detect keeps a model path that differs only in case and slashes", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    vi.spyOn(backend, "autoDetectModels").mockResolvedValue({
+      llamaServerPath: null,
+      llmModels: ["E:\\Models\\a.gguf", "E:\\Models\\mine.gguf"],
+      visionModels: [],
+      defaultLocalSaveDir: "Documents\\BlahBlahBot\\notes",
+    });
+    const settings = await backend.getProcessingSettings();
+    await backend.saveProcessingSettings({
+      ...settings,
+      llm: settings.llm && {
+        ...settings.llm,
+        managed: { ...settings.llm.managed, modelPath: "e:/models/MINE.gguf" },
+      },
+    });
+
+    await mount(backend, "models");
+    await act(async () => {
+      buttonByText("Auto-detect models on disk").click();
+    });
+    await flush();
+
+    expect(inputByLabel("Default language model (GGUF)").value).toBe("e:/models/MINE.gguf");
+  });
+
   it("keeps the Auto-detect button when the language model settings are missing", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     const original = await backend.getProcessingSettings();
