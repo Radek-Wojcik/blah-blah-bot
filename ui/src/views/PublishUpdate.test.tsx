@@ -166,6 +166,56 @@ describe("W8 UI: N-10 unlocked published meetings and N-14 update everywhere", (
     expect(panel.textContent).toContain("Post the meeting update to Discord");
   });
 
+  it("says next to the update result that a hand-edited meeting.json was not updated", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 20 });
+    await backend.confirmPublicRepo("NOMAD");
+    await backend.publishMeeting("m5", ["github"]);
+    await waitForOutboxSettled(backend);
+    const state = await backend.outboxState();
+    vi.spyOn(backend, "outboxState").mockResolvedValue({
+      ...state,
+      ops: [
+        ...state.ops,
+        {
+          ...state.ops[0]!,
+          id: 999,
+          meetingId: "m5",
+          target: "github",
+          kind: "commit_correction",
+          opKey: "report-update:1",
+          state: "done",
+          result: { meeting_json: "kept_foreign" },
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <DraftEditor
+            meetingId="m5"
+            onOpenTranscript={() => undefined}
+            onOpenQueue={() => undefined}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+
+    const warning = /meeting\.json was NOT updated: it was edited by hand/;
+    const section = host.querySelector('[aria-label="Update published"]')!;
+    expect(section.querySelector('[role="alert"]')?.textContent).toMatch(warning);
+    // The report pane has its own "Update published..." button and result line.
+    await act(async () => {
+      [...host.querySelectorAll("button")]
+        .find((b) => b.textContent?.trim() === "Rendered report")!
+        .click();
+    });
+    await flush();
+    const toolbarStatus = host.querySelector(".report-status")!;
+    expect(toolbarStatus.querySelector('[role="alert"]')?.textContent).toMatch(warning);
+  });
+
   it("locks draft editing only while an outbox operation is running", async () => {
     const backend = createMockBackend({ clockRate: 0, jobStepMs: 20 });
     const baseDraft = await backend.getDraft("m5");

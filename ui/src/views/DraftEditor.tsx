@@ -49,6 +49,7 @@ import {
   OP_STATE_LABELS,
   OP_TARGET_LABELS,
   isUpdateOpKey,
+  meetingJsonWarning,
   opsOf,
   publicRepoBlock,
   publishedByOps,
@@ -2364,6 +2365,7 @@ function ReportPane({
     return [...byTarget.values()].sort((a, b) => a.id - b.id);
   }, [outbox, meetingId]);
 
+  const metaWarning = meetingJsonWarning(outbox ? opsOf(outbox, meetingId) : []);
   const activeSave = reportKind === "neutral" ? neutralSummary : note;
   const isEditableMarkdown = reportKind === "classic" && variant === "markdown";
 
@@ -2518,6 +2520,11 @@ function ReportPane({
           {updateError && (
             <span className="error" role="alert">
               {updateError}
+            </span>
+          )}
+          {metaWarning && (
+            <span className="notice notice-warn" role="alert">
+              {metaWarning}
             </span>
           )}
           {updateOps.map((updateOp) => (

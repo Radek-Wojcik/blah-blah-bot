@@ -9,8 +9,8 @@ import type {
   NotionMappingProblem,
   NotionProperties,
   NotionPropertyType,
-  OpResult,
   OpState,
+  OpResult,
   OutboxOp,
   OutboxState,
   PlanBlock,
@@ -568,6 +568,30 @@ export function waitText(ms: number): string {
   return `in ${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
+/** Why an update left `meeting.json` alone, or null when it did not. */
+function meetingJsonSkippedText(state: OpResult["meeting_json"]): string | null {
+  if (state === "kept_foreign")
+    return "meeting.json was NOT updated: it was edited by hand in the repository, and the app does not overwrite your changes.";
+  if (state === "missing")
+    return "meeting.json was NOT updated: it is no longer in the repository, and the app does not recreate it.";
+  return null;
+}
+
+/**
+ * The warning shown next to the result of an update while the newest finished update that dealt
+ * with `meeting.json` did not write it. A report-only update says nothing about the file, so it
+ * does not clear the warning.
+ */
+export function meetingJsonWarning(ops: OutboxOp[]): string | null {
+  let newest: OutboxOp | null = null;
+  for (const op of ops) {
+    if (op.state !== "done" || !op.opKey.startsWith("report-update:")) continue;
+    if (op.result?.meeting_json === undefined) continue;
+    if (!newest || op.id > newest.id) newest = op;
+  }
+  return meetingJsonSkippedText(newest?.result?.meeting_json);
+}
+
 /** What an operation is doing right now, for the line under its name. */
 export function opStatusLine(op: OutboxOp, now: number, offline: boolean): string | null {
   if (op.state === "failed") return op.lastError ?? "Failed.";
@@ -586,10 +610,8 @@ export function opStatusLine(op: OutboxOp, now: number, offline: boolean): strin
   if (op.state === "done" && op.result) {
     const r = op.result;
     if (op.opKey.startsWith("report-update:")) {
-      if (r.meeting_json === "kept_foreign")
-        return "meeting.json was edited in the repository, so it was left as it is.";
-      if (r.meeting_json === "missing")
-        return "meeting.json is no longer in the repository, so it was not recreated.";
+      const skipped = meetingJsonSkippedText(r.meeting_json);
+      if (skipped) return skipped;
     }
     if (op.kind === "export_notion") {
       if (r.removed) return "Page was moved to the trash in Notion; left alone and not recreated.";

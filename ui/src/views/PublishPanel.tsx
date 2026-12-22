@@ -23,6 +23,7 @@ import {
   conflictRows,
   filterConnectNotes,
   isCorrectionOp,
+  meetingJsonWarning,
   notConnectedLine,
   offlineText,
   opBadgeClass,
@@ -432,6 +433,7 @@ export function PublishPanel(props: {
             sending={sending}
             hasNewDraft={hasNewDraft}
             lastResult={shownUpdateResult}
+            meetingJsonWarning={meetingJsonWarning(ops)}
             onRequestUpdate={() => setConfirmingUpdate(true)}
           />
         )}
