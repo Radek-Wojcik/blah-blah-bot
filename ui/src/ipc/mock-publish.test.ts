@@ -470,6 +470,20 @@ describe("a closed issue is done in the next context", () => {
     expect(tasks.open.find((t) => t.number === 11)?.archived).toBe(false);
   });
 
+  it("shows an issue ticked here as done before GitHub closes it", async () => {
+    const b = fresh();
+    await b.setTaskDone("NOMAD", "#11", true);
+    let tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.open.map((t) => t.number)).toEqual([10, 12]);
+    expect(tasks.done.map((t) => [t.number, t.archived])).toEqual([
+      [9, false],
+      [11, false],
+    ]);
+    await b.setTaskDone("NOMAD", "#11", false);
+    tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.open.map((t) => t.number)).toEqual([10, 11, 12]);
+  });
+
   it("does not read the issues while the network is off", async () => {
     const b = fresh();
     hooks().closeIssue(11);

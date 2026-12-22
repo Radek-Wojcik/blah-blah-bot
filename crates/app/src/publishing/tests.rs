@@ -483,6 +483,98 @@ fn the_tasks_of_a_cycle_come_from_the_last_read_of_its_issues() {
     assert!(ticked.done.iter().any(|t| t.number == 7));
 }
 
+#[test]
+fn all_tasks_mark_done_tasks_ticked_before_the_boundary_as_archived() {
+    const BOUNDARY: i64 = 1_794_000_000_000;
+    let (rig, lab) = Rig::local(None);
+    let closed = |closed: Vec<u64>| IssueCache {
+        repo: "owner/rover".into(),
+        label: String::new(),
+        fetched_unix_ms: Some(BOUNDARY as u64),
+        issues: vec![OpenIssue {
+            number: 9,
+            title: "Open one".into(),
+            assignee: None,
+            url: None,
+        }],
+        closed,
+        closed_known: true,
+        links: Vec::new(),
+    };
+    closed(vec![5, 6, 7])
+        .save(&lab.repo().issue_cache_path("NOMAD").unwrap())
+        .unwrap();
+    let tick = |key: &str, done: bool, at: i64| {
+        rig.publishing
+            .with_store(|s| s.set_task_done("NOMAD", key, done, None, at))
+            .unwrap();
+    };
+    let archived = || {
+        let tasks = rig.publishing.cycle_tasks("NOMAD").unwrap();
+        assert!(tasks.open.iter().all(|t| !t.archived), "{:?}", tasks.open);
+        tasks
+            .done
+            .iter()
+            .map(|t| (t.number, t.archived))
+            .collect::<Vec<_>>()
+    };
+    tick("#5", true, BOUNDARY - 1);
+    tick("#6", true, BOUNDARY);
+    // No processed meeting yet: there is no boundary, so nothing is archived.
+    assert_eq!(archived(), [(5, false), (6, false), (7, false)]);
+
+    rig.store
+        .lock()
+        .unwrap()
+        .create_meeting(&Meeting {
+            id: "later".into(),
+            title: "Later".into(),
+            started_unix_ms: BOUNDARY,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: "later".into(),
+        })
+        .unwrap();
+    rig.store
+        .lock()
+        .unwrap()
+        .set_report_settings(
+            "later",
+            &store::ReportSettings {
+                cycle_id: Some("NOMAD".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let work = rig.root.join("later").join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join(queue::draft::DRAFT_FILE), "{}").unwrap();
+
+    // Before the boundary: archived. At it: not. Closed without a tick: never.
+    assert_eq!(archived(), [(5, true), (6, false), (7, false)]);
+    // An open issue ticked before the boundary moves to the done list, already archived.
+    tick("#9", true, BOUNDARY - 1);
+    assert_eq!(archived(), [(5, true), (6, false), (7, false), (9, true)]);
+    // A tick taken back is not archived.
+    tick("#5", false, BOUNDARY - 1);
+    assert_eq!(archived()[0], (5, false));
+}
+
+#[test]
+fn a_task_always_serialises_the_archived_flag() {
+    for archived in [false, true] {
+        let task = TaskDto {
+            number: 1,
+            title: "t".into(),
+            assignee: None,
+            url: None,
+            meeting: None,
+            archived,
+        };
+        assert_eq!(serde_json::to_value(&task).unwrap()["archived"], archived);
+    }
+}
+
 /// A meeting of the cycle published into the clone, with the given task items.
 fn published_meeting(lab: &Lab, folder: &str, meeting_id: &str, tasks: &[(&str, &str)]) {
     let dir = lab.repo().root().join("meetings/NOMAD").join(folder);
@@ -2944,6 +3036,7 @@ fn apply_local_completions_matches_draft_and_folder_aliases() {
                 assignee: None,
                 url: None,
                 meeting: Some("m1".into()),
+                archived: false,
             },
             TaskDto {
                 number: 2,
@@ -2951,6 +3044,7 @@ fn apply_local_completions_matches_draft_and_folder_aliases() {
                 assignee: None,
                 url: None,
                 meeting: Some("m1".into()),
+                archived: false,
             },
             TaskDto {
                 number: 3,
@@ -2958,6 +3052,7 @@ fn apply_local_completions_matches_draft_and_folder_aliases() {
                 assignee: None,
                 url: None,
                 meeting: Some("m1".into()),
+                archived: false,
             },
         ],
         done: Vec::new(),
@@ -3013,7 +3108,7 @@ fn apply_local_completions_matches_draft_and_folder_aliases() {
             updated_unix_ms: 200,
         },
     ];
-    apply_local_completions(&mut dto, &completions, &links, &folders);
+    apply_local_completions(&mut dto, &completions, &links, &folders, None);
     let open_nums: Vec<u64> = dto.open.iter().map(|t| t.number).collect();
     let done_nums: Vec<u64> = dto.done.iter().map(|t| t.number).collect();
     assert_eq!(open_nums, [3]);

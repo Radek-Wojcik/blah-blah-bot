@@ -202,6 +202,8 @@ export interface PublishDeps {
   cycles: CycleStore;
   /** Without it nothing is ever busy and no ticks exist. */
   repoGuard?: RepoChangeGuard;
+  /** Whether a task key of a project is ticked off in the application. */
+  isTicked?: (cycleId: string, taskKey: string) => boolean;
   drafts: MockDrafts;
   /** Milliseconds one operation takes (two ticks). */
   stepMs: number;
@@ -3179,16 +3181,15 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       const github = repo.githubRepo ?? null;
       const api = repo.githubApi ?? null;
       const issues = cache?.issues ?? [];
+      // As the application: an issue ticked off here is done before GitHub has closed it.
+      const isDone = (i: FakeIssue) =>
+        i.state === "closed" || (deps.isTicked?.(cycleId, `#${i.number}`) ?? false);
       return {
         cycleId,
         repo: github,
         asOf: cache?.asOf ?? null,
-        open: github
-          ? issues.filter((i) => i.state === "open").map((i) => taskOf(i, github, api))
-          : [],
-        done: github
-          ? issues.filter((i) => i.state === "closed").map((i) => taskOf(i, github, api))
-          : [],
+        open: github ? issues.filter((i) => !isDone(i)).map((i) => taskOf(i, github, api)) : [],
+        done: github ? issues.filter(isDone).map((i) => taskOf(i, github, api)) : [],
       };
     },
     listCorrections,

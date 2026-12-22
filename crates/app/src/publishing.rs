@@ -387,6 +387,8 @@ pub struct TaskDto {
     pub url: Option<String>,
     /// The meeting the issue was made in, when it was made from an item.
     pub meeting: Option<String>,
+    /// A done task ticked before the archive boundary of the briefing; `false` for open tasks.
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1486,7 +1488,17 @@ impl Publishing {
                 format!("the project {cycle_id} is not in any registered repository"),
             )
         })?;
-        let completions = self.with_store(|s| s.list_task_completion_rows(cycle_id))?;
+        let recordings = (self.env.root)();
+        // Store queries only under the lock; the files are read below, without it.
+        let (completions, draft_files) = self.with_store(|s| {
+            let completions = s.list_task_completion_rows(cycle_id)?;
+            let files = if completions.is_empty() {
+                Vec::new()
+            } else {
+                crate::briefing::project_draft_files(s, &recordings, cycle_id)?
+            };
+            Ok((completions, files))
+        })?;
         // The folder names of the meetings only matter to a task ticked in the application.
         let meetings_dir = if completions.is_empty() {
             None
@@ -1502,11 +1514,23 @@ impl Publishing {
             }
         };
         let mut built = build_tasks(&located, cycle_id, meetings_dir.as_deref());
+        // Without a tick nothing can be archived, so no boundary is needed.
+        let boundary_ms = if completions.is_empty() {
+            None
+        } else {
+            crate::briefing::archive_boundary_ms(
+                &draft_files,
+                &self.env.repos(),
+                cycle_id,
+                self.env.now_ms(),
+            )
+        };
         apply_local_completions(
             &mut built.dto,
             &completions,
             &built.links,
             &built.scan.folders,
+            boundary_ms,
         );
         Ok(built.dto)
     }
@@ -1666,12 +1690,14 @@ impl Publishing {
 
 /// Moves the open issues the user ticked off in the application (kept in
 /// `task_completions` under `#<number>`, `draft:<meeting>/<item>`, or `<folder>/<item>`) to
-/// the done list, using the newest completion row when multiple keys exist.
+/// the done list, using the newest completion row when multiple keys exist. The same row
+/// decides whether a done task is archived (the rule of the briefing).
 fn apply_local_completions(
     dto: &mut CycleTasksDto,
     completions: &[store::TaskCompletion],
     links: &[cycle_store::issues::IssueLink],
     folders: &std::collections::HashMap<String, String>,
+    boundary_ms: Option<i64>,
 ) {
     if completions.is_empty() {
         return;
@@ -1693,13 +1719,17 @@ fn apply_local_completions(
             .chain(aliases.iter().map(String::as_str))
             .filter_map(|k| by_key.get(k).copied())
             .max_by_key(|c| (c.updated_unix_ms, c.task_key == primary))
-            .is_some_and(|c| c.done)
+            .filter(|c| c.done)
     };
     let (done_now, open): (Vec<_>, Vec<_>) = std::mem::take(&mut dto.open)
         .into_iter()
-        .partition(|t| ticked(t.number));
+        .partition(|t| ticked(t.number).is_some());
     dto.open = open;
     dto.done.extend(done_now);
+    for task in &mut dto.done {
+        task.archived =
+            ticked(task.number).is_some_and(|c| crate::briefing::is_archived_tick(c, boundary_ms));
+    }
 }
 
 /// The meeting folders of a cycle, read once: the drafts by meeting id (for the text of
@@ -1820,6 +1850,7 @@ fn build_tasks(
             assignee: i.assignee.clone(),
             url: i.url.clone(),
             meeting: link_of(i.number).map(|l| l.meeting.clone()),
+            archived: false,
         })
         .collect();
     let done = cache
@@ -1836,6 +1867,7 @@ fn build_tasks(
                 assignee: None,
                 url: None,
                 meeting: link.map(|l| l.meeting.clone()),
+                archived: false,
             }
         })
         .collect();

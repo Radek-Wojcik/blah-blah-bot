@@ -637,6 +637,13 @@ fn utc_date_start_ms(date: &str) -> Option<i64> {
     days.checked_mul(86_400_000)
 }
 
+/// Whether the done tick `c` is older than the archive boundary (see [`archive_boundary_ms`]).
+/// Shared with the "All tasks" list (`publishing`); the rule is described at
+/// [`apply_task_completions`].
+pub(crate) fn is_archived_tick(c: &store::TaskCompletion, boundary_ms: Option<i64>) -> bool {
+    boundary_ms.is_some_and(|b| c.updated_unix_ms < b)
+}
+
 /// Applies local `task_completions` records to a built briefing: moves ticked open tasks into
 /// `done` and attaches `closed_by_meeting` where present.
 ///
@@ -683,8 +690,7 @@ pub fn apply_task_completions(
             .filter(|c| c.done)
     };
 
-    let is_archived =
-        |c: &store::TaskCompletion| boundary_ms.is_some_and(|b| c.updated_unix_ms < b);
+    let is_archived = |c: &store::TaskCompletion| is_archived_tick(c, boundary_ms);
 
     for task in &mut briefing.done {
         if let Some(c) = tick(task, true) {
@@ -1065,6 +1071,20 @@ pub fn mark_skip_tasks(store: &store::Store, files: &mut [LocalDraftFile]) {
     }
 }
 
+/// The draft files of a project with everything the briefing and [`archive_boundary_ms`] need
+/// from the store. Store queries only; no file is touched.
+pub(crate) fn project_draft_files(
+    store: &store::Store,
+    recordings_root: &std::path::Path,
+    cycle_id: &str,
+) -> store::Result<Vec<LocalDraftFile>> {
+    let meetings = store.list_meetings_by_cycle(cycle_id)?;
+    let mut files = local_draft_files(recordings_root, &meetings);
+    mark_skip_tasks(store, &mut files);
+    apply_continuation_starts(store, &mut files);
+    Ok(files)
+}
+
 /// The draft files of the meetings of a project. A meeting that is still being recorded has no
 /// draft to show and is left out; a meeting that was deleted is not in the store, so its draft
 /// is never listed. Whether the file is there is left to the reader, which runs in the
@@ -1126,13 +1146,7 @@ pub async fn get_briefing(
         .ok()
         .and_then(|root| {
             state
-                .with_store(|s| {
-                    let meetings = s.list_meetings_by_cycle(&cycle_id)?;
-                    let mut files = local_draft_files(&root, &meetings);
-                    mark_skip_tasks(s, &mut files);
-                    apply_continuation_starts(s, &mut files);
-                    Ok::<_, store::StoreError>(files)
-                })
+                .with_store(|s| project_draft_files(s, &root, &cycle_id))
                 .ok()
         })
         .unwrap_or_default();
