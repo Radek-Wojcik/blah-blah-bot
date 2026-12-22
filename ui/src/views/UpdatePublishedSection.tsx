@@ -63,6 +63,8 @@ export function UpdatePublishedSection(props: {
   sending: boolean;
   hasNewDraft: boolean;
   lastResult: MeetingUpdateResult | null;
+  /** The last update did not write `meeting.json`. */
+  meetingJsonWarning: string | null;
   onRequestUpdate: () => void;
 }) {
   const { preview, busy, stale, sending, hasNewDraft, lastResult, onRequestUpdate } = props;
@@ -132,6 +134,11 @@ export function UpdatePublishedSection(props: {
           {n}
         </p>
       ))}
+      {props.meetingJsonWarning && (
+        <p className="notice notice-warn" role="alert">
+          {props.meetingJsonWarning}
+        </p>
+      )}
     </div>
   );
 }

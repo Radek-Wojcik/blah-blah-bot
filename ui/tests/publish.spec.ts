@@ -97,6 +97,20 @@ async function publishConfirmed(page: Page) {
 }
 
 test.describe("publishing on the mock backend", () => {
+  test("status change cards sit side by side and stack in a narrow window", async ({ page }) => {
+    await page.goto(DRAFT);
+    const cards = statuses(page).getByRole("listitem");
+    await expect(cards).toHaveCount(3);
+    const boxes = async () => [await cards.nth(0).boundingBox(), await cards.nth(1).boundingBox()];
+    const [a, b] = await boxes();
+    expect(b!.y).toBeCloseTo(a!.y, 0);
+    expect(b!.x).toBeGreaterThan(a!.x + a!.width);
+    await page.setViewportSize({ width: 420, height: 800 });
+    const [c, d] = await boxes();
+    expect(d!.x).toBeCloseTo(c!.x, 0);
+    expect(d!.y).toBeGreaterThan(c!.y + c!.height);
+  });
+
   test("demo cycle: approve the status changes and publish, the whole loop", async ({ page }) => {
     await page.goto(DRAFT);
     await expect(statuses(page).getByRole("listitem")).toHaveCount(3);

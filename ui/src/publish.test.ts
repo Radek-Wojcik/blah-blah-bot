@@ -28,6 +28,7 @@ import {
   canRetry,
   checkNotionMapping,
   chosenTargets,
+  meetingJsonWarning,
   committedOp,
   conflictRows,
   correctionAbout,
@@ -305,6 +306,16 @@ describe("outbox", () => {
     expect(waitText(3_900_000)).toBe("in 1 h 5 min");
   });
 
+  it("keeps warning about meeting.json until an update writes the file again", () => {
+    const update = (id: number, meeting_json?: "updated" | "kept_foreign") =>
+      op(id, { opKey: `report-update:${id}`, state: "done", result: { meeting_json } });
+    expect(meetingJsonWarning([])).toBeNull();
+    expect(meetingJsonWarning([update(1, "kept_foreign")])).toContain("was NOT updated");
+    // A report-only update does not touch the file.
+    expect(meetingJsonWarning([update(1, "kept_foreign"), update(2)])).toContain("NOT updated");
+    expect(meetingJsonWarning([update(2, "updated"), update(1, "kept_foreign")])).toBeNull();
+  });
+
   it("explains what an operation waits for", () => {
     expect(opStatusLine(op(1, { state: "failed", lastError: "no token" }), 0, false)).toBe(
       "no token",
@@ -317,10 +328,10 @@ describe("outbox", () => {
         false,
       );
     expect(update("kept_foreign")).toBe(
-      "meeting.json was edited in the repository, so it was left as it is.",
+      "meeting.json was NOT updated: it was edited by hand in the repository, and the app does not overwrite your changes.",
     );
     expect(update("missing")).toBe(
-      "meeting.json is no longer in the repository, so it was not recreated.",
+      "meeting.json was NOT updated: it is no longer in the repository, and the app does not recreate it.",
     );
     expect(update("updated")).toBeNull();
     expect(opStatusLine(op(2, { afterId: 1 }), 0, false)).toBe(
