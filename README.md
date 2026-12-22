@@ -12,10 +12,10 @@ Local meeting recorder and notes assistant for Windows that turns calls and medi
 
 ## Why Blah Blah Bot
 
-- **Local-first by default:** Transcription, speaker diarization, slide vision, and report extraction run on your GPU using local models; nothing leaves your machine during processing unless you explicitly opt in to cloud inference per meeting.
+- **Local-first by default:** Transcription, speaker diarization, slide vision, and report extraction run on your GPU using local models by default; transcripts go to another machine for processing only if you configure an external model server there or confirm cloud inference for a meeting.
 - **No bot joins the call:** Captures your microphone, Windows desktop apps via process loopback (`AudioSrv`-filtered), and individual Chrome tabs without inviting a third-party bot.
 - **Traceable, Git-backed notes:** Extracted tasks, decisions, and topics carry verified transcript quotes and timestamps and can live as plain Markdown and YAML in a Git repository.
-- **Built for interruptions:** Audio writes in 60-second WAV segments beside an append-only journal for crash recovery, a `SystemWakeLock` keeps the PC awake during active work, the queue pauses when the GPU is busy, and publishing retries offline via an outbox.
+- **Built for interruptions:** Audio writes in 60-second WAV segments beside an append-only journal (crash recovery loses at most the segment in progress), a `SystemWakeLock` keeps the PC awake during active work, the queue pauses when the GPU is busy, and publishing retries offline via an outbox.
 
 ## Features
 
@@ -23,7 +23,7 @@ Local meeting recorder and notes assistant for Windows that turns calls and medi
 - **Record or import media:** Record from the `Record` tab (12-bar `WaveformEq`) or tray widget, capture region screenshots (`Ctrl+Alt+Shift+F10`), pair the unpacked Chrome extension for per-tab capture and Google Meet detection, or import audio/video with automatic slide detection ([User guide](docs/USER-GUIDE.md#recording), [Browser extension](docs/guides/extension.md)).
 - **Staged 9-stage local queue:** Runs Whisper `large-v3-turbo`, pyannote diarization, Qwen3-VL vision, and Gemma 4 12B one stage at a time via `uv` with a GPU guard, temporary queue overrides, scheduled starts, `Force process`, and crash resume ([How it works](docs/HOW-IT-WORKS.md)).
 - **Speakers & voice profiles:** Play voice sample clips, confirm automatic matches, merge voices, and enroll participants from 15–30 s samples under `Settings > Voice Profiles` ([User guide](docs/USER-GUIDE.md#meeting-detail-draft-transcript-speakers)).
-- **Transcript, draft editing & publishing:** Correct or exclude transcript segments (edits survive re-processing), switch report modes (`fixed`, `template`, `auto`, `by-type`), approve proposed status changes, export standalone `.md` notes, or publish to GitHub, Discord (webhooks or REST-only bot with zero privileged intents), and Notion ([User guide](docs/USER-GUIDE.md#meeting-detail-draft-transcript-speakers)).
+- **Transcript, draft editing & publishing:** Correct or exclude transcript segments (edits survive re-processing), switch report modes (`fixed`, `template`, `auto`, `by-type`), approve proposed status changes, export standalone `.md` notes, or publish to GitHub (reports, transcripts, issues), Discord (webhooks or REST-only bot with zero privileged intents), and Notion ([User guide](docs/USER-GUIDE.md#meeting-detail-draft-transcript-speakers)).
 - **First-run setup & 6-tab Settings:** Guided 7-step wizard prepares the `uv` worker environment, speech/vision models, pinned `llama-server` (`b12774` + `cudart`), and Gemma 4 12B GGUF (or local files); `Settings` covers `AI Models`, `Connectors`, `When to publish`, `Preferences`, `Processing`, and `Voice Profiles` ([User guide](docs/USER-GUIDE.md#settings-6-tabs)).
 
 ## Screenshots
@@ -46,7 +46,7 @@ Captured in demo mode (`BBB_DEMO=1`) with fictional data and mock servers. See t
 ### Requirements
 
 - **OS:** Windows 10 version 2004+ (verified on build 19045; Windows 11 is untested).
-- **GPU:** NVIDIA with 12 GB VRAM (reference: RTX 3080; peak 9.7 GB in 10 h extraction; smaller cards and non-NVIDIA/CPU-only setups are untested).
+- **GPU:** NVIDIA with 12 GB VRAM (reference: RTX 3080; peak 9.7 GB absolute in 10 h extraction; smaller cards and non-NVIDIA/CPU-only setups are untested).
 - **Disk & network:** ~7.4 GB for the `uv` Python environment, ~8 GB for pinned `llama-server` + Gemma 4 12B GGUF, ~1.6 GB Whisper + pyannote + optional ~5 GB vision model downloaded on first run, plus ~115 MB per track per recorded hour. Offline after setup.
 - **Optional tools:** `git` on `PATH` for Git-backed project repositories; Chrome 116+ (tested on 136) for the unpacked browser extension.
 
@@ -60,19 +60,19 @@ Captured in demo mode (`BBB_DEMO=1`) with fictional data and mock servers. See t
 
 - **Where files live:** Installed under `%LOCALAPPDATA%\Blah Blah Bot`. The worker environment, `uv` cache, and downloads live in `%LOCALAPPDATA%\com.github.radek-wojcik.blah-blah-bot`; settings and the SQLite database live in `%APPDATA%\com.github.radek-wojcik.blah-blah-bot`; recordings default to `%USERPROFILE%\Documents\BlahBlahBot\recordings`.
 - **Secrets & hardening:** GitHub, Hugging Face, Discord, and Notion tokens plus LLM API keys are stored write-only in the Windows Credential Manager and never written to settings or logs. Strict Tauri CSP, local-drive path checks (UNC paths refused), and public-repo publish confirmation apply.
-- **What leaves the machine:** Nothing during local recording or processing. Data leaves only when you publish, sync Git remotes, or explicitly confirm a per-meeting cloud LLM call (never a default or fallback).
-- **Audio & voice retention:** Source audio is deleted after successful processing by default (opt in to keep globally or per project). Voice profiles stay local; unconfirmed sample clips expire after 30 days by default and can be deleted per person or globally.
+- **What leaves the machine:** Nothing during recording and local processing. Data leaves when you publish (manually, on approval or automatically, as set under `When to publish`), sync Git remotes, or confirm a per-meeting cloud LLM call (never a default or fallback). An external model server receives transcript text; if you make a server outside your machine or private network the default, Settings shows a warning, but there is no per-meeting confirmation.
+- **Audio & voice retention:** Source audio is deleted after successful processing by default (opt in to keep globally or per project). Voice profiles and sample clips stay local. A meeting's clips are removed once all its voices are confirmed or after 30 days by default; one sample per confirmed participant is kept. Voice data can be deleted per person or globally.
 
 ## Status & known limitations
 
-Version 1.0.0 was verified on Windows 10 build 19045 with an RTX 3080 12 GB. Benchmarks use synthetic recordings and scripted traces; GitHub publishing and Discord webhooks ran once against a real test repo/webhook, while Notion export and Discord bot publishing are tested against fake servers only.
+Version 1.0.0 was verified on Windows 10 build 19045 with an RTX 3080 12 GB. Benchmarks use synthetic recordings and scripted traces; GitHub publishing and Discord webhooks ran once against a real test repo/webhook, while Notion export and Discord bot publishing are tested against fake servers only. Tab capture and call detection have not been verified on real calls.
 
-Several quality targets are **not met** in 1.0.0 — see [Limitations](docs/LIMITATIONS.md) and [Measured benchmarks](docs/BENCHMARKS.md) for full details:
+Several quality targets are **not met** in 1.0.0, and some results are weak — see [Limitations](docs/LIMITATIONS.md) and [Measured benchmarks](docs/BENCHMARKS.md) for full details:
 
 - **Mixed-language term recall:** 35.1% vs. >=85% target (accepted for 1.0; glossaries reach extraction, not Whisper).
 - **Speaker diarization error (DER, 2–4 speakers):** 29.4% on the worst meeting vs. <=15% target (accepted for 1.0).
 - **Translation rate (worst meeting):** 5.0% vs. <=1% target (missed with no recorded acceptance).
-- **Decision & budget recall:** 49.9% decision recall and 54.3% budget recall on the 10-meeting synthetic set (Gemma 4 12B Q4).
+- **Decision & budget recall (no target set):** 49.9% and 54.3% on the 10-meeting synthetic set (Gemma 4 12B Q4).
 - **USB microphone 10 h soak:** 194 discontinuity flags vs. 0 target (audio continuous and exact in length; 0 drops on app tracks).
 
 ## Documentation

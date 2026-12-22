@@ -40,7 +40,7 @@ Each processing job runs up to nine resumable stages in order (`crates/queue/src
 | `auto` | Sections proposed by the model from extracted items (editable in the draft) |
 | `by-type` | Template mapped from the meeting type chosen before recording |
 | `managed` (default) | Local `llama-server` with a `.gguf` model (`16384` context by default) |
-| `external` | Any local/LAN OpenAI-compatible server; API keys are never sent over plain `http` to remote hosts |
+| `external` | Any OpenAI-compatible server you configure, normally on this machine or your network; a default server elsewhere raises a warning in Settings; API keys are sent over plain `http` only to this machine |
 | `cloud` | Per-meeting opt-in only, never a default or fallback; shows endpoint host and byte count before confirming |
 
 ## On-device models & hardware
@@ -55,6 +55,6 @@ Models are never bundled in the Windows installer. On first run, the 7-step setu
 | LLM runtime | `llama-server` + CUDA 12.4 runtime (`cudart`) | `ggml-org/llama.cpp` release `b12774` | ~750 MB combined zip archives |
 | Language model | Gemma 4 12B Instruct Q4_K_M | `bartowski/gemma-4-12B-it-GGUF` | ~7.7 GB GGUF; or use any compatible local `.gguf` |
 
-- **Hardware baseline:** Verified on Windows 10 build 19045 with an NVIDIA RTX 3080 (12 GB VRAM). Peak VRAM was 8.5 GB on a 2-hour recording and 9.7 GB (9,813 MiB in Stage 8 regression) during 10-hour extraction. Smaller GPUs and CPU-only setups are untested.
-- **Offline operation:** After the Python environment and models are cached locally, recording and processing run completely offline.
+- **Hardware baseline:** Verified on Windows 10 build 19045 with an NVIDIA RTX 3080 (12 GB VRAM). Peak VRAM was 8.5 GB on a 2-hour recording (transcription, speaker separation and vision) and 9.7 GB absolute (9,743 MiB) for the extraction of a 10-hour transcript; the highest peak of any Stage 8 regression step was 9,813 MiB. Smaller GPUs and CPU-only setups are untested.
+- **Offline operation:** After the Python environment and models are cached locally, recording and processing with the managed `llama-server` run completely offline.
 - **Download verification note:** Pinned sizes and SHA-256 digests for `llama.cpp` `b12774`, `cudart`, and `gemma-4-12B-it-Q4_K_M.gguf` in `crates/app/src/downloads.rs` have not yet been verified by a live download; the downloader checks exact size and SHA-256 and fails closed if either differs (see [Installing on Windows](INSTALL.md#downloaded-on-first-run-pinned)).
