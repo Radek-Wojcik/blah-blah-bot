@@ -7,7 +7,7 @@ import { createMockBackend } from "../ipc/mock";
 import type { MockHooks } from "../ipc/mock-publish";
 import type { PublishPlan } from "../ipc/types";
 import { DraftEditor } from "./DraftEditor";
-import { PublishPanel } from "./PublishPanel";
+import { PLAN_DEBOUNCE_MS, PublishPanel } from "./PublishPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -34,6 +34,14 @@ async function flush(rounds = 8) {
       await Promise.resolve();
     });
   }
+}
+
+/** The plan is asked for again once changes have calmed down for PLAN_DEBOUNCE_MS. */
+async function flushPlanDebounce() {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, PLAN_DEBOUNCE_MS + 50));
+  });
+  await flush();
 }
 
 async function waitForOutboxSettled(backend: ReturnType<typeof createMockBackend>, ms = 2000) {
@@ -101,6 +109,7 @@ describe("W8 UI: N-10 unlocked published meetings and N-14 update everywhere", (
       });
     });
     await flush();
+    await flushPlanDebounce();
 
     expect(updateSpy).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Unsent changes");
@@ -500,6 +509,7 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
       );
     });
     await flush();
+    await flushPlanDebounce();
     expect(host.textContent).toContain("Notion token missing");
     const blockedBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
       (x) => x.textContent?.trim() === "Publish",

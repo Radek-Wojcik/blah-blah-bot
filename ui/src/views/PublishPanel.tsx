@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { ExternalLink } from "./ExternalLink";
@@ -52,6 +52,9 @@ import { UpdateConfirmDialog, UpdatePublishedSection } from "./UpdatePublishedSe
  * what was sent: a failed or waiting operation can be retried or cancelled, and cancelling all of
  * them gives the draft back.
  */
+/** How long the plan waits for further changes before it is asked for again. */
+export const PLAN_DEBOUNCE_MS = 300;
+
 export function PublishPanel(props: {
   meetingId: string;
   cycleId: string;
@@ -88,23 +91,58 @@ export function PublishPanel(props: {
   const publishedByOutbox = publishedByOps(allOps);
   const outboxSig = allOps.map((o) => `${o.id}:${o.state}`).join(",");
 
+  // Counts the requests for a plan: only the answer to the latest one is shown, so a slow
+  // earlier answer can never overwrite a newer one.
+  const planRequest = useRef(0);
+  // The shown plan is older than the last change: nothing may be sent from it.
+  const [planStale, setPlanStale] = useState(false);
   const loadPlan = useCallback(() => {
+    planRequest.current += 1;
+    const mine = planRequest.current;
     return backend
       .publishPlan(meetingId)
       .then((p) => {
+        if (mine !== planRequest.current) return;
         setPlanError(null);
         setPlan(p);
+        setPlanStale(false);
       })
       .catch((e) => {
+        if (mine !== planRequest.current) return;
         setPlan(null);
         setPlanError(errorMessage(e));
+        setPlanStale(false);
       });
   }, [backend, meetingId]);
 
-  // The plan follows the draft and outbox transitions (unsent changes, previews).
+  // The plan that came with a command's result is shown only if nothing was asked for or
+  // changed since the command started; otherwise it may be the older one, so ask again.
+  const applyPlan = (p: PublishPlan, startedAt: number) => {
+    if (planRequest.current !== startedAt) {
+      void loadPlan();
+      return;
+    }
+    planRequest.current += 1;
+    setPlanError(null);
+    setPlan(p);
+    setPlanStale(false);
+  };
+
+  // The plan follows the draft and outbox transitions (unsent changes, previews). The first
+  // plan of a meeting is asked for at once; after that a burst of changes (typing in the
+  // draft, operations changing state one after another) asks once, when it has calmed down.
+  const planLoadedFor = useRef<string | null>(null);
   useEffect(() => {
-    void loadPlan();
-  }, [loadPlan, draftVersion, outboxSig]);
+    if (planLoadedFor.current !== meetingId) {
+      planLoadedFor.current = meetingId;
+      void loadPlan();
+      return;
+    }
+    planRequest.current += 1;
+    setPlanStale(true);
+    const timer = setTimeout(() => void loadPlan(), PLAN_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [loadPlan, meetingId, draftVersion, outboxSig]);
 
   // The result of the last update stays until new unsent changes appear. It must not follow
   // `draftVersion`: the editor reloads its view whenever sending starts or ends, which would
@@ -119,9 +157,10 @@ export function PublishPanel(props: {
   const publish = (targets: PublishTargetName[]) => {
     setError(null);
     setBusy(true);
+    const startedAt = planRequest.current;
     backend
       .publishMeeting(meetingId, targets)
-      .then((r) => setPlan(r.plan))
+      .then((r) => applyPlan(r.plan, startedAt))
       .catch((e) => {
         if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
           void loadPlan().then(() => setConfirming("publish"));
@@ -135,10 +174,11 @@ export function PublishPanel(props: {
   const confirmAndPublish = (targets: PublishTargetName[]) => {
     setError(null);
     setBusy(true);
+    const startedAt = planRequest.current;
     backend
       .confirmPublicRepo(cycleId)
       .then(() => backend.publishMeeting(meetingId, targets))
-      .then((r) => setPlan(r.plan))
+      .then((r) => applyPlan(r.plan, startedAt))
       .catch((e) => setError(errorMessage(e)))
       .finally(() => {
         setBusy(false);
@@ -149,10 +189,11 @@ export function PublishPanel(props: {
   const sendMeetingUpdate = () => {
     setError(null);
     setBusy(true);
+    const startedAt = planRequest.current;
     backend
       .publishMeetingUpdate(meetingId)
       .then((r) => {
-        setPlan(r.plan);
+        applyPlan(r.plan, startedAt);
         setLastUpdateResult(r);
         setConfirmingUpdate(false);
       })
@@ -170,11 +211,12 @@ export function PublishPanel(props: {
   const confirmPublicAndUpdate = () => {
     setError(null);
     setBusy(true);
+    const startedAt = planRequest.current;
     backend
       .confirmPublicRepo(cycleId)
       .then(() => backend.publishMeetingUpdate(meetingId))
       .then((r) => {
-        setPlan(r.plan);
+        applyPlan(r.plan, startedAt);
         setLastUpdateResult(r);
       })
       .catch((e) => setError(errorMessage(e)))
@@ -234,7 +276,12 @@ export function PublishPanel(props: {
   // After a partial publication (GitHub done, Discord newly enabled) the rest can still go out.
   const showManualPublish = plan !== null && unsent.length > 0;
   const canPublish =
-    plan !== null && targets.length > 0 && !busy && !hasNewDraft && blockers.length === 0;
+    plan !== null &&
+    !planStale &&
+    targets.length > 0 &&
+    !busy &&
+    !hasNewDraft &&
+    blockers.length === 0;
 
   return (
     <section className="panel quiet publish-panel" aria-label={heading}>
@@ -375,6 +422,7 @@ export function PublishPanel(props: {
           <UpdatePublishedSection
             preview={plan.update}
             busy={busy}
+            stale={planStale}
             sending={sending}
             hasNewDraft={hasNewDraft}
             lastResult={shownUpdateResult}

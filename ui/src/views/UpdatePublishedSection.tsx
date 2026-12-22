@@ -58,16 +58,19 @@ export function UpdateConfirmDialog(props: {
 export function UpdatePublishedSection(props: {
   preview: UpdatePreview;
   busy: boolean;
+  /** The preview is older than the last change. */
+  stale: boolean;
   sending: boolean;
   hasNewDraft: boolean;
   lastResult: MeetingUpdateResult | null;
   onRequestUpdate: () => void;
 }) {
-  const { preview, busy, sending, hasNewDraft, lastResult, onRequestUpdate } = props;
+  const { preview, busy, stale, sending, hasNewDraft, lastResult, onRequestUpdate } = props;
   const nonPublicBlocks = preview.blocks.filter((b) => b.code !== "public_repo_unconfirmed");
   const canUpdate =
     preview.unsentChanges &&
     !busy &&
+    !stale &&
     !sending &&
     !hasNewDraft &&
     preview.busyCode === null &&

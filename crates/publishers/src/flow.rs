@@ -17,10 +17,12 @@
 //! with the code `published`. Queued, failed and cancelled operations, and a commit that only
 //! stayed on this computer (`pushed: false`), leave the draft editable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cycle_store::{Correction, Cycle, DiscordMode, Draft, Topic};
 use store::{
@@ -323,15 +325,11 @@ pub struct Prepared<'a> {
     pub targets: &'a [PublishTarget],
 }
 
-/// What the repository is like, as far as the plan and the check need to know: where issues
-/// go, whether a remote receives the commit, its visibility (asked of GitHub, never
-/// guessed) and whether the user confirmed it.
-pub fn repo_facts(
-    env: &dyn Env,
-    store: &Store,
-    ctx: &RepoContext,
-) -> Result<RepoFacts, StoreError> {
-    let visibility = match &ctx.github {
+/// Asks GitHub for the visibility of the repository of `ctx` (never guessed): the only part
+/// of [`repo_facts`] that uses the network. It takes no [`Store`], so a caller never needs to
+/// hold the database lock while it waits for GitHub.
+pub fn probe_visibility(env: &dyn Env, ctx: &RepoContext) -> RepoVisibility {
+    match &ctx.github {
         Some(g) if ctx.has_remote => {
             let token = env.github_token(&g.api).unwrap_or_default();
             match Github::with_client(env.client(), &g.api, &token) {
@@ -343,7 +341,22 @@ pub fn repo_facts(
         _ if !ctx.has_remote => RepoVisibility::NotPublic,
         // A remote that is not on GitHub cannot be asked.
         _ => RepoVisibility::Unknown,
-    };
+    }
+}
+
+/// Whether [`probe_visibility`] talks to the network for `ctx`.
+pub fn probe_needs_network(ctx: &RepoContext) -> bool {
+    ctx.github.is_some() && ctx.has_remote
+}
+
+/// What the repository is like, as far as the plan and the check need to know: where issues
+/// go, whether a remote receives the commit, its `visibility` (found with
+/// [`probe_visibility`]) and whether the user confirmed it (a database lookup only).
+pub fn repo_facts_with_visibility(
+    store: &Store,
+    ctx: &RepoContext,
+    visibility: RepoVisibility,
+) -> Result<RepoFacts, StoreError> {
     let confirmed = match ctx.repo_key() {
         Some(key) => store.get_repo_confirmation(&key)?.is_some(),
         None => false,
@@ -354,6 +367,114 @@ pub fn repo_facts(
         visibility,
         confirmed,
     })
+}
+
+/// [`probe_visibility`] and [`repo_facts_with_visibility`] in one: for callers that do not
+/// mind holding the store while GitHub answers (tests). The application probes first, without
+/// the lock.
+pub fn repo_facts(
+    env: &dyn Env,
+    store: &Store,
+    ctx: &RepoContext,
+) -> Result<RepoFacts, StoreError> {
+    repo_facts_with_visibility(store, ctx, probe_visibility(env, ctx))
+}
+
+/// How long a probed visibility is trusted.
+pub const VISIBILITY_TTL_MS: i64 = 30_000;
+
+/// A short-lived memory of what GitHub said about the visibility of a repository, so that a
+/// screen that asks for the plan again and again does not ask GitHub each time. The key is the
+/// repository and the token in use (a changed token or a repository linked elsewhere is a
+/// different key). An answer that is `Unknown` is never kept: it may only mean the network was
+/// down. The lock of the map is never held while GitHub is asked.
+pub struct VisibilityCache {
+    ttl_ms: i64,
+    entries: Mutex<HashMap<String, (i64, RepoVisibility)>>,
+}
+
+impl Default for VisibilityCache {
+    fn default() -> Self {
+        Self::with_ttl_ms(VISIBILITY_TTL_MS)
+    }
+}
+
+impl VisibilityCache {
+    pub fn with_ttl_ms(ttl_ms: i64) -> Self {
+        Self {
+            ttl_ms,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, (i64, RepoVisibility)>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn key(env: &dyn Env, ctx: &RepoContext) -> Option<String> {
+        let g = ctx.github.as_ref().filter(|_| ctx.has_remote)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        env.github_token(&g.api).hash(&mut hasher);
+        Some(format!("{}|{:x}", ctx.repo_key()?, hasher.finish()))
+    }
+
+    /// Forgets everything (the publishing targets or a token changed).
+    pub fn invalidate(&self) {
+        self.entries().clear();
+    }
+
+    /// The visibility of the repository: from the memory when it is younger than the TTL,
+    /// otherwise from `probe`, called with no lock held.
+    pub fn visibility(
+        &self,
+        env: &dyn Env,
+        ctx: &RepoContext,
+        probe: impl FnOnce(&dyn Env, &RepoContext) -> RepoVisibility,
+    ) -> RepoVisibility {
+        let Some(key) = Self::key(env, ctx) else {
+            return probe(env, ctx);
+        };
+        let now = env.now_ms();
+        let kept = self
+            .entries()
+            .get(&key)
+            .filter(|(at, _)| now - at < self.ttl_ms)
+            .map(|(_, v)| *v);
+        if let Some(v) = kept {
+            return v;
+        }
+        self.refresh_keyed(key, env, ctx, probe)
+    }
+
+    /// Asks anyway and remembers the answer (the user is about to confirm what is there now).
+    pub fn refresh(
+        &self,
+        env: &dyn Env,
+        ctx: &RepoContext,
+        probe: impl FnOnce(&dyn Env, &RepoContext) -> RepoVisibility,
+    ) -> RepoVisibility {
+        match Self::key(env, ctx) {
+            Some(key) => self.refresh_keyed(key, env, ctx, probe),
+            None => probe(env, ctx),
+        }
+    }
+
+    fn refresh_keyed(
+        &self,
+        key: String,
+        env: &dyn Env,
+        ctx: &RepoContext,
+        probe: impl FnOnce(&dyn Env, &RepoContext) -> RepoVisibility,
+    ) -> RepoVisibility {
+        let found = probe(env, ctx);
+        let mut entries = self.entries();
+        if found == RepoVisibility::Unknown {
+            entries.remove(&key);
+        } else {
+            entries.insert(key, (env.now_ms(), found));
+        }
+        found
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,30 +592,74 @@ fn attach_topics(p: &Prepared<'_>, local: &[Topic], plan: &mut PublishPlan) {
     }
 }
 
-/// What publishing would do, without freezing or queueing anything (the screen that asks
-/// before it does). Asks GitHub for the visibility of the repository.
-pub fn preview(store: &Store, p: &Prepared<'_>) -> Result<PublishPlan, StoreError> {
-    let facts = repo_facts(p.env, store, p.ctx)?;
+/// What the database says that a preview needs (see [`gather_preview`]).
+pub struct PreviewData {
+    pub facts: RepoFacts,
+    existing: Vec<OutboxOp>,
+    existing_refs: Vec<ExternalRef>,
+    speakers_confirmed: bool,
+    locally_done: Vec<String>,
+}
+
+/// The database part of a preview: the only part that needs the store. Takes the visibility
+/// found with [`probe_visibility`] (or from a [`VisibilityCache`]) instead of asking GitHub.
+pub fn gather_preview(
+    store: &Store,
+    p: &Prepared<'_>,
+    visibility: RepoVisibility,
+) -> Result<PreviewData, StoreError> {
+    let facts = repo_facts_with_visibility(store, p.ctx, visibility)?;
     let existing = store.list_ops(Some(p.meeting_id))?;
     let existing_refs = store.list_external_refs(p.meeting_id)?;
-    let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
     let voices = store.list_meeting_voices(p.meeting_id)?;
     let speakers_confirmed =
         store::voices_confirmed_at_threshold(&voices, p.env.speaker_recognition_threshold());
-    let snapshot = SnapshotRef::default();
     let locally_done = locally_done_items(store, &p.ctx.cycle.id, p.meeting_id)?;
+    Ok(PreviewData {
+        facts,
+        existing,
+        existing_refs,
+        speakers_confirmed,
+        locally_done,
+    })
+}
+
+/// The files and git part of a preview (the topics of the repository, `topics.yaml` against
+/// the remote branch): no store, so it runs with the database free.
+pub fn build_preview(p: &Prepared<'_>, data: &PreviewData) -> PublishPlan {
+    let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
+    let snapshot = SnapshotRef::default();
     let mut plan = plan::build(&plan_input(
         p,
-        &facts,
+        &data.facts,
         &snapshot,
-        &existing,
-        &existing_refs,
+        &data.existing,
+        &data.existing_refs,
         &topics,
-        speakers_confirmed,
-        &locally_done,
+        data.speakers_confirmed,
+        &data.locally_done,
     ));
     attach_topics(p, &topics, &mut plan);
-    Ok(plan)
+    plan
+}
+
+/// What publishing would do, without freezing or queueing anything (the screen that asks
+/// before it does), with the visibility of the repository already known. The caller's store is
+/// borrowed for the whole call, files and git included: to leave it free for those, call
+/// [`gather_preview`] and then [`build_preview`].
+pub fn preview_with_visibility(
+    store: &Store,
+    p: &Prepared<'_>,
+    visibility: RepoVisibility,
+) -> Result<PublishPlan, StoreError> {
+    let data = gather_preview(store, p, visibility)?;
+    Ok(build_preview(p, &data))
+}
+
+/// What publishing would do, without freezing or queueing anything (the screen that asks
+/// before it does). Asks GitHub for the visibility of the repository.
+pub fn preview(store: &Store, p: &Prepared<'_>) -> Result<PublishPlan, StoreError> {
+    preview_with_visibility(store, p, probe_visibility(p.env, p.ctx))
 }
 
 /// What a started publication did.
@@ -510,6 +675,15 @@ pub struct Outcome {
 /// and queues. A refused plan leaves nothing behind: no operation, no publication, and a
 /// snapshot made for it is removed.
 pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
+    publish_with_visibility(store, p, probe_visibility(p.env, p.ctx))
+}
+
+/// [`publish`] with the visibility of the repository already known (no HTTP in here).
+pub fn publish_with_visibility(
+    store: &Store,
+    p: &Prepared<'_>,
+    visibility: RepoVisibility,
+) -> Result<Outcome, StartError> {
     let root = p.env.snapshot_root();
     let existing = store.list_ops(Some(p.meeting_id))?;
     let publication = store.get_publication(p.meeting_id)?;
@@ -557,7 +731,7 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
             )
         }
     };
-    let facts = repo_facts(p.env, store, p.ctx)?;
+    let facts = repo_facts_with_visibility(store, p.ctx, visibility)?;
     let existing_refs = store.list_external_refs(p.meeting_id)?;
     let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
     let voices = store.list_meeting_voices(p.meeting_id)?;
@@ -626,6 +800,15 @@ pub fn publish(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
 /// are matched by key or created. When earlier `ExportNotion` operations are already `done`,
 /// fresh keys (`notion:<item>:r2`, `r3`, ...) are queued so the dispatcher runs them again.
 pub fn reexport_notion(store: &Store, p: &Prepared<'_>) -> Result<Outcome, StartError> {
+    reexport_notion_with_visibility(store, p, probe_visibility(p.env, p.ctx))
+}
+
+/// [`reexport_notion`] with the visibility of the repository already known.
+pub fn reexport_notion_with_visibility(
+    store: &Store,
+    p: &Prepared<'_>,
+    visibility: RepoVisibility,
+) -> Result<Outcome, StartError> {
     let root = p.env.snapshot_root();
     let existing = store.list_ops(Some(p.meeting_id))?;
     let existing_refs = store.list_external_refs(p.meeting_id)?;
@@ -666,7 +849,7 @@ pub fn reexport_notion(store: &Store, p: &Prepared<'_>) -> Result<Outcome, Start
             )
         }
     };
-    let facts = repo_facts(p.env, store, p.ctx)?;
+    let facts = repo_facts_with_visibility(store, p.ctx, visibility)?;
     let topics = p.ctx.repo.load_topics(&p.ctx.cycle.id).unwrap_or_default();
     let mut input = plan_input(
         p,
@@ -832,7 +1015,18 @@ pub fn preview_correction(
     store: &Store,
     p: &PreparedCorrection<'_>,
 ) -> Result<CorrectionPlan, StoreError> {
-    let facts = repo_facts(env, store, p.ctx)?;
+    preview_correction_with_visibility(env, store, p, probe_visibility(env, p.ctx))
+}
+
+/// [`preview_correction`] with the visibility of the repository already known (database
+/// reads and a pure plan only).
+pub fn preview_correction_with_visibility(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedCorrection<'_>,
+    visibility: RepoVisibility,
+) -> Result<CorrectionPlan, StoreError> {
+    let facts = repo_facts_with_visibility(store, p.ctx, visibility)?;
     let existing = store.list_ops(Some(p.meeting_id))?;
     let in_repository = meeting_in_repository(store, p.meeting_id, &existing)?;
     let discord_post_exists = meeting_has_discord_post(store, p.meeting_id, &existing)?;
@@ -862,7 +1056,17 @@ pub fn publish_correction(
     store: &Store,
     p: &PreparedCorrection<'_>,
 ) -> Result<CorrectionOutcome, StartError> {
-    let plan = preview_correction(env, store, p)?;
+    publish_correction_with_visibility(env, store, p, probe_visibility(env, p.ctx))
+}
+
+/// [`publish_correction`] with the visibility of the repository already known.
+pub fn publish_correction_with_visibility(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedCorrection<'_>,
+    visibility: RepoVisibility,
+) -> Result<CorrectionOutcome, StartError> {
+    let plan = preview_correction_with_visibility(env, store, p, visibility)?;
     if plan.is_blocked() {
         return Err(StartError::Blocked(plan.blocks.clone()));
     }
@@ -881,10 +1085,20 @@ pub fn confirm_public_repo(
     env: &dyn Env,
     ctx: &RepoContext,
 ) -> Result<(RepoVisibility, usize), StoreError> {
+    confirm_public_repo_with_visibility(store, env, ctx, probe_visibility(env, ctx))
+}
+
+/// [`confirm_public_repo`] with the visibility just found by the caller (database only).
+pub fn confirm_public_repo_with_visibility(
+    store: &Store,
+    env: &dyn Env,
+    ctx: &RepoContext,
+    visibility: RepoVisibility,
+) -> Result<(RepoVisibility, usize), StoreError> {
     let Some(key) = ctx.repo_key() else {
         return Ok((RepoVisibility::NotPublic, 0));
     };
-    let facts = repo_facts(env, store, ctx)?;
+    let facts = repo_facts_with_visibility(store, ctx, visibility)?;
     store.confirm_repo(&key, facts.visibility.as_str(), env.now_ms())?;
     let mut released = 0;
     for op in store.list_ops(None)? {
@@ -948,22 +1162,20 @@ struct UpdateBaseline {
     original_snapshot: String,
 }
 
+/// Reads the files of the baseline of an update (no store: `publication` is its row).
 fn load_update_baseline(
     env: &dyn Env,
-    store: &Store,
-    meeting_id: &str,
+    publication: Option<Publication>,
     existing: &[OutboxOp],
-) -> Result<Option<UpdateBaseline>, StoreError> {
-    let Some(pub_row) = store.get_publication(meeting_id)? else {
-        return Ok(None);
-    };
+) -> Option<UpdateBaseline> {
+    let pub_row = publication?;
     let root = env.snapshot_root();
     let orig_dir = root.join(&pub_row.snapshot_dir);
     let Ok(orig_draft_text) = fs::read_to_string(orig_dir.join("meeting.json")) else {
-        return Ok(None);
+        return None;
     };
     let Ok(orig_draft) = Draft::from_json_str(&orig_draft_text) else {
-        return Ok(None);
+        return None;
     };
     let orig_report = fs::read_to_string(orig_dir.join("report.md")).unwrap_or_default();
     let original_date = orig_draft.date.clone();
@@ -983,21 +1195,71 @@ fn load_update_baseline(
                 report = text;
             }
         }
-        return Ok(Some(UpdateBaseline {
+        return Some(UpdateBaseline {
             draft,
             report,
             original_date,
             original_snapshot,
-        }));
+        });
     }
 
     let report = legacy.map(|(_, r)| r).unwrap_or(orig_report);
-    Ok(Some(UpdateBaseline {
+    Some(UpdateBaseline {
         draft: orig_draft,
         report,
         original_date,
         original_snapshot,
-    }))
+    })
+}
+
+/// What the database says that a meeting update preview needs (see [`gather_update`]).
+pub struct UpdateData {
+    existing: Vec<OutboxOp>,
+    publication: Option<Publication>,
+    existing_refs: Vec<ExternalRef>,
+    in_repository: bool,
+    locally_done: Vec<String>,
+}
+
+/// The database part of a meeting update preview: the only part that needs the store.
+pub fn gather_update(
+    store: &Store,
+    p: &PreparedMeetingUpdate<'_>,
+) -> Result<UpdateData, StoreError> {
+    let existing = store.list_ops(Some(p.meeting_id))?;
+    let publication = store.get_publication(p.meeting_id)?;
+    let existing_refs = store.list_external_refs(p.meeting_id)?;
+    let in_repository = meeting_in_repository(store, p.meeting_id, &existing)?;
+    let locally_done = locally_done_items(store, &p.ctx.cycle.id, p.meeting_id)?;
+    Ok(UpdateData {
+        existing,
+        publication,
+        existing_refs,
+        in_repository,
+        locally_done,
+    })
+}
+
+/// The files part of a meeting update preview (the snapshots on disk) and the plan: no store.
+/// `Ok(None)`-like `None` when no publication snapshot exists on disk.
+pub fn build_update_preview(
+    env: &dyn Env,
+    p: &PreparedMeetingUpdate<'_>,
+    facts: &RepoFacts,
+    data: UpdateData,
+) -> Option<UpdatePlan> {
+    let baseline = load_update_baseline(env, data.publication, &data.existing)?;
+    Some(build_update_plan(
+        env,
+        p,
+        facts,
+        &data.existing,
+        &data.existing_refs,
+        &baseline,
+        data.in_repository,
+        &data.locally_done,
+        "",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,31 +1316,17 @@ fn build_update_plan(
 }
 
 /// What updating a published meeting would do, reusing pre-fetched repository facts.
-/// Returns `Ok(None)` when no publication snapshot exists on disk.
+/// Returns `Ok(None)` when no publication snapshot exists on disk. Reads the snapshot files
+/// with the store in hand: the application uses [`gather_update`] and [`build_update_preview`]
+/// to read them with the database free.
 pub fn preview_meeting_update_with_facts(
     env: &dyn Env,
     store: &Store,
     p: &PreparedMeetingUpdate<'_>,
     facts: &RepoFacts,
 ) -> Result<Option<UpdatePlan>, StoreError> {
-    let existing = store.list_ops(Some(p.meeting_id))?;
-    let Some(baseline) = load_update_baseline(env, store, p.meeting_id, &existing)? else {
-        return Ok(None);
-    };
-    let existing_refs = store.list_external_refs(p.meeting_id)?;
-    let in_repository = meeting_in_repository(store, p.meeting_id, &existing)?;
-    let locally_done = locally_done_items(store, &p.ctx.cycle.id, p.meeting_id)?;
-    Ok(Some(build_update_plan(
-        env,
-        p,
-        facts,
-        &existing,
-        &existing_refs,
-        &baseline,
-        in_repository,
-        &locally_done,
-        "",
-    )))
+    let data = gather_update(store, p)?;
+    Ok(build_update_preview(env, p, facts, data))
 }
 
 /// What updating a published meeting would do, without freezing or queueing anything.
@@ -1099,6 +1347,16 @@ pub fn publish_meeting_update(
     store: &Store,
     p: &PreparedMeetingUpdate<'_>,
 ) -> Result<UpdateOutcome, UpdateError> {
+    publish_meeting_update_with_visibility(env, store, p, probe_visibility(env, p.ctx))
+}
+
+/// [`publish_meeting_update`] with the visibility of the repository already known.
+pub fn publish_meeting_update_with_visibility(
+    env: &dyn Env,
+    store: &Store,
+    p: &PreparedMeetingUpdate<'_>,
+    visibility: RepoVisibility,
+) -> Result<UpdateOutcome, UpdateError> {
     let existing = store
         .list_ops(Some(p.meeting_id))
         .map_err(StartError::Store)?;
@@ -1108,12 +1366,13 @@ pub fn publish_meeting_update(
         Err(BusyReason::PublicationInProgress) => return Err(UpdateError::PublicationInProgress),
         Err(BusyReason::Sending) => return Err(UpdateError::Sending),
     }
-    let baseline = load_update_baseline(env, store, p.meeting_id, &existing)
-        .map_err(StartError::Store)?
-        .ok_or_else(|| {
-            StartError::Files("the publication snapshot of the meeting is missing".into())
-        })?;
-    let facts = repo_facts(env, store, p.ctx).map_err(StartError::Store)?;
+    let publication = store
+        .get_publication(p.meeting_id)
+        .map_err(StartError::Store)?;
+    let baseline = load_update_baseline(env, publication, &existing).ok_or_else(|| {
+        StartError::Files("the publication snapshot of the meeting is missing".into())
+    })?;
+    let facts = repo_facts_with_visibility(store, p.ctx, visibility).map_err(StartError::Store)?;
     let existing_refs = store
         .list_external_refs(p.meeting_id)
         .map_err(StartError::Store)?;

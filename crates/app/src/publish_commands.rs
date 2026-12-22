@@ -377,8 +377,11 @@ pub fn cancel_outbox_op(state: State<'_, AppState>, id: i64) -> IpcResult<Outbox
 
 /// Open and done tasks of a cycle as the last read of its GitHub issues has them.
 #[tauri::command]
-pub fn cycle_tasks(state: State<'_, AppState>, cycle_id: String) -> IpcResult<CycleTasksDto> {
-    state.publishing().cycle_tasks(&cycle_id)
+pub async fn cycle_tasks(state: State<'_, AppState>, cycle_id: String) -> IpcResult<CycleTasksDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.cycle_tasks(&cycle_id))
+        .await
+        .map_err(join_error)?
 }
 
 // ----- corrections to a published meeting -------------------------------------------------
