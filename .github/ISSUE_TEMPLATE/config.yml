@@ -1,1 +1,8 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability (private report)
+    url: https://github.com/Radek-Wojcik/blah-blah-bot/security/advisories/new
+    about: Do not open a public issue for security reports. Submit them privately through GitHub Security Advisories.
+  - name: Troubleshooting guide
+    url: https://github.com/Radek-Wojcik/blah-blah-bot/blob/main/docs/TROUBLESHOOTING.md
+    about: Check common error codes, setup steps, and recovery instructions before filing a bug.

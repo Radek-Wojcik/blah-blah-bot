@@ -2,6 +2,20 @@ name: Feature request
 description: Suggest an improvement
 labels: [enhancement]
 body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the application does this relate to?
+      options:
+        - Recorder / Audio capture
+        - Processing & local models
+        - Speakers & voice profiles
+        - Projects & draft editor
+        - Publishing (GitHub / Discord / Notion)
+        - Browser extension
+        - Installer & first-run setup
+        - Documentation / Other
   - type: textarea
     id: problem
     attributes:
@@ -13,9 +27,15 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
+      description: Describe the behavior or workflow you would like to see.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Optional mockups, examples, or references. Avoid real meeting data or secrets.
