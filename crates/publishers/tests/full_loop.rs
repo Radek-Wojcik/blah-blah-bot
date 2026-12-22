@@ -580,3 +580,28 @@ fn a_superseded_update_that_may_have_been_pushed_does_not_count_as_a_hand_edit()
     assert_eq!(meeting_json_result(&lab, "report-update:2"), "updated");
     assert!(lab.remote_show(MEETING_JSON).contains("2026-12-04"));
 }
+
+#[test]
+fn a_version_of_an_earlier_update_is_replaced_even_when_that_update_did_not_write_it() {
+    let (lab, mut draft) = published_tasks();
+    let original = lab.remote_show(MEETING_JSON);
+    lab.colleague_pushes("edit", &[(MEETING_JSON, "{}\n")]);
+    draft.items[0].due = Some("2026-11-27".into());
+    let first = update(&lab, &draft);
+    lab.run_until_settled(5);
+    assert_eq!(meeting_json_result(&lab, "report-update:1"), "kept_foreign");
+
+    // The repository ends up with the version of that update, which is the application's own.
+    let snapshot = lab
+        .env
+        .snapshot_root()
+        .join(first.snapshot_dir.unwrap())
+        .join("meeting.json");
+    let version = std::fs::read_to_string(snapshot).unwrap();
+    assert_ne!(version, original);
+    lab.colleague_pushes("restore", &[(MEETING_JSON, &version)]);
+    draft.items[0].due = Some("2026-12-04".into());
+    update(&lab, &draft);
+    lab.run_until_settled(5);
+    assert_eq!(meeting_json_result(&lab, "report-update:2"), "updated");
+}

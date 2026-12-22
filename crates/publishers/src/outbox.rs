@@ -1199,9 +1199,9 @@ impl Dispatcher {
     }
 
     /// Every `meeting.json` the application wrote, or may have written, to the folder of the
-    /// meeting of `op`: the publication itself and the updates before this one. An update that
-    /// is not recorded as done counts too, because its push may have arrived while the answer
-    /// was lost (or the application stopped) before it was superseded.
+    /// meeting of `op`: the publication itself and the updates before this one, whatever their
+    /// outcome. All of these snapshots are the application's own content, and a push may have
+    /// arrived while its answer was lost.
     fn known_meeting_json(
         &self,
         op: &OutboxOp,
@@ -1223,21 +1223,7 @@ impl Dispatcher {
             let Ok(earlier) = serde_json::from_str::<ReportUpdatePayload>(&other.payload) else {
                 continue;
             };
-            let wrote = if other.state == OpState::Done {
-                other
-                    .result
-                    .as_deref()
-                    .and_then(|r| serde_json::from_str::<Value>(r).ok())
-                    .is_some_and(|r| {
-                        matches!(
-                            r.get("meeting_json").and_then(Value::as_str),
-                            Some("updated" | "unchanged")
-                        )
-                    })
-            } else {
-                true
-            };
-            if earlier.meeting_json && earlier.seq < p.seq && wrote {
+            if earlier.meeting_json && earlier.seq < p.seq {
                 snapshots.extend(earlier.snapshot);
             }
         }

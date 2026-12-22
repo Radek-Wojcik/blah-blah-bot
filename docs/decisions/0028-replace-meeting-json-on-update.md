@@ -12,7 +12,7 @@
 - Files written for people (`report.md`, `transcript.md`, images, report updates, correction notes) are still only added.
 - Correction notes still change no existing file.
 - The update is one commit: the new report file and the new `meeting.json`.
-- A file the application did not write is never overwritten. The file on the remote is replaced only when it equals the original publication snapshot or the snapshot of an earlier update. An update that was superseded before it was recorded as done counts too, because its push may have arrived while the answer was lost. The check is repeated on every tip a push is built on.
+- A file the application did not write is never overwritten. The file on the remote is replaced only when it equals the original publication snapshot or the snapshot of an earlier update. Every earlier update counts, whatever its outcome: its snapshot is content the application wrote, and its push may have arrived while the answer was lost. The check is repeated on every tip a push is built on.
 - A deleted `meeting.json` or meeting folder is not recreated as data; the report update is still added.
 - The result of the operation names what happened: `updated`, `unchanged`, `kept_foreign` or `missing`.
 - Meetings corrected earlier are not rewritten; their file is brought up to date with their next update.
