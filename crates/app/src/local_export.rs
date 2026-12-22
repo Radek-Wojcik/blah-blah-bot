@@ -2043,23 +2043,8 @@ pub fn save_meeting_note_as_from_snapshot(
             queue::draft::filter_tasks_from_draft(&mut draft);
         }
         let located = crate::cycles::locate(repos, &draft.cycle)?;
-        let mut render_people = located
-            .as_ref()
-            .and_then(|l| l.entry.cycle.as_ref().map(|c| c.participants.clone()))
-            .unwrap_or_default();
-        for p in &snap.participants {
-            if !render_people
-                .iter()
-                .any(|existing| existing.id == p.id || existing.name == p.name)
-            {
-                render_people.push(cycle_store::Participant {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    github: None,
-                    discord: None,
-                });
-            }
-        }
+        let base = draft_commands::participants_of(located.as_ref());
+        let render_people = draft_commands::render_participants(&base, &snap.participants, &draft);
         let body = cycle_store::Template::builtin_default().body;
         let opts = cycle_store::RenderOptions::default();
         queue::draft::render_report_with(&draft, &render_people, &body, draft.language, &opts)
@@ -3129,5 +3114,62 @@ mod tests {
             .unwrap();
         let written = fs::read_to_string(&target).unwrap();
         assert_eq!(written, "# Custom Edited Report\n\nSaved by user.\n");
+    }
+
+    #[test]
+    fn save_meeting_note_as_leaves_out_unrelated_voice_profiles() {
+        let dir = test_tmp::TestDir::new("save-note-participants");
+        let store = Store::open_in_memory().unwrap();
+        seed_meeting(&store, "m-np", None);
+        store
+            .create_participant("p-test", "ddddd", 1_700_000_000_000)
+            .unwrap();
+        store
+            .create_participant("p-guest", "Elena Guest", 1_700_000_000_000)
+            .unwrap();
+        let meeting_dir = dir.path().join("m-np");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+        let draft = serde_json::json!({
+            "version": 1,
+            "meeting_id": "m-np",
+            "meeting_type": null,
+            "template": null,
+            "cycle": "general",
+            "date": "2026-11-16",
+            "language": "en",
+            "mode": "fixed",
+            "short_title": "Sync",
+            "summary": "Quick sync.",
+            "sections": [],
+            "items": [{
+                "id": "i001",
+                "type": "task",
+                "text": "Send follow-up notes",
+                "assignee": "p-guest",
+                "assignees": ["p-guest"],
+                "due": null,
+                "certainty": { "assignee": "stated", "due": "unknown" },
+                "section": null,
+                "relates_to": null,
+                "source": null,
+                "edited": false
+            }],
+            "status_proposals": [],
+            "warnings": []
+        });
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::to_string_pretty(&draft).unwrap(),
+        )
+        .unwrap();
+
+        let target = dir.path().join("note.md");
+        let snap = collect_export_snapshot(&store, "m-np").unwrap();
+        save_meeting_note_as_from_snapshot(&[], &snap, &meeting_dir, &target.to_string_lossy())
+            .unwrap();
+        let written = fs::read_to_string(&target).unwrap();
+        assert!(written.contains("Elena Guest"), "{written}");
+        assert!(!written.contains("p-guest"), "{written}");
+        assert!(!written.contains("ddddd"), "{written}");
     }
 }
