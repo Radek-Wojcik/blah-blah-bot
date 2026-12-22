@@ -1704,15 +1704,7 @@ fn skipped(key: &str, message: impl Into<String>, hint: impl Into<String>) -> Se
 
 fn worker_env_item(p: &Probe) -> SetupItem {
     let key = KEY_WORKER_ENV;
-    if p.env_working {
-        return item(
-            key,
-            ItemState::Working,
-            CODE_WORKER_ENV,
-            "The processing environment is being prepared.",
-            "Wait until it finishes; the first run downloads several GB.",
-        );
-    }
+    // First: a set-up run that updates an environment is both.
     if p.env_updating {
         return item(
             key,
@@ -1720,6 +1712,15 @@ fn worker_env_item(p: &Probe) -> SetupItem {
             CODE_WORKER_ENV,
             "The processing environment is being updated.",
             "Processing waits for it.",
+        );
+    }
+    if p.env_working {
+        return item(
+            key,
+            ItemState::Working,
+            CODE_WORKER_ENV,
+            "The processing environment is being prepared.",
+            "Wait until it finishes; the first run downloads several GB.",
         );
     }
     if let Err(problem) = &p.uv {
@@ -1785,12 +1786,10 @@ fn model_item(p: &Probe, key: &str, name: &str, hint_missing: &str) -> SetupItem
         );
     }
     match &p.models {
-        None if p.env_updating => item(
+        None if p.env_updating => skipped(
             key,
-            ItemState::Working,
-            CODE_MODEL_MISSING,
             format!("{name} is checked again after the environment update."),
-            "Wait until the update finishes.",
+            "",
         ),
         None if p.models_working => item(
             key,
@@ -1826,6 +1825,12 @@ fn hf_token_item(p: &Probe) -> SetupItem {
         .is_some_and(|m| m.get("diarization").copied().unwrap_or(false));
     if p.hf_token_set {
         ok(KEY_HF_TOKEN, "A Hugging Face token is stored.")
+    } else if p.models.is_none() && p.env_updating {
+        skipped(
+            KEY_HF_TOKEN,
+            "Whether a Hugging Face token is needed is checked after the environment update.",
+            "",
+        )
     } else if diarization_cached {
         skipped(
             KEY_HF_TOKEN,
@@ -1996,12 +2001,10 @@ fn vision_item(s: &ProcessingSettings, p: &Probe) -> SetupItem {
         Some(m) if m.get("vision").copied().unwrap_or(false) => {
             ok(KEY_VISION, "The screenshot model is downloaded.")
         }
-        None if p.env_updating => item(
+        None if p.env_updating => skipped(
             KEY_VISION,
-            ItemState::Working,
-            CODE_VISION,
             "The screenshot model is checked again after the environment update.",
-            "Wait until the update finishes.",
+            "",
         ),
         Some(_) => item(
             KEY_VISION,
@@ -2254,11 +2257,7 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     out
 }
 
-/// Per-request HTTP timeout passed to `uv` so large wheels (e.g. PyTorch CUDA) and cold
-/// connections do not fail prematurely at `uv`'s 30 s default.
-pub const UV_HTTP_TIMEOUT_SECS: &str = "300";
-/// Number of in-process retries `uv` itself performs on transient HTTP failures.
-pub const UV_HTTP_RETRIES: &str = "5";
+pub use queue::environment::{UV_HTTP_RETRIES, UV_HTTP_TIMEOUT_SECS};
 /// Total attempts of `uv sync` on transient network or file-lock failures before surfacing an error.
 pub const UV_SYNC_MAX_ATTEMPTS: usize = 4;
 /// Backoff delays between automatic `uv sync` retry attempts.
@@ -2783,7 +2782,7 @@ fn run_uv_capture(
         if started.elapsed() > timeout {
             kill_tree(&mut child);
             return Err(UvCaptureFailure {
-                reason: "the dry run took too long".to_string(),
+                reason: "uv took too long".to_string(),
                 exit_code: None,
                 elapsed: started.elapsed(),
                 lines,
@@ -2806,7 +2805,7 @@ fn run_uv_capture(
         }))
     } else {
         Err(UvCaptureFailure {
-            reason: format!("the dry run exited with status {exit_code:?}"),
+            reason: format!("uv exited with status {exit_code:?}"),
             exit_code,
             elapsed,
             lines,
@@ -2886,7 +2885,12 @@ pub fn run_uv_sync_with_dirs(
             Ok(None) => return Ok(UvSyncOutcome::Cancelled),
             Err(fail) => {
                 let (_, last) = first_and_last_sanitized(&fail.lines);
-                let error = format!("could not download Python: {}", last.join(" | "));
+                let detail = if last.is_empty() {
+                    sanitize_diag_line(&fail.reason)
+                } else {
+                    last.join(" | ")
+                };
+                let error = format!("could not download Python: {detail}");
                 diag.append(&format!("python-install failed {error}"));
                 return Err(error);
             }
@@ -4543,7 +4547,7 @@ mod tests {
     }
 
     #[test]
-    fn an_outdated_environment_is_ok_and_an_updating_one_is_working_not_missing() {
+    fn an_outdated_environment_is_ok_and_an_update_reports_no_missing_model() {
         let s = ProcessingSettings::default();
         let mut p = Probe::empty();
         p.uv = Ok(PathBuf::from("uv"));
@@ -4555,11 +4559,51 @@ mod tests {
         assert_eq!(item.code, Some(CODE_ENV_OUTDATED));
         p.env_ready = false;
         p.env_updating = true;
+        // A set-up run doing the update is "updating", not a first run.
+        p.env_working = true;
+        let s = ProcessingSettings {
+            describe_screenshots: true,
+            skip_screenshot_analysis: false,
+            ..s
+        };
         let status = build_status(&s, &p);
-        for key in [KEY_WORKER_ENV, KEY_MODEL_WHISPER, KEY_MODEL_DIARIZATION] {
-            let item = status.items.iter().find(|i| i.key == key).unwrap();
-            assert_eq!(item.state, ItemState::Working, "{key}");
+        let item = |key: &str| status.items.iter().find(|i| i.key == key).unwrap();
+        assert_eq!(item(KEY_WORKER_ENV).state, ItemState::Working);
+        assert!(item(KEY_WORKER_ENV).message.contains("being updated"));
+        for key in [
+            KEY_MODEL_WHISPER,
+            KEY_MODEL_DIARIZATION,
+            KEY_HF_TOKEN,
+            KEY_VISION,
+        ] {
+            assert_eq!(item(key).state, ItemState::Skipped, "{key}");
         }
+    }
+
+    #[test]
+    fn a_setup_update_without_python_keeps_the_environment_ready_and_says_why() {
+        let d = scratch("offline-update");
+        let env = d.path().join("env");
+        fs::create_dir_all(env.join("Scripts")).unwrap();
+        fs::write(env.join("pyvenv.cfg"), "home = x").unwrap();
+        fs::write(env.join("Scripts").join("python.exe"), "x").unwrap();
+        let error = run_uv_sync_with_dirs(
+            &d.path().join("no-uv-here"),
+            d.path(),
+            &env,
+            &d.path().join("cache"),
+            Some(&d.path().join("uv-python")),
+            true,
+            None,
+            &Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("could not download Python: uv could not be started"),
+            "{error}"
+        );
+        assert!(env_ready(&env));
     }
 
     #[test]

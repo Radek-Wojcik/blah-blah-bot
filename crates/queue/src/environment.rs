@@ -16,6 +16,28 @@ use std::time::Duration;
 pub const IN_USE_MESSAGE: &str = "the Python environment is in use by another program; close it \
      or restart the application, then try again";
 
+/// Network settings of the `uv` commands that download: a slow connection gets time and retries.
+pub const UV_HTTP_TIMEOUT_SECS: &str = "300";
+pub const UV_HTTP_RETRIES: &str = "5";
+
+/// Removes inherited settings that would stop a download, hide the output or colour it (the
+/// output is matched as text), and sets the network settings.
+pub fn set_uv_defaults(cmd: &mut Command) {
+    for key in [
+        "UV_OFFLINE",
+        "UV_NO_CACHE",
+        "UV_QUIET",
+        "UV_NO_PROGRESS",
+        "UV_PROJECT",
+        "FORCE_COLOR",
+        "CLICOLOR_FORCE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("UV_HTTP_TIMEOUT", UV_HTTP_TIMEOUT_SECS)
+        .env("UV_HTTP_RETRIES", UV_HTTP_RETRIES);
+}
+
 /// Sets which Python a `uv` command may use. With `managed` the environment is built only from
 /// the CPython that `uv` manages: an interpreter installed on the machine (for example from the
 /// Microsoft Store) makes Windows list the worker outside the application, and `uv` replaces an
@@ -140,18 +162,14 @@ pub fn python_install_command(
     cache_dir: Option<&Path>,
 ) -> Command {
     let mut cmd = Command::new(uv);
-    cmd.args([
-        "python",
-        "install",
-        "--no-bin",
-        "--no-registry",
-        "--project",
-    ])
-    .arg(worker_dir)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(["python", "install", "--color", "never", "--no-progress"])
+        .args(["--no-bin", "--no-registry", "--project"])
+        .arg(worker_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     set_python_preference(&mut cmd, true);
+    set_uv_defaults(&mut cmd);
     if let Some(dir) = python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", dir);
     }
@@ -164,6 +182,20 @@ pub fn python_install_command(
         cmd.creation_flags(0x0800_0000);
     }
     cmd
+}
+
+/// Runs `look` (which reads the state of the environment, `updating` telling whether a sync is
+/// changing it). A sync that ends meanwhile would leave a half-old answer, so it is looked at
+/// once more. Returns the answer and whether an update is still running.
+pub fn settled<T>(mut updating: impl FnMut() -> bool, mut look: impl FnMut() -> T) -> (T, bool) {
+    let before = updating();
+    let seen = look();
+    let after = updating();
+    if before && !after {
+        let again = look();
+        return (again, updating());
+    }
+    (seen, after)
 }
 
 /// How often a waiting caller looks at its cancel flag.
@@ -347,6 +379,48 @@ mod tests {
         let next = env_lock(env).exclusive(None).unwrap();
         assert!(!env_updating(env));
         drop(next);
+    }
+
+    #[test]
+    fn python_install_takes_the_project_pin_and_ignores_inherited_settings() {
+        let cmd = python_install_command(
+            Path::new("uv"),
+            Path::new("worker"),
+            Some(Path::new("py")),
+            Some(Path::new("cache")),
+        );
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            args.join(" "),
+            "python install --color never --no-progress --no-bin --no-registry --project worker"
+        );
+        for removed in ["UV_OFFLINE", "FORCE_COLOR", "CLICOLOR_FORCE", "UV_PYTHON"] {
+            assert_eq!(env_of(&cmd, removed), Some(None), "{removed}");
+        }
+        assert_eq!(
+            env_of(&cmd, "UV_HTTP_TIMEOUT"),
+            Some(Some(UV_HTTP_TIMEOUT_SECS.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_sync_ending_during_a_look_is_looked_at_again() {
+        for (answers, looks, still) in [
+            (vec![false, false], 1, false),
+            (vec![true, true], 1, true),
+            (vec![true, false, false], 2, false),
+        ] {
+            let mut answers = answers.into_iter();
+            let mut count = 0;
+            let (seen, updating) = settled(
+                || answers.next().unwrap(),
+                || {
+                    count += 1;
+                    count
+                },
+            );
+            assert_eq!((seen, updating), (looks, still));
+        }
     }
 
     #[test]

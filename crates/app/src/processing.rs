@@ -2591,14 +2591,18 @@ impl Processing {
     // ----- models
 
     pub fn model_status(&self) -> IpcResult<Vec<ModelStatus>> {
-        let probe = worker::model_cache_status(&self.worker_config());
-        let updating = queue::environment::env_updating(&self.env_dir);
+        let cfg = self.worker_config();
+        let (probe, updating) = queue::environment::settled(
+            || queue::environment::env_updating(&self.env_dir),
+            || worker::model_cache_status(&cfg).ok(),
+        );
         let mut last = self
             .model_states
             .lock()
             .map_err(|_| IpcError::new("internal", "model state lock poisoned"))?;
-        let states = model_states_of(probe.ok(), updating, &mut last);
-        Ok(build_model_statuses(&states))
+        let states = model_states_of(probe, updating, &mut last);
+        // Nothing known yet: no list at all rather than a guess of "missing" or "downloaded".
+        Ok(states.map_or_else(Vec::new, |s| build_model_statuses(&s)))
     }
 
     pub fn download_models(self: &Arc<Self>, keys: Vec<String>) -> IpcResult<()> {
@@ -2739,26 +2743,22 @@ impl Processing {
     }
 }
 
-/// The model states to show for a status check (`None`: it could not run). While the
-/// environment is updated that says nothing about the models: the last known states are kept,
-/// and without any the models count as present (the job checks them itself).
+/// The model states to show for a status check (`probe` is `None` when it could not run). While
+/// the environment is updated that says nothing about the models: the last known states are
+/// kept, and without any the answer is `None` (unknown).
 fn model_states_of(
     probe: Option<Vec<(String, ModelCacheState)>>,
     updating: bool,
     last: &mut HashMap<String, ModelCacheState>,
-) -> HashMap<String, ModelCacheState> {
+) -> Option<HashMap<String, ModelCacheState>> {
     match probe {
         Some(v) => {
             *last = v.into_iter().collect();
-            last.clone()
+            Some(last.clone())
         }
-        None if updating && !last.is_empty() => last.clone(),
-        None if updating => MODEL_INFO
-            .iter()
-            .map(|(key, _, _)| ((*key).to_string(), ModelCacheState::Ready))
-            .collect(),
+        None if updating => (!last.is_empty()).then(|| last.clone()),
         // Without an environment nothing can be checked yet: report missing.
-        None => HashMap::new(),
+        None => Some(HashMap::new()),
     }
 }
 
@@ -3848,15 +3848,14 @@ mod tests {
     }
 
     #[test]
-    fn a_model_check_during_an_update_never_reports_missing_models() {
+    fn a_model_check_during_an_update_guesses_nothing() {
         let mut last = HashMap::new();
-        let unknown = model_states_of(None, true, &mut last);
-        assert!(build_model_statuses(&unknown).iter().all(|m| m.cached));
+        assert_eq!(model_states_of(None, true, &mut last), None);
         let checked = vec![("whisper-turbo".to_string(), ModelCacheState::Ready)];
         model_states_of(Some(checked), false, &mut last);
-        let kept = model_states_of(None, true, &mut last);
+        let kept = model_states_of(None, true, &mut last).unwrap();
         assert_eq!(kept.len(), 1);
-        assert!(model_states_of(None, false, &mut last).is_empty());
+        assert!(model_states_of(None, false, &mut last).unwrap().is_empty());
     }
 
     #[test]

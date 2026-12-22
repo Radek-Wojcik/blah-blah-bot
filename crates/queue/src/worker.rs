@@ -714,7 +714,7 @@ fn run_step_with_idle_retry(
 
 fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
     let mut cmd = Command::new(&cfg.uv);
-    cmd.args(["sync", "--frozen", "--project"])
+    cmd.args(["sync", "--frozen", "--color", "never", "--project"])
         .arg(&cfg.worker_dir)
         .env("UV_PROJECT_ENVIRONMENT", &cfg.env_dir)
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -728,6 +728,7 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
         cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
     set_python_preference(&mut cmd, cfg.managed_python);
+    environment::set_uv_defaults(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -954,7 +955,9 @@ fn run_sync(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<SyncRun, RunError> {
+    // Only stderr is read: an unread stdout pipe could fill up and block `uv`.
     let mut child = cmd
+        .stdout(Stdio::null())
         .spawn()
         .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
     // The child runs briefly unattached; a crash of the app in that window is accepted.
@@ -2095,7 +2098,7 @@ mod tests {
         assert!(environment::env_ready(&cfg.env_dir));
         let seen = calls(&dir);
         assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(seen[1].starts_with("python install --no-bin --no-registry"));
+        assert!(seen[1].starts_with("python install --color never"));
         // The next run tries again, and it stays reported as outdated.
         ensure_environment(&cfg).unwrap();
         assert_eq!(calls(&dir).len(), 4);
@@ -2114,6 +2117,12 @@ mod tests {
             env_of(&ensure_environment_command(&cfg), "UV_PYTHON_DOWNLOADS"),
             Some(None)
         );
+        // The output is matched as text: no inherited colour or offline switch.
+        let check = environment_check_command(&cfg);
+        assert!(check.get_args().any(|a| a == "never"));
+        for removed in ["FORCE_COLOR", "CLICOLOR_FORCE", "UV_OFFLINE"] {
+            assert_eq!(env_of(&check, removed), Some(None), "{removed}");
+        }
         let dir = crate::test_util::TestDir::new("env-replace");
         let mut cfg = python_cfg(dir.join("env"));
         make_env(&cfg.env_dir);

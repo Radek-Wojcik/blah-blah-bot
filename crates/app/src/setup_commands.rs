@@ -53,22 +53,28 @@ fn gather_with(
             "no worker folder was found next to the application",
         ))
     };
-    let env_ready = setup::env_ready(p.env_dir());
     let env_working = p.env_busy().load(Ordering::SeqCst);
     let models_working = p.models_busy();
     let models_active_keys = p.models_active_keys();
     let llama_working = p.llama_busy().load(Ordering::SeqCst);
     let llm_working = p.llm_busy().load(Ordering::SeqCst);
 
-    let models = (probe_models
-        && env_ready
-        && uv.is_ok()
-        && worker_dir.is_ok()
-        && !env_working
-        && !models_working)
-        .then(|| worker::model_status(&cfg).ok())
-        .flatten()
-        .map(|v| v.into_iter().collect::<HashMap<_, _>>());
+    let ((env_ready, models), env_updating) = queue::environment::settled(
+        || queue::environment::env_updating(p.env_dir()),
+        || {
+            let env_ready = setup::env_ready(p.env_dir());
+            let models = (probe_models
+                && env_ready
+                && uv.is_ok()
+                && worker_dir.is_ok()
+                && !env_working
+                && !models_working)
+                .then(|| worker::model_status(&cfg).ok())
+                .flatten()
+                .map(|v| v.into_iter().collect::<HashMap<_, _>>());
+            (env_ready, models)
+        },
+    );
 
     let llama = setup::resolve_llama(&s.llama_server_path, &env);
     let llama_version = match (&llama, probe_llama && !llama_working) {
@@ -92,8 +98,7 @@ fn gather_with(
         worker_dir,
         env_ready,
         env_working,
-        // Read after the model check: a check refused by a sync must not count as missing.
-        env_updating: queue::environment::env_updating(p.env_dir()),
+        env_updating,
         env_outdated: false,
         models,
         models_working,
