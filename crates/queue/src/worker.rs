@@ -353,6 +353,37 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Whether `BBB_WORKER_ENV_DIR` names a shared environment (development and end-to-end tests).
+pub fn shared_worker_env_configured() -> bool {
+    std::env::var_os("BBB_WORKER_ENV_DIR").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+/// Sets which Python every `uv` command of the application may use. The environment of the
+/// application is built only from the CPython that `uv` manages in `python_dir`: an interpreter
+/// installed on the machine (for example from the Microsoft Store) makes Windows list the worker
+/// outside the application. `uv` replaces an environment built from another interpreter. A shared
+/// environment, or one without such a folder (tests), is left as it is.
+pub fn set_python_preference(cmd: &mut Command, python_dir: Option<&Path>) {
+    apply_python_preference(cmd, python_dir.is_some() && !shared_worker_env_configured());
+}
+
+fn apply_python_preference(cmd: &mut Command, managed: bool) {
+    // Inherited settings must not override the choice made here.
+    for key in [
+        "UV_NO_MANAGED_PYTHON",
+        "UV_PYTHON_PREFERENCE",
+        "UV_PYTHON",
+        "UV_PYTHON_DOWNLOADS",
+    ] {
+        cmd.env_remove(key);
+    }
+    if managed {
+        cmd.env("UV_MANAGED_PYTHON", "1");
+    } else {
+        cmd.env_remove("UV_MANAGED_PYTHON");
+    }
+}
+
 fn command(cfg: &WorkerConfig, args: &[&str]) -> Command {
     command_with(cfg, None, args)
 }
@@ -390,6 +421,7 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
     if let Some(python_dir) = &cfg.uv_python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
+    set_python_preference(&mut cmd, cfg.uv_python_dir.as_deref());
     if let Some(dir) = &cfg.models_dir {
         cmd.env("BBB_MODELS_DIR", dir);
     }
@@ -721,6 +753,7 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
     if let Some(python_dir) = &cfg.uv_python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
     }
+    set_python_preference(&mut cmd, cfg.uv_python_dir.as_deref());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -912,11 +945,21 @@ pub fn parse_model_states(
     }
 }
 
+/// The command that asks the worker which models are cached. It has a short time limit, so it
+/// must not replace an existing environment (that downloads gigabytes and would be cut off half
+/// way); the next job or set-up run does that.
+fn model_status_command(cfg: &WorkerConfig) -> Command {
+    command(cfg, &["run", "--frozen"]).tap(|c| {
+        if cfg.env_dir.join("pyvenv.cfg").is_file() {
+            c.env_remove("UV_MANAGED_PYTHON");
+        }
+        c.args(["python", "-m", "bbb_worker", "models", "--status"]);
+    })
+}
+
 /// Which models are cached: `(key, cached)` pairs.
 pub fn model_status(cfg: &WorkerConfig) -> Result<Vec<(String, bool)>, RunError> {
-    let cmd = command(cfg, &["run", "--frozen"]).tap(|c| {
-        c.args(["python", "-m", "bbb_worker", "models", "--status"]);
-    });
+    let cmd = model_status_command(cfg);
     let mut out = Vec::new();
     run_process(cmd, Duration::from_secs(120), |ev| {
         if let WorkerEvent::Models { cached, .. } = ev {
@@ -931,9 +974,7 @@ pub fn model_status(cfg: &WorkerConfig) -> Result<Vec<(String, bool)>, RunError>
 
 /// Cache state (`ready`, `older`, `missing`) for each model known to the worker.
 pub fn model_cache_status(cfg: &WorkerConfig) -> Result<Vec<(String, ModelCacheState)>, RunError> {
-    let cmd = command(cfg, &["run", "--frozen"]).tap(|c| {
-        c.args(["python", "-m", "bbb_worker", "models", "--status"]);
-    });
+    let cmd = model_status_command(cfg);
     let mut out = Vec::new();
     run_process(cmd, Duration::from_secs(120), |ev| {
         if let WorkerEvent::Models { cached, states } = ev {
@@ -1693,6 +1734,95 @@ mod tests {
         assert_eq!(
             with_store_confirmation(&JobOptions::default(), Some(&ok)),
             JobOptions::default()
+        );
+    }
+
+    fn env_of(cmd: &Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+            .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+    }
+
+    fn python_cfg(env_dir: PathBuf) -> WorkerConfig {
+        WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: "worker".into(),
+            env_dir,
+            uv_cache_dir: None,
+            uv_python_dir: Some("uv-python".into()),
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            llm_api_key: None,
+            step_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// The expected `UV_MANAGED_PYTHON` of an application command; the test run itself may use
+    /// a shared environment.
+    fn managed_value() -> Option<Option<String>> {
+        Some((!shared_worker_env_configured()).then(|| "1".to_string()))
+    }
+
+    #[test]
+    fn every_uv_command_prefers_managed_python() {
+        let cfg = python_cfg("env".into());
+        let step = step_command(
+            None,
+            &cfg,
+            Path::new("m.json"),
+            Path::new("dir"),
+            &JobOptions::default(),
+            "asr",
+        );
+        for cmd in [
+            ensure_environment_command(&cfg),
+            ensure_models_command(&cfg, &["whisper-turbo"]),
+            step,
+        ] {
+            assert_eq!(env_of(&cmd, "UV_MANAGED_PYTHON"), managed_value());
+            for removed in [
+                "UV_NO_MANAGED_PYTHON",
+                "UV_PYTHON_PREFERENCE",
+                "UV_PYTHON",
+                "UV_PYTHON_DOWNLOADS",
+            ] {
+                assert_eq!(env_of(&cmd, removed), Some(None), "{removed}");
+            }
+        }
+    }
+
+    #[test]
+    fn python_preference_is_forced_only_for_the_application_environment() {
+        let mut cmd = Command::new("uv");
+        apply_python_preference(&mut cmd, true);
+        assert_eq!(
+            env_of(&cmd, "UV_MANAGED_PYTHON"),
+            Some(Some("1".to_string()))
+        );
+        apply_python_preference(&mut cmd, false);
+        assert_eq!(env_of(&cmd, "UV_MANAGED_PYTHON"), Some(None));
+
+        // Without the managed Python folder of the application nothing is forced.
+        let mut cfg = python_cfg("env".into());
+        cfg.uv_python_dir = None;
+        let sync = ensure_environment_command(&cfg);
+        assert_eq!(env_of(&sync, "UV_MANAGED_PYTHON"), Some(None));
+    }
+
+    #[test]
+    fn model_status_probe_keeps_an_existing_environment() {
+        let dir = crate::test_util::TestDir::new("worker-probe");
+        let cfg = python_cfg(dir.join("env"));
+        assert_eq!(
+            env_of(&model_status_command(&cfg), "UV_MANAGED_PYTHON"),
+            managed_value()
+        );
+        std::fs::create_dir_all(&cfg.env_dir).unwrap();
+        std::fs::write(cfg.env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        assert_eq!(
+            env_of(&model_status_command(&cfg), "UV_MANAGED_PYTHON"),
+            Some(None)
         );
     }
 

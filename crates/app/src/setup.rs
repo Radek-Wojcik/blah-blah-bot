@@ -2614,9 +2614,8 @@ fn uv_sync_command(
         .env_remove("UV_NO_PROGRESS")
         .env_remove("FORCE_COLOR")
         .env_remove("CLICOLOR_FORCE")
-        // Inherited settings that would break a first-run sync or the dry-run output parsing.
-        .env_remove("UV_PYTHON")
-        .env_remove("UV_PYTHON_DOWNLOADS")
+        // Inherited settings that would break a first-run sync or the dry-run output parsing
+        // (the ones that choose the interpreter are handled by `set_python_preference`).
         .env_remove("UV_NO_SYNC")
         .env_remove("UV_SYSTEM_PYTHON")
         .env_remove("UV_VERBOSE")
@@ -2633,6 +2632,7 @@ fn uv_sync_command(
     if let Some(py_dir) = python_dir {
         cmd.env("UV_PYTHON_INSTALL_DIR", py_dir);
     }
+    queue::worker::set_python_preference(&mut cmd, python_dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -4372,7 +4372,15 @@ mod tests {
             env_of("PYTHONDONTWRITEBYTECODE"),
             Some(Some("1".to_string()))
         );
+        assert_eq!(
+            env_of("UV_MANAGED_PYTHON"),
+            Some((!queue::worker::shared_worker_env_configured()).then(|| "1".to_string()))
+        );
         for removed in [
+            "UV_NO_MANAGED_PYTHON",
+            "UV_PYTHON_PREFERENCE",
+            "UV_PYTHON",
+            "UV_PYTHON_DOWNLOADS",
             "UV_NO_CACHE",
             "UV_QUIET",
             "UV_OFFLINE",
