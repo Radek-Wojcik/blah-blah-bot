@@ -66,11 +66,11 @@ Source: Hugging Face model metadata and model cards. ADR 0012 expected permissiv
 | pyannote community-1 | CC-BY-4.0, gated | `cc-by-4.0`, gated (automatic approval), gate form asks for a use case. The card itself is only readable after login, so the exact citation text could not be read. | Match. `NOTICE` carries a generic CC-BY attribution; compare it with the card text after login before 1.0. |
 | Qwen3-VL-8B-Instruct and its GGUF repository | Apache-2.0 | Apache-2.0 | Match. |
 | Qwen3-14B | Apache-2.0 | Apache-2.0, `LICENSE` file present | Match. |
-| Gemma 4 12B instruction-tuned | Apache-2.0 | Metadata and card: Apache-2.0 | Match with a caveat. The repository has no `LICENSE` file, and the license link on the card (`ai.google.dev/gemma/docs/gemma_4_license`) redirects to `gemma.ai`, a domain that cannot be confirmed as Google's. The page there shows the standard Apache-2.0 text. Confirm on Google's own site before 1.0. The Q4_K_M GGUF is a third-party conversion chosen by the user. |
+| Gemma 4 12B instruction-tuned | Apache-2.0 | Metadata and card: Apache-2.0 | Match with a caveat. The repository has no `LICENSE` file, and the license link on the card (`ai.google.dev/gemma/docs/gemma_4_license`) redirects to `gemma.ai`, a domain that cannot be confirmed as Google's. The page there shows the standard Apache-2.0 text. Confirm on Google's own site before 1.0. The Q4_K_M GGUF is a third-party conversion, downloaded on first run from `bartowski/gemma-4-12B-it-GGUF` or supplied by the user. |
 | Parakeet-TDT-0.6B-v3 | CC-BY-4.0 | CC-BY-4.0, "governing terms" in the card | Match. Used for benchmarks only. |
 | Mistral-Nemo-Instruct-2407 | Apache-2.0 | Apache-2.0 | Match. Not a candidate. |
 | Chatterbox (test tooling) | MIT | MIT | Match. |
-| llama.cpp | MIT | MIT (GitHub) | Match. The user installs it; the installer does not carry it. |
+| llama.cpp | MIT | MIT (GitHub) | Match. Downloaded on first run or supplied by the user; the installer does not carry it. |
 | uv | MIT OR Apache-2.0 | GitHub reports Apache-2.0 for the repository; the project is dual-licensed | Match. |
 
 Bielik 11B v3, Llama, DiariZen, Coqui XTTS and MMS-TTS stay excluded (reasons in `NOTICE` and ADR 0012).
@@ -78,4 +78,4 @@ Bielik 11B v3, Llama, DiariZen, Coqui XTTS and MMS-TTS stay excluded (reasons in
 ## Not run
 
 - `cargo about` and the `third-party-licenses.html` for the installer resources: not installed, not generated. `NOTICE` carries the direct dependencies and the per-license summary; the per-crate list is produced by `scripts/audit-deps.ps1` into `target/audit/rust-licenses.txt`.
-- Local `cargo deny` / `cargo audit`: CI job `audit` runs `cargo-deny` against `deny.toml` on every push and pull request; local runs without `cargo-deny` installed fall back to querying osv.dev.
+- Local `cargo deny` / `cargo audit`: CI job `audit` runs `cargo-deny` against `deny.toml` on every pull request and on pushes to `main` and `stage/**`; local runs without `cargo-deny` installed fall back to querying osv.dev.

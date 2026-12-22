@@ -379,9 +379,9 @@ flowchart LR
 - [x] Tasks appear in a Notion database without duplicates on re-export (tested against a fake Notion server: `crates/publishers/tests/integrations.rs`, `ui/tests/publish.spec.ts`)
 - [x] Participants can be mapped by searching server members (tested against a fake Discord bot server: `crates/publishers/src/discord_bot/tests.rs`, `ui/tests/publish.spec.ts`)
 - [x] Published Discord message can be updated after a correction (tested against a fake Discord bot server: `crates/publishers/tests/integrations.rs`, `ui/tests/publish.spec.ts`)
-- [x] Merged into v1.0.0 (no separate v0.8.0 tag)
+- [ ] Released as part of v1.0.0 (merged into the 1.0.0 release branch; no separate v0.8.0 release; v1.0.0 tag not yet pushed)
 
-**Status.** Implemented and merged directly into v1.0.0 (no separate v0.8.0 release). Tasks 1 to 4 are covered by unit, integration, and mock UI tests against fake servers ([ADR 0023](decisions/0023-discord-bot-and-notion-export.md)). Open: manual verification against a real Notion workspace and a real Discord server.
+**Status.** Implemented and merged into the 1.0.0 release branch (no separate v0.8.0 release). Tasks 1 to 4 are covered by unit, integration, and mock UI tests against fake servers ([ADR 0023](decisions/0023-discord-bot-and-notion-export.md)). Open: manual verification against a real Notion workspace and a real Discord server.
 
 **Demo and visuals.** Screenshots: Notion mapping screen, Discord thread (demo data).
 

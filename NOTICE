@@ -141,7 +141,8 @@ Qwen3-VL-8B-Instruct, screenshot description (Qwen3VL-8B-Instruct-Q4_K_M.gguf an
     mmproj-Qwen3VL-8B-Instruct-F16.gguf from Qwen/Qwen3-VL-8B-Instruct-GGUF)
     Apache-2.0, Copyright Alibaba Cloud. https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF
 Gemma 4 12B instruction-tuned (google/gemma-4-12B-it), default language model, used as a
-    GGUF file (Q4_K_M) that the user chooses
+    GGUF file (Q4_K_M) that is downloaded on first run from
+    bartowski/gemma-4-12B-it-GGUF (a third-party conversion) or supplied by the user
     Apache-2.0 as stated on the model card (Copyright Google). The repository carries no
     LICENSE file, and the license link on the card redirects to a page that is not hosted by
     Google; see docs/DEPENDENCY-AUDIT.md. GGUF conversions are third-party files with their

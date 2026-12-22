@@ -8,7 +8,7 @@ vulnerability, see `SECURITY.md`.
 
 Reviewed:
 
-- The 1.0.0 codebase (`main` with Stages 5, 6 and 7 merged): the desktop application (Tauri
+- The 1.0.0 codebase (the 1.0.0 release branch with Stages 5, 6 and 7 merged): the desktop application (Tauri
   shell, IPC commands, settings, secrets, GitHub OAuth device flow in `github_connect.rs`,
   pinned first-run downloads in `downloads.rs`), the Rust crates (`queue`, `cycle-store`,
   `store`, `recorder`, `bridge`, `publishers` including GitHub, Discord webhook/bot and
@@ -44,7 +44,7 @@ already controls a repository, a model repository or the user's account.
 
 ## Findings
 
-Status values: **fixed** (verified in `main`), **partially fixed** (mitigated in part, with the
+Status values: **fixed** (verified in the 1.0.0 release branch), **partially fixed** (mitigated in part, with the
 remainder noted), **accepted** (with the reason), **open** (not yet fixed).
 
 | ID | Severity | Area | Finding | Status |
@@ -58,7 +58,7 @@ remainder noted), **accepted** (with the reason), **open** (not yet fixed).
 | F07 | Low | Stage 5 & 7 UI | UI links took their address from API responses without a scheme check. Fix: Stage 5 and Stage 7 UI links (`CorrectionsPanel` including Discord thread URLs, `CycleTasks`, `PublishPanel`, `StatusProposals`, `DiscordInviteBox`, `ConnectorsTab`, `GithubConnect`, `MeetingDetail`, `ProjectDetail`) are checked via `safeHttpUrl`/`safeHttpsUrl`/`isSafeHttpUrl` and rendered through `ExternalLink` (`normalizeExternalUrl`), and the Rust `open_external_url` command re-validates `http://`/`https://` via `validate_external_url`. | fixed |
 | F08 | Low | Stage 5 shell | The stage 5 content security policy lacked the hardening directives of the release branch. Fix: kept the hardened CSP (`base-uri 'none'; form-action 'none'; object-src 'none'`, tightened `connect-src`) across the merge. | fixed |
 | F09 | Low | App | A stored `llama-server` or `uv` path that failed validation was still started. Fix: a path that fails the check is not returned for starting; a test covers it. | fixed |
-| F10 | Low | App | Without a bundled `uv`, the first `uv.exe` on the `PATH` is used. Fix: installer builds (`scripts/build-installer.ps1`) bundle a pinned, SHA256-verified `bin/uv.exe` (`0.11.15`), enforced at build time by `crates/app/bundle_guard.rs` (`BBB_INSTALLER_BUILD=1`), and `resolve_uv` prefers `<resources>/bin/uv.exe` before falling back to `PATH` (development builds only). | fixed (installer builds) |
+| F10 | Low | App | Without a bundled `uv`, the first `uv.exe` on the `PATH` is used. Fix: installer builds (`scripts/build-installer.ps1`) bundle a pinned, SHA256-verified `bin/uv.exe` (`0.11.15`), enforced at build time by `crates/app/bundle_guard.rs` (`BBB_INSTALLER_BUILD=1`), and `resolve_uv` uses the configured path, then `<resources>/bin/uv.exe`, then `PATH`. Installer builds always carry the bundled file, so `PATH` is reached only if it is missing or in builds without the bundle. | fixed (installer builds) |
 | F11 | Low | App | A repository folder or recordings folder could be a network (UNC) or relative path. Fix: both must be absolute and on a local drive when they are set; tests cover UNC, device-namespace and relative paths. Values saved by earlier versions are not changed. | fixed |
 | F12 | Low | App, worker | A failed stage was logged at error level with the worker's message, which can quote meeting content. Fix: the log keeps the stage and the length of the message; the full text stays in the job record. The worker's schema messages no longer quote the offending value; a test covers it. | fixed |
 | F13 | Low | CI | The release workflow kept the workflow token in the checkout. Fix: checkouts in both workflows do not persist credentials; the release workflow has no default permissions and gives its one job `contents: write`, used only by the last step. | fixed |
@@ -71,7 +71,7 @@ remainder noted), **accepted** (with the reason), **open** (not yet fixed).
 | F20 | Info | Cycle store | Identifiers could be Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`). Fix: `is_identifier`, `Cycle::semantic_issues` and `repo_path_problem` now reject them case-insensitively; unit tests cover cycle IDs, participant IDs, template names and paths. | fixed |
 | F21 | Info | Stage 5 secrets | A `cred:` reference can name a secret stored for another cycle. | accepted for now (needs the user's approval of the plan, which names the channel) |
 | F22 | Info | Stage 6 | An empty allow-list accepted any browser extension origin for pairing, and `conn.rs` checked `<= 64` alphanumeric chars. Fix: `conn::request_allowed` now fails closed on empty `allowed_ids` and enforces 32-char `[a-p]`, `ServerConfig::default()` pins `EXTENSION_ID`, and `BridgeSettings::validate()` rejects empty `allowed_extension_ids`; unit tests cover it. | fixed |
-| F23 | Info | App | Development overrides through environment variables in release builds. Fix (partial): `BBB_WORKER_DIR` is now ignored in release builds (`cfg!(debug_assertions)` in `processing.rs`), and `BBB_LOG` clamps HTTP client tracing in release builds (`F16`). Other overrides (`BBB_DATA_DIR`, `BBB_DEMO`, `BBB_WORKER_ENV_DIR`, `BBB_LLAMA_SERVER`, `BBB_MODELS_DIR`, `BBB_VISION_DIR`, `BBB_GITHUB_CLIENT_ID`) remain active in release builds for tests and explicit user overrides. | partially fixed |
+| F23 | Info | App | Development overrides through environment variables in release builds. Fix (partial): `BBB_WORKER_DIR` is now ignored in release builds (`cfg!(debug_assertions)` in `processing.rs`), and `BBB_LOG` clamps HTTP client tracing in release builds (`F16`). Other overrides (including `BBB_DATA_DIR`, `BBB_DEMO`, `BBB_WORKER_ENV_DIR`, `BBB_LLAMA_SERVER`, `BBB_MODELS_DIR`, `BBB_VISION_DIR`, `BBB_GITHUB_CLIENT_ID`) remain active in release builds for tests and explicit user overrides. | partially fixed |
 
 Checks of the preliminary findings of the release plan: the settings path validation, the
 external API key rule, the content security policy and the pinned `uv` download were
