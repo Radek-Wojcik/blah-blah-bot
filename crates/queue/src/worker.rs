@@ -826,6 +826,30 @@ fn ensure_environment_with_timeout(
     let Some(_exclusive) = lock.exclusive(Some(cancel)) else {
         return Ok(false);
     };
+    let was_ready = environment::env_ready(&cfg.env_dir);
+    _exclusive.set_updating_ready(was_ready);
+    if cfg.managed_python && was_ready {
+        // Without the interpreter (offline) the working environment is not touched.
+        let install = environment::python_install_command(
+            &cfg.uv,
+            &cfg.worker_dir,
+            cfg.uv_python_dir.as_deref(),
+            cfg.uv_cache_dir.as_deref(),
+        );
+        let failure = match run_sync(cfg, install, cancel, timeout) {
+            Ok(SyncRun::Ok) => None,
+            Ok(SyncRun::Cancelled) => return Ok(false),
+            Ok(SyncRun::Failed(tail)) => Some(tail),
+            Err(e) => Some(e.message),
+        };
+        if let Some(error) = failure {
+            tracing::warn!(
+                %error,
+                "Python could not be downloaded; using the current environment for now"
+            );
+            return Ok(true);
+        }
+    }
     // Stays until a sync succeeds: a stopped or failed one leaves the environment not ready.
     environment::mark_sync_started(&cfg.env_dir);
     let mut retries = IN_USE_BACKOFF.iter();
@@ -861,10 +885,11 @@ fn ensure_environment_with_timeout(
 }
 
 /// Fails unless the environment can be used as it is. For callers that must not wait or start a
-/// long rebuild (voice enrollment runs while the database is locked).
-pub fn require_current_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
+/// long rebuild (voice enrollment runs while the database is locked). Hold the returned guard
+/// while using the environment.
+pub fn require_current_environment(cfg: &WorkerConfig) -> Result<environment::EnvGuard, RunError> {
     let lock = environment::env_lock(&cfg.env_dir);
-    let _shared = lock.try_shared().ok_or_else(environment_busy)?;
+    let shared = lock.try_shared().ok_or_else(environment_busy)?;
     let current = environment::env_ready(&cfg.env_dir)
         && matches!(
             run_sync(
@@ -876,11 +901,12 @@ pub fn require_current_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
             SyncRun::Ok
         );
     if current {
-        Ok(())
+        Ok(shared)
     } else {
         Err(RunError::new(
-            "the processing environment has to be prepared or updated first; process a meeting \
-             or run the environment setup, then try again",
+            "the processing environment has to be prepared or updated first; use \"Update \
+             environment\" or \"Prepare environment\" in the setup, or process a meeting, then \
+             try again",
         ))
     }
 }
@@ -892,8 +918,27 @@ fn environment_busy() -> RunError {
 /// `uv sync --check`: succeeds only when a sync would change nothing. It changes nothing itself.
 fn environment_check_command(cfg: &WorkerConfig) -> Command {
     let mut cmd = ensure_environment_command(cfg);
-    cmd.arg("--check");
+    cmd.arg("--check").env("UV_PYTHON_DOWNLOADS", "never");
     cmd
+}
+
+/// Whether a ready environment would be changed by the next sync (an older interpreter or lock
+/// file). `false` while that cannot be told.
+pub fn environment_outdated(cfg: &WorkerConfig) -> bool {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let Some(_shared) = lock.try_shared() else {
+        return false;
+    };
+    environment::env_ready(&cfg.env_dir)
+        && matches!(
+            run_sync(
+                cfg,
+                environment_check_command(cfg),
+                &AtomicBool::new(false),
+                ENV_CHECK_TIMEOUT,
+            ),
+            Ok(SyncRun::Failed(_))
+        )
 }
 
 enum SyncRun {
@@ -917,16 +962,20 @@ fn run_sync(
     let stderr = child.stderr.take();
     let err_tail = std::thread::spawn(move || {
         let mut tail = std::collections::VecDeque::new();
+        // Only `--check` says "Would ..."; it can exit with 0 although it would replace.
+        let mut replaces = false;
         if let Some(stderr) = stderr {
             // Read bytes: the system error text may not be UTF-8.
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 if tail.len() == 8 {
                     tail.pop_front();
                 }
-                tail.push_back(String::from_utf8_lossy(&line).trim_end().to_string());
+                let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                replaces |= line.starts_with("Would replace project environment");
+                tail.push_back(line);
             }
         }
-        tail.into_iter().collect::<Vec<_>>().join(" | ")
+        (tail.into_iter().collect::<Vec<_>>().join(" | "), replaces)
     });
     let status = match wait_cancellable(&mut child, cancel, timeout)? {
         WaitOutcome::Exited(status) => status,
@@ -940,8 +989,8 @@ fn run_sync(
     if cancel.load(Ordering::SeqCst) {
         return Ok(SyncRun::Cancelled);
     }
-    let tail = err_tail.join().unwrap_or_default();
-    Ok(if status.success() {
+    let (tail, replaces) = err_tail.join().unwrap_or_default();
+    Ok(if status.success() && !replaces {
         SyncRun::Ok
     } else {
         SyncRun::Failed(tail)
@@ -1170,6 +1219,16 @@ pub fn run_step_cancellable(
         serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
     )
     .map_err(|e| RunError::new(e.to_string()))?;
+
+    // The environment must not be replaced under a running step.
+    let lock = environment::env_lock(&cfg.env_dir);
+    let _env = match launcher {
+        Some(_) => None,
+        None => match lock.shared(cancel) {
+            Some(guard) => Some(guard),
+            None => return Ok(false),
+        },
+    };
 
     run_step_with_idle_retry(
         || step_command(launcher, cfg, &manifest_path, &meeting_dir, options, step),
@@ -1485,7 +1544,8 @@ pub fn run_enroll(
     run_enroll_with(None, cfg, req, on_event)
 }
 
-/// [`run_enroll`] with an optional replacement launcher for tests.
+/// [`run_enroll`] with an optional replacement launcher for tests. The caller holds the
+/// environment (see [`require_current_environment`]).
 pub fn run_enroll_with(
     launcher: Option<&Launcher>,
     cfg: &WorkerConfig,
@@ -1523,9 +1583,6 @@ pub fn run_enroll_with(
     )
     .map_err(|e| RunError::new(e.to_string()))?;
 
-    let _env = environment::env_lock(&cfg.env_dir)
-        .try_shared()
-        .ok_or_else(environment_busy)?;
     let cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
@@ -1927,7 +1984,12 @@ mod tests {
         let dir = crate::test_util::TestDir::new("env-interrupted");
         let mut cfg = python_cfg(dir.join("env"));
         make_env(&cfg.env_dir);
-        cfg.uv = fake_uv(&dir, "exit /b 2", "exit 2");
+        // The interpreter is there, the sync itself stops.
+        cfg.uv = fake_uv(
+            &dir,
+            "if \"%1\"==\"python\" exit /b 0\r\nexit /b 2",
+            "case \"$*\" in python*) exit 0;; *) exit 2;; esac",
+        );
         let never = AtomicBool::new(false);
         assert!(ensure_environment_cancellable(&cfg, &never).is_err());
         assert!(!environment::env_ready(&cfg.env_dir));
@@ -1944,7 +2006,7 @@ mod tests {
         // Ready and current: only the check, which changes nothing.
         std::fs::remove_file(dir.join("calls.txt")).unwrap();
         ensure_environment(&cfg).unwrap();
-        require_current_environment(&cfg).unwrap();
+        drop(require_current_environment(&cfg).unwrap());
         assert!(calls(&dir).iter().all(|c| c.contains("--check")));
     }
 
@@ -1981,6 +2043,86 @@ mod tests {
         drop(running);
         worker.join().unwrap().unwrap();
         assert_eq!(calls(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_step_waits_for_a_rebuild_and_can_be_cancelled_meanwhile() {
+        let dir = crate::test_util::TestDir::new("env-step");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        let sync = environment::env_lock(&cfg.env_dir).exclusive(None).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let step = {
+            let (cfg, cancel, root) = (cfg.clone(), cancel.clone(), dir.to_path_buf());
+            std::thread::spawn(move || {
+                run_step_cancellable(
+                    None,
+                    &cfg,
+                    &details(),
+                    &[],
+                    &root,
+                    &JobOptions::default(),
+                    "asr",
+                    Some(&cancel),
+                    |_| {},
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(calls(&dir).is_empty(), "started during a rebuild");
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!step.join().unwrap().unwrap());
+        assert!(calls(&dir).is_empty());
+        drop(sync);
+    }
+
+    /// A `uv` whose check reports an outdated environment and whose Python download fails.
+    fn offline_uv(dir: &Path) -> PathBuf {
+        fake_uv(
+            dir,
+            "if \"%1\"==\"python\" exit /b 2\r\necho %* | findstr /C:--check >nul && exit /b 1\r\nexit /b 0",
+            "case \"$*\" in python*) exit 2;; *--check*) exit 1;; esac",
+        )
+    }
+
+    #[test]
+    fn without_the_interpreter_a_ready_environment_stays_usable() {
+        let dir = crate::test_util::TestDir::new("env-offline");
+        let mut cfg = python_cfg(dir.join("env"));
+        make_env(&cfg.env_dir);
+        cfg.uv = offline_uv(&dir);
+        ensure_environment(&cfg).unwrap();
+        assert!(environment::env_ready(&cfg.env_dir));
+        let seen = calls(&dir);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].starts_with("python install --no-bin --no-registry"));
+        // The next run tries again, and it stays reported as outdated.
+        ensure_environment(&cfg).unwrap();
+        assert_eq!(calls(&dir).len(), 4);
+        assert!(environment_outdated(&cfg));
+        assert!(require_current_environment(&cfg).is_err());
+    }
+
+    #[test]
+    fn the_check_never_downloads_and_a_replacement_is_outdated_despite_exit_0() {
+        let cfg = python_cfg("env".into());
+        assert_eq!(
+            env_of(&environment_check_command(&cfg), "UV_PYTHON_DOWNLOADS"),
+            Some(Some("never".to_string()))
+        );
+        assert_eq!(
+            env_of(&ensure_environment_command(&cfg), "UV_PYTHON_DOWNLOADS"),
+            Some(None)
+        );
+        let dir = crate::test_util::TestDir::new("env-replace");
+        let mut cfg = python_cfg(dir.join("env"));
+        make_env(&cfg.env_dir);
+        cfg.uv = fake_uv(
+            &dir,
+            "echo Would replace project environment at: x 1>&2\r\nexit /b 0",
+            "echo 'Would replace project environment at: x' >&2",
+        );
+        assert!(environment_outdated(&cfg));
     }
 
     #[test]

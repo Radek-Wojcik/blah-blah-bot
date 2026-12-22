@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -92,6 +92,8 @@ struct LockState {
     exclusive: bool,
     /// New shared holders wait while a sync is waiting, so that it gets its turn.
     exclusive_waiting: usize,
+    /// The running sync changes an environment that was ready before it.
+    updating_ready: bool,
 }
 
 /// The lock of one environment folder.
@@ -115,6 +117,53 @@ pub fn env_lock(env_dir: &Path) -> Arc<EnvLock> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     locks.entry(env_dir.to_path_buf()).or_default().clone()
+}
+
+/// Whether a sync is running or waiting to change an environment that is (or was, before the
+/// sync) ready. Work that would wait for it can be accepted meanwhile.
+pub fn env_updating(env_dir: &Path) -> bool {
+    let lock = env_lock(env_dir);
+    let (syncing, was_ready) = {
+        let s = lock.state();
+        (s.exclusive || s.exclusive_waiting > 0, s.updating_ready)
+    };
+    syncing && (was_ready || env_ready(env_dir))
+}
+
+/// `uv python install` for the interpreter the worker project asks for. It is run before an
+/// environment is replaced, so that nothing is removed while the interpreter cannot be had.
+/// It adds no command to the `PATH` and no registry entry.
+pub fn python_install_command(
+    uv: &Path,
+    worker_dir: &Path,
+    python_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(uv);
+    cmd.args([
+        "python",
+        "install",
+        "--no-bin",
+        "--no-registry",
+        "--project",
+    ])
+    .arg(worker_dir)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    set_python_preference(&mut cmd, true);
+    if let Some(dir) = python_dir {
+        cmd.env("UV_PYTHON_INSTALL_DIR", dir);
+    }
+    if let Some(dir) = cache_dir {
+        cmd.env("UV_CACHE_DIR", dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 /// How often a waiting caller looks at its cancel flag.
@@ -181,11 +230,21 @@ impl EnvLock {
     }
 }
 
+impl EnvGuard {
+    /// Told by a sync (exclusive holder) whether the environment it changes was ready.
+    pub fn set_updating_ready(&self, ready: bool) {
+        if self.exclusive {
+            self.lock.state().updating_ready = ready;
+        }
+    }
+}
+
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         let mut s = self.lock.state();
         if self.exclusive {
             s.exclusive = false;
+            s.updating_ready = false;
         } else {
             s.shared -= 1;
         }
@@ -273,6 +332,21 @@ mod tests {
         assert!(!environment_in_use(
             "failed to remove directory: (os error 145)"
         ));
+    }
+
+    #[test]
+    fn an_update_of_a_ready_environment_is_reported_until_the_sync_ends() {
+        let env = Path::new("lock-test/updating");
+        assert!(!env_updating(env));
+        let sync = env_lock(env).exclusive(None).unwrap();
+        // Nothing was there before: this is a first set-up, not an update.
+        assert!(!env_updating(env));
+        sync.set_updating_ready(true);
+        assert!(env_updating(env));
+        drop(sync);
+        let next = env_lock(env).exclusive(None).unwrap();
+        assert!(!env_updating(env));
+        drop(next);
     }
 
     #[test]

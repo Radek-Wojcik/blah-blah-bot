@@ -643,6 +643,8 @@ pub struct Processing {
     uv_cache_dir: PathBuf,
     /// `false` with a shared environment (`BBB_WORKER_ENV_DIR`).
     managed_python: bool,
+    /// The last model check that worked, shown while the environment is being updated.
+    model_states: Mutex<HashMap<String, ModelCacheState>>,
     /// The folder the installer puts its resources in (the bundled `uv` and `worker/`).
     resource_dir: Option<PathBuf>,
     live: Arc<Mutex<HashMap<String, Live>>>,
@@ -819,6 +821,7 @@ impl Processing {
             env_dir,
             uv_cache_dir,
             managed_python,
+            model_states: Mutex::default(),
             resource_dir,
             live,
             pulls: PullLedger::default(),
@@ -895,6 +898,7 @@ impl Processing {
             env_dir: dir.join("local").join("worker-venv"),
             uv_cache_dir: dir.join("local").join("uv-cache"),
             managed_python: false,
+            model_states: Mutex::default(),
             resource_dir: None,
             live: Arc::default(),
             pulls: PullLedger::default(),
@@ -2587,12 +2591,13 @@ impl Processing {
     // ----- models
 
     pub fn model_status(&self) -> IpcResult<Vec<ModelStatus>> {
-        let states: HashMap<String, ModelCacheState> =
-            match worker::model_cache_status(&self.worker_config()) {
-                Ok(v) => v.into_iter().collect(),
-                // Without an environment nothing can be checked yet: report missing.
-                Err(_) => HashMap::new(),
-            };
+        let probe = worker::model_cache_status(&self.worker_config());
+        let updating = queue::environment::env_updating(&self.env_dir);
+        let mut last = self
+            .model_states
+            .lock()
+            .map_err(|_| IpcError::new("internal", "model state lock poisoned"))?;
+        let states = model_states_of(probe.ok(), updating, &mut last);
         Ok(build_model_statuses(&states))
     }
 
@@ -2731,6 +2736,29 @@ impl Processing {
             return Err(IpcError::new("internal", "could not start the download"));
         }
         Ok(())
+    }
+}
+
+/// The model states to show for a status check (`None`: it could not run). While the
+/// environment is updated that says nothing about the models: the last known states are kept,
+/// and without any the models count as present (the job checks them itself).
+fn model_states_of(
+    probe: Option<Vec<(String, ModelCacheState)>>,
+    updating: bool,
+    last: &mut HashMap<String, ModelCacheState>,
+) -> HashMap<String, ModelCacheState> {
+    match probe {
+        Some(v) => {
+            *last = v.into_iter().collect();
+            last.clone()
+        }
+        None if updating && !last.is_empty() => last.clone(),
+        None if updating => MODEL_INFO
+            .iter()
+            .map(|(key, _, _)| ((*key).to_string(), ModelCacheState::Ready))
+            .collect(),
+        // Without an environment nothing can be checked yet: report missing.
+        None => HashMap::new(),
     }
 }
 
@@ -3817,6 +3845,18 @@ mod tests {
             find_worker_dir_in("", None, Some(env_dir), Some(&nested_exe), false),
             sibling_worker
         );
+    }
+
+    #[test]
+    fn a_model_check_during_an_update_never_reports_missing_models() {
+        let mut last = HashMap::new();
+        let unknown = model_states_of(None, true, &mut last);
+        assert!(build_model_statuses(&unknown).iter().all(|m| m.cached));
+        let checked = vec![("whisper-turbo".to_string(), ModelCacheState::Ready)];
+        model_states_of(Some(checked), false, &mut last);
+        let kept = model_states_of(None, true, &mut last);
+        assert_eq!(kept.len(), 1);
+        assert!(model_states_of(None, false, &mut last).is_empty());
     }
 
     #[test]

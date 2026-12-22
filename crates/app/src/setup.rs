@@ -46,6 +46,8 @@ pub const KEY_VISION: &str = "vision";
 
 /// Codes of the items; `process_meeting` returns the code of the first item that blocks it.
 pub const CODE_WORKER_ENV: &str = "setup_worker_env";
+/// On an `ok` worker environment item: it works, but the next sync changes it.
+pub const CODE_ENV_OUTDATED: &str = "setup_env_outdated";
 pub const CODE_MODEL_MISSING: &str = "setup_model_missing";
 pub const CODE_HF_TOKEN: &str = "setup_hf_token";
 pub const CODE_LLAMA_SERVER: &str = "setup_llama_server";
@@ -1622,6 +1624,10 @@ pub struct Probe {
     pub worker_dir: Result<PathBuf, PathProblem>,
     pub env_ready: bool,
     pub env_working: bool,
+    /// A sync is changing an environment that was ready; work can wait for it.
+    pub env_updating: bool,
+    /// The environment is ready, but not what a sync would build now.
+    pub env_outdated: bool,
     /// Which models the worker reports as cached; `None` when it could not be asked.
     pub models: Option<HashMap<String, bool>>,
     pub models_working: bool,
@@ -1651,6 +1657,8 @@ impl Probe {
             worker_dir: Err(PathProblem::new("path_not_found", "no worker folder")),
             env_ready: false,
             env_working: false,
+            env_updating: false,
+            env_outdated: false,
             models: None,
             models_working: false,
             models_active_keys: Vec::new(),
@@ -1705,6 +1713,15 @@ fn worker_env_item(p: &Probe) -> SetupItem {
             "Wait until it finishes; the first run downloads several GB.",
         );
     }
+    if p.env_updating {
+        return item(
+            key,
+            ItemState::Working,
+            CODE_WORKER_ENV,
+            "The processing environment is being updated.",
+            "Processing waits for it.",
+        );
+    }
     if let Err(problem) = &p.uv {
         let state = if problem.code == "tool_not_found" {
             ItemState::Missing
@@ -1740,6 +1757,13 @@ fn worker_env_item(p: &Probe) -> SetupItem {
             "Prepare it in the setup. The first run needs a network connection and downloads several GB.",
         );
     }
+    if p.env_outdated {
+        return SetupItem {
+            code: Some(CODE_ENV_OUTDATED),
+            fix_hint: Some("Update it in the setup, or just process a meeting.".into()),
+            ..ok(key, "The processing environment needs an update.")
+        };
+    }
     ok(key, "The processing environment is ready.")
 }
 
@@ -1761,6 +1785,13 @@ fn model_item(p: &Probe, key: &str, name: &str, hint_missing: &str) -> SetupItem
         );
     }
     match &p.models {
+        None if p.env_updating => item(
+            key,
+            ItemState::Working,
+            CODE_MODEL_MISSING,
+            format!("{name} is checked again after the environment update."),
+            "Wait until the update finishes.",
+        ),
         None if p.models_working => item(
             key,
             ItemState::Missing,
@@ -1965,6 +1996,13 @@ fn vision_item(s: &ProcessingSettings, p: &Probe) -> SetupItem {
         Some(m) if m.get("vision").copied().unwrap_or(false) => {
             ok(KEY_VISION, "The screenshot model is downloaded.")
         }
+        None if p.env_updating => item(
+            KEY_VISION,
+            ItemState::Working,
+            CODE_VISION,
+            "The screenshot model is checked again after the environment update.",
+            "Wait until the update finishes.",
+        ),
         Some(_) => item(
             KEY_VISION,
             ItemState::Missing,
@@ -2836,6 +2874,24 @@ pub fn run_uv_sync_with_dirs(
         diag.append("uv-sync cancelled while waiting for the environment");
         return Ok(UvSyncOutcome::Cancelled);
     };
+
+    let was_ready = env_ready(env_dir);
+    _exclusive.set_updating_ready(was_ready);
+    if managed_python && was_ready {
+        // Without the interpreter (offline) the working environment is not touched.
+        let install =
+            environment::python_install_command(uv, worker_dir, python_dir, Some(cache_dir));
+        match run_uv_capture(install, ENV_TIMEOUT, cancel, started, &mut on_progress) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(UvSyncOutcome::Cancelled),
+            Err(fail) => {
+                let (_, last) = first_and_last_sanitized(&fail.lines);
+                let error = format!("could not download Python: {}", last.join(" | "));
+                diag.append(&format!("python-install failed {error}"));
+                return Err(error);
+            }
+        }
+    }
 
     // The dry run changes nothing, so the incomplete marker is set only after it.
     let dry_cmd = uv_sync_command(
@@ -4483,6 +4539,26 @@ mod tests {
             fs::remove_dir_all(&dist).unwrap();
             fs::create_dir_all(&dist).unwrap();
             assert_eq!(sampler.sample().installed_done, expected, "{replaces}");
+        }
+    }
+
+    #[test]
+    fn an_outdated_environment_is_ok_and_an_updating_one_is_working_not_missing() {
+        let s = ProcessingSettings::default();
+        let mut p = Probe::empty();
+        p.uv = Ok(PathBuf::from("uv"));
+        p.worker_dir = Ok(PathBuf::from("worker"));
+        p.env_ready = true;
+        p.env_outdated = true;
+        let item = worker_env_item(&p);
+        assert_eq!(item.state, ItemState::Ok);
+        assert_eq!(item.code, Some(CODE_ENV_OUTDATED));
+        p.env_ready = false;
+        p.env_updating = true;
+        let status = build_status(&s, &p);
+        for key in [KEY_WORKER_ENV, KEY_MODEL_WHISPER, KEY_MODEL_DIARIZATION] {
+            let item = status.items.iter().find(|i| i.key == key).unwrap();
+            assert_eq!(item.state, ItemState::Working, "{key}");
         }
     }
 

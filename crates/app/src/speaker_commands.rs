@@ -1856,7 +1856,22 @@ pub fn voice_profile_sample_clip_in(
 
 pub enum EnrollMode<'a> {
     Demo,
-    Worker(&'a queue::worker::WorkerConfig),
+    /// The guard proves that the environment was checked before anything was written.
+    Worker(
+        &'a queue::worker::WorkerConfig,
+        &'a queue::environment::EnvGuard,
+    ),
+}
+
+/// Runs `enroll` with the worker only if its environment can be used as it is, so that a refused
+/// enrollment leaves no participant behind.
+fn with_worker_mode<T>(
+    cfg: &queue::worker::WorkerConfig,
+    enroll: impl FnOnce(EnrollMode<'_>) -> IpcResult<T>,
+) -> IpcResult<T> {
+    let env = queue::worker::require_current_environment(cfg)
+        .map_err(|e| IpcError::new("io", e.to_string()))?;
+    enroll(EnrollMode::Worker(cfg, &env))
 }
 
 pub fn enroll_voice_profile_in(
@@ -1950,7 +1965,7 @@ pub fn enroll_voice_profile_in(
             )?;
             store.set_participant_sample_clip(&participant_id, Some(&rel_clip))?;
         }
-        EnrollMode::Worker(cfg) => {
+        EnrollMode::Worker(cfg, env) => {
             queue::runner::enroll_participant_voice(
                 store,
                 cfg,
@@ -1958,6 +1973,7 @@ pub fn enroll_voice_profile_in(
                 &participant_id,
                 Path::new(audio_path_trimmed),
                 recordings_root,
+                env,
                 |_| {},
             )
             .map_err(|e| IpcError::new("io", e.to_string()))?;
@@ -2017,22 +2033,25 @@ pub fn enroll_voice_profile(
     let root = state.recordings_root()?;
     let cfg = state.processing().worker_config();
     let demo = state.is_demo() || std::env::var_os("BBB_DEMO").is_some();
-    let mode = if demo {
-        EnrollMode::Demo
-    } else {
-        EnrollMode::Worker(&cfg)
+    let enroll = |mode: EnrollMode<'_>| {
+        state.with_store_ipc(|s| {
+            enroll_voice_profile_in(
+                &repos,
+                s,
+                &root,
+                mode,
+                &name,
+                cycle_id.as_deref(),
+                &audio_path,
+            )
+        })
     };
-    state.with_store_ipc(|s| {
-        enroll_voice_profile_in(
-            &repos,
-            s,
-            &root,
-            mode,
-            &name,
-            cycle_id.as_deref(),
-            &audio_path,
-        )
-    })
+    if demo {
+        enroll(EnrollMode::Demo)
+    } else {
+        // Checked before the database is locked and before a participant is created.
+        with_worker_mode(&cfg, enroll)
+    }
 }
 
 pub fn add_profile_to_project_in(
@@ -4435,5 +4454,24 @@ mod tests {
                 .unwrap();
         assert!(report.contains("Alice Example"));
         assert!(!report.contains("Speaker_01"));
+    }
+
+    #[test]
+    fn a_refused_enrollment_does_not_reach_the_database() {
+        let cfg = queue::worker::WorkerConfig {
+            uv: "uv-that-does-not-exist".into(),
+            worker_dir: "worker".into(),
+            env_dir: "no-environment-here".into(),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            step_timeout: std::time::Duration::from_secs(1),
+            llm_api_key: None,
+        };
+        let refused: IpcResult<()> = with_worker_mode(&cfg, |_| panic!("must not enroll"));
+        assert!(refused.unwrap_err().message.contains("Update environment"));
     }
 }

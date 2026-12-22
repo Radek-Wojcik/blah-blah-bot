@@ -569,6 +569,8 @@ export type SetupItemState = "ok" | "missing" | "invalid" | "skipped" | "working
  */
 export type SetupErrorCode =
   | "setup_worker_env"
+  /** On an `ok` environment item: it works, but should be updated. */
+  | "setup_env_outdated"
   | "setup_model_missing"
   | "setup_hf_token"
   | "setup_llama_server"
