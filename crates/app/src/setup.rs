@@ -223,7 +223,7 @@ pub fn validate_path_in(
         let name = Path::new(raw);
         let ok_name = match kind {
             PathKind::Uv => file_stem_lower(name) == "uv",
-            _ => file_stem_lower(name).starts_with("llama-server"),
+            _ => crate::downloads::is_llama_server_stem(&file_stem_lower(name)),
         };
         if !ok_name {
             return Err(PathProblem::new(
@@ -308,13 +308,13 @@ fn check_kind(kind: PathKind, path: &Path, raw: &str) -> Result<(), PathProblem>
             let name_ok = if kind == PathKind::Uv {
                 stem == "uv"
             } else {
-                stem.starts_with("llama-server")
+                crate::downloads::is_llama_server_stem(&stem)
             };
             if !name_ok {
                 let expected = if kind == PathKind::Uv {
                     "uv.exe"
                 } else {
-                    "llama-server.exe"
+                    "llama-server.exe or blah-blah-bot-llm.exe"
                 };
                 return wrong(format!("the file is not named {expected}: {raw}"));
             }
@@ -3538,6 +3538,28 @@ mod tests {
         let mut empty = stale.clone();
         empty.llama_server_path.clear();
         assert!(validate_settings_paths(&empty, &stale).is_ok());
+    }
+
+    #[test]
+    fn the_managed_renamed_llama_server_is_accepted_by_the_path_checks() {
+        let d = scratch("managed-llm");
+        let renamed = fake_exe(d.path(), &exe("blah-blah-bot-llm"));
+        let raw = renamed.to_string_lossy().into_owned();
+        assert_eq!(
+            validate_path_in(PathKind::LlamaServer, &raw, None).unwrap(),
+            renamed
+        );
+        assert!(check_kind(PathKind::LlamaServer, &renamed, &raw).is_ok());
+        // An old install that still points at llama-server.exe keeps working.
+        let old = fake_exe(&d.path().join("old"), &exe("llama-server"));
+        assert!(validate_path_in(PathKind::LlamaServer, &old.to_string_lossy(), None).is_ok());
+        // Other programs are still refused, and the managed name is not a uv.
+        let other = fake_exe(&d.path().join("x"), &exe("python"));
+        assert!(validate_path_in(PathKind::LlamaServer, &other.to_string_lossy(), None).is_err());
+        assert!(validate_path_in(PathKind::Uv, &raw, None).is_err());
+        // The configured managed path is listed as a candidate.
+        let env = DetectEnv::default();
+        assert_eq!(detect_llama_candidates(&raw, &env), vec![renamed]);
     }
 
     #[test]
