@@ -839,7 +839,7 @@ export function DraftEditor(props: {
 
       {browseOpen && (
         <AllItemsPanel
-          key={meetingId}
+          key={`browse:${meetingId}`}
           meetingId={meetingId}
           meetingTitle={title}
           view={view}
@@ -855,7 +855,7 @@ export function DraftEditor(props: {
 
       {pane === "report" && (
         <ReportPane
-          key={meetingId}
+          key={`report:${meetingId}`}
           meetingId={meetingId}
           view={view}
           published={published}

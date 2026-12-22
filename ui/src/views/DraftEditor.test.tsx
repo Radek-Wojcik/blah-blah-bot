@@ -1624,3 +1624,53 @@ describe("DraftEditor speaker refresh", () => {
     expect(host.textContent).not.toContain("Speaker_01");
   });
 });
+
+describe("DraftEditor browse all items over the rendered report", () => {
+  const closers: [string, () => void][] = [
+    [
+      "the x button",
+      () => {
+        const x = document.body.querySelector<HTMLButtonElement>(".modal-close");
+        expect(x).not.toBeNull();
+        act(() => x!.click());
+      },
+    ],
+    [
+      "the Close button",
+      () => {
+        clickButton("Close");
+      },
+    ],
+    [
+      "Escape",
+      () => {
+        act(() => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        });
+      },
+    ],
+  ];
+
+  it.each(closers)("closes with %s and opens again", async (_name, close) => {
+    const errors = vi.spyOn(console, "error");
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(makeView(makeTask()));
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Rendered report");
+    await flush();
+
+    for (let round = 0; round < 2; round += 1) {
+      clickButton("Browse all items");
+      await flush();
+      expect(document.body.querySelectorAll(".modal-backdrop")).toHaveLength(1);
+
+      close();
+      await flush();
+      expect(document.body.querySelector(".modal-backdrop")).toBeNull();
+    }
+
+    expect(errors.mock.calls.filter((c) => String(c[0]).includes("same key"))).toEqual([]);
+  });
+});
