@@ -249,6 +249,10 @@ struct DraftTitleCacheEntry {
 
 const DRAFT_TITLE_CACHE_LIMIT: usize = 2_048;
 
+/// A file this fresh is read every time: a rewrite within the same timestamp tick can keep both
+/// its mtime and its length (`proposed`, `approved` and `rejected` are equally long).
+const DRAFT_CACHE_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn draft_title_cache() -> &'static Mutex<HashMap<PathBuf, DraftTitleCacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, DraftTitleCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -273,10 +277,15 @@ pub fn read_draft_facts_cached(meeting_dir: &Path) -> (bool, DraftFacts) {
     }
     let modified = meta.modified().ok();
     let len = meta.len();
-    if let Ok(cache) = draft_title_cache().lock() {
-        if let Some(entry) = cache.get(&draft_path) {
-            if entry.modified == modified && entry.len == len {
-                return (true, entry.facts.clone());
+    let settled = modified
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age >= DRAFT_CACHE_MIN_AGE);
+    if settled {
+        if let Ok(cache) = draft_title_cache().lock() {
+            if let Some(entry) = cache.get(&draft_path) {
+                if entry.modified == modified && entry.len == len {
+                    return (true, entry.facts.clone());
+                }
             }
         }
     }
@@ -284,8 +293,8 @@ pub fn read_draft_facts_cached(meeting_dir: &Path) -> (bool, DraftFacts) {
         // Transient IO/parse error: report nothing now, retry on the next call.
         return (true, DraftFacts::default());
     };
-    if modified.is_none() {
-        // Without an mtime the (mtime, len) key cannot detect same-length edits.
+    if !settled {
+        // The (mtime, len) key cannot detect a same-length edit of a file written just now.
         return (true, facts);
     }
     if let Ok(mut cache) = draft_title_cache().lock() {
@@ -665,6 +674,43 @@ mod background_error_tests {
             read_draft_facts_cached(dir.path()).1.short_title,
             Some("Weekly".to_string())
         );
+    }
+
+    #[test]
+    fn draft_facts_see_a_same_length_rewrite_of_a_fresh_file() {
+        let dir = test_tmp::TestDir::new("ipc-same-length");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let draft = work.join("draft.json");
+        // Writes the decision with a chosen mtime, as two writes within one clock tick would.
+        let write = |decision: &str, modified: SystemTime| {
+            let json = format!(r#"{{"status_proposals": [{{"decision": "{decision}"}}]}}"#);
+            std::fs::write(&draft, json).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&draft)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        let undecided = || {
+            read_draft_facts_cached(dir.path())
+                .1
+                .undecided_status_changes
+        };
+
+        let now = SystemTime::now();
+        write("proposed", now);
+        assert_eq!(undecided(), 1);
+        write("approved", now);
+        assert_eq!(undecided(), 0);
+
+        // A file that has settled is still answered from the cache.
+        let old = now - std::time::Duration::from_secs(60);
+        write("proposed", old);
+        assert_eq!(undecided(), 1);
+        write("rejected", old);
+        assert_eq!(undecided(), 1);
     }
 
     #[test]

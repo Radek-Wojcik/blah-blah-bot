@@ -270,7 +270,9 @@ export function PublishPanel(props: {
   const unsent = available.filter((t) => !started.has(t));
   const targets = chosenTargets(plan, ticked).filter((t) => !started.has(t));
   const needsConfirm = publicBlock !== null && targets.includes("github");
-  const undecided = plan?.summary.proposalsPending ?? 0;
+  // Once published, the decisions are read-only: asking about them would lead nowhere.
+  const decisionsLocked = Boolean(plan?.locked) || publishedByOutbox;
+  const undecided = decisionsLocked ? 0 : (plan?.summary.proposalsPending ?? 0);
   const startPublish = () => (needsConfirm ? setConfirming("publish") : publish(targets));
   const allSent = available.length > 0 && available.every((t) => sent.has(t));
   // Something went out (or is going out): a failed or cancelled attempt is still "will be".
@@ -449,7 +451,7 @@ export function PublishPanel(props: {
         <TopicsDiff ops={ops} topics={topics} />
       </div>
 
-      {confirmingUndecided && (
+      {confirmingUndecided && undecided > 0 && (
         <Modal
           title="Publish with undecided status changes?"
           onClose={() => setConfirmingUndecided(false)}

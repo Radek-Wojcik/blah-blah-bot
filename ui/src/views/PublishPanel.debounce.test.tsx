@@ -184,6 +184,23 @@ describe("PublishPanel plan refresh", () => {
     expect(publish).toHaveBeenCalledTimes(1);
   });
 
+  it("does not ask about undecided changes of an already published meeting", async () => {
+    const backend = createMockBackend();
+    const base = await backend.publishPlan("m5");
+    const publish = vi
+      .spyOn(backend, "publishMeeting")
+      .mockResolvedValue({ plan: base, queued: 1 });
+    const { pending } = deferredPlans(backend);
+
+    await render(backend, 1);
+    pending[0]({ ...base, locked: true, blocks: [] });
+    await flush();
+
+    await act(async () => button("Publish")!.click());
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps Publish disabled while the plan is older than the last edit", async () => {
     const backend = createMockBackend();
     const base = await backend.publishPlan("m5");

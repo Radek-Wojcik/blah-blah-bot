@@ -892,7 +892,9 @@ export function undecidedStatusQuestion(n: number): string {
 
 /** `Alex: reported as done`, the one line of a status change card. */
 export function reportedLine(status: ProposedStatus, speaker: string): string {
-  return `${speaker}: reported as ${status === "done" ? "done" : "not done"}`;
+  const said = `reported as ${status === "done" ? "done" : "not done"}`;
+  const name = speaker.trim();
+  return name ? `${name}: ${said}` : `R${said.slice(1)}`;
 }
 
 /** One combined line listing enabled targets that are not connected yet, or null when all are. */
