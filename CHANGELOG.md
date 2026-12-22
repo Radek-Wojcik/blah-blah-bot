@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-22
+## [1.0.0] - 2026-12-23
 
 First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, published-meeting updates, and the fixes and improvements from stabilization.
 

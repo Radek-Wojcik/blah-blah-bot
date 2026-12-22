@@ -3,7 +3,9 @@
 Usage: python scripts/check_versions.py [--tag vX.Y.Z]
 
 Checks the workspace version in Cargo.toml, the `app` package in Cargo.lock, the version of
-crates/app/tauri.conf.json, and ui/package.json with the root entry of ui/package-lock.json.
+crates/app/tauri.conf.json, ui/package.json with the root entry of ui/package-lock.json, and
+extension/manifest.json, extension/package.json and the root package version of
+extension/package-lock.json.
 With --tag the common version must also equal the tag without its leading "v".
 The release build uses this check so that an installer is never built from files that
 disagree about what is being released.
@@ -38,13 +40,18 @@ def collect(root: Path) -> dict[str, str | None]:
     def read(rel: str) -> str:
         return (root / rel).read_text(encoding="utf-8")
 
-    lock = json.loads(read("ui/package-lock.json"))
+    ui_lock = json.loads(read("ui/package-lock.json"))
+    ext_lock = json.loads(read("extension/package-lock.json"))
     return {
         "Cargo.toml [workspace.package]": cargo_workspace_version(read("Cargo.toml")),
         "Cargo.lock (app)": cargo_lock_version(read("Cargo.lock"), "app"),
         "crates/app/tauri.conf.json": json.loads(read("crates/app/tauri.conf.json")).get("version"),
         "ui/package.json": json.loads(read("ui/package.json")).get("version"),
-        "ui/package-lock.json": lock.get("packages", {}).get("", {}).get("version"),
+        "ui/package-lock.json": ui_lock.get("packages", {}).get("", {}).get("version"),
+        "extension/manifest.json": json.loads(read("extension/manifest.json")).get("version"),
+        "extension/package.json": json.loads(read("extension/package.json")).get("version"),
+        "extension/package-lock.json": ext_lock.get("version"),
+        "extension/package-lock.json (root package)": ext_lock.get("packages", {}).get("", {}).get("version"),
     }
 
 

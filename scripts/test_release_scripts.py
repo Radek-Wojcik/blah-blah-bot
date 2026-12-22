@@ -10,10 +10,8 @@ import os
 import re
 import shutil
 import subprocess
-
-
-
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -116,7 +114,83 @@ class Versions(unittest.TestCase):
         self.assertEqual(check_versions.cargo_lock_version(lock, "app"), "1.2.3")
 
     def test_real_repository_is_consistent(self) -> None:
-        self.assertEqual(check_versions.check(check_versions.collect(check_versions.ROOT)), [])
+        versions = check_versions.collect(check_versions.ROOT)
+        for key in (
+            "extension/manifest.json",
+            "extension/package.json",
+            "extension/package-lock.json",
+            "extension/package-lock.json (root package)",
+        ):
+            self.assertIn(key, versions)
+        self.assertEqual(check_versions.check(versions), [])
+
+    def test_extension_version_mismatch_fails(self) -> None:
+        def write_repo(
+            root: Path,
+            manifest_ver: str = "1.0.0",
+            pkg_ver: str = "1.0.0",
+            lock_top_ver: str = "1.0.0",
+            lock_root_ver: str = "1.0.0",
+        ) -> None:
+            (root / "crates" / "app").mkdir(parents=True, exist_ok=True)
+            (root / "ui").mkdir(parents=True, exist_ok=True)
+            (root / "extension").mkdir(parents=True, exist_ok=True)
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "1.0.0"\n', encoding="utf-8"
+            )
+            (root / "Cargo.lock").write_text(
+                '[[package]]\nname = "app"\nversion = "1.0.0"\n', encoding="utf-8"
+            )
+            (root / "crates" / "app" / "tauri.conf.json").write_text(
+                json.dumps({"version": "1.0.0"}), encoding="utf-8"
+            )
+            (root / "ui" / "package.json").write_text(
+                json.dumps({"version": "1.0.0"}), encoding="utf-8"
+            )
+            (root / "ui" / "package-lock.json").write_text(
+                json.dumps({"version": "1.0.0", "packages": {"": {"version": "1.0.0"}}}),
+                encoding="utf-8",
+            )
+            (root / "extension" / "manifest.json").write_text(
+                json.dumps({"version": manifest_ver}), encoding="utf-8"
+            )
+            (root / "extension" / "package.json").write_text(
+                json.dumps({"version": pkg_ver}), encoding="utf-8"
+            )
+            (root / "extension" / "package-lock.json").write_text(
+                json.dumps(
+                    {
+                        "version": lock_top_ver,
+                        "packages": {
+                            "": {"version": lock_root_ver},
+                            "node_modules/other": {"version": "0.7.0"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_repo(root)
+            self.assertEqual(check_versions.check(check_versions.collect(root)), [])
+
+            cases = [
+                ("manifest", {"manifest_ver": "0.7.0"}, "extension/manifest.json"),
+                ("package.json", {"pkg_ver": "0.7.0"}, "extension/package.json"),
+                ("lock top-level", {"lock_top_ver": "0.7.0"}, "extension/package-lock.json"),
+                (
+                    "lock root package",
+                    {"lock_root_ver": "0.7.0"},
+                    "extension/package-lock.json (root package)",
+                ),
+            ]
+            for label, kwargs, expected_key in cases:
+                with self.subTest(label=label):
+                    write_repo(root, **kwargs)
+                    problems = check_versions.check(check_versions.collect(root))
+                    self.assertTrue(any("differ" in p for p in problems), problems)
+                    self.assertTrue(any(expected_key in p for p in problems), problems)
 
 
 class BundleGuard(unittest.TestCase):
