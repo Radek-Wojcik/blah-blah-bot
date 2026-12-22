@@ -1694,8 +1694,22 @@ body.overlay-body::after {
   margin-top: 12px;
   background: linear-gradient(to bottom, transparent, var(--panel) 24%);
 }
-.modal-title {
+.modal-header {
   flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.modal-close {
+  flex: 0 0 auto;
+  font-size: 1.4em;
+  line-height: 1;
+}
+.modal-title {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+  min-width: 0;
   margin: 0 0 8px;
   font-size: 1.1em;
   letter-spacing: 0.08em;

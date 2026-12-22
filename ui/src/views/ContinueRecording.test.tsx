@@ -201,16 +201,16 @@ describe("Continue recording (N-37)", () => {
     });
     await flush();
 
-    const btn = host.querySelector<HTMLButtonElement>(
+    const btn = document.body.querySelector<HTMLButtonElement>(
       'button[title="Continue recording into this meeting"]',
     )!;
     await act(async () => {
       btn.click();
     });
     expect(onContinueMeeting).not.toHaveBeenCalled();
-    expect(host.textContent).toContain("Stop processing and continue recording?");
+    expect(document.body.textContent).toContain("Stop processing and continue recording?");
 
-    const confirmBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+    const confirmBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent?.trim() === "Stop and continue",
     )!;
     await act(async () => {
@@ -254,16 +254,16 @@ describe("Continue recording (N-37)", () => {
     });
     await flush();
 
-    const btn = host.querySelector<HTMLButtonElement>(
+    const btn = document.body.querySelector<HTMLButtonElement>(
       'button[title="Continue recording into this meeting"]',
     )!;
     await act(async () => {
       btn.click();
     });
     expect(onContinueMeeting).not.toHaveBeenCalled();
-    expect(host.textContent).toContain("More than 24 hours have passed");
+    expect(document.body.textContent).toContain("More than 24 hours have passed");
 
-    const confirmBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+    const confirmBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent?.trim() === "Continue anyway",
     )!;
     await act(async () => {

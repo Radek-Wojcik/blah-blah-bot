@@ -41,7 +41,7 @@ async function setInputValue(el: HTMLInputElement, value: string) {
 }
 
 function findButton(text: string): HTMLButtonElement {
-  const btn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+  const btn = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
     b.textContent?.includes(text),
   );
   if (!btn) throw new Error(`Button not found: ${text}`);
@@ -49,9 +49,9 @@ function findButton(text: string): HTMLButtonElement {
 }
 
 function findRadio(text: string): HTMLButtonElement {
-  const radio = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((b) =>
-    b.textContent?.includes(text),
-  );
+  const radio = Array.from(
+    document.body.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+  ).find((b) => b.textContent?.includes(text));
   if (!radio) throw new Error(`Radio not found: ${text}`);
   return radio;
 }
@@ -64,7 +64,7 @@ async function click(el: HTMLElement) {
 }
 
 function input(label: string): HTMLInputElement {
-  const el = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+  const el = document.body.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
   if (!el) throw new Error(`Input not found: ${label}`);
   return el;
 }
@@ -93,7 +93,7 @@ async function openWizard(opts: MockOptions = {}): Promise<Opened> {
 describe("project wizard: 3-card setup and private GitHub repository", () => {
   it("shows 3 setup cards and selects GitHub by default when a token is saved, otherwise local", async () => {
     await openWizard({});
-    const radios = host.querySelectorAll('[role="radio"]');
+    const radios = document.body.querySelectorAll('[role="radio"]');
     expect(radios.length).toBe(3);
     expect(findRadio("New private GitHub repository").getAttribute("aria-checked")).toBe("true");
     expect(findRadio("Only on this computer (no GitHub)").getAttribute("aria-checked")).toBe(
@@ -116,20 +116,26 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     const plain = vi.spyOn(backend, "wizardCreateProject");
 
-    expect(host.textContent).toContain("A saved GitHub token was found");
-    expect(host.textContent).toContain("Will create: lunar-scout (in your account), private.");
+    expect(document.body.textContent).toContain("A saved GitHub token was found");
+    expect(document.body.textContent).toContain(
+      "Will create: lunar-scout (in your account), private.",
+    );
 
     await click(findButton("Next"));
     // Step 2 has no GitHub checkbox and no Discord webhook reference field.
-    expect(host.querySelector('input[aria-label="Create a private GitHub repository"]')).toBeNull();
-    expect(host.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
-    expect(host.textContent).toContain(
+    expect(
+      document.body.querySelector('input[aria-label="Create a private GitHub repository"]'),
+    ).toBeNull();
+    expect(document.body.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
+    expect(document.body.textContent).toContain(
       "Discord and Notion are connected later in Project settings > Integrations",
     );
 
     await click(findButton("Create project"));
     // The confirm step explains what will be created and nothing has been sent yet.
-    const confirm = host.querySelector('section[aria-label="Confirm the new GitHub repository"]');
+    const confirm = document.body.querySelector(
+      'section[aria-label="Confirm the new GitHub repository"]',
+    );
     expect(confirm).not.toBeNull();
     expect(confirm!.textContent).toContain("lunar-scout (in your account)");
     expect(confirm!.textContent).toContain("Private");
@@ -149,7 +155,7 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
       }),
       { name: "lunar-scout", owner: null, confirmed: true },
     );
-    const done = host.querySelector('section[aria-label="Project created"]');
+    const done = document.body.querySelector('section[aria-label="Project created"]');
     expect(done!.textContent).toContain(
       "Created the private GitHub repository demo-user/lunar-scout and linked it to the project.",
     );
@@ -165,18 +171,18 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
     const { backend } = await openWizard({});
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     await setInputValue(input("GitHub repository"), "demo-org/lunar-notes");
-    expect(host.textContent).toContain("Will create: demo-org/lunar-notes, private.");
+    expect(document.body.textContent).toContain("Will create: demo-org/lunar-notes, private.");
     await click(findButton("Next"));
     await click(findButton("Create project"));
-    expect(host.textContent).toContain("demo-org/lunar-notes");
-    expect(host.textContent).toContain("demo-org (an organization");
+    expect(document.body.textContent).toContain("demo-org/lunar-notes");
+    expect(document.body.textContent).toContain("demo-org (an organization");
     await click(findButton("Create repository & project"));
     expect(withGithub).toHaveBeenCalledWith(expect.anything(), {
       name: "lunar-notes",
       owner: "demo-org",
       confirmed: true,
     });
-    expect(host.textContent).toContain(
+    expect(document.body.textContent).toContain(
       "Created the private GitHub repository demo-org/lunar-notes",
     );
   });
@@ -185,7 +191,7 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
     const { backend } = await openWizard({});
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     await setInputValue(input("GitHub repository"), "not a repo");
-    expect(host.textContent).toContain("Write the GitHub repository as owner/name");
+    expect(document.body.textContent).toContain("Write the GitHub repository as owner/name");
     expect(findButton("Next").disabled).toBe(true);
     expect(withGithub).not.toHaveBeenCalled();
   });
@@ -211,7 +217,7 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
     const plain = vi.spyOn(backend, "wizardCreateProject");
 
     await click(findRadio("Only on this computer (no GitHub)"));
-    expect(host.textContent).toContain("Everything stays in a local folder");
+    expect(document.body.textContent).toContain("Everything stays in a local folder");
     await click(findButton("Next"));
     await click(findButton("Create project"));
 
@@ -258,17 +264,17 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
     const { backend, onCreated } = await openWizard({ noGithubToken: true });
     expect((await backend.githubRepoStatus()).tokenSet).toBe(false);
     await click(findRadio("New private GitHub repository"));
-    expect(host.textContent).toContain("GitHub is not connected");
+    expect(document.body.textContent).toContain("GitHub is not connected");
 
     await click(findButton("Next"));
     const withGithub = vi.spyOn(backend, "wizardCreateProjectWithGithub");
     await click(findButton("Create project"));
     // No token: there is nothing to confirm, so no confirm step.
     expect(
-      host.querySelector('section[aria-label="Confirm the new GitHub repository"]'),
+      document.body.querySelector('section[aria-label="Confirm the new GitHub repository"]'),
     ).toBeNull();
     expect(withGithub).toHaveBeenCalledTimes(1);
-    const status = host.querySelector('[role="status"]');
+    const status = document.body.querySelector('[role="status"]');
     expect(status!.textContent).toContain("GitHub is not connected");
     expect(status!.textContent).toContain("Settings > Connectors");
     expect(status!.className).toContain("notice-warn");
@@ -292,10 +298,10 @@ describe("project wizard: 3-card setup and private GitHub repository", () => {
     await click(findButton("Create project"));
     await click(findButton("Create repository & project"));
     expect(withGithub).toHaveBeenCalledTimes(1);
-    const status = host.querySelector('[role="status"]');
+    const status = document.body.querySelector('[role="status"]');
     expect(status!.textContent).toContain(text);
     expect(status!.textContent).toContain("Only a local project folder was created");
-    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
     await click(findButton("Open project"));
     expect(onCreated).toHaveBeenCalledWith("LUNAR-SCOUT");
     // No link to a repository that was never created.

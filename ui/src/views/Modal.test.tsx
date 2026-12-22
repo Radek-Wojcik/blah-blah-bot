@@ -1,4 +1,5 @@
-import { act } from "react";
+import { act, useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Modal } from "./Modal";
@@ -20,7 +21,7 @@ afterEach(() => {
 });
 
 function dialogOf(): HTMLElement {
-  return host.querySelector('[role="dialog"]') as HTMLElement;
+  return document.querySelector('[role="dialog"]') as HTMLElement;
 }
 
 describe("Modal", () => {
@@ -55,7 +56,7 @@ describe("Modal", () => {
         </Modal>,
       );
     });
-    const heading = host.querySelector("h3")!;
+    const heading = document.querySelector("h3")!;
     expect(heading.id).toBe(dialogOf().getAttribute("aria-labelledby"));
 
     await act(async () => {
@@ -73,8 +74,8 @@ describe("Modal", () => {
         </Modal>,
       );
     });
-    const first = host.querySelector<HTMLInputElement>("input")!;
-    const last = host.querySelector<HTMLButtonElement>("button")!;
+    const first = document.querySelector<HTMLInputElement>("input")!;
+    const last = dialogOf().querySelector<HTMLButtonElement>("button:not(.modal-close)")!;
     last.focus();
 
     const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
@@ -82,8 +83,8 @@ describe("Modal", () => {
       dialogOf().dispatchEvent(tab);
     });
     expect(tab.defaultPrevented).toBe(true);
-    // The scrollable content is the first stop of the dialog, then the controls.
-    expect(document.activeElement).toBe(host.querySelector(".modal-content"));
+    // The close button is the first stop of the dialog, then the content and the controls.
+    expect(document.activeElement).toBe(document.querySelector(".modal-close"));
     expect(first).not.toBeNull();
   });
 
@@ -95,9 +96,100 @@ describe("Modal", () => {
         </Modal>,
       );
     });
-    const content = host.querySelector<HTMLElement>(".modal-content")!;
+    const content = document.querySelector<HTMLElement>(".modal-content")!;
     expect(content.tabIndex).toBe(0);
     expect(content.getAttribute("aria-label")).toBe("Long content");
-    expect(host.querySelector(".modal-footer")?.textContent).toContain("Save");
+    expect(document.querySelector(".modal-footer")?.textContent).toContain("Save");
+  });
+
+  it("renders into the document body, outside the element that declares it", async () => {
+    await act(async () => {
+      root.render(
+        <Modal title="Outside" onClose={() => {}}>
+          <p>Body</p>
+        </Modal>,
+      );
+    });
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(dialogOf().parentElement?.parentElement).toBe(document.body);
+  });
+
+  it("closes from the header button, which is not the first focus", async () => {
+    const onClose = vi.fn();
+    await act(async () => {
+      root.render(
+        <Modal title="Items" onClose={onClose}>
+          <input aria-label="Search" />
+        </Modal>,
+      );
+    });
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Search");
+    const close = dialogOf().querySelector<HTMLButtonElement>('[aria-label="Close window"]')!;
+    expect(close.closest(".modal-content")).toBeNull();
+    await act(async () => close.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches the Escape listener once and calls the latest onClose", async () => {
+    const add = vi.spyOn(window, "addEventListener");
+    const first = vi.fn();
+    const second = vi.fn();
+    for (const onClose of [first, second]) {
+      await act(async () => {
+        root.render(
+          <Modal title="Again" onClose={onClose}>
+            <p>Body</p>
+          </Modal>,
+        );
+      });
+    }
+    expect(add.mock.calls.filter(([type]) => type === "keydown")).toHaveLength(1);
+    add.mockRestore();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets only the topmost dialog react to Escape, one per key press", async () => {
+    const lower = vi.fn();
+    const upper = vi.fn();
+    function Stack() {
+      const [open, setOpen] = useState(false);
+      const [upperOpen, setUpperOpen] = useState(true);
+      return (
+        <>
+          <Modal title="Lower" onClose={lower}>
+            <button type="button" className="open-upper" onClick={() => setOpen(true)}>
+              Open
+            </button>
+          </Modal>
+          {open && upperOpen && (
+            <Modal
+              title="Upper"
+              onClose={() => {
+                upper();
+                flushSync(() => setUpperOpen(false));
+              }}
+            >
+              <p>Body</p>
+            </Modal>
+          )}
+        </>
+      );
+    }
+    await act(async () => root.render(<Stack />));
+    await act(async () => document.querySelector<HTMLButtonElement>(".open-upper")!.click());
+    const escape = () =>
+      act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      });
+
+    await escape();
+    expect(upper).toHaveBeenCalledTimes(1);
+    expect(lower).not.toHaveBeenCalled();
+    await escape();
+    expect(lower).toHaveBeenCalledTimes(1);
   });
 });

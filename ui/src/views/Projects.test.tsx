@@ -51,12 +51,12 @@ async function setSelectValue(el: HTMLSelectElement, value: string) {
 }
 
 function browseButton(label: string): HTMLButtonElement {
-  const btn = host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  const btn = document.body.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
   if (!btn) throw new Error(`Browse button not found: ${label}`);
   return btn;
 }
 
-function findButton(text: string, container: ParentNode = host): HTMLButtonElement {
+function findButton(text: string, container: ParentNode = document.body): HTMLButtonElement {
   const btn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
     (b) => b.textContent?.trim() === text || b.textContent?.includes(text),
   );
@@ -144,9 +144,13 @@ describe("ProjectsView and ProjectWizard", () => {
     });
     await flush();
 
-    expect(host.querySelectorAll(".wizard-step").length).toBe(2);
-    const nameInput = host.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!;
-    const idInput = host.querySelector<HTMLInputElement>('input[aria-label="Project ID"]')!;
+    expect(document.body.querySelectorAll(".wizard-step").length).toBe(2);
+    const nameInput = document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="Project name"]',
+    )!;
+    const idInput = document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="Project ID"]',
+    )!;
     await setInputValue(nameInput, "Lunar Scout");
     expect(idInput.value).toBe("LUNAR-SCOUT");
 
@@ -161,16 +165,16 @@ describe("ProjectsView and ProjectWizard", () => {
     await flush();
 
     await setSelectValue(
-      host.querySelector<HTMLSelectElement>('select[aria-label="Report language"]')!,
+      document.body.querySelector<HTMLSelectElement>('select[aria-label="Report language"]')!,
       "en",
     );
     await setSelectValue(
-      host.querySelector<HTMLSelectElement>('select[aria-label="Default report mode"]')!,
+      document.body.querySelector<HTMLSelectElement>('select[aria-label="Default report mode"]')!,
       "template",
     );
-    expect(host.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
+    expect(document.body.querySelector('input[aria-label="Discord webhook reference"]')).toBeNull();
 
-    const localSaveCheckbox = host.querySelector<HTMLInputElement>(
+    const localSaveCheckbox = document.body.querySelector<HTMLInputElement>(
       '[role="dialog"] input[type="checkbox"]',
     )!;
     await act(async () => {
@@ -635,32 +639,36 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const gearBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!;
+    const gearBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Project settings"]',
+    )!;
     await act(async () => {
       gearBtn.click();
     });
     await flush();
 
     // Toggle HelpPopover on local auto-save.
-    const helpBtn = host.querySelector<HTMLButtonElement>("button.help-popover-btn")!;
+    const helpBtn = document.body.querySelector<HTMLButtonElement>("button.help-popover-btn")!;
     await act(async () => {
       helpBtn.click();
     });
     expect(document.querySelector(".help-popover-card")).not.toBeNull();
 
     // Enable local save & override LLM backend.
-    const autoExportCheck = host.querySelector<HTMLInputElement>(
+    const autoExportCheck = document.body.querySelector<HTMLInputElement>(
       'form[aria-label="Machine-local project preferences"] input[type="checkbox"]',
     )!;
     await act(async () => {
       autoExportCheck.click();
     });
     await setSelectValue(
-      host.querySelector<HTMLSelectElement>('select[aria-label="Model backend override"]')!,
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Model backend override"]',
+      )!,
       "external",
     );
     await setInputValue(
-      host.querySelector<HTMLInputElement>('input[aria-label="Model override value"]')!,
+      document.body.querySelector<HTMLInputElement>('input[aria-label="Model override value"]')!,
       "qwen2.5-14b",
     );
 
@@ -685,7 +693,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await setInputValue(
-      host.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!,
+      document.body.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!,
       "Nomad Rover Mk2",
     );
     await act(async () => {
@@ -711,11 +719,13 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
-    const select = host.querySelector<HTMLSelectElement>(
+    const select = document.body.querySelector<HTMLSelectElement>(
       'select[aria-label="Audio retention override"]',
     )!;
     // A project follows the global setting until it chooses otherwise; the global default is
@@ -726,7 +736,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(Array.from(select.options).map((o) => o.value)).toEqual(["", "keep", "delete"]);
 
     // The popover explains it in the same words as the global setting.
-    const help = host.querySelector<HTMLButtonElement>(
+    const help = document.body.querySelector<HTMLButtonElement>(
       'button[aria-label="Help: Keep audio after processing"]',
     )!;
     await act(async () => {
@@ -774,17 +784,17 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const pathInput = host.querySelector<HTMLInputElement>(
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
 
     // Audio file hides video mode cards.
     await setInputValue(pathInput, "C:\\Audio\\sync.mp3");
-    expect(host.querySelector(".import-mode-cards")).toBeNull();
+    expect(document.body.querySelector(".import-mode-cards")).toBeNull();
 
     // Video file shows Audio only vs Audio + Visual Slides cards.
     await setInputValue(pathInput, "C:\\Videos\\sprint-demo.mkv");
-    const cards = host.querySelector(".import-mode-cards");
+    const cards = document.body.querySelector(".import-mode-cards");
     expect(cards).not.toBeNull();
     expect(cards?.textContent).toContain("Audio only");
     expect(cards?.textContent).toContain("Audio + Visual Slides");
@@ -805,7 +815,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
         processNow: true,
       }),
     );
-    expect(host.textContent).toContain("sprint-demo");
+    expect(document.body.textContent).toContain("sprint-demo");
   });
 
   it("uses MeetingSummary.cycleId directly without N+1 IPC calls and renders GitHub issue sync & All tasks", async () => {
@@ -917,7 +927,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
@@ -927,13 +939,17 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="GitHub details"]')!.click();
-      host.querySelector<HTMLButtonElement>('button[aria-label="Discord details"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="GitHub details"]')!
+        .click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Discord details"]')!
+        .click();
     });
     await flush();
 
     // GitHub repository link editing & access test.
-    const repoForm = host.querySelector<HTMLElement>(
+    const repoForm = document.body.querySelector<HTMLElement>(
       '[role="form"][aria-label="GitHub repository of team-cycles"]',
     )!;
     expect(repoForm).not.toBeNull();
@@ -957,7 +973,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(testGithubSpy).toHaveBeenCalledWith("NOMAD");
 
     // Discord webhook store / test / clear.
-    const webhookGroup = host.querySelector<HTMLElement>(
+    const webhookGroup = document.body.querySelector<HTMLElement>(
       '[role="form"][aria-label="Webhook for cred:discord/nomad"]',
     )!;
     expect(webhookGroup).not.toBeNull();
@@ -1006,7 +1022,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
@@ -1018,7 +1036,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     const confirmBtn = findButton("Confirm delete project");
     expect(confirmBtn.disabled).toBe(true);
 
-    const confirmInput = host.querySelector<HTMLInputElement>(
+    const confirmInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Confirm project name"]',
     )!;
     await setInputValue(confirmInput, "Wrong");
@@ -1059,7 +1077,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
@@ -1070,7 +1090,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
 
     const cycle = await backend.getCycle("NOMAD");
     await setInputValue(
-      host.querySelector<HTMLInputElement>('input[aria-label="Confirm project name"]')!,
+      document.body.querySelector<HTMLInputElement>('input[aria-label="Confirm project name"]')!,
       cycle.cycle.name,
     );
     await act(async () => {
@@ -1079,7 +1099,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Stop the recording first");
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      "Stop the recording first",
+    );
     expect(onBack).not.toHaveBeenCalled();
     expect((await backend.listCycles()).some((c) => c.id === "NOMAD")).toBe(true);
 
@@ -1099,11 +1121,13 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
-    const dangerZone = host.querySelector("fieldset.danger-zone")!;
+    const dangerZone = document.body.querySelector("fieldset.danger-zone")!;
     expect(dangerZone.closest("form")).toBeNull();
 
     await act(async () => {
@@ -1112,7 +1136,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
     const boxes = () =>
       Array.from(
-        host.querySelectorAll<HTMLInputElement>('fieldset.danger-zone input[type="checkbox"]'),
+        document.body.querySelectorAll<HTMLInputElement>(
+          'fieldset.danger-zone input[type="checkbox"]',
+        ),
       );
     await act(async () => {
       for (const box of boxes()) box.click();
@@ -1229,7 +1255,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(listSpy).toHaveBeenCalled();
 
     // Newest meeting first (startedUnixMs: 2000 before 1000).
-    const rows = Array.from(host.querySelectorAll('ul[aria-label="Meetings list"] > li'));
+    const rows = Array.from(document.body.querySelectorAll('ul[aria-label="Meetings list"] > li'));
     expect(rows).toHaveLength(2);
     expect(rows[0].textContent).toContain("Published done");
     expect(rows[1].textContent).toContain("Unpublished done");
@@ -1246,7 +1272,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const dialog = host.querySelector('[role="dialog"]')!;
+    const dialog = document.body.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain("What it does:");
     expect(dialog.textContent).toContain("When to use it:");
     expect(dialog.textContent).toContain("What is kept:");
@@ -1327,7 +1353,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
@@ -1336,7 +1364,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const adv = host.querySelector<HTMLDetailsElement>("details.advanced-section")!;
+    const adv = document.body.querySelector<HTMLDetailsElement>("details.advanced-section")!;
     expect(adv).not.toBeNull();
     expect(adv.open).toBe(false);
 
@@ -1389,7 +1417,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!.click();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Project settings"]')!
+        .click();
     });
     await flush();
 
@@ -1398,14 +1428,14 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     });
     await flush();
 
-    const styleBox = host.querySelector('[aria-label="Project style"]')!;
+    const styleBox = document.body.querySelector('[aria-label="Project style"]')!;
     expect(styleBox).not.toBeNull();
     expect(styleBox.textContent).toContain("Progress");
     expect(styleBox.textContent).toContain("Risks");
     expect(styleBox.textContent).toContain("manual");
     expect(styleBox.textContent).toContain("Learned from 3 meetings.");
 
-    const followToggle = host.querySelector<HTMLInputElement>(
+    const followToggle = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Follow project style"]',
     )!;
     expect(followToggle.checked).toBe(true);
@@ -1464,9 +1494,10 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await backend.saveCycle(seeded);
 
     await openReportSettings(backend);
-    const styleBox = host.querySelector('[aria-label="Project style"]')!;
+    const styleBox = document.body.querySelector('[aria-label="Project style"]')!;
     expect(
-      host.querySelector<HTMLInputElement>('input[aria-label="Follow project style"]')!.checked,
+      document.body.querySelector<HTMLInputElement>('input[aria-label="Follow project style"]')!
+        .checked,
     ).toBe(true);
     expect(styleBox.textContent).toContain("No project style learned yet");
     expect(findButton("Reset style").disabled).toBe(true);
@@ -1477,7 +1508,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     const reset = vi.spyOn(backend, "resetProjectMemory");
     await openReportSettings(backend);
 
-    const box = host.querySelector('[aria-label="Project memory"]')!;
+    const box = document.body.querySelector('[aria-label="Project memory"]')!;
     expect(box).not.toBeNull();
     // No content, no preview: only the button.
     expect(box.querySelector("textarea, input, ul, ol, pre")).toBeNull();
@@ -1488,7 +1519,9 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await flush();
     // Asked first; nothing is reset yet.
     expect(reset).not.toHaveBeenCalled();
-    expect(host.querySelector('[aria-label="Confirm project memory reset"]')).not.toBeNull();
+    expect(
+      document.body.querySelector('[aria-label="Confirm project memory reset"]'),
+    ).not.toBeNull();
 
     await act(async () => {
       findButton("Cancel", box).click();
@@ -1522,17 +1555,19 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
       findButton("Confirm reset").click();
     });
     await flush();
-    const box = host.querySelector('[aria-label="Project memory"]')!;
+    const box = document.body.querySelector('[aria-label="Project memory"]')!;
     expect(box.textContent).toContain("disk is full");
     expect(box.textContent).not.toContain("Project memory was reset.");
     // Still asking, so the user can try again or cancel.
-    expect(host.querySelector('[aria-label="Confirm project memory reset"]')).not.toBeNull();
+    expect(
+      document.body.querySelector('[aria-label="Confirm project memory reset"]'),
+    ).not.toBeNull();
   });
 
   it("explains where the project memory is stored and when it leaves the computer", async () => {
     const backend = createMockBackend({ clockRate: 0, jobStepMs: 5000 });
     await openReportSettings(backend);
-    const help = host.querySelector('[aria-label="Project memory"] button')!;
+    const help = document.body.querySelector('[aria-label="Project memory"] button')!;
     await act(async () => {
       (help as HTMLButtonElement).click();
     });
@@ -1550,7 +1585,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await backend.saveCycle(seeded);
 
     await openReportSettings(backend);
-    const select = host.querySelector<HTMLSelectElement>(
+    const select = document.body.querySelector<HTMLSelectElement>(
       'select[aria-label="Report detail level"]',
     )!;
     expect(select.value).toBe("standard");
@@ -1576,7 +1611,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     await backend.saveCycle(seeded);
 
     await openReportSettings(backend);
-    const styleBox = host.querySelector('[aria-label="Project style"]')!;
+    const styleBox = document.body.querySelector('[aria-label="Project style"]')!;
     expect(styleBox.textContent).toContain("show when empty");
     expect(styleBox.querySelector("ol li")).not.toBeNull();
     expect(findButton("Reset style").disabled).toBe(false);
@@ -1591,7 +1626,7 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
       await backend.saveCycle(seeded);
 
       await openReportSettings(backend);
-      const styleBox = host.querySelector('[aria-label="Project style"]')!;
+      const styleBox = document.body.querySelector('[aria-label="Project style"]')!;
       expect(styleBox.textContent).toContain("Concise bullet items.");
       expect(styleBox.querySelector("ol")).toBeNull();
       expect(findButton("Reset style").disabled).toBe(false);
@@ -1680,11 +1715,11 @@ describe("native file dialogs", () => {
     await flush();
 
     expect(pickSpy).toHaveBeenCalledWith(expect.objectContaining({ kind: "media" }));
-    const pathInput = host.querySelector<HTMLInputElement>(
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
     expect(pathInput.value).toBe("D:\\Calls\\kickoff.mp4");
-    expect(host.querySelector(".import-mode-cards")).not.toBeNull();
+    expect(document.body.querySelector(".import-mode-cards")).not.toBeNull();
 
     await act(async () => {
       findButton("Import meeting").click();
@@ -1705,13 +1740,13 @@ describe("native file dialogs", () => {
     });
     await flush();
 
-    const pathInput = host.querySelector<HTMLInputElement>(
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
     expect(pathInput.value).toBe("");
     expect(findButton("Import meeting").disabled).toBe(true);
     expect(importSpy).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("shows a clear error and keeps the field empty when the dialog gives no path", async () => {
@@ -1729,8 +1764,10 @@ describe("native file dialogs", () => {
     });
     await flush();
 
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain("did not return a path");
-    const pathInput = host.querySelector<HTMLInputElement>(
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      "did not return a path",
+    );
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
     expect(pathInput.value).toBe("");
@@ -1752,7 +1789,7 @@ describe("native file dialogs", () => {
     });
     await flush();
     await setInputValue(
-      host.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!,
+      document.body.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!,
       "Lunar Scout",
     );
     await act(async () => {
@@ -1770,7 +1807,9 @@ describe("native file dialogs", () => {
 
     expect(folderSpy).toHaveBeenCalledTimes(1);
     expect(
-      host.querySelector<HTMLInputElement>('input[aria-label="Existing local folder path"]')!.value,
+      document.body.querySelector<HTMLInputElement>(
+        'input[aria-label="Existing local folder path"]',
+      )!.value,
     ).toBe("D:\\Teams\\notes");
   });
 

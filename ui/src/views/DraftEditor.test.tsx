@@ -99,7 +99,9 @@ function mountEditor(backend: Backend) {
 }
 
 function clickButton(text: string) {
-  const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
+  const btn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === text,
+  );
   expect(btn).toBeTruthy();
   act(() => {
     btn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -586,15 +588,15 @@ describe("DraftEditor reordering & section limits", () => {
     await flush();
 
     // Sections still cap at 5 items, with NO per-section "Show all" buttons.
-    const sectionList = host.querySelector('ul[aria-label="Items of Section A"]')!;
+    const sectionList = document.body.querySelector('ul[aria-label="Items of Section A"]')!;
     expect(sectionList.querySelectorAll("li.item").length).toBe(5);
-    const perSectionShowAll = [...host.querySelectorAll("button")].filter((b) =>
+    const perSectionShowAll = [...document.body.querySelectorAll("button")].filter((b) =>
       b.textContent?.includes("Show all"),
     );
     expect(perSectionShowAll).toHaveLength(0);
 
     // Single "Browse all items" button sits next to Items in the view switcher.
-    const viewBar = host.querySelector('.pane-toggle[aria-label="View"]')!;
+    const viewBar = document.body.querySelector('.pane-toggle[aria-label="View"]')!;
     const browseBtn = [...viewBar.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
@@ -605,7 +607,7 @@ describe("DraftEditor reordering & section limits", () => {
     });
     await flush();
 
-    const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     expect(dialog.querySelector(".modal-title")?.textContent).toBe("Browse all items");
     expect(dialog.querySelectorAll("li.item").length).toBe(7);
@@ -618,8 +620,8 @@ describe("DraftEditor reordering & section limits", () => {
       closeBtn.click();
     });
     await flush();
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
-    expect(host.querySelector('ul[aria-label="Items of Section A"]')).toBeTruthy();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('ul[aria-label="Items of Section A"]')).toBeTruthy();
   });
 
   it("N-18: Browse all items modal paginates 50 per page and searches/sorts across all sections and pages", async () => {
@@ -638,7 +640,7 @@ describe("DraftEditor reordering & section limits", () => {
     mountEditor(backend);
     await flush();
 
-    const browseBtn = [...host.querySelectorAll("button")].find(
+    const browseBtn = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
@@ -646,7 +648,7 @@ describe("DraftEditor reordering & section limits", () => {
     });
     await flush();
 
-    const panel = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const panel = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(panel.querySelectorAll("li.item").length).toBe(50);
 
     const search = panel.querySelector<HTMLInputElement>('input[aria-label="Search items"]')!;
@@ -751,7 +753,7 @@ describe("DraftEditor reordering & section limits", () => {
     mountEditor(backend);
     await flush();
 
-    const browseBtn = [...host.querySelectorAll("button")].find(
+    const browseBtn = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
@@ -759,7 +761,7 @@ describe("DraftEditor reordering & section limits", () => {
     });
     await flush();
 
-    const panel = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const panel = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
 
     // Multi-select tag chips: select Decision and Idea together.
     const tagGroup = panel.querySelector('[aria-label="Filter by tag"]')!;
@@ -1015,7 +1017,7 @@ describe("DraftEditor reordering & section limits", () => {
     mountEditor(backend);
     await flush();
 
-    const browseBtn = [...host.querySelectorAll("button")].find(
+    const browseBtn = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
@@ -1023,7 +1025,7 @@ describe("DraftEditor reordering & section limits", () => {
     });
     await flush();
 
-    const panel = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const panel = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     // By default, only the current meeting is selected.
     expect(panel.querySelectorAll("li.item").length).toBe(1);
     expect(panel.textContent).toContain("Current meeting item");
@@ -1125,7 +1127,7 @@ describe("DraftEditor reordering & section limits", () => {
     expect(getDraft).toHaveBeenCalledTimes(1);
     expect(getDraft).toHaveBeenCalledWith("m1");
 
-    const browseBtn = [...host.querySelectorAll("button")].find(
+    const browseBtn = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
@@ -1136,7 +1138,7 @@ describe("DraftEditor reordering & section limits", () => {
     // Opening the modal must not fetch drafts for the 120 other meetings.
     expect(getDraft).toHaveBeenCalledTimes(1);
 
-    const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     const trigger = dialog.querySelector<HTMLButtonElement>(
       'button[aria-label="Choose meetings"]',
     )!;
@@ -1203,7 +1205,7 @@ describe("DraftEditor reordering & section limits", () => {
 
     mountEditor(backend);
     await flush();
-    const browseBtn = [...host.querySelectorAll("button")].find(
+    const browseBtn = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
@@ -1211,7 +1213,7 @@ describe("DraftEditor reordering & section limits", () => {
     });
     await flush();
 
-    const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     const trigger = dialog.querySelector<HTMLButtonElement>(
       'button[aria-label="Choose meetings"]',
     )!;
@@ -1239,7 +1241,7 @@ describe("DraftEditor reordering & section limits", () => {
       searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     await flush();
-    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
     expect(dialog.querySelector('[aria-label="Meeting picker"]')).toBeNull();
     expect(document.activeElement).toBe(trigger);
 
@@ -1248,7 +1250,7 @@ describe("DraftEditor reordering & section limits", () => {
       trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     await flush();
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("keeps the local state when the GitHub sync of Mark done fails after the local save", async () => {
@@ -1297,14 +1299,14 @@ describe("DraftEditor reordering & section limits", () => {
     });
     mountEditor(backend);
     await flush();
-    const browseBtn = [...host.querySelectorAll("button")].find(
+    const browseBtn = [...document.body.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     act(() => {
       browseBtn.click();
     });
     await flush();
-    const panel = host.querySelector<HTMLElement>('[role="dialog"]')!;
+    const panel = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
     const toggle = panel.querySelector<HTMLButtonElement>(".task-status-toggle");
     expect(toggle).toBeTruthy();
     expect(toggle?.textContent?.trim()).toBe("Mark done");

@@ -34,7 +34,7 @@ test.describe("UI polish layout regressions", () => {
     // Switch to Integrations tab and expand GitHub details so content genuinely overflows at 600px.
     await dialog.getByRole("tab", { name: /Integrations/ }).click();
     await dialog.getByRole("button", { name: "GitHub details" }).click();
-    await expect(dialog.getByRole("button", { name: "Close" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeVisible();
 
     const metrics = await dialog.evaluate((el) => {
       const dRect = el.getBoundingClientRect();

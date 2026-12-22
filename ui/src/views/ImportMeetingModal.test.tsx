@@ -78,12 +78,12 @@ describe("ImportMeetingModal", () => {
     });
     await flush();
 
-    const pathInput = host.querySelector<HTMLInputElement>(
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
     await setInputValue(pathInput, "C:\\Recordings\\long-session.mkv");
 
-    const submitBtn = Array.from(host.querySelectorAll("button")).find(
+    const submitBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Import meeting",
     )!;
     await act(async () => {
@@ -97,15 +97,15 @@ describe("ImportMeetingModal", () => {
     });
     await flush();
 
-    const bar = host.querySelector('[role="progressbar"][aria-label="Import progress"]');
+    const bar = document.body.querySelector('[role="progressbar"][aria-label="Import progress"]');
     expect(bar).not.toBeNull();
     expect(bar?.getAttribute("aria-valuenow")).toBe("45");
-    expect(host.textContent).toContain("45%");
-    expect(host.textContent).toContain("~2m left");
-    expect(host.textContent).toContain("decoding audio (12 segments)");
+    expect(document.body.textContent).toContain("45%");
+    expect(document.body.textContent).toContain("~2m left");
+    expect(document.body.textContent).toContain("decoding audio (12 segments)");
 
     // Cancel button is enabled during import and cancels cleanly.
-    const cancelBtn = Array.from(host.querySelectorAll("button")).find(
+    const cancelBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Cancel",
     )!;
     expect(cancelBtn.disabled).toBe(false);
@@ -116,8 +116,10 @@ describe("ImportMeetingModal", () => {
 
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(onImported).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Import cancelled.");
-    expect(host.querySelector('[role="progressbar"]')).toBeNull();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      "Import cancelled.",
+    );
+    expect(document.body.querySelector('[role="progressbar"]')).toBeNull();
   });
 
   it("leaves the cancelling state when there is no import to stop and keeps one live region", async () => {
@@ -144,11 +146,11 @@ describe("ImportMeetingModal", () => {
       );
     });
     await flush();
-    const pathInput = host.querySelector<HTMLInputElement>(
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
     await setInputValue(pathInput, "C:\\Recordings\\talk.mp3");
-    const submitBtn = Array.from(host.querySelectorAll("button")).find(
+    const submitBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Import meeting",
     )!;
     await act(async () => {
@@ -157,7 +159,7 @@ describe("ImportMeetingModal", () => {
     await flush();
 
     // Many updates inside one milestone must not change what is announced.
-    const live = () => host.querySelectorAll('[role="status"], [aria-live]');
+    const live = () => document.body.querySelectorAll('[role="status"], [aria-live]');
     await act(async () => {
       emitProgress?.({ fraction: 0.31, message: "decoding audio (1 segments)", etaSeconds: null });
     });
@@ -169,7 +171,7 @@ describe("ImportMeetingModal", () => {
     expect(live()).toHaveLength(1);
     expect(live()[0]!.textContent).toBe(first);
 
-    const cancelBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+    const cancelBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.trim().startsWith("Cancel"),
     )!;
     await act(async () => {
@@ -177,7 +179,7 @@ describe("ImportMeetingModal", () => {
     });
     await flush();
     expect(cancelSpy).toHaveBeenCalledTimes(1);
-    const again = Array.from(host.querySelectorAll("button")).find(
+    const again = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Cancel",
     );
     expect(again).toBeDefined();
@@ -202,12 +204,12 @@ describe("ImportMeetingModal", () => {
     });
     await flush();
 
-    const pathInput = host.querySelector<HTMLInputElement>(
+    const pathInput = document.body.querySelector<HTMLInputElement>(
       'input[aria-label="Audio or video file path"]',
     )!;
     await setInputValue(pathInput, "C:\\Recordings\\corrupt.mkv");
 
-    const submitBtn = Array.from(host.querySelectorAll("button")).find(
+    const submitBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Import meeting",
     )!;
     await act(async () => {
@@ -215,7 +217,7 @@ describe("ImportMeetingModal", () => {
     });
     await flush();
 
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
       "corrupt.mkv: no audio stream found",
     );
   });
