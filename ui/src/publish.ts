@@ -872,6 +872,17 @@ export const DECIDE_STATUS_TAG = "Action needed: decide status changes";
 export const DECIDE_STATUS_TITLE =
   "Some status changes are neither approved nor rejected. Open the draft to decide them.";
 
+/**
+ * Whether the meeting gets that tag. Once it is published (`publishLocked`) the decisions are
+ * read-only, so there is nothing left to ask for.
+ */
+export function needsStatusDecision(meeting: {
+  undecidedStatusChanges?: number;
+  publishLocked?: boolean;
+}): boolean {
+  return !meeting.publishLocked && (meeting.undecidedStatusChanges ?? 0) > 0;
+}
+
 /** The question asked before publishing while status changes are undecided. */
 export function undecidedStatusQuestion(n: number): string {
   return n === 1

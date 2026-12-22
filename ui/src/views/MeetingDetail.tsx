@@ -6,7 +6,7 @@ import { useRecordingState } from "../hooks";
 import { lookupProjectName, neutralSummaryFileName, useSaveNote } from "../note-export";
 import type { JobState, MeetingDetails } from "../ipc/types";
 import type { ContinueTarget } from "../navigation";
-import { DECIDE_STATUS_TAG, DECIDE_STATUS_TITLE } from "../publish";
+import { DECIDE_STATUS_TAG, DECIDE_STATUS_TITLE, needsStatusDecision } from "../publish";
 import {
   canShowContinueButton,
   jobNeedsAbortPrompt,
@@ -197,7 +197,7 @@ export function MeetingDetailView({
                     </button>
                   </>
                 )}
-                {(summary.undecidedStatusChanges ?? 0) > 0 && (
+                {needsStatusDecision(summary) && (
                   <>
                     {" "}
                     <button
