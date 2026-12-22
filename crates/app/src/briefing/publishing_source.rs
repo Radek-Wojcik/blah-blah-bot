@@ -283,6 +283,7 @@ mod tests {
             assignee: assignee.map(String::from),
             url: Some(format!("https://example.invalid/issues/{number}")),
             meeting: None,
+            archived: false,
         }
     }
 

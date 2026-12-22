@@ -875,6 +875,8 @@ export function ProjectDetailView({
                     resetKey={cycleId}
                     items={visibleDoneIssues}
                     ariaLabel="Done GitHub issues"
+                    isArchived={(t) => t.archived}
+                    archivedAriaLabel="Archived GitHub issues"
                     renderItem={(t, idx) => (
                       <CycleIssueRow
                         key={t.number}

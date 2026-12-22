@@ -59,6 +59,7 @@ const tasks: CycleTasks = {
       assignee: "jan-demo",
       url: "https://github.com/demo-org/nomad-cycles/issues/12",
       meeting: "m4",
+      archived: false,
     },
   ],
   done: [],

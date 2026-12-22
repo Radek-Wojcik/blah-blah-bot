@@ -100,6 +100,46 @@ describe("CollapsibleDoneList", () => {
     expect(host.querySelectorAll("li")).toHaveLength(10);
   });
 
+  it("splits archived items into their own collapsed block and counts both", () => {
+    act(() =>
+      root.render(
+        <CollapsibleDoneList
+          items={[1, 2, 3, 4, 5]}
+          ariaLabel="Done list"
+          archivedAriaLabel="Archived list"
+          isArchived={(n) => n > 2}
+          renderItem={(n) => <li key={n}>Item {n}</li>}
+        />,
+      ),
+    );
+    const [outer, inner] = Array.from(host.querySelectorAll("details"));
+    expect(outer.querySelector("summary")!.textContent).toBe("Done (5)");
+    expect(outer.textContent).toContain("Recently done");
+    expect(inner.querySelector("summary")!.textContent).toBe("Archived (3)");
+    expect(inner.open).toBe(false);
+    expect(host.querySelectorAll('ol[aria-label="Done list"] li')).toHaveLength(2);
+    expect(inner.querySelectorAll('ol[aria-label="Archived list"] li')).toHaveLength(3);
+  });
+
+  it("has no archived block when nothing is archived, and no recent list when all is", () => {
+    const list = (archived: boolean) => (
+      <CollapsibleDoneList
+        items={[1]}
+        ariaLabel="Done list"
+        archivedAriaLabel="Archived list"
+        isArchived={() => archived}
+        renderItem={(n) => <li key={n}>Item {n}</li>}
+      />
+    );
+    act(() => root.render(list(false)));
+    expect(host.querySelectorAll("details")).toHaveLength(1);
+    expect(host.textContent).not.toContain("Recently done");
+    act(() => root.render(list(true)));
+    expect(host.textContent).toContain("Archived (1)");
+    expect(host.textContent).not.toContain("Recently done");
+    expect(host.querySelector('ol[aria-label="Done list"]')).toBeNull();
+  });
+
   it("labels the done checkbox as reopening the task", () => {
     act(() => render(1, "A"));
     expect(host.querySelector("input[type=checkbox]")!.getAttribute("aria-label")).toBe(

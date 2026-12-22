@@ -172,6 +172,7 @@ export function createMockBriefing(cycles: CycleStore) {
   return {
     /** Local ticks of GitHub issues (`#N`) of a project, for the repository change. */
     issueTicks: {
+      has: (cycleId: string, taskKey: string): boolean => cycleCompletions(cycleId).has(taskKey),
       count: (cycleId: string): number =>
         [...cycleCompletions(cycleId).keys()].filter((k) => k.startsWith("#")).length,
       forget: (cycleId: string): number => {

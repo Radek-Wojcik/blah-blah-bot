@@ -859,6 +859,46 @@ describe("ProjectDetailView, ProjectSettingsModal, and ImportMeetingModal", () =
     expect(host.textContent).toContain("GitHub issues synced.");
   });
 
+  it("splits the done issues of All tasks into recently done and archived", async () => {
+    const base = createMockBackend({ clockRate: 0 });
+    const issue = (number: number, archived: boolean) => ({
+      number,
+      title: `Closed task ${number}`,
+      assignee: null,
+      url: null,
+      meeting: null,
+      archived,
+    });
+    const backend: Backend = {
+      ...base,
+      cycleTasks: async (id) => ({
+        ...(await base.cycleTasks(id)),
+        done: [issue(1, false), issue(2, true), issue(3, true)],
+      }),
+    };
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    await act(async () => {
+      findButton("All tasks").click();
+    });
+    await flush();
+
+    const recent = host.querySelector('ol[aria-label="Done GitHub issues"]')!;
+    const archived = host.querySelector('ol[aria-label="Archived GitHub issues"]')!;
+    expect(recent.querySelectorAll("li")).toHaveLength(1);
+    expect(archived.querySelectorAll("li")).toHaveLength(2);
+    const summaries = Array.from(host.querySelectorAll("summary")).map((s) => s.textContent);
+    expect(summaries).toContain("Done (3)");
+    expect(summaries).toContain("Archived (2)");
+    expect(archived.closest("details")!.open).toBe(false);
+  });
+
   it("edits GitHub repository link and stores/tests/clears Discord webhook inside ProjectSettingsModal Integrations", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     const setRepoSpy = vi.spyOn(backend, "setGithubRepo");

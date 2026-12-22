@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use cycle_store::schema::is_identifier;
 use cycle_store::{
@@ -839,9 +839,20 @@ struct CycleNamesState {
 /// is cheap and also picks up external edits, external pulls and re-cloned repositories.
 const CYCLE_NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 
+#[cfg(not(test))]
 fn cycle_names_cache() -> &'static Mutex<CycleNamesState> {
-    static CACHE: OnceLock<Mutex<CycleNamesState>> = OnceLock::new();
+    static CACHE: std::sync::OnceLock<Mutex<CycleNamesState>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(CycleNamesState::default()))
+}
+
+/// In tests every thread has its own slot: tests running in parallel mutate cycles and would
+/// otherwise evict or refill the entry another test is looking at.
+#[cfg(test)]
+fn cycle_names_cache() -> &'static Mutex<CycleNamesState> {
+    thread_local! {
+        static CACHE: &'static Mutex<CycleNamesState> = Box::leak(Box::default());
+    }
+    CACHE.with(|c| *c)
 }
 
 #[cfg(test)]

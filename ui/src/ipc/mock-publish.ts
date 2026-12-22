@@ -150,6 +150,8 @@ export interface MockHooks extends IntegrationHooks {
   setGithubConnect(options: { configured?: boolean; script?: GithubDevicePoll[] }): void;
   /** A colleague closes (or reopens) an issue on GitHub. It shows in the tasks after a pull. */
   closeIssue(number: number): void;
+  /** Closes an issue and reports it as archived in the tasks of its project. */
+  archiveIssue(number: number): void;
   reopenIssue(number: number): void;
   setVisibility(visibility: "public" | "private"): void;
   issues(): FakeIssue[];
@@ -200,6 +202,8 @@ export interface PublishDeps {
   cycles: CycleStore;
   /** Without it nothing is ever busy and no ticks exist. */
   repoGuard?: RepoChangeGuard;
+  /** Whether a task key of a project is ticked off in the application. */
+  isTicked?: (cycleId: string, taskKey: string) => boolean;
   drafts: MockDrafts;
   /** Milliseconds one operation takes (two ticks). */
   stepMs: number;
@@ -379,6 +383,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     { channelId: string; threadId: string | null; messageIds: string[]; baseSummary: string }
   >();
   const confirmed = new Set<string>();
+  /** Closed issues the mock reports as archived; set by the `archiveIssue` hook only. */
+  const archivedIssues = new Set<number>();
   /** The corrections of each meeting, as `work/corrections.json` has them. */
   const corrections = new Map<string, { cycleId: string; list: StoredCorrection[] }>();
   const caches = new Map<string, IssueCache>([
@@ -1277,6 +1283,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     assignee: i.assignee,
     url: issueUrl(repo, i.number, api),
     meeting: i.meeting,
+    archived: i.state === "closed" && archivedIssues.has(i.number),
   });
 
   // ----- planning -----
@@ -3174,16 +3181,15 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       const github = repo.githubRepo ?? null;
       const api = repo.githubApi ?? null;
       const issues = cache?.issues ?? [];
+      // As the application: an issue ticked off here is done before GitHub has closed it.
+      const isDone = (i: FakeIssue) =>
+        i.state === "closed" || (deps.isTicked?.(cycleId, `#${i.number}`) ?? false);
       return {
         cycleId,
         repo: github,
         asOf: cache?.asOf ?? null,
-        open: github
-          ? issues.filter((i) => i.state === "open").map((i) => taskOf(i, github, api))
-          : [],
-        done: github
-          ? issues.filter((i) => i.state === "closed").map((i) => taskOf(i, github, api))
-          : [],
+        open: github ? issues.filter((i) => !isDone(i)).map((i) => taskOf(i, github, api)) : [],
+        done: github ? issues.filter(isDone).map((i) => taskOf(i, github, api)) : [],
       };
     },
     listCorrections,
@@ -3221,9 +3227,16 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       const i = world.issues.find((x) => x.number === n);
       if (i) i.state = "closed";
     },
+    archiveIssue: (n) => {
+      const i = world.issues.find((x) => x.number === n);
+      if (!i) return;
+      i.state = "closed";
+      archivedIssues.add(n);
+    },
     reopenIssue: (n) => {
       const i = world.issues.find((x) => x.number === n);
       if (i) i.state = "open";
+      archivedIssues.delete(n);
     },
     setVisibility: (v) => void (world.visibility = v),
     issues: () => structuredClone(world.issues),

@@ -1642,6 +1642,8 @@ export interface CycleTask {
   url: string | null;
   /** The meeting the issue was made in, when it was made from an item. */
   meeting: string | null;
+  /** Closed before the newest processed recording (the rule of the briefing); false when open. */
+  archived: boolean;
 }
 
 export interface CycleTasks {
