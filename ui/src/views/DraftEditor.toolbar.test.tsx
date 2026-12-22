@@ -50,6 +50,15 @@ async function outboxDone(backend: ReturnType<typeof createMockBackend>) {
   );
 }
 
+/** The demo draft has undecided status changes: confirm publishing it anyway. */
+async function publishAnyway() {
+  await act(async () => {
+    [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((b) => b.textContent?.trim() === "Publish anyway")!
+      .click();
+  });
+}
+
 describe("DraftEditor report toolbar", () => {
   it("places all report controls in one toolbar container and status below it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -369,6 +378,7 @@ describe("DraftEditor report toolbar", () => {
     await act(async () => {
       publishBtn!.click();
     });
+    await publishAnyway();
     await outboxDone(backend);
     // The outbox changed while publishing: the plan is asked for again after the debounce.
     await act(async () => {
@@ -582,6 +592,7 @@ describe("DraftEditor report auto-save and update", () => {
     await act(async () => {
       publishBtn!.click();
     });
+    await publishAnyway();
     for (let i = 0; i < 40; i += 1) {
       const s = await backend.outboxState();
       const mine = s.ops.filter((o) => o.meetingId === "m5");

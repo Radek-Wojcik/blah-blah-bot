@@ -20,6 +20,8 @@ export interface MeetingSummary {
   publishLocked?: boolean;
   /** True when the project publishes in Automatic mode and some speakers are not confirmed. */
   speakersConfirmationNeeded?: boolean;
+  /** Proposed status changes of the draft that were neither approved nor rejected. */
+  undecidedStatusChanges?: number;
   /** Project/cycle ID associated with this meeting, or null when standalone. */
   cycleId?: string | null;
   /** Post-recording warning when an application track yielded almost no speech. */

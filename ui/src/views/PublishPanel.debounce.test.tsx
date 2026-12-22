@@ -119,8 +119,13 @@ describe("PublishPanel plan refresh", () => {
   it("does not let a command result replace a plan fetched after an edit", async () => {
     const backend = createMockBackend();
     const base = await backend.publishPlan("m5");
-    // No public-repository block: Publish sends at once, without the dialog.
-    const withNote = (note: string): PublishPlan => ({ ...base, blocks: [], notes: [note] });
+    // No public-repository block and nothing undecided: Publish sends at once, without a dialog.
+    const withNote = (note: string): PublishPlan => ({
+      ...base,
+      summary: { ...base.summary, proposalsPending: 0 },
+      blocks: [],
+      notes: [note],
+    });
     const { pending, spy } = deferredPlans(backend);
     let finish: (() => void) | undefined;
     vi.spyOn(backend, "publishMeeting").mockImplementation(
@@ -147,6 +152,36 @@ describe("PublishPanel plan refresh", () => {
     expect(host.textContent).toContain("after-edit");
     expect(host.textContent).not.toContain("from-command");
     expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it("asks before publishing while status changes are undecided", async () => {
+    const backend = createMockBackend();
+    const base = await backend.publishPlan("m5");
+    expect(base.summary.proposalsPending).toBe(3);
+    const publish = vi
+      .spyOn(backend, "publishMeeting")
+      .mockResolvedValue({ plan: base, queued: 1 });
+    const { pending } = deferredPlans(backend);
+    const inDialog = (label: string) =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(
+        (b) => b.textContent?.trim() === label,
+      );
+
+    await render(backend, 1);
+    pending[0]({ ...base, blocks: [] });
+    await flush();
+
+    await act(async () => button("Publish")!.click());
+    expect(document.body.textContent).toContain("3 status changes are not decided.");
+    expect(publish).not.toHaveBeenCalled();
+    await act(async () => inDialog("Cancel")!.click());
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(publish).not.toHaveBeenCalled();
+
+    await act(async () => button("Publish")!.click());
+    await act(async () => inDialog("Publish anyway")!.click());
+    await flush();
+    expect(publish).toHaveBeenCalledTimes(1);
   });
 
   it("keeps Publish disabled while the plan is older than the last edit", async () => {

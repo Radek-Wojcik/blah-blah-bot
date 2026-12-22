@@ -47,6 +47,8 @@ export interface MockDrafts {
   leaveNewDraft(meetingId: string): void;
   /** Tells the views that the draft changed without an edit (it was unlocked). */
   touch(meetingId: string): void;
+  /** Proposed status changes of the draft that nobody decided yet. */
+  undecidedStatusChanges(meetingId: string): number;
 }
 
 export function createMockDrafts(
@@ -277,6 +279,8 @@ export function createMockDrafts(
   return {
     methods,
     has: (id) => drafts.has(id),
+    undecidedStatusChanges: (id) =>
+      (drafts.get(id)?.draft.statusProposals ?? []).filter((p) => p.decision === "proposed").length,
     itemsOfCycle: (cycleId, exceptMeetingId) =>
       [...drafts.entries()]
         .filter(([id, h]) => id !== exceptMeetingId && h.draft.cycle === cycleId)

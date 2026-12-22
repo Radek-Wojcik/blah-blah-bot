@@ -127,6 +127,9 @@ pub struct MeetingSummary {
     /// yet confirmed at or above the recognition threshold.
     #[serde(default)]
     pub speakers_confirmation_needed: bool,
+    /// Proposed status changes of the draft that were neither approved nor rejected.
+    #[serde(default)]
+    pub undecided_status_changes: u32,
     /// Post-recording/processing warning when a selected application track yielded almost no speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_warning: Option<String>,
@@ -160,6 +163,7 @@ impl From<store::MeetingSummary> for MeetingSummary {
             report_url: None,
             publish_locked: false,
             speakers_confirmation_needed: false,
+            undecided_status_changes: 0,
             audio_warning: None,
             needs_reprocess: false,
             is_latest_in_project: false,
@@ -187,37 +191,60 @@ pub fn derive_short_title(summary_text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Read `short_title` from `<meeting_dir>/work/draft.json` or derive it from `summary`.
-pub fn read_draft_short_title(meeting_dir: &Path) -> Option<String> {
-    read_draft_short_title_from_path(&meeting_dir.join("work").join("draft.json"))
-        .ok()
-        .flatten()
+/// What the meeting list and detail show about a meeting's draft.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftFacts {
+    /// `short_title`, or one derived from `summary`.
+    pub short_title: Option<String>,
+    /// Status proposals still waiting for a decision.
+    pub undecided_status_changes: u32,
+}
+
+/// Read [`DraftFacts`] from `<meeting_dir>/work/draft.json`; empty when there is no usable draft.
+pub fn read_draft_facts(meeting_dir: &Path) -> DraftFacts {
+    read_draft_facts_from_path(&meeting_dir.join("work").join("draft.json")).unwrap_or_default()
 }
 
 /// `Err(())` means the file could not be read or parsed (possibly transient): callers must not
-/// cache that outcome. `Ok(None)` means a valid draft without a usable title.
-fn read_draft_short_title_from_path(draft_path: &Path) -> Result<Option<String>, ()> {
+/// cache that outcome.
+fn read_draft_facts_from_path(draft_path: &Path) -> Result<DraftFacts, ()> {
     let bytes = std::fs::read(draft_path).map_err(|_| ())?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    if let Some(st) = val
+    let short_title = val
         .get("short_title")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return Ok(Some(st.to_string()));
-    }
-    Ok(val
-        .get("summary")
-        .and_then(|v| v.as_str())
-        .and_then(derive_short_title))
+        .map(str::to_string)
+        .or_else(|| {
+            val.get("summary")
+                .and_then(|v| v.as_str())
+                .and_then(derive_short_title)
+        });
+    // A proposal without a decision is a proposed one, as in the draft contract.
+    let undecided = val
+        .get("status_proposals")
+        .and_then(|v| v.as_array())
+        .map_or(0, |list| {
+            list.iter()
+                .filter(|p| {
+                    p.get("decision")
+                        .and_then(|d| d.as_str())
+                        .is_none_or(|d| d == "proposed")
+                })
+                .count()
+        });
+    Ok(DraftFacts {
+        short_title,
+        undecided_status_changes: u32::try_from(undecided).unwrap_or(u32::MAX),
+    })
 }
 
 #[derive(Debug, Clone)]
 struct DraftTitleCacheEntry {
     modified: Option<SystemTime>,
     len: u64,
-    short_title: Option<String>,
+    facts: DraftFacts,
 }
 
 const DRAFT_TITLE_CACHE_LIMIT: usize = 2_048;
@@ -227,39 +254,39 @@ fn draft_title_cache() -> &'static Mutex<HashMap<PathBuf, DraftTitleCacheEntry>>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Returns `(has_draft, short_title)` for `<meeting_dir>/work/draft.json`, caching the parsed
-/// `short_title` by file `(mtime, len)` so repeated `list_meetings` calls do not re-read and
+/// Returns `(has_draft, facts)` for `<meeting_dir>/work/draft.json`, caching the parsed
+/// facts by file `(mtime, len)` so repeated `list_meetings` calls do not re-read and
 /// re-parse every `draft.json` on disk.
-pub fn read_draft_short_title_cached(meeting_dir: &Path) -> (bool, Option<String>) {
+pub fn read_draft_facts_cached(meeting_dir: &Path) -> (bool, DraftFacts) {
     let draft_path = meeting_dir.join("work").join("draft.json");
     let Ok(meta) = std::fs::metadata(&draft_path) else {
         if let Ok(mut cache) = draft_title_cache().lock() {
             cache.remove(&draft_path);
         }
-        return (false, None);
+        return (false, DraftFacts::default());
     };
     if !meta.is_file() {
         if let Ok(mut cache) = draft_title_cache().lock() {
             cache.remove(&draft_path);
         }
-        return (false, None);
+        return (false, DraftFacts::default());
     }
     let modified = meta.modified().ok();
     let len = meta.len();
     if let Ok(cache) = draft_title_cache().lock() {
         if let Some(entry) = cache.get(&draft_path) {
             if entry.modified == modified && entry.len == len {
-                return (true, entry.short_title.clone());
+                return (true, entry.facts.clone());
             }
         }
     }
-    let Ok(short_title) = read_draft_short_title_from_path(&draft_path) else {
-        // Transient IO/parse error: report no title now, retry on the next call.
-        return (true, None);
+    let Ok(facts) = read_draft_facts_from_path(&draft_path) else {
+        // Transient IO/parse error: report nothing now, retry on the next call.
+        return (true, DraftFacts::default());
     };
     if modified.is_none() {
         // Without an mtime the (mtime, len) key cannot detect same-length edits.
-        return (true, short_title);
+        return (true, facts);
     }
     if let Ok(mut cache) = draft_title_cache().lock() {
         if cache.len() >= DRAFT_TITLE_CACHE_LIMIT && !cache.contains_key(&draft_path) {
@@ -270,11 +297,11 @@ pub fn read_draft_short_title_cached(meeting_dir: &Path) -> (bool, Option<String
             DraftTitleCacheEntry {
                 modified,
                 len,
-                short_title: short_title.clone(),
+                facts: facts.clone(),
             },
         );
     }
-    (true, short_title)
+    (true, facts)
 }
 
 /// Detect when a recorded application track (`process-loopback`) yielded almost no speech
@@ -353,7 +380,9 @@ pub fn enrich_meeting_summary_with_speech(
         });
     let meeting_dir = recordings_root.join(dir);
     summary.has_draft = meeting_dir.join("work").join("draft.json").is_file();
-    summary.short_title = read_draft_short_title(&meeting_dir);
+    let facts = read_draft_facts(&meeting_dir);
+    summary.short_title = facts.short_title;
+    summary.undecided_status_changes = facts.undecided_status_changes;
     summary.report_url = publication.and_then(|p| p.report_url);
     summary.publish_locked = publishers::flow::is_locked(store, &summary.id).unwrap_or(false);
     summary.needs_reprocess = store.meeting_needs_reprocess(&summary.id).unwrap_or(false);
@@ -481,9 +510,10 @@ pub fn assemble_meeting_summaries(
         summary.needs_reprocess = row.needs_reprocess;
         summary.is_latest_in_project = row.is_latest_in_project;
         summary.publish_locked = locked_meetings.contains(&summary.id);
-        let (has_draft, short_title) = read_draft_short_title_cached(&recordings_root.join(&dir));
+        let (has_draft, facts) = read_draft_facts_cached(&recordings_root.join(&dir));
         summary.has_draft = has_draft;
-        summary.short_title = short_title;
+        summary.short_title = facts.short_title;
+        summary.undecided_status_changes = facts.undecided_status_changes;
         let speech = snapshot
             .speech_by_meeting
             .get(&summary.id)
@@ -626,11 +656,44 @@ mod background_error_tests {
         let broken = r#"{"short_title": "Weekly"#;
         let valid = r#"{"short_title": "Weekly"}"#;
         std::fs::write(&draft, broken).unwrap();
-        assert_eq!(read_draft_short_title_cached(dir.path()), (true, None));
+        assert_eq!(
+            read_draft_facts_cached(dir.path()),
+            (true, DraftFacts::default())
+        );
         std::fs::write(&draft, valid).unwrap();
         assert_eq!(
-            read_draft_short_title_cached(dir.path()),
-            (true, Some("Weekly".to_string()))
+            read_draft_facts_cached(dir.path()).1.short_title,
+            Some("Weekly".to_string())
+        );
+    }
+
+    #[test]
+    fn draft_facts_count_the_undecided_status_changes() {
+        let dir = test_tmp::TestDir::new("ipc-undecided");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let draft = work.join("draft.json");
+        std::fs::write(
+            &draft,
+            r#"{"status_proposals": [{"decision": "proposed"}, {"decision": "approved"}, {}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_draft_facts_cached(dir.path())
+                .1
+                .undecided_status_changes,
+            2
+        );
+        std::fs::write(
+            &draft,
+            r#"{"status_proposals": [{"decision": "rejected"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_draft_facts_cached(dir.path())
+                .1
+                .undecided_status_changes,
+            0
         );
     }
 

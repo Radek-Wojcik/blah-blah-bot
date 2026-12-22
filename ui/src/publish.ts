@@ -867,6 +867,23 @@ export function pendingStatusNote(plan: PublishPlan | null): string | null {
     : `${n} status changes are not approved and will not be written back.`;
 }
 
+/** The tag of a meeting whose status changes still wait for a decision. */
+export const DECIDE_STATUS_TAG = "Action needed: decide status changes";
+export const DECIDE_STATUS_TITLE =
+  "Some status changes are neither approved nor rejected. Open the draft to decide them.";
+
+/** The question asked before publishing while status changes are undecided. */
+export function undecidedStatusQuestion(n: number): string {
+  return n === 1
+    ? "1 status change is not decided. It will not be written back. Publish anyway?"
+    : `${n} status changes are not decided. They will not be written back. Publish anyway?`;
+}
+
+/** `Alex: reported as done`, the one line of a status change card. */
+export function reportedLine(status: ProposedStatus, speaker: string): string {
+  return `${speaker}: reported as ${status === "done" ? "done" : "not done"}`;
+}
+
 /** One combined line listing enabled targets that are not connected yet, or null when all are. */
 export function notConnectedLine(notConnected: PublishTargetName[] | undefined): string | null {
   if (!notConnected || notConnected.length === 0) return null;

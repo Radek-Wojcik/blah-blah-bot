@@ -1961,6 +1961,39 @@ describe("MeetingDetailView and DraftEditor markdown export", () => {
     expect(warnBtn!.title).toContain("Automatic publishing");
   });
 
+  it("tags a meeting with undecided status changes until they are decided", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const tag = "Action needed: decide status changes";
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <ProjectDetailView cycleId="NOMAD" onBack={vi.fn()} onOpenMeeting={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(host.textContent).toContain(tag);
+
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <MeetingDetailView meetingId="m5" onBack={vi.fn()} onOpenQueue={vi.fn()} />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    expect(host.querySelector(".badge-warn-btn")?.textContent).toContain(tag);
+
+    const { draft } = await backend.getDraft("m5");
+    for (const p of draft.statusProposals ?? []) {
+      await act(async () => {
+        await backend.setStatusDecision("m5", p.id, "rejected");
+      });
+    }
+    await flush();
+    expect(host.textContent).not.toContain(tag);
+  });
+
   it("F-8 / BUG-14: reorders projects via handle Alt+Arrow keys and pointer drag-and-drop without arrow buttons", async () => {
     expect(reorderProjectIds(["A", "B", "C"], "C", "A")).toEqual(["C", "A", "B"]);
     expect(reorderProjectIds(["A", "B"], "A", "A")).toBeNull();

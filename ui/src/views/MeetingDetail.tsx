@@ -6,6 +6,7 @@ import { useRecordingState } from "../hooks";
 import { lookupProjectName, neutralSummaryFileName, useSaveNote } from "../note-export";
 import type { JobState, MeetingDetails } from "../ipc/types";
 import type { ContinueTarget } from "../navigation";
+import { DECIDE_STATUS_TAG, DECIDE_STATUS_TITLE } from "../publish";
 import {
   canShowContinueButton,
   jobNeedsAbortPrompt,
@@ -85,6 +86,7 @@ export function MeetingDetailView({
     let offMeetings: (() => void) | undefined;
     let offOutbox: (() => void) | undefined;
     let offQueue: (() => void) | undefined;
+    let offDraft: (() => void) | undefined;
     void backend.onMeetingsChanged(load).then((u) => {
       if (cancelled) u();
       else offMeetings = u;
@@ -93,6 +95,15 @@ export function MeetingDetailView({
       if (cancelled) u();
       else offOutbox = u;
     });
+    // Deciding a status change only changes the draft.
+    void backend
+      .onDraftChanged((id) => {
+        if (id === meetingId) load();
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else offDraft = u;
+      });
     void backend
       .onQueueChanged((q) => {
         const nextJobState = q.jobs.find((j) => j.meetingId === meetingId)?.state ?? null;
@@ -110,6 +121,7 @@ export function MeetingDetailView({
       offMeetings?.();
       offOutbox?.();
       offQueue?.();
+      offDraft?.();
     };
   }, [backend, meetingId]);
 
@@ -182,6 +194,19 @@ export function MeetingDetailView({
                       onClick={() => selectTab("speakers")}
                     >
                       <span aria-hidden="true">&#9888;</span> Action needed: confirm speakers
+                    </button>
+                  </>
+                )}
+                {(summary.undecidedStatusChanges ?? 0) > 0 && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="badge badge-warn badge-warn-btn"
+                      title={DECIDE_STATUS_TITLE}
+                      onClick={() => selectTab("draft")}
+                    >
+                      <span aria-hidden="true">&#9888;</span> {DECIDE_STATUS_TAG}
                     </button>
                   </>
                 )}
