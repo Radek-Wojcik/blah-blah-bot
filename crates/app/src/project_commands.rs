@@ -964,11 +964,14 @@ pub fn auto_detect_models_in(
     }
 }
 
-pub fn auto_detect_models_with(
+/// The usual model folders of auto-detection. `app_dirs` are the folders the application itself
+/// puts models into (downloads and the local `models` folder).
+fn auto_detect_search_dirs(
     proc_settings: &processing::ProcessingSettings,
     data_dir: &Path,
-) -> DetectedModelsDto {
-    let mut search_dirs = Vec::new();
+    app_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut search_dirs = app_dirs.to_vec();
     if !proc_settings.models_dir.trim().is_empty() {
         search_dirs.push(PathBuf::from(proc_settings.models_dir.trim()));
     }
@@ -982,8 +985,18 @@ pub fn auto_detect_models_with(
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let base = PathBuf::from(home);
         search_dirs.push(base.join("models"));
+        search_dirs.push(base.join(".lmstudio").join("models"));
         search_dirs.push(base.join(".cache").join("lm-studio").join("models"));
     }
+    search_dirs
+}
+
+pub fn auto_detect_models_with(
+    proc_settings: &processing::ProcessingSettings,
+    data_dir: &Path,
+    app_dirs: &[PathBuf],
+) -> DetectedModelsDto {
+    let search_dirs = auto_detect_search_dirs(proc_settings, data_dir, app_dirs);
     let hf_root = hf_cache_root();
     auto_detect_models_in(proc_settings, data_dir, &search_dirs, hf_root.as_deref())
 }
@@ -1436,9 +1449,19 @@ pub fn save_export_file(dest_path: String, bytes: Vec<u8>) -> IpcResult<String> 
 }
 
 #[tauri::command]
-pub fn auto_detect_models(state: State<'_, AppState>) -> IpcResult<DetectedModelsDto> {
-    let proc_settings = state.processing().settings()?;
-    Ok(auto_detect_models_with(&proc_settings, state.data_dir()))
+pub async fn auto_detect_models(state: State<'_, AppState>) -> IpcResult<DetectedModelsDto> {
+    let processing = state.processing();
+    let proc_settings = processing.settings()?;
+    let data_dir = state.data_dir().to_path_buf();
+    let app_dirs = [
+        processing.downloads_dir(),
+        processing.local_data_dir().join("models"),
+    ];
+    tauri::async_runtime::spawn_blocking(move || {
+        auto_detect_models_with(&proc_settings, &data_dir, &app_dirs)
+    })
+    .await
+    .map_err(|e| IpcError::new("scan_failed", format!("model detection failed: {e}")))
 }
 
 #[cfg(test)]
@@ -1663,6 +1686,43 @@ mod tests {
         assert!(detected.llm_models[0].contains("gemma-3-12b-q4.gguf"));
         assert_eq!(detected.vision_models.len(), 1);
         assert!(detected.vision_models[0].contains("qwen3-vl-8b-q4.gguf"));
+    }
+
+    #[test]
+    fn auto_detect_searches_the_app_download_and_local_models_folders() {
+        let dir = test_tmp::TestDir::new("detect-app-dirs");
+        let downloads = dir.path().join("local").join("downloads");
+        let local_models = dir.path().join("local").join("models");
+        for (folder, name) in [(&downloads, "fetched.gguf"), (&local_models, "kept.gguf")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(name), b"gguf").unwrap();
+        }
+        let app_dirs = [downloads.clone(), local_models.clone()];
+        let proc_settings = processing::ProcessingSettings::default();
+        let data_dir = dir.path().join("roaming");
+
+        let search = auto_detect_search_dirs(&proc_settings, &data_dir, &app_dirs);
+        assert!(search.contains(&downloads), "{search:?}");
+        assert!(search.contains(&local_models), "{search:?}");
+
+        let detected = auto_detect_models_in(&proc_settings, &data_dir, &app_dirs, None);
+        assert_eq!(detected.llm_models.len(), 2, "{:?}", detected.llm_models);
+    }
+
+    #[test]
+    fn auto_detect_searches_both_lm_studio_folders() {
+        let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+            return;
+        };
+        let search = auto_detect_search_dirs(
+            &processing::ProcessingSettings::default(),
+            Path::new("data"),
+            &[],
+        );
+        for folder in [".lmstudio", ".cache/lm-studio"] {
+            let expected = home.join(folder).join("models");
+            assert!(search.contains(&expected), "{search:?}");
+        }
     }
 
     #[test]
