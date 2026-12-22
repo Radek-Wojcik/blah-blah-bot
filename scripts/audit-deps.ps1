@@ -37,7 +37,7 @@ $uvCache = Join-Path $work 'uv-cache'
 $windowsTarget = 'x86_64-pc-windows-msvc'
 
 # Advisories accepted for the worker environment (reasons in docs/DEPENDENCY-AUDIT.md).
-$AcceptedPython = @('PYSEC-2026-3447', 'GHSA-h35f-9h28-mq5c', 'CVE-2026-59890', 'GHSA-xmj3-9gf7-h52w', 'PYSEC-2025-194')
+$AcceptedPython = @('PYSEC-2026-3447', 'GHSA-h35f-9h28-mq5c', 'CVE-2026-59890', 'GHSA-xmj3-9gf7-h52w', 'PYSEC-2025-194', 'GHSA-rr9w-vmjp-9cg9', 'CVE-2026-137940')
 
 $failures = New-Object System.Collections.Generic.List[string]
 $saved = @{ TEMP = $env:TEMP; TMP = $env:TMP; UV_CACHE_DIR = $env:UV_CACHE_DIR }

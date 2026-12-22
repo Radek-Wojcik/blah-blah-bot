@@ -36,6 +36,20 @@ async function flush() {
   });
 }
 
+// The mock outbox works on a real interval, so one macrotask says nothing about where it is:
+// wait until every operation of the meeting has been sent.
+async function outboxDone(backend: ReturnType<typeof createMockBackend>) {
+  await vi.waitFor(
+    async () => {
+      await flush();
+      const ops = (await backend.outboxState()).ops.filter((o) => o.meetingId === "m5");
+      expect(ops.length).toBeGreaterThan(0);
+      expect(ops.filter((o) => o.state !== "done")).toEqual([]);
+    },
+    { timeout: 4000 },
+  );
+}
+
 describe("DraftEditor report toolbar", () => {
   it("places all report controls in one toolbar container and status below it", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -355,14 +369,7 @@ describe("DraftEditor report toolbar", () => {
     await act(async () => {
       publishBtn!.click();
     });
-    for (let i = 0; i < 40; i += 1) {
-      const s = await backend.outboxState();
-      const mine = s.ops.filter((o) => o.meetingId === "m5");
-      if (mine.length > 0 && mine.every((o) => o.state === "done")) break;
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      });
-    }
+    await outboxDone(backend);
     // The outbox changed while publishing: the plan is asked for again after the debounce.
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, PLAN_DEBOUNCE_MS + 50));
@@ -427,7 +434,13 @@ describe("DraftEditor report toolbar", () => {
     expect(container.textContent).toContain("Update queued");
     expect(container.textContent).not.toContain("goes to the repository as a new file");
 
-    // The same text again queues nothing and writes no duplicate.
+    // The same text again queues nothing and writes no duplicate. While the update is being sent
+    // the button is disabled, so wait for the send to finish first.
+    await outboxDone(backend);
+    await vi.waitFor(async () => {
+      await flush();
+      expect((updateBtn as HTMLButtonElement).disabled).toBe(false);
+    });
     await act(async () => {
       updateBtn!.click();
     });
