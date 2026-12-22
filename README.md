@@ -1,132 +1,111 @@
 # Blah Blah Bot
 
-Local meeting recorder and notes assistant for Windows that turns calls and recordings into structured drafts, GitHub issues, Discord summaries, and local Markdown notes using on-device speech and language models.
+Local meeting recorder and notes assistant for Windows that turns calls and media files into structured drafts, GitHub issues, Discord summaries, Notion tasks, and local Markdown notes using on-device models.
 
+[![CI](https://github.com/Radek-Wojcik/blah-blah-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Radek-Wojcik/blah-blah-bot/actions/workflows/ci.yml)
+[![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-green)](https://github.com/Radek-Wojcik/blah-blah-bot/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue)
-![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-green)
-
-> **Project status:** Version 1.0.0, the first stable release, with the projects workspace, first-run setup, Notion and Discord bot publishing, and a per-user Windows installer (unsigned). Verified on Windows 10 (build 19045; Windows 11 is untested). GitHub publishing and Discord webhooks were run once against a real test repository and webhook and otherwise tested against fake servers and local Git clones; browser tab capture, call detection, and extraction benchmarks rest on synthetic recordings, scripted traces, and mock E2E suites (see [Limitations](docs/LIMITATIONS.md) and [Installing on Windows](docs/INSTALL.md)).
+[![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](Cargo.toml)
 
 ![Animated tour in demo mode: first-run setup, processing a meeting, naming voices and the report](docs/img/hero.gif)
 
-## What it does
+## Why Blah Blah Bot
 
-- **Projects workspace:** Organize recurring meeting series under `Projects` with a 2-step `ProjectWizard`, live briefings of open tasks and discussion topics, Git-backed project repositories, and optional local Markdown auto-save.
-- **Record or import media:** Record from the Main UI `Record` tab (with live 12-bar `WaveformEq`) or the tray widget using Windows process loopback (`AudioSrv`-filtered app sessions, microphone, Chrome tab extension), take global region screenshots (`Ctrl+Alt+Shift+F10`), or import audio/video files with automatic slide detection (`+ Add meeting`).
-- **Crash-safe capture:** Audio writes in 60-second WAV segments beside an append-only journal; interrupted recordings recover at the next launch with at most the in-progress segment lost. A `SystemWakeLock` keeps the PC awake during recording and scheduled/active processing.
-- **Smart processing queue:** Staged local pipeline (Whisper `large-v3-turbo`, pyannote speaker diarization, Qwen3-VL vision, Gemma 4 extraction) that waits when the GPU is busy, supports temporary queue GPU overrides, scheduled start times, `Force process`, and crash resume.
-- **Speakers & voice profiles:** Play short sample clips for detected voices, assign or merge participants, confirm automatic matches, and enroll voices manually from 15–30 s audio/video samples under `Settings > Voice Profiles`.
-- **Transcript & draft editing:** Correct or exclude transcript segments (edits survive re-processing), inspect verified source quotes and uncertainty flags, switch report modes (`fixed`, `template`, `auto`, `by-type`), review AI-proposed status changes, and export standalone `.md` notes locally.
-- **GitHub & Discord publishing:** Commit reports and transcripts to the project Git repository, create and close GitHub issues with assignees and due dates, post Discord webhook summaries with mentions and screenshots, and retry offline via a persistent outbox.
-- **5-tab Settings & First-Run Wizard:** Guided first-run setup checks `uv`, speech/vision models, `llama-server`, and GGUF files; tabbed `Settings` covers `AI Models` (with disk auto-detection), `Connectors`, `Preferences`, `Processing`, and `Voice Profiles`.
-- **Private & offline after setup:** Managed `llama-server` or external OpenAI-compatible LAN servers run locally; per-meeting cloud inference requires explicit confirmation. Tokens and API keys stay in the Windows Credential Manager.
+- **Local-first by default:** Transcription, speaker diarization, slide vision, and report extraction run on your GPU using local models by default; transcripts go to another machine for processing only if you configure an external model server there or confirm cloud inference for a meeting.
+- **No bot joins the call:** Captures your microphone, Windows desktop apps via process loopback (`AudioSrv`-filtered), and individual Chrome tabs without inviting a third-party bot.
+- **Traceable, Git-backed notes:** Extracted tasks, decisions, and topics carry verified transcript quotes and timestamps and can live as plain Markdown and YAML in a Git repository.
+- **Built for interruptions:** Audio writes in 60-second WAV segments beside an append-only journal (crash recovery loses at most the segment in progress), a `SystemWakeLock` keeps the PC awake during active work, the queue pauses when the GPU is busy, and publishing retries offline via an outbox.
 
-## How it works
+## Features
 
-```mermaid
-flowchart LR
-    A["Record or Import<br/>mic + apps + tabs / media"] --> B["Queue<br/>GPU guard & schedule"]
-    B --> C["Transcribe & Diarize<br/>Whisper + pyannote"]
-    C --> D["Describe Slides<br/>vision model"]
-    D --> E["Extract Draft<br/>quotes, tasks, topics"]
-    E --> F["Review<br/>transcript, voices, draft"]
-    F --> G["Publish<br/>GitHub, Discord, local .md"]
-```
+- **Projects workspace & briefings:** Organize recurring series with a 2-step `ProjectWizard` (new private GitHub repo, local-only, or existing repo), live open-task and topic briefings, a `Default (no context)` inbox, and optional local `.md` auto-save ([User guide](docs/USER-GUIDE.md#projects--briefings), [Project format](docs/CYCLES.md)).
+- **Record or import media:** Record from the `Record` tab (12-bar `WaveformEq`) or tray widget, capture region screenshots (`Ctrl+Alt+Shift+F10`), pair the unpacked Chrome extension for per-tab capture and Google Meet detection, or import audio/video with automatic slide detection ([User guide](docs/USER-GUIDE.md#recording), [Browser extension](docs/guides/extension.md)).
+- **Staged 9-stage local queue:** Runs Whisper `large-v3-turbo`, pyannote diarization, Qwen3-VL vision, and Gemma 4 12B one stage at a time via `uv` with a GPU guard, temporary queue overrides, scheduled starts, `Force process`, and crash resume ([How it works](docs/HOW-IT-WORKS.md)).
+- **Speakers & voice profiles:** Play voice sample clips, confirm automatic matches, merge voices, and enroll participants from 15–30 s samples under `Settings > Voice Profiles` ([User guide](docs/USER-GUIDE.md#meeting-detail-draft-transcript-speakers)).
+- **Transcript, draft editing & publishing:** Correct or exclude transcript segments (edits survive re-processing), switch report modes (`fixed`, `template`, `auto`, `by-type`), approve proposed status changes, export standalone `.md` notes, or publish to GitHub (reports, transcripts, issues), Discord (webhooks or REST-only bot with zero privileged intents), and Notion ([User guide](docs/USER-GUIDE.md#meeting-detail-draft-transcript-speakers)).
+- **First-run setup & 6-tab Settings:** Guided 7-step wizard prepares the `uv` worker environment, speech/vision models, pinned `llama-server` (`b12774` + `cudart`), and Gemma 4 12B GGUF (or local files); `Settings` covers `AI Models`, `Connectors`, `When to publish`, `Preferences`, `Processing`, and `Voice Profiles` ([User guide](docs/USER-GUIDE.md#settings-6-tabs)).
 
-A Tauri + Rust desktop application manages audio capture, the SQLite store, the job queue, and publishing; Python workers run one stage at a time via `uv` so models never compete for VRAM. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+## Screenshots
 
-### Report modes & LLM backends
+Captured in demo mode (`BBB_DEMO=1`) with fictional data and mock servers. See the [full visual tour and workflow GIFs](docs/SCREENSHOTS.md).
 
-| Mode / Backend | Behavior |
+| | |
 |---|---|
-| `fixed` | Built-in sections: summary, decisions, tasks, open topics, notes, ideas, budgets |
-| `template` | Sections declared in a project Markdown template |
-| `auto` | Sections proposed by the model from extracted items (editable in the draft) |
-| `by-type` | Template mapped from the meeting type chosen before recording |
-| `managed` (default) | Local `llama-server` with a `.gguf` model (`16384` context by default) |
-| `external` | Any local/LAN OpenAI-compatible server; API keys never sent over plain `http` to remote hosts |
-| `cloud` | Per-meeting opt-in only, never a default or fallback; shows endpoint host and byte count before confirming |
+| ![Main recording view with source picker, project briefing and live waveform](docs/img/record-view.png) | ![Transcript with speakers, an edited passage and described screenshots](docs/img/transcript.png) |
+| ![Draft editor with the source of an item opened: quote, time and a jump to the transcript](docs/img/draft-source-popover.png) | ![Briefing of a project: open tasks by person, overdue marks and open topics](docs/img/briefing.png) |
 
-## Security & privacy
+## Install
 
-- **Secrets stay in Credential Manager:** GitHub tokens, Hugging Face tokens, Discord webhooks, and LLM API keys are stored write-only in the Windows Credential Manager and never written to settings files or logs.
-- **Hardened shell & path validation:** Strict Tauri CSP, local-drive path checks (UNC/network paths refused), and explicit confirmation before publishing to public repositories.
-- **Biometric voice data:** Voice embeddings and sample clips stay local; sample clips are swept after speaker confirmation or `clipMaxDays` (default 30 days) and can be deleted per participant or globally.
+| Platform | Artifact | Size | SHA-256 |
+|---|---|---|---|
+| Windows 10 x64 | [`Blah-Blah-Bot_1.0.0_x64-setup.exe`](https://github.com/Radek-Wojcik/blah-blah-bot/releases) (per-user NSIS; no MSI) | Published on release (no models bundled) | See [`SHA256SUMS.txt`](https://github.com/Radek-Wojcik/blah-blah-bot/releases) ([verify](docs/INSTALL.md#verify-the-download)) |
 
-## Quick start
+> **Windows SmartScreen:** The installer is **not signed** by default. After verifying its SHA-256 hash against `SHA256SUMS.txt`, choose **More info** then **Run anyway** ([SmartScreen & Defender guide](docs/INSTALL.md#smartscreen)). Clean-machine installation and a Defender scan of the 1.0.0 build are still pending manual verification.
 
 ### Requirements
 
-| Component | Verified baseline |
-|---|---|
-| OS | Windows 10 version 2004+ (verified on build 19045; Windows 11 untested) |
-| GPU | NVIDIA with 12 GB VRAM (reference: RTX 3080; peak 9.7 GB absolute in 10 h extraction) |
-| Build & runtime | Rust 1.85+, Node.js 22+, `git` on `PATH`, [uv](https://docs.astral.sh/uv/) on `PATH` (~7.4 GB Python env) |
-| Browser tabs | Chrome 116+ (tested on Chrome 136) with the unpacked extension |
-| Disk | ~115 MB per track per recorded hour + local GGUF models |
+- **OS:** Windows 10 version 2004+ (verified on build 19045; Windows 11 is untested).
+- **GPU:** NVIDIA with 12 GB VRAM (reference: RTX 3080; peak 9.7 GB absolute in 10 h extraction; smaller cards and non-NVIDIA/CPU-only setups are untested).
+- **Disk & network:** ~7.4 GB for the `uv` Python environment, ~8 GB for pinned `llama-server` + Gemma 4 12B GGUF, ~1.6 GB Whisper + pyannote + optional ~5 GB vision model downloaded on first run, plus ~115 MB per track per recorded hour. Offline after setup.
+- **Optional tools:** `git` on `PATH` for Git-backed project repositories; Chrome 116+ (tested on 136) for the unpacked browser extension.
 
-### Install or build from source
+## Quick start
 
-- **Windows installer:** Download `Blah-Blah-Bot_<version>_x64-setup.exe` and `SHA256SUMS.txt` from Releases, verify the SHA-256 checksum, and run the per-user NSIS installer. See [docs/INSTALL.md](docs/INSTALL.md) for SmartScreen guidance and build instructions.
-- **Run from source:**
+1. **Install and complete the 7-step setup wizard** to build the `uv` worker environment, store a Hugging Face read token (for gated speaker diarization), and download or locate `llama-server` and models.
+2. **Record or import a meeting:** Open the `Record` tab (or tray widget), pick microphone, app, or Chrome tab sources, choose a project and report mode, and press **Record** (or click `+ Add meeting` to import audio/video).
+3. **Review and publish:** Name or confirm voices in **Speakers**, verify quotes and edits in **Draft & Report**, then export `.md` locally or publish to GitHub, Discord, or Notion.
+
+## Privacy and data
+
+- **Where files live:** Installed under `%LOCALAPPDATA%\Blah Blah Bot`. The worker environment, `uv` cache, and downloads live in `%LOCALAPPDATA%\com.github.radek-wojcik.blah-blah-bot`; settings and the SQLite database live in `%APPDATA%\com.github.radek-wojcik.blah-blah-bot`; recordings default to `%USERPROFILE%\Documents\BlahBlahBot\recordings`.
+- **Secrets & hardening:** GitHub, Hugging Face, Discord, and Notion tokens plus LLM API keys are stored write-only in the Windows Credential Manager and never written to settings or logs. Strict Tauri CSP, local-drive path checks (UNC paths refused), and public-repo publish confirmation apply.
+- **What leaves the machine:** Nothing during recording and local processing. Data leaves when you publish (manually, on approval or automatically, as set under `When to publish`), sync Git remotes, or confirm a per-meeting cloud LLM call (never a default or fallback). An external model server receives transcript text; if you make a server outside your machine or private network the default, Settings shows a warning, but there is no per-meeting confirmation.
+- **Audio & voice retention:** Source audio is deleted after successful processing by default (opt in to keep globally or per project). Voice profiles and sample clips stay local. A meeting's clips are removed once all its voices are confirmed or after 30 days by default; one sample per confirmed participant is kept. Voice data can be deleted per person or globally.
+
+## Status & known limitations
+
+Version 1.0.0 was verified on Windows 10 build 19045 with an RTX 3080 12 GB. Benchmarks use synthetic recordings and scripted traces; GitHub publishing and Discord webhooks ran once against a real test repo/webhook, while Notion export and Discord bot publishing are tested against fake servers only. Tab capture and call detection have not been verified on real calls.
+
+Several quality targets are **not met** in 1.0.0, and some results are weak — see [Limitations](docs/LIMITATIONS.md) and [Measured benchmarks](docs/BENCHMARKS.md) for full details:
+
+- **Mixed-language term recall:** 35.1% vs. >=85% target (accepted for 1.0; glossaries reach extraction, not Whisper).
+- **Speaker diarization error (DER, 2–4 speakers):** 29.4% on the worst meeting vs. <=15% target (accepted for 1.0).
+- **Translation rate (worst meeting):** 5.0% vs. <=1% target (missed with no recorded acceptance).
+- **Decision & budget recall (no target set):** 49.9% and 54.3% on the 10-meeting synthetic set (Gemma 4 12B Q4).
+- **USB microphone 10 h soak:** 194 discontinuity flags vs. 0 target (audio continuous and exact in length; 0 drops on app tracks).
+
+## Documentation
+
+Browse the full [Documentation index](docs/README.md):
+
+- [Installing on Windows](docs/INSTALL.md) · [User guide](docs/USER-GUIDE.md) · [Browser extension](docs/guides/extension.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [How it works](docs/HOW-IT-WORKS.md) · [Project format](docs/CYCLES.md) · [Architecture](docs/ARCHITECTURE.md) · [Decision records](docs/decisions/README.md)
+- [Limitations](docs/LIMITATIONS.md) · [Measured benchmarks](docs/BENCHMARKS.md) · [Testing](docs/TESTING.md) · [Traceability](docs/TRACEABILITY.md)
+- [Security policy](SECURITY.md) · [Security review](docs/SECURITY-REVIEW.md) · [Dependency audit](docs/DEPENDENCY-AUDIT.md) · [Changelog](CHANGELOG.md)
+
+## Development
+
+Requires Rust 1.85+, Node.js 22+, `git`, and [uv](https://docs.astral.sh/uv/) on `PATH`. Build and run from source:
 
 ```bash
 cd ui && npm ci && npm run build && cd ..
 cargo run -p app --release --features custom-protocol
 ```
 
-On first launch, the setup wizard guides you through preparing the Python environment, storing a Hugging Face token (for gated speaker diarization weights), locating `llama-server`, and picking local `.gguf` models. Full setup instructions for Projects, Queue controls, 5-tab Settings, GitHub/Discord credentials, and the Chrome extension live in [docs/USER-GUIDE.md](docs/USER-GUIDE.md) and [docs/guides/extension.md](docs/guides/extension.md).
-
-### Demo mode & test suites
-
-Run the UI on generated demo data without audio hardware by setting `BBB_DEMO=1` (or open the Vite dev server in mock mode). Verify the codebase locally with:
+Set `BBB_DEMO=1` to run on generated demo data without audio hardware. Run tests locally with `scripts\test-all.ps1` or individually:
 
 ```bash
 cargo test --workspace
 cd ui && npm test && npx playwright test --project=mock
 ```
 
-See [docs/TESTING.md](docs/TESTING.md) for the real-application E2E suite and GPU preflight checks.
+See [Testing strategy](docs/TESTING.md) for GPU preflight and real-app E2E suites, and [Installing on Windows](docs/INSTALL.md#building-the-installer) to build the NSIS installer via `scripts\build-installer.ps1`.
 
-## Key views
+## Contributing
 
-Screenshots captured from demo mode (`BBB_DEMO`) with fictional data and mock GitHub/Discord servers:
+See [CONTRIBUTING.md](CONTRIBUTING.md) for commit conventions, local checks, and temp-folder hygiene rules. Report vulnerabilities privately per [SECURITY.md](SECURITY.md). Track planned post-1.0 work in [Roadmap](docs/ROADMAP.md) and release history in [CHANGELOG.md](CHANGELOG.md).
 
-| | |
-|---|---|
-| ![First-run setup, welcome step](docs/img/first-run-welcome.png) | ![Meeting list with the readiness banner](docs/img/readiness-banner.png) |
-| ![Tray widget while recording, with two sources and level meters](docs/img/tray-widget.png) | ![Animated recording flow: pick sources, record, add a source, take a screenshot, stop](docs/img/record-flow.gif) |
-| ![Processing queue with a running, a waiting, a failed and a finished job](docs/img/queue.png) | ![Animated queue: a job moves through its processing stages](docs/img/processing.gif) |
-| ![Transcript with speakers, an edited passage and described screenshots](docs/img/transcript.png) | ![A screenshot with its description between two passages of the transcript](docs/img/screenshot-description.png) |
-| ![Labeling screen with a recognized, a suggested and two unknown voices, each with sample clips](docs/img/speakers-label.png) | ![Animated naming of voices: play a clip, create a participant, accept a suggestion, pick a name](docs/img/naming-voices.gif) |
-| ![Draft editor with the source of an item opened: quote, time and a jump to the transcript](docs/img/draft-source-popover.png) | ![Animated draft editing: open the source of an item, change the report mode and move an item to another section](docs/img/draft-editing.gif) |
-| ![Briefing of a project: open tasks by person, overdue marks and open topics](docs/img/briefing.png) | ![Animated flow: approve a status change, press Publish, confirm the public repository and watch the outbox finish](docs/img/approve-and-publish.gif) |
+## License
 
-## Measured benchmarks
-
-Measurements were collected on the reference machine (RTX 3080 12 GB, Windows 10 build 19045) using synthetic recordings and scripted traces unless noted. Raw JSON results live in [benchmarks/results](benchmarks/results).
-
-| Stage / Benchmark | Measured result | Target / Note |
-|---|---|---|
-| Stage 1 · 10 h recording soak (`stage1-soak-10h.json`) | 0.017% CPU, 10.1 MB peak RAM, 0 app track drops | Target <=3% CPU, <=200 MB; mic logged 194 continuity flags (audio continuous) |
-| Stage 2 · 2 h pipeline (`stage2-pipeline-2h.json`) | 6.1 min total (ASR 234 s, diarize 106 s, vision 22 s), 8.5 GB VRAM | Target <=45 min, <=11.5 GB VRAM; VRAM returned to idle after every stage |
-| Stage 3 · Speaker recognition (`stage3-speaker-recognition.json`) | 100% of 3,302 s enrolled speech named; 0/16 false accepts | Target >=90% recall, <=2% false accepts (clean synthetic voices) |
-| Stage 4 · Extraction, Gemma 4 12B Q4 (`stage4-extraction-*.json`) | 100% schema & quote validity; 86.0% task recall, 89.3% precision, 92.8% assignee, 92.2% due date; 8,867 MiB VRAM above baseline | Met all targets (Qwen3 14B missed recall, assignee, and due date on the same 10 meetings) |
-| Stage 4 · 10 h transcript extraction (`stage4-long-gemma-4-12b-q4.json`) | 51.4 min (43 windows), 9,743 MiB absolute VRAM, 1,431 valid items | Combined 10 h ASR + diarize + extract estimate ~86 min (target <=4 h) |
-| Stage 6 · Tab stream & detection (`stage6-tab-30min-synthetic.json`, `stage6-detection-balanced.json`) | 5,978 frames over 120 s (0 lost, 46.3 ms max gap); 6/6 synthetic calls prompted, 0 false prompts on 4 min real idle trace | Reduced 2 min continuity run (`full_run: false`); 30 min real tab, real calls, and 8 h day unverified |
-
-## Documentation
-
-- [User guide](docs/USER-GUIDE.md) — projects, recording, media import, queue controls, 5-tab settings, voice enrollment, GitHub/Discord publishing
-- [Installing on Windows](docs/INSTALL.md) — NSIS installer payload, SHA-256 verification, SmartScreen, clean-machine checklist
-- [Browser extension guide](docs/guides/extension.md) — unpacked Chrome installation, pairing, and tab capture
-- [Projects & templates](docs/CYCLES.md) — `cycle.yaml`, glossary, report modes, and Markdown template placeholders
-- [Architecture](docs/ARCHITECTURE.md) — crate structure, IPC boundary, worker lifecycle, and security model
-- [Testing](docs/TESTING.md) & [Requirements traceability](docs/TRACEABILITY.md) — test suites, 52 requirements, and known gaps (G1–G13)
-- [Limitations](docs/LIMITATIONS.md) & [Troubleshooting](docs/TROUBLESHOOTING.md) — honest scope boundaries and error recovery
-- [Roadmap](docs/ROADMAP.md) & [Decision records](docs/decisions/README.md) — release history and ADRs
-
-## License & Author
-
-Released under the [MIT License](LICENSE) by Radosław Wójcik.
+Released under the [MIT License](LICENSE) by Radosław Wójcik. Third-party attributions and model licenses are listed in [NOTICE](NOTICE).

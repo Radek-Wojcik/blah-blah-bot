@@ -5,8 +5,8 @@ This project is released under the MIT License (see LICENSE). It uses the third-
 components listed below. Model weights are not part of this repository or of the installer;
 the application downloads them on first use, or the user supplies them.
 
-Inventory date: 2026-11-24. Versions are the ones locked in Cargo.lock, ui/package-lock.json
-and worker/uv.lock at release 0.7.0 (Stages 5 and 6 merged). Licenses were taken from
+Inventory date: 2026-12-22. Versions are the ones locked in Cargo.lock, ui/package-lock.json
+and worker/uv.lock at release 1.0.0 (Stages 5, 6 and 7 merged). Licenses were taken from
 package metadata and, for the models, re-checked online on 2026-11-21. How to repeat the
 check: scripts/audit-deps.ps1. Findings and decisions: docs/DEPENDENCY-AUDIT.md.
 
@@ -20,7 +20,7 @@ shipped with the application.
 
 Rust crates (the desktop application and its libraries)
     The full list of crates linked into the Windows build, with versions and licenses, is
-    produced by scripts/audit-deps.ps1 (target/audit/rust-licenses.txt). It covers 309
+    produced by scripts/audit-deps.ps1 (target/audit/rust-licenses.txt). It covers 316
     third-party normal-dependency crates on x86_64-pc-windows-msvc. Most are MIT OR
     Apache-2.0 or MIT; the others are Unicode-3.0 (18), MPL-2.0 (5), Unlicense OR MIT (10),
     Zlib (2), BSD-3-Clause (2), ISC (1) and a few triple-licensed crates (MIT, Apache-2.0
@@ -42,12 +42,13 @@ Rust crates (the desktop application and its libraries)
                                  Public domain       https://sqlite.org/copyright.html
     ureq 3.5.2 (with native-tls, which uses the Windows Schannel library)
                                  MIT OR Apache-2.0   https://github.com/algesten/ureq
-    serde 1.0.229, serde_json 1.0.154, thiserror 2.0.21
+    serde 1.0.229, serde_json 1.0.157, thiserror 2.0.21
                                  MIT OR Apache-2.0   https://github.com/serde-rs
     serde_norway 0.9.42          MIT OR Apache-2.0   https://github.com/cafkafk/serde-yaml
     jsonschema 0.30.0            MIT                 https://github.com/Stranger6667/jsonschema
     png 0.18.1                   MIT OR Apache-2.0   https://github.com/image-rs/image-png
     sha2 0.10.9                  MIT OR Apache-2.0   https://github.com/RustCrypto/hashes
+    zip 9.8.2                    MIT                 https://github.com/zip-rs/zip2
     getrandom 0.3.4              MIT OR Apache-2.0   https://github.com/rust-random/getrandom
     tungstenite 0.30.0           MIT OR Apache-2.0   https://github.com/snapview/tungstenite-rs
     sysinfo 0.38.4               MIT                 https://github.com/GuillaumeGomez/sysinfo
@@ -62,10 +63,10 @@ Rust crates (the desktop application and its libraries)
     option-ext. Crates under Unicode-3.0: the icu_* family and its helpers
     (https://www.unicode.org/license.txt). Crates under Zlib: foldhash, zlib-rs.
 
-Chrome extension (extension/, compiled into the release zip)
-    Ships zero third-party runtime dependencies: compiled with plain tsc, and the release
-    zip holds only this project's own scripts, HTML pages, manifest and icons. Its dev and
-    test tooling (TypeScript, ESLint, Vitest, Playwright, Prettier) is not distributed.
+Chrome extension (extension/, built with npm run pack)
+    Ships zero third-party runtime dependencies: compiled with plain tsc, and the packed
+    extension holds only this project's own scripts, HTML pages, manifest and icons. Its dev
+    and test tooling (TypeScript, ESLint, Vitest, Playwright, Prettier) is not distributed.
 
 User interface (bundled by Vite into the application)
     react 19.3.1                 MIT                 https://github.com/facebook/react
@@ -109,8 +110,9 @@ NVIDIA CUDA runtime wheels (nvidia-cublas-cu12 12.8.4.1, nvidia-cuda-runtime-cu1
                                  wheels are installed from PyPI; not redistributed by this
                                  project.
 
-Not redistributed, supplied or installed by the user:
-    llama.cpp (llama-server)     MIT                 https://github.com/ggml-org/llama.cpp
+Not redistributed, downloaded on first run or supplied by the user:
+    llama.cpp (llama-server, pinned release b12774 + CUDA 12.4 runtime pack)
+                                 MIT                 https://github.com/ggml-org/llama.cpp
     Microsoft Edge WebView2 Runtime (Microsoft proprietary license). Windows 10 and 11
         provide the runtime (or the user installs it separately); this project ships and
         downloads no part of it.
@@ -139,7 +141,8 @@ Qwen3-VL-8B-Instruct, screenshot description (Qwen3VL-8B-Instruct-Q4_K_M.gguf an
     mmproj-Qwen3VL-8B-Instruct-F16.gguf from Qwen/Qwen3-VL-8B-Instruct-GGUF)
     Apache-2.0, Copyright Alibaba Cloud. https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF
 Gemma 4 12B instruction-tuned (google/gemma-4-12B-it), default language model, used as a
-    GGUF file (Q4_K_M) that the user chooses
+    GGUF file (Q4_K_M) that is downloaded on first run from
+    bartowski/gemma-4-12B-it-GGUF (a third-party conversion) or supplied by the user
     Apache-2.0 as stated on the model card (Copyright Google). The repository carries no
     LICENSE file, and the license link on the card redirects to a page that is not hosted by
     Google; see docs/DEPENDENCY-AUDIT.md. GGUF conversions are third-party files with their

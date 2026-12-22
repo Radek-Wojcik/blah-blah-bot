@@ -1,6 +1,6 @@
 # Dependency audit
 
-Date: 2026-11-24. Scope: release 0.7.0 (Stages 5 and 6 merged into the Stage 8 prep branch). Windows 10 x64 is the only supported target.
+Date: 2026-12-22 (initial full audit 2026-11-24; Finding 9 and 1.0.0 inventory updated 2026-12-22). Scope: release 1.0.0 (Stages 5, 6 and 7 merged). Windows 10 x64 is the only supported target.
 
 ## How to run
 
@@ -13,18 +13,20 @@ The script is read-only. It writes reports to `target/audit/` and removes its te
 
 | Area | Tool used | Notes |
 |---|---|---|
-| Rust advisories | `cargo deny` (or `cargo audit` fallback when installed, else osv.dev, which carries the RustSec database) | Neither cargo-deny nor cargo-audit was installed here. `deny.toml` is committed and used by CI (job `audit`, running `cargo-deny`). |
+| Rust advisories | `cargo deny` (or `cargo audit` fallback when installed, else osv.dev, which carries the RustSec database) | CI job `audit` (`.github/workflows/ci.yml`) installs `cargo-deny` and runs `scripts/audit-deps.ps1` using `deny.toml`. On local machines without `cargo-deny` or `cargo-audit`, the script falls back to osv.dev. |
 | Rust licenses | `cargo metadata --filter-platform x86_64-pc-windows-msvc` | Reachable through normal dependencies, workspace crates excluded. |
 | UI | `npm audit --omit=dev --audit-level=high`, plus a full `npm audit` | No install needed, the lock file is enough. |
 | Worker, benchmarks | `uv export --frozen --no-hashes --no-dev`, then `uvx pip-audit --no-deps --disable-pip` | pip-audit 2.10.1 in an ephemeral environment under `target/audit`. |
 
-Tool versions: cargo 1.100.0, npm 11.20.0, node 26.13.1, uv 0.11.15, pip-audit 2.10.1.
+Tool versions from the 2026-11-24 local audit: cargo 1.100.0, npm 11.20.0, node 26.13.1, uv 0.11.15, pip-audit 2.10.1.
 
-## Stage 5 and Stage 6 additions (`v0.7.0`)
+## Stage 5, 6, 7 and 1.0.0 additions
 
 - **Stage 5 (`publishers`):** `ureq 3.5` (`default-features = false`, `native-tls-no-default`). Already in the lock file through `cycle-store` on main, so no new third-party crate enters the build. TLS is Windows Schannel (`native-tls`, `schannel`); there is no OpenSSL and no rustls. `tempfile 3` is optional behind `test-support` and dev-only.
 - **Stage 6 (`bridge`, `extension/`):** adds direct dependencies `tungstenite 0.30.0`, `getrandom 0.3.4` and `sha2 0.10.9` (`MIT OR Apache-2.0`), plus permissive transitive crates `chacha20 0.10.2`, `const-oid 0.10.3`, `data-encoding 2.11.1` (MIT), `hybrid-array 0.4.15`, `rand 0.10.4`, `rand_core 0.10.1` and `sha1 0.11.0`. The Chrome extension (`extension/`) has **zero runtime dependencies** (plain `tsc`); its dev tooling (`typescript-eslint` bumped to `^8.73.0` to match `ui/`) is not distributed.
-- **CI `audit` job:** `scripts/audit-deps.ps1` runs `cargo deny check advisories bans licenses sources` (using `[graph] targets = ["x86_64-pc-windows-msvc"]` in `deny.toml`) and falls back to `cargo audit` only when `cargo-deny` is not installed, so Linux-only transitive crates of Tauri no longer fail Windows CI. Unused `"Apache-2.0 WITH LLVM-exception"` was removed from `deny.toml`, and `continue-on-error: true` was removed from the `audit` job in `.github/workflows/ci.yml`.
+- **Stage 7 (`discord_bot`, `notion`):** reuses `ureq 3.5`, `serde_json`, `store`, and `cycle-store`; adds **zero new third-party crates**.
+- **Pinned first-run downloads (`crates/app/src/downloads.rs`):** adds `zip 9.8.2` (`default-features = false`, `features = ["deflate-flate2"]`, MIT) and its permissive transitive crates for extracting the pinned `llama.cpp` archives, bringing the Windows normal-dependency third-party crate count from `309` to `316` (verified via `cargo metadata --filter-platform x86_64-pc-windows-msvc`).
+- **CI `audit` job:** `.github/workflows/ci.yml` installs `cargo-deny` and runs `scripts/audit-deps.ps1` (without `continue-on-error`), exercising `cargo deny check advisories bans licenses sources` against `deny.toml` (`[graph] targets = ["x86_64-pc-windows-msvc"]`) alongside `npm audit` and `pip-audit`. Unused `"Apache-2.0 WITH LLVM-exception"` was removed from `deny.toml`.
 
 ## Findings
 
@@ -45,7 +47,7 @@ The ignore list for the worker (findings 5, 6 and 9) lives in `$AcceptedPython` 
 
 ## Licenses
 
-Rust, Windows build, 309 third-party normal-dependency crates (`cargo metadata --filter-platform x86_64-pc-windows-msvc`): no GPL, AGPL, LGPL or unknown license. Five crates are MPL-2.0 (`cssparser`, `cssparser-macros`, `selectors`, `dtoa-short`, `option-ext`): file-level copyleft, used unmodified, source available on crates.io, so there is no obligation beyond naming them (done in `NOTICE`). 18 crates are Unicode-3.0 (the ICU family). `rusqlite` compiles SQLite, which is public domain.
+Rust, Windows build, 316 third-party normal-dependency crates (`cargo metadata --filter-platform x86_64-pc-windows-msvc`): no GPL, AGPL, LGPL or unknown license. Five crates are MPL-2.0 (`cssparser`, `cssparser-macros`, `selectors`, `dtoa-short`, `option-ext`): file-level copyleft, used unmodified, source available on crates.io, so there is no obligation beyond naming them (done in `NOTICE`). 18 crates are Unicode-3.0 (the ICU family). `rusqlite` compiles SQLite, which is public domain.
 
 UI shipped set: react, react-dom, scheduler (MIT), `@tauri-apps/api` (Apache-2.0 OR MIT). Dev tooling includes 12 MPL-2.0 and 3 BlueOak-1.0.0 packages; none is shipped.
 
@@ -64,17 +66,16 @@ Source: Hugging Face model metadata and model cards. ADR 0012 expected permissiv
 | pyannote community-1 | CC-BY-4.0, gated | `cc-by-4.0`, gated (automatic approval), gate form asks for a use case. The card itself is only readable after login, so the exact citation text could not be read. | Match. `NOTICE` carries a generic CC-BY attribution; compare it with the card text after login before 1.0. |
 | Qwen3-VL-8B-Instruct and its GGUF repository | Apache-2.0 | Apache-2.0 | Match. |
 | Qwen3-14B | Apache-2.0 | Apache-2.0, `LICENSE` file present | Match. |
-| Gemma 4 12B instruction-tuned | Apache-2.0 | Metadata and card: Apache-2.0 | Match with a caveat. The repository has no `LICENSE` file, and the license link on the card (`ai.google.dev/gemma/docs/gemma_4_license`) redirects to `gemma.ai`, a domain that cannot be confirmed as Google's. The page there shows the standard Apache-2.0 text. Confirm on Google's own site before 1.0. The Q4_K_M GGUF is a third-party conversion chosen by the user. |
+| Gemma 4 12B instruction-tuned | Apache-2.0 | Metadata and card: Apache-2.0 | Match with a caveat. The repository has no `LICENSE` file, and the license link on the card (`ai.google.dev/gemma/docs/gemma_4_license`) redirects to `gemma.ai`, a domain that cannot be confirmed as Google's. The page there shows the standard Apache-2.0 text. Confirm on Google's own site before 1.0. The Q4_K_M GGUF is a third-party conversion, downloaded on first run from `bartowski/gemma-4-12B-it-GGUF` or supplied by the user. |
 | Parakeet-TDT-0.6B-v3 | CC-BY-4.0 | CC-BY-4.0, "governing terms" in the card | Match. Used for benchmarks only. |
 | Mistral-Nemo-Instruct-2407 | Apache-2.0 | Apache-2.0 | Match. Not a candidate. |
 | Chatterbox (test tooling) | MIT | MIT | Match. |
-| llama.cpp | MIT | MIT (GitHub) | Match. The user installs it; the installer does not carry it. |
+| llama.cpp | MIT | MIT (GitHub) | Match. Downloaded on first run or supplied by the user; the installer does not carry it. |
 | uv | MIT OR Apache-2.0 | GitHub reports Apache-2.0 for the repository; the project is dual-licensed | Match. |
 
 Bielik 11B v3, Llama, DiariZen, Coqui XTTS and MMS-TTS stay excluded (reasons in `NOTICE` and ADR 0012).
 
 ## Not run
 
-- `cargo deny` and `cargo audit`: not installed, and installing them means a long compile. The script falls back to osv.dev. `deny.toml` has not been exercised.
-- `cargo about` and the `third-party-licenses.html` for the installer resources: not installed, not generated. `NOTICE` carries the direct dependencies and the per-license summary; the per-crate list is `target/audit/rust-licenses.txt`.
-- Stage 7 (Discord bot and Notion): audit to be re-run after Stage 7 is merged.
+- `cargo about` and the `third-party-licenses.html` for the installer resources: not installed, not generated. `NOTICE` carries the direct dependencies and the per-license summary; the per-crate list is produced by `scripts/audit-deps.ps1` into `target/audit/rust-licenses.txt`.
+- Local `cargo deny` / `cargo audit`: CI job `audit` runs `cargo-deny` against `deny.toml` on every pull request and on pushes to `main` and `stage/**`; local runs without `cargo-deny` installed fall back to querying osv.dev.

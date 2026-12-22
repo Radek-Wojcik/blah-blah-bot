@@ -5,7 +5,7 @@ What this build does not do, and what has not been measured. Numbers come from t
 ## Platform
 
 - **Windows 10/11 only.** Recording uses Windows audio capture. Windows 10 was verified on build 19045 only; Windows 11 has not been tested, neither recording nor installation (G2).
-- **NVIDIA GPU required for best speed.** Processing targets a 12 GB-class NVIDIA GPU and waits when the driver gives no NVML readings. Peak video memory was 8.5 GB for a 2 hour recording and 9.7 GB (9,813 MiB in the Stage 8 regression run) for the extraction of a 10 hour transcript. Smaller cards and non-NVIDIA/CPU-only setups have not been tested.
+- **NVIDIA GPU required for best speed.** Processing targets a 12 GB-class NVIDIA GPU and waits when the driver gives no NVML readings. Peak video memory was 8.5 GB for a 2 hour recording 9,743 MiB for the extraction of a 10 hour transcript; the highest peak of any Stage 8 regression step was 9,813 MiB. Smaller cards and non-NVIDIA/CPU-only setups have not been tested.
 - **Large first-run downloads.** `llama-server` and the default language model (~8 GB), along with speech models and the Python environment (~7.4 GB), are downloaded on first run rather than bundled in the installer.
 - **Unsigned installer.** Windows SmartScreen and Windows Defender warnings are expected ([INSTALL.md](INSTALL.md)); an earlier unsigned build triggered a Defender heuristic warning (`Bearfoos.A!ml`). Clean-machine installation and a Defender scan of the updated `zlib` build remain pending manual verification.
 - **Per-user NSIS installer only.** Only a per-user NSIS installer exists (no machine-wide MSI).

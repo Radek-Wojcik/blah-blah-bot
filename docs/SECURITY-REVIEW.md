@@ -1,18 +1,19 @@
 # Security review
 
-Review date: 2026-11-22. This page records what was reviewed, how, what was found and what was
-done about it. To report a vulnerability, see `SECURITY.md`.
+Review date: 2026-11-22 (updated 2026-12-22 for 1.0.0 after Stages 5, 6 and 7 merged). This
+page records what was reviewed, how, what was found and what was done about it. To report a
+vulnerability, see `SECURITY.md`.
 
 ## Scope
 
 Reviewed:
 
-- The Stage 8 release branch (`main` plus the Stage 8 work): the desktop application (Tauri
-  shell, IPC commands, settings, secrets), the Rust crates (queue, cycle store, store,
-  recorder), the Python worker, the installer scripts and the CI and release workflows.
-- The Stage 5 publish branch (`stage/5-publish`): publishing to GitHub and Discord, the HTTP
-  client, the outbox, the secret references and the new UI links.
-- A short look at the Stage 6 and Stage 7 branches (see "Other branches").
+- The 1.0.0 codebase (the 1.0.0 release branch with Stages 5, 6 and 7 merged): the desktop application (Tauri
+  shell, IPC commands, settings, secrets, GitHub OAuth device flow in `github_connect.rs`,
+  pinned first-run downloads in `downloads.rs`), the Rust crates (`queue`, `cycle-store`,
+  `store`, `recorder`, `bridge`, `publishers` including GitHub, Discord webhook/bot and
+  Notion), the Chrome extension (`extension/`), the Python worker, the installer scripts and
+  the CI and release workflows.
 
 Not reviewed: third-party code (dependencies are covered by `docs/DEPENDENCY-AUDIT.md`), the
 Windows operating system, and the security of the services the application talks to.
@@ -43,35 +44,34 @@ already controls a repository, a model repository or the user's account.
 
 ## Findings
 
-Status values: **fixed here** (on the Stage 8 branch), **fixed at merge (stage 5)** (the code is
-on the Stage 5 branch and is fixed when that branch is merged), **accepted** (with the
-reason), **open** (planned, not yet done).
+Status values: **fixed** (verified in the 1.0.0 release branch), **partially fixed** (mitigated in part, with the
+remainder noted), **accepted** (with the reason), **open** (not yet fixed).
 
 | ID | Severity | Area | Finding | Status |
 |---|---|---|---|---|
-| F01 | Medium | Worker | Hugging Face downloads were not pinned to a commit. Fix: every model has a pinned 40-digit revision used by download and by the offline lookup; a test checks every configured model. | fixed here |
-| F02 | Low | Queue | `HF_TOKEN` was passed to every worker process, not only the model download. Fix: `HF_TOKEN` is now passed only to `models --ensure`, and both `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` are stripped from inference steps (`asr`, `diarize`, `vision`, `extract`, `reduce`) and `models --status`; a unit test covers it. | fixed here |
-| F03 | Low | Worker | `llama-server` inherited the worker environment (including `HF_TOKEN`). Fix: `llama.llama_env()` strips `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` before spawning `llama-server`; a unit test covers it. | fixed here |
-| F04 | Low | Cycle store | `git` ran the hooks, `core.fsmonitor` and helpers named by the repository's own configuration. Fix: every call now sets `core.hooksPath` to the null device, `core.fsmonitor=false`, `protocol.ext.allow=never` and `protocol.file.allow=user`; a test checks that a hook and a monitor do not run. | fixed here |
-| F05 | Low | Cycle store | The publish token was in the environment of every `git` command of a publish. Fix: `auth_env` is now passed only via `Git::run_network` on `fetch` and `push` commands (while preserving `F04` hardening on all commands). | fixed here |
-| F06 | Low | Cycle store | The authorization header was sent without `http.followRedirects=false`. Fix: `auth_env` now sets `GIT_CONFIG_COUNT=2` with `http.followRedirects=false`. | fixed here |
-| F07 | Low | Stage 5 UI | Four Stage 5 UI links took their address from API responses without a scheme check. Fix: `safeHttpUrl()` in `ui/src/publish.ts` restricts links in `CorrectionsPanel`, `CycleTasks`, `PublishPanel` (`opLink`) and `StatusProposals` to `http:`/`https:`. (Stage 7 links remain pending Stage 7 merge.) | fixed here (Stage 5) |
-| F08 | Low | Stage 5 shell | The stage 5 content security policy lacked the hardening directives of the release branch. Fix: kept Stage 8's hardened CSP (`base-uri 'none'; form-action 'none'; object-src 'none'`, tightened `connect-src`) across the `v0.7.0` merge. | fixed here |
-| F09 | Low | App | A stored `llama-server` or `uv` path that failed validation was still started. Fix: a path that fails the check is not returned for starting; a test covers it. | fixed here |
-| F10 | Low | App | Without a bundled `uv`, the first `uv.exe` on the `PATH` is used. | open (planned before 1.0) |
-| F11 | Low | App | A repository folder or recordings folder could be a network (UNC) or relative path. Fix: both must be absolute and on a local drive when they are set; tests cover UNC, device-namespace and relative paths. Values saved by earlier versions are not changed. | fixed here |
-| F12 | Low | App, worker | A failed stage was logged at error level with the worker's message, which can quote meeting content. Fix: the log keeps the stage and the length of the message; the full text stays in the job record. The worker's schema messages no longer quote the offending value; a test covers it. | fixed here |
-| F13 | Low | CI | The release workflow kept the workflow token in the checkout. Fix: checkouts in both workflows do not persist credentials; the release workflow has no default permissions and gives its one job `contents: write`, used only by the last step. | fixed here |
-| F14 | Info | CI | Third-party actions were pinned to tags, not commit hashes. Fix: all actions in `.github/workflows/ci.yml` and `release.yml` are pinned to full commit SHAs with version comments. | fixed here |
+| F01 | Medium | Worker | Hugging Face downloads were not pinned to a commit. Fix: every model has a pinned 40-digit revision used by download and by the offline lookup; a test checks every configured model. | fixed |
+| F02 | Low | Queue | `HF_TOKEN` was passed to every worker process, not only the model download. Fix: `HF_TOKEN` is now passed only to `models --ensure`, and both `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` are stripped from inference steps (`asr`, `diarize`, `vision`, `extract`, `reduce`) and `models --status`; a unit test covers it. | fixed |
+| F03 | Low | Worker | `llama-server` inherited the worker environment (including `HF_TOKEN`). Fix: `llama.llama_env()` strips `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` before spawning `llama-server`; a unit test covers it. | fixed |
+| F04 | Low | Cycle store | `git` ran the hooks, `core.fsmonitor` and helpers named by the repository's own configuration. Fix: every call now sets `core.hooksPath` to the null device, `core.fsmonitor=false`, `protocol.ext.allow=never` and `protocol.file.allow=user`; a test checks that a hook and a monitor do not run. | fixed |
+| F05 | Low | Cycle store | The publish token was in the environment of every `git` command of a publish. Fix: `auth_env` is now passed only via `Git::run_network` on `fetch` and `push` commands (while preserving `F04` hardening on all commands). | fixed |
+| F06 | Low | Cycle store | The authorization header was sent without `http.followRedirects=false`. Fix: `auth_env` now sets `GIT_CONFIG_COUNT=2` with `http.followRedirects=false`. | fixed |
+| F07 | Low | Stage 5 & 7 UI | UI links took their address from API responses without a scheme check. Fix: Stage 5 and Stage 7 UI links (`CorrectionsPanel` including Discord thread URLs, `CycleTasks`, `PublishPanel`, `StatusProposals`, `DiscordInviteBox`, `ConnectorsTab`, `GithubConnect`, `MeetingDetail`, `ProjectDetail`) are checked via `safeHttpUrl`/`safeHttpsUrl`/`isSafeHttpUrl` and rendered through `ExternalLink` (`normalizeExternalUrl`), and the Rust `open_external_url` command re-validates `http://`/`https://` via `validate_external_url`. | fixed |
+| F08 | Low | Stage 5 shell | The stage 5 content security policy lacked the hardening directives of the release branch. Fix: kept the hardened CSP (`base-uri 'none'; form-action 'none'; object-src 'none'`, tightened `connect-src`) across the merge. | fixed |
+| F09 | Low | App | A stored `llama-server` or `uv` path that failed validation was still started. Fix: a path that fails the check is not returned for starting; a test covers it. | fixed |
+| F10 | Low | App | Without a bundled `uv`, the first `uv.exe` on the `PATH` is used. Fix: installer builds (`scripts/build-installer.ps1`) bundle a pinned, SHA256-verified `bin/uv.exe` (`0.11.15`), enforced at build time by `crates/app/bundle_guard.rs` (`BBB_INSTALLER_BUILD=1`), and `resolve_uv` uses the configured path, then `<resources>/bin/uv.exe`, then `PATH`. Installer builds always carry the bundled file, so `PATH` is reached only if it is missing or in builds without the bundle. | fixed (installer builds) |
+| F11 | Low | App | A repository folder or recordings folder could be a network (UNC) or relative path. Fix: both must be absolute and on a local drive when they are set; tests cover UNC, device-namespace and relative paths. Values saved by earlier versions are not changed. | fixed |
+| F12 | Low | App, worker | A failed stage was logged at error level with the worker's message, which can quote meeting content. Fix: the log keeps the stage and the length of the message; the full text stays in the job record. The worker's schema messages no longer quote the offending value; a test covers it. | fixed |
+| F13 | Low | CI | The release workflow kept the workflow token in the checkout. Fix: checkouts in both workflows do not persist credentials; the release workflow has no default permissions and gives its one job `contents: write`, used only by the last step. | fixed |
+| F14 | Info | CI | Third-party actions were pinned to tags, not commit hashes. Fix: all actions in `.github/workflows/ci.yml` and `release.yml` are pinned to full commit SHAs with version comments. | fixed |
 | F15 | Info | Worker | The local port of `llama-server` is chosen before the server starts and the server has no API key. Needs a process already running as the user. | accepted for now (local, same-user only) |
-| F16 | Info | App | `BBB_LOG` could enable debug logging of the HTTP libraries in a release build. Fix: release builds clamp `ureq=warn` and `ureq_proto=warn` in `logging::build_filter`; a unit test covers it. | fixed here |
-| F17 | Info | Cycle store | `fetch_open_issues` HTTP agent did not require https. Fix: `validate_api_base` enforces `https://` (allowing `http://` only for loopback hosts in tests) and rejects credentials, and `agent()` disables redirects; a unit test covers it. | fixed here |
+| F16 | Info | App | `BBB_LOG` could enable debug logging of the HTTP libraries in a release build. Fix: release builds clamp `ureq=warn` and `ureq_proto=warn` in `logging::build_filter`; a unit test covers it. | fixed |
+| F17 | Info | Cycle store | `fetch_open_issues` HTTP agent did not require https. Fix: `validate_api_base` enforces `https://` (allowing `http://` only for loopback hosts in tests) and rejects credentials, and `agent()` disables redirects; a unit test covers it. | fixed |
 | F18 | Info | App | Commands are not restricted per window; the style policy allows inline styles. Defense in depth only. | accepted (no webview content is untrusted today) |
-| F19 | Info | Worker | The worker would send an API key over plain http if a caller set it; the application never does. | open |
-| F20 | Info | Cycle store | Identifiers could be Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`). Fix: `is_identifier`, `Cycle::semantic_issues` and `repo_path_problem` now reject them case-insensitively; unit tests cover cycle IDs, participant IDs, template names and paths. | fixed here |
+| F19 | Info | Worker | `worker/src/bbb_worker/llm_client.py` (`check_base_url`) enforces `https://` for `cloud` (loopback excepted) but still allows plain `http://` for `external` if a caller passes `BBB_LLM_API_KEY`; the Rust application blocks sending keys over plain `http://` to remote hosts. | open (defended in app) |
+| F20 | Info | Cycle store | Identifiers could be Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`). Fix: `is_identifier`, `Cycle::semantic_issues` and `repo_path_problem` now reject them case-insensitively; unit tests cover cycle IDs, participant IDs, template names and paths. | fixed |
 | F21 | Info | Stage 5 secrets | A `cred:` reference can name a secret stored for another cycle. | accepted for now (needs the user's approval of the plan, which names the channel) |
-| F22 | Info | Stage 6 | An empty allow-list accepted any browser extension origin for pairing, and `conn.rs` checked `<= 64` alphanumeric chars. Fix: `conn::request_allowed` now fails closed on empty `allowed_ids` and enforces 32-char `[a-p]`, `ServerConfig::default()` pins `EXTENSION_ID`, and `BridgeSettings::validate()` rejects empty `allowed_extension_ids`; unit tests cover it. | fixed here |
-| F23 | Info | App | Development overrides through environment variables are honoured in release builds. | open (planned before 1.0) |
+| F22 | Info | Stage 6 | An empty allow-list accepted any browser extension origin for pairing, and `conn.rs` checked `<= 64` alphanumeric chars. Fix: `conn::request_allowed` now fails closed on empty `allowed_ids` and enforces 32-char `[a-p]`, `ServerConfig::default()` pins `EXTENSION_ID`, and `BridgeSettings::validate()` rejects empty `allowed_extension_ids`; unit tests cover it. | fixed |
+| F23 | Info | App | Development overrides through environment variables in release builds. Fix (partial): `BBB_WORKER_DIR` is now ignored in release builds (`cfg!(debug_assertions)` in `processing.rs`), and `BBB_LOG` clamps HTTP client tracing in release builds (`F16`). Other overrides (including `BBB_DATA_DIR`, `BBB_DEMO`, `BBB_WORKER_ENV_DIR`, `BBB_LLAMA_SERVER`, `BBB_MODELS_DIR`, `BBB_VISION_DIR`, `BBB_GITHUB_CLIENT_ID`) remain active in release builds for tests and explicit user overrides. | partially fixed |
 
 Checks of the preliminary findings of the release plan: the settings path validation, the
 external API key rule, the content security policy and the pinned `uv` download were
@@ -89,6 +89,7 @@ Hugging Face API on 2026-11-22.
 | Whisper large-v3 | `Systran/faster-whisper-large-v3` | `edaa852ec7e145841d8ffdb056a99866b5f0a478` |
 | Speaker diarization | `pyannote/speaker-diarization-community-1` | `3533c8cf8e369892e6b79ff1bf80f7b0286a54ee` |
 | Vision (GGUF) | `Qwen/Qwen3-VL-8B-Instruct-GGUF` | `f982a07559d4a2f6c8744d840bf6fccab30eea96` |
+| Default LLM (GGUF, first-run download) | `bartowski/gemma-4-12B-it-GGUF` | `2ae7d41be21ca62de00a2d320ee9cec50daa3aa6` (pin unverified against live download; see `downloads.rs` & `INSTALL.md`) |
 
 The turbo repository moved from `mobiuslabsgmbh` to `dropbox-dash`; the API redirected the old
 name to the new one at lookup time, so the registry now names the new owner.
@@ -128,14 +129,38 @@ Trust boundaries and what is assumed:
 Out of scope: physical access, a compromised Windows account, and attacks on the services the
 user chooses to connect.
 
-## Other branches
+## Post-merge additions reviewed for 1.0.0
 
-- **Stage 6 (browser bridge):** merged (`v0.7.0`); `F22` resolved above.
-- **Stage 7 (integrations):** adds the Discord bot and Notion export configuration and a store
-  schema change, on top of Stage 5. To be reviewed at merge; its decision record number
-  collides with another record on the release branch and must be renumbered (`0023`).
+- **Stage 7 (Discord bot & Notion export — `crates/publishers/src/discord_bot.rs`, `notion.rs`, ADR 0023):**
+  Merged into `1.0.0` (ADR renumbered to `0023-discord-bot-and-notion-export.md`). The Discord bot
+  is REST-only with zero privileged intents and minimal permissions (`309237746688`). Both
+  clients pin their production API bases (`https://discord.com/api/v10` and official Discord
+  hosts; `https://api.notion.com/v1`; loopback HTTP allowed in tests only) so tokens cannot be
+  sent to other hosts, validate IDs before path interpolation, percent-encode query values, and
+  register tokens with `HttpClient` for error redaction. Secrets live only in the Windows
+  Credential Manager via `cred:` references; `external_refs` stores IDs and URLs only, verified
+  by `no_stage7_secret_ends_up_in_db_outbox_external_refs_snapshots_repos_or_logs`. Stage 7 UI
+  links are scheme-checked (`F07`).
+- **GitHub OAuth device flow (`crates/app/src/github_connect.rs`, `crates/publishers/src/github/device.rs`, `ui/src/views/settings/GithubConnect.tsx`):**
+  Uses only a public `client_id` (`BBB_GITHUB_CLIENT_ID`, no client secret). Requests are pinned
+  to `https://github.com` and `https://api.github.com` (loopback HTTP in tests only), and the UI
+  allows only `https://github.com/login/device` as the verification link. `AccessToken` and
+  `DeviceCode::device_code` redact values in `Debug`; the device code stays in memory only; a
+  generation counter discards tokens from cancelled or superseded attempts; the resulting token
+  goes directly to Windows Credential Manager and is never returned to the UI or logged.
+- **Pinned first-run downloads (`crates/app/src/downloads.rs`):**
+  `DownloadPolicy::PRODUCTION` enforces `https://` on default port 443, rejects URL credentials,
+  handles up to 5 redirects manually without `https://` to `http://` downgrades, and restricts
+  hosts to an explicit allowlist (GitHub release hosts and Hugging Face / Xet / CDN-LFS hosts).
+  Downloads stream to `<file>.part` under Local AppData (never `%TEMP%`) and verify exact byte
+  size and streaming SHA-256 before atomic rename, deleting `.part` fail-closed on mismatch. ZIP
+  extraction rejects path traversal, drive prefixes, NUL bytes, symlinks, and archives exceeding
+  `MAX_UNPACKED_BYTES` (8 GiB). Open risk: the pinned sizes and SHA-256 hashes for `llama.cpp`
+  `b12774`, `cudart`, and `gemma-4-12B-it-Q4_K_M.gguf` have not yet been verified against live
+  upstream downloads (`docs/INSTALL.md`).
 
-## Before the final merge
+## Remaining open items
 
-- Review the Stage 7 code and UI links (`F07` Stage 7) when Stage 7 is merged, then update the table.
-- Decide on the remaining open items (F10, F19, F23) before 1.0.
+- `F19` (worker-side plain `http://` API-key guard for external endpoints, currently enforced in the Rust app).
+- `F23` (remaining non-worker `BBB_*` environment overrides in release builds).
+- Live-download verification of the pinned SHA-256 hashes and byte sizes in `crates/app/src/downloads.rs`.
