@@ -673,7 +673,7 @@ pub fn template_name(cycle: &Cycle, draft: &Draft) -> String {
     }
 }
 
-fn participants_of(located: Option<&Located>) -> Vec<Participant> {
+pub(crate) fn participants_of(located: Option<&Located>) -> Vec<Participant> {
     located
         .and_then(|l| l.entry.cycle.as_ref())
         .map(|c| c.participants.clone())
@@ -699,7 +699,7 @@ fn in_draft_cycle(base: &[Participant], person: &ParticipantInfo, draft: &Draft)
 
 /// The people the report knows: the project participants plus the voice profiles the draft
 /// needs. Profiles of other people stay out: `{participants}` is published.
-fn render_participants(
+pub(crate) fn render_participants(
     base: &[Participant],
     store_people: &[ParticipantInfo],
     draft: &Draft,
