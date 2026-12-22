@@ -558,8 +558,22 @@ describe("status proposals", () => {
       repo: "demo-org/nomad-cycles",
       asOf: "2026-11-13",
       open: [
-        { number: 11, title: "Order valves", assignee: null, url: null, meeting: null },
-        { number: 12, title: "Finish drawings", assignee: null, url: null, meeting: null },
+        {
+          number: 11,
+          title: "Order valves",
+          assignee: null,
+          url: null,
+          meeting: null,
+          archived: false,
+        },
+        {
+          number: 12,
+          title: "Finish drawings",
+          assignee: null,
+          url: null,
+          meeting: null,
+          archived: false,
+        },
       ],
       done: [],
     };
@@ -632,10 +646,10 @@ describe("tasks", () => {
     cycleId: "NOMAD",
     repo: "demo-org/nomad-cycles",
     asOf: "2026-11-13",
-    open: [{ number: 11, title: "x", assignee: null, url: null, meeting: null }],
+    open: [{ number: 11, title: "x", assignee: null, url: null, meeting: null, archived: false }],
     done: [
-      { number: 9, title: "y", assignee: null, url: null, meeting: null },
-      { number: 10, title: "z", assignee: null, url: null, meeting: null },
+      { number: 9, title: "y", assignee: null, url: null, meeting: null, archived: false },
+      { number: 10, title: "z", assignee: null, url: null, meeting: null, archived: false },
     ],
   };
 

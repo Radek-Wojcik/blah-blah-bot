@@ -291,13 +291,19 @@ export function CycleIssueRow({
   );
 }
 
-/** Collapsible Done section with a limit of 10 visible items and a scrollable container. */
+/**
+ * Collapsible Done section with a limit of 10 visible items and a scrollable container. With
+ * `isArchived`, archived items move to a collapsed "Archived" block of their own below the
+ * "Recently done" ones; the heading still counts all of them.
+ */
 export function CollapsibleDoneList<T>({
   items,
   ariaLabel,
   renderItem,
   limit = DONE_INITIAL_LIMIT,
   resetKey,
+  isArchived,
+  archivedAriaLabel,
 }: {
   items: T[];
   ariaLabel: string;
@@ -305,34 +311,54 @@ export function CollapsibleDoneList<T>({
   limit?: number;
   /** Changing this value (e.g. the project id) collapses the list back to the first page. */
   resetKey?: string;
+  isArchived?: (item: T) => boolean;
+  archivedAriaLabel?: string;
 }) {
   const [visibleCount, setVisibleCount] = useState(limit);
+  const [archivedCount, setArchivedCount] = useState(limit);
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   if (prevResetKey !== resetKey) {
     setPrevResetKey(resetKey);
     setVisibleCount(limit);
+    setArchivedCount(limit);
   }
   if (items.length === 0) return null;
-  const visible = items.slice(0, visibleCount);
-  const remaining = items.length - visible.length;
+  const archived = isArchived ? items.filter((item) => isArchived(item)) : [];
+  const recent = isArchived ? items.filter((item) => !isArchived(item)) : items;
+
+  const page = (list: T[], count: number, label: string, showMore: () => void) => {
+    const visible = list.slice(0, count);
+    const remaining = list.length - visible.length;
+    return (
+      <>
+        <ol className="cycle-rows" aria-label={label}>
+          {visible.map((item, i) => renderItem(item, i + 1))}
+        </ol>
+        {remaining > 0 && (
+          <div className="actions" style={{ marginTop: 6 }}>
+            <button type="button" className="btn btn-small btn-ghost" onClick={showMore}>
+              Show {remaining} more done
+            </button>
+          </div>
+        )}
+      </>
+    );
+  };
 
   return (
     <details className="brief-done">
       <summary>Done ({items.length})</summary>
       <div className="brief-done-scroll">
-        <ol className="cycle-rows" aria-label={ariaLabel}>
-          {visible.map((item, i) => renderItem(item, i + 1))}
-        </ol>
-        {remaining > 0 && (
-          <div className="actions" style={{ marginTop: 6 }}>
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => setVisibleCount((n) => n + limit)}
-            >
-              Show {remaining} more done
-            </button>
-          </div>
+        {archived.length > 0 && recent.length > 0 && <p className="brief-status">Recently done</p>}
+        {recent.length > 0 &&
+          page(recent, visibleCount, ariaLabel, () => setVisibleCount((n) => n + limit))}
+        {archived.length > 0 && (
+          <details className="brief-done">
+            <summary>Archived ({archived.length})</summary>
+            {page(archived, archivedCount, archivedAriaLabel ?? `Archived: ${ariaLabel}`, () =>
+              setArchivedCount((n) => n + limit),
+            )}
+          </details>
         )}
       </div>
     </details>

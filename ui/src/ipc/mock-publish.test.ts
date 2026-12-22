@@ -454,6 +454,22 @@ describe("a closed issue is done in the next context", () => {
     expect(context.map((i) => i.issue)).not.toContain("#15");
   });
 
+  it("marks an archived issue in the done tasks and clears the mark on reopening", async () => {
+    const b = fresh();
+    hooks().archiveIssue(11);
+    await b.pullCycleRepo("team-cycles");
+    let tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.done.map((t) => [t.number, t.archived])).toEqual([
+      [9, false],
+      [11, true],
+    ]);
+    expect(tasks.open.every((t) => !t.archived)).toBe(true);
+    hooks().reopenIssue(11);
+    await b.pullCycleRepo("team-cycles");
+    tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.open.find((t) => t.number === 11)?.archived).toBe(false);
+  });
+
   it("does not read the issues while the network is off", async () => {
     const b = fresh();
     hooks().closeIssue(11);

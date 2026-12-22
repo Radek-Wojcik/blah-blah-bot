@@ -150,6 +150,8 @@ export interface MockHooks extends IntegrationHooks {
   setGithubConnect(options: { configured?: boolean; script?: GithubDevicePoll[] }): void;
   /** A colleague closes (or reopens) an issue on GitHub. It shows in the tasks after a pull. */
   closeIssue(number: number): void;
+  /** Closes an issue and reports it as archived in the tasks of its project. */
+  archiveIssue(number: number): void;
   reopenIssue(number: number): void;
   setVisibility(visibility: "public" | "private"): void;
   issues(): FakeIssue[];
@@ -379,6 +381,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     { channelId: string; threadId: string | null; messageIds: string[]; baseSummary: string }
   >();
   const confirmed = new Set<string>();
+  /** Closed issues the mock reports as archived; set by the `archiveIssue` hook only. */
+  const archivedIssues = new Set<number>();
   /** The corrections of each meeting, as `work/corrections.json` has them. */
   const corrections = new Map<string, { cycleId: string; list: StoredCorrection[] }>();
   const caches = new Map<string, IssueCache>([
@@ -1277,6 +1281,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     assignee: i.assignee,
     url: issueUrl(repo, i.number, api),
     meeting: i.meeting,
+    archived: i.state === "closed" && archivedIssues.has(i.number),
   });
 
   // ----- planning -----
@@ -3221,9 +3226,16 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       const i = world.issues.find((x) => x.number === n);
       if (i) i.state = "closed";
     },
+    archiveIssue: (n) => {
+      const i = world.issues.find((x) => x.number === n);
+      if (!i) return;
+      i.state = "closed";
+      archivedIssues.add(n);
+    },
     reopenIssue: (n) => {
       const i = world.issues.find((x) => x.number === n);
       if (i) i.state = "open";
+      archivedIssues.delete(n);
     },
     setVisibility: (v) => void (world.visibility = v),
     issues: () => structuredClone(world.issues),
