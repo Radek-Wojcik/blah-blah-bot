@@ -496,8 +496,9 @@ function inflectPlWord(word: string): string[] | null {
     let gen: string;
     let dat: string;
     if (/(?:si|zi|ci|ni)$/.test(s)) gen = dat = stem;
-    else if (/[il]$/.test(s)) gen = dat = `${stem}i`;
-    else if (s.endsWith("j")) gen = dat = `${word.slice(0, -2)}i`;
+    // "Maja" gives "Mai", while "Alicja" keeps the "j" ("Alicji").
+    else if (/[aeou]j$/.test(s)) gen = dat = `${word.slice(0, -2)}i`;
+    else if (/[ilj]$/.test(s)) gen = dat = `${stem}i`;
     else if (s.endsWith("k")) [gen, dat] = [`${stem}i`, `${word.slice(0, -2)}ce`];
     else if (s.endsWith("g")) [gen, dat] = [`${stem}i`, `${word.slice(0, -2)}dze`];
     else if (s.endsWith("t")) [gen, dat] = [`${stem}y`, `${word.slice(0, -2)}cie`];
@@ -604,6 +605,8 @@ function effectiveCase(tokens: NoteToken[], i: number, c: number): number {
   const prev = lowerAt(tokens, i - 1);
   if ((prev === "z" || prev === "ze") && (c === NOM || c === INST)) return INST;
   if (["od", "do", "dla", "u", "bez"].includes(prev)) return GEN;
+  // Neither takes the genitive, which looks like the accusative for men.
+  if ((prev === "na" || prev === "o") && c === GEN) return ACC;
   if (prev === "przez") return ACC;
   if (["o", "przy", "po"].includes(prev) && (c === NOM || c === DAT || c === LOC)) return LOC;
   if (c === GEN && (PL_FORMS.has(prev) || IMPERSONALS.has(prev))) return ACC;
@@ -613,16 +616,23 @@ function effectiveCase(tokens: NoteToken[], i: number, c: number): number {
 /** End (exclusive) of a coordinated group of people starting at `i` ("X, Y i Z"). */
 function groupEnd(tokens: NoteToken[], i: number, isHead: (k: number) => boolean): number {
   let end = i + 1;
+  let listed = false;
+  const joins = (k: number) =>
+    ["i", "oraz", "and"].includes(lowerAt(tokens, k)) || tokens[k]?.punct === "&";
+  const also = (k: number) => lowerAt(tokens, k) === "a" && lowerAt(tokens, k + 1) === "także";
   for (;;) {
-    const word = lowerAt(tokens, end);
-    const punct = tokens[end]?.punct;
+    const comma = tokens[end]?.punct === ",";
     let skip: number;
-    if (["i", "oraz", "and"].includes(word) || punct === "&") skip = 1;
-    else if (word === "a" && lowerAt(tokens, end + 1) === "także") skip = 2;
-    else if (punct === ",") skip = 1;
+    if (joins(end)) skip = 1;
+    else if (also(end)) skip = 2;
+    else if (comma && also(end + 1)) skip = 3;
+    // The last comma of "X, Y, and Z"; "X, and Y" may start a new clause.
+    else if (comma && listed && joins(end + 1)) skip = 2;
+    else if (comma) skip = 1;
     else return end;
-    if (end + skip < tokens.length && isHead(end + skip)) end += skip + 1;
-    else return end;
+    if (end + skip >= tokens.length || !isHead(end + skip)) return end;
+    listed ||= comma && skip === 1;
+    end += skip + 1;
   }
 }
 
@@ -672,6 +682,46 @@ function impersonaliseCoordinated(tokens: NoteToken[], from: number, form: numbe
   }
 }
 
+/**
+ * Whether the mention at `k` belongs to the group of the mention of `first` tag and case `c`. A
+ * name in another case, or an uninflected one that goes on as its own clause, does not.
+ */
+function sameGroup(tokens: NoteToken[], k: number, first: number, c: number): boolean {
+  const tag = tokens[k]!.mention;
+  if (tag === null) return false;
+  if (first !== NOM) return tag !== NOM && effectiveCase(tokens, k, tag) === c;
+  const next = tokens[k + 1];
+  return tag === NOM && (c === NOM || !next || next.punct !== "");
+}
+
+const NOT_A_SUBJECT = new Set(
+  words("po w we na przed od do dla z ze o przy podczas dzięki według"),
+);
+
+/** Whether the group at `i` is only a part of a subject, as in "Klient i Anna". */
+function hasCosubject(tokens: NoteToken[], i: number): boolean {
+  const joint = tokens[i - 1];
+  if (!joint || !(joint.punct === "," || ["i", "oraz"].includes(joint.word.toLowerCase()))) {
+    return false;
+  }
+  let start = i - 1;
+  while (
+    start > 0 &&
+    !tokens[start - 1]!.punct &&
+    !["a", "ale", "natomiast", "że"].includes(lowerAt(tokens, start - 1))
+  ) {
+    start -= 1;
+  }
+  const segment = tokens.slice(start, i - 1).map((t) => t.word.toLowerCase());
+  const first = segment[0];
+  if (first === undefined) return false;
+  const hasVerb = segment.some(
+    (w) =>
+      PL_FORMS.has(w) || IMPERSONALS.has(w) || w === "się" || /(?:ał|ił|ył|ął|ła|li|ły)$/.test(w),
+  );
+  return !hasVerb && !NOT_A_SUBJECT.has(first) && !PL_ADVERBS.has(first);
+}
+
 /** Turns "Name(s) [adverb] verb" into the impersonal form. */
 function impersonaliseSubjects(tokens: NoteToken[]): void {
   let i = 0;
@@ -693,6 +743,11 @@ function impersonaliseSubjects(tokens: NoteToken[]): void {
     while (lowerAt(tokens, v) === "się" || PL_ADVERBS.has(lowerAt(tokens, v))) v += 1;
     const verb = PL_FORMS.get(lowerAt(tokens, v));
     if (!verb) {
+      i = end;
+      continue;
+    }
+    // A plural verb after one person means somebody else is a subject too.
+    if ((end === i + 1 && verb.form >= 2) || hasCosubject(tokens, i)) {
       i = end;
       continue;
     }
@@ -722,7 +777,7 @@ const ACTIONS = new Set(
 );
 /** With these the companion carries the meaning. */
 const NEEDS_COMPANION = words(
-  "spotka rozmow kontakt konsult współprac umow wywiad porozumie negocj porówn",
+  "spotka rozmow rozmów kontakt konsult współprac umow umów wywiad porozumie negocj porówn",
 );
 const COMPANION_FOLLOWERS = new Set(words("około w we na do przed po o"));
 
@@ -736,14 +791,21 @@ function dropCompanions(tokens: NoteToken[]): void {
       i += 1;
       continue;
     }
-    const end = groupEnd(tokens, i, (k) => tokens[k]!.mention !== null);
+    const end = groupEnd(tokens, i, (k) => sameGroup(tokens, k, c, INST));
     const before = tokens.slice(0, i).map((t) => t.word.toLowerCase());
-    const action = before.some((w) => ACTIONS.has(w));
+    // The action has to stand in the same clause as the companion.
+    let action = false;
+    for (let k = i - 2; k >= 0; k -= 1) {
+      const t = tokens[k]!;
+      if (t.punct) break;
+      if (["a", "ale", "natomiast", "że", "i", "oraz"].includes(before[k]!)) break;
+      action ||= ACTIONS.has(before[k]!);
+    }
     const needed = before.some((w) => NEEDS_COMPANION.some((n) => w.startsWith(n)));
     const next = tokens[end];
     const followed =
       !next ||
-      next.punct !== "" ||
+      /^[.,;!?…]$/.test(next.punct) ||
       /^\d/.test(next.word) ||
       COMPANION_FOLLOWERS.has(next.word.toLowerCase());
     if (!action || needed || !followed) {
@@ -770,10 +832,10 @@ function labelMentions(tokens: NoteToken[], lang: Draft["language"]): void {
     const literal = pl && isLiteralTeam(t) && atClauseStart(tokens, i);
     if (t.mention === null && !literal) continue;
     const c = t.mention === null ? NOM : effectiveCase(tokens, i, t.mention);
+    const first = t.mention ?? NOM;
     const end = groupEnd(tokens, i, (k) => {
-      const other = tokens[k]!.mention;
-      if (other === null) return pl && isLiteralTeam(tokens[k]!);
-      return tokens[k - 1]!.punct !== "," || effectiveCase(tokens, k, other) === c;
+      if (tokens[k]!.mention === null) return pl && c === NOM && isLiteralTeam(tokens[k]!);
+      return !pl || sameGroup(tokens, k, first, c);
     });
     // A literal "zespół" on its own stays as written.
     if (literal && end === i + 1) continue;
@@ -830,7 +892,10 @@ function neutralizeLine(line: string, lang: Draft["language"]): string {
       }
       labelMentions(sentence, lang);
       const text = renderTokens(sentence);
-      const changed = (n === 0 && labelled) || renderTokens(sentence.slice(0, 1)) !== original;
+      const changed =
+        (n === 0 && labelled) ||
+        renderTokens(sentence.slice(0, 1)) !== original ||
+        (lang === "pl" && text.startsWith("zespół "));
       return changed ? capitaliseFirst(text) : text;
     })
     .filter(Boolean)
@@ -882,10 +947,14 @@ function isSpeakerContext(after: string): boolean {
   if (after.startsWith(":")) return true;
   if (!after.startsWith(" ")) return false;
   if (new RegExp(`^\\s(?:${SPEAKER_VERBS})(?![\\p{L}\\p{N}_])`, "u").test(after)) return true;
-  const verb = (after.match(/\p{L}+/gu) ?? [])
-    .map((w) => w.toLowerCase())
-    .find((w) => w !== "się" && !PL_ADVERBS.has(w));
-  return verb !== undefined && PL_FORMS.has(verb);
+  // Only plain words may lead to the verb: punctuation, digits and line breaks end the search.
+  for (const chunk of after.slice(1).split(" ")) {
+    const word = /^\p{L}*/u.exec(chunk)![0];
+    const lower = word.toLowerCase();
+    if (PL_FORMS.has(lower)) return true;
+    if (word !== chunk || !(lower === "się" || PL_ADVERBS.has(lower))) return false;
+  }
+  return false;
 }
 
 /** Render a localized neutral summary Markdown (no speaker attribution) for the mock backend. */

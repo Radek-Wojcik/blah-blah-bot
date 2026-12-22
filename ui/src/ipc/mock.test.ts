@@ -1147,6 +1147,59 @@ describe("neutral summary of the mock", () => {
     );
   });
 
+  it("does not corrupt doubtful sentences", () => {
+    const d = demoDraft("m5");
+    d.language = "pl";
+    const people = ["Adam", "Anna", "Tomek", "Kasia", "Marek", "Alicja", "Maja", "Jan"].map(
+      (name) => ({ id: name, name }),
+    );
+    const cases = [
+      ["Klient i Anna ustalili termin.", "Klient i zespół ustalili termin."],
+      ["Nasz zespół i Adam ustalili termin.", "Nasz zespół i ktoś ustalili termin."],
+      ["Dyrektor, Anna i Tomek omówili harmonogram.", "Dyrektor, zespół omówili harmonogram."],
+      ["Po spotkaniu, Anna przedstawiła plan.", "Po spotkaniu, przedstawiono plan."],
+      ["Spotkanie z Markiem i Tomek ma raport.", "Spotkanie z zespołem i ktoś ma raport."],
+      [
+        "Zadanie czeka na Annę i Tomek zmontował stojak.",
+        "Zadanie czeka na zespół i ktoś zmontował stojak.",
+      ],
+      [
+        "Kasia przygotowała stację z Adamem i Tomek w piątek zmontował stojak.",
+        "Przygotowano stację z zespołem i ktoś w piątek zmontował stojak.",
+      ],
+      [
+        "Zaplanowano serię rozmów z Markiem na wtorek.",
+        "Zaplanowano serię rozmów z zespołem na wtorek.",
+      ],
+      [
+        "Omówiono budżet i umówiono się z Markiem na piątek.",
+        "Omówiono budżet i umówiono się z zespołem na piątek.",
+      ],
+      [
+        "Przygotowano ofertę, a sprawa z Adamem do wyjaśnienia.",
+        "Przygotowano ofertę, a sprawa z zespołem do wyjaśnienia.",
+      ],
+      ["Anna zaplanowała montaż (z Adamem) w piątek.", "Zaplanowano montaż (z zespołem) w piątek."],
+      ["Zadanie czeka na Adama.", "Zadanie czeka na zespół."],
+      ["Chodzi o Adama.", "Chodzi o zespół."],
+      ["zespół zmontował stojak.", "Zespół zmontował stojak."],
+      ["Anna, a także Tomek ustalili termin.", "Ustalono termin."],
+      ["Zadanie dla Alicji i Mai.", "Zadanie dla zespołu."],
+      ["W Jan (przedstawił ofertę)", "W Jan (przedstawił ofertę)"],
+      ["W Jan - przedstawił ofertę", "W Jan - przedstawił ofertę"],
+      ["W Jan też. Przedstawił plan.", "W Jan też. Przedstawił plan."],
+      ["Jan 2026 przedstawił plan.", "Jan 2026 przedstawił plan."],
+      ["Jan również przedstawił plan.", "Również przedstawiono plan."],
+    ];
+    for (const [line, expected] of cases) {
+      d.summary = line!;
+      expect(renderNeutralSummary(d, people)).toContain(`\n${expected}\n`);
+    }
+    d.language = "en";
+    d.summary = "We asked Anna, Adam, and Tomek.";
+    expect(renderNeutralSummary(d, people)).toContain("We asked the team.");
+  });
+
   it("uses the team at most once per English sentence", () => {
     const d = demoDraft("m5");
     d.language = "en";

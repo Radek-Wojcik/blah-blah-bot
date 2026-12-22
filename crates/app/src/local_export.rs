@@ -802,13 +802,23 @@ fn has_speaker_label_context(text: &str, orig_start: usize, orig_end: usize) -> 
     {
         return true;
     }
-    after.starts_with(' ')
-        && after
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .find(|w| w != "się" && !PL_ADVERBS.contains(&w.as_str()))
-            .is_some_and(|w| match_pl_verb(&w).is_some())
+    after.strip_prefix(' ').is_some_and(follows_with_pl_verb)
+}
+
+/// Whether plain space-separated words ("się", adverbs) lead to a known verb. Punctuation,
+/// digits and line breaks end the search.
+fn follows_with_pl_verb(after: &str) -> bool {
+    for chunk in after.split(' ') {
+        let word: String = chunk.chars().take_while(|c| c.is_alphabetic()).collect();
+        let lower = word.to_lowercase();
+        if match_pl_verb(&lower).is_some() {
+            return true;
+        }
+        if word != chunk || !(lower == "się" || PL_ADVERBS.contains(&lower.as_str())) {
+            return false;
+        }
+    }
+    false
 }
 
 /// UTF-8 safe case-insensitive whole-token replacement. Maps every lowercased char back to its
@@ -1074,11 +1084,12 @@ fn inflect_pl_word(word: &str) -> Option<[String; 5]> {
         let soft = ["si", "zi", "ci", "ni"].iter().any(|e| s.ends_with(e));
         let (gen, dat) = if soft {
             (stem.clone(), stem.clone())
-        } else if s.ends_with(['i', 'l']) {
-            (format!("{stem}i"), format!("{stem}i"))
-        } else if s.ends_with('j') {
+        } else if ["aj", "ej", "oj", "uj"].iter().any(|e| s.ends_with(e)) {
+            // "Maja" gives "Mai", while "Alicja" keeps the "j" ("Alicji").
             let base = cut(2);
             (format!("{base}i"), format!("{base}i"))
+        } else if s.ends_with(['i', 'l', 'j']) {
+            (format!("{stem}i"), format!("{stem}i"))
         } else if s.ends_with('k') {
             (format!("{stem}i"), format!("{}ce", cut(2)))
         } else if s.ends_with('g') {
@@ -1300,6 +1311,8 @@ fn effective_case(tokens: &[Token], i: usize, case: usize) -> usize {
     match prev.as_str() {
         "z" | "ze" if case == NOM || case == INST => INST,
         "od" | "do" | "dla" | "u" | "bez" => GEN,
+        // Neither takes the genitive, which looks like the accusative for men.
+        "na" | "o" if case == GEN => ACC,
         "przez" => ACC,
         "o" | "przy" | "po" if matches!(case, NOM | DAT | LOC) => LOC,
         p if case == GEN
@@ -1314,14 +1327,23 @@ fn effective_case(tokens: &[Token], i: usize, case: usize) -> usize {
 /// End (exclusive) of a coordinated group of people starting at `i` ("X, Y i Z").
 fn group_end(tokens: &[Token], i: usize, is_head: &dyn Fn(usize) -> bool) -> usize {
     let mut end = i + 1;
+    let mut listed = false;
     loop {
         let word = |k: usize| tokens.get(k).map(Token::lower).unwrap_or_default();
         let comma = tokens.get(end).is_some_and(|t| t.is_punct(','));
-        let skip = if matches!(word(end).as_str(), "i" | "oraz" | "and" | "&")
-            || tokens.get(end).is_some_and(|t| t.is_punct('&'))
-        {
+        let joins = |k: usize| {
+            matches!(word(k).as_str(), "i" | "oraz" | "and")
+                || tokens.get(k).is_some_and(|t| t.is_punct('&'))
+        };
+        let also = |k: usize| word(k) == "a" && word(k + 1) == "także";
+        let skip = if joins(end) {
             1
-        } else if word(end) == "a" && word(end + 1) == "także" {
+        } else if also(end) {
+            2
+        } else if comma && also(end + 1) {
+            3
+        } else if comma && listed && joins(end + 1) {
+            // The last comma of "X, Y, and Z"; "X, and Y" may start a new clause.
             2
         } else if comma {
             1
@@ -1329,6 +1351,7 @@ fn group_end(tokens: &[Token], i: usize, is_head: &dyn Fn(usize) -> bool) -> usi
             return end;
         };
         if end + skip < tokens.len() && is_head(end + skip) {
+            listed |= comma && skip == 1;
             end += skip + 1;
         } else {
             return end;
@@ -1420,6 +1443,56 @@ fn impersonalise_coordinated(tokens: &mut Vec<Token>, from: usize, form: usize) 
     }
 }
 
+/// Whether the mention at `k` belongs to the group of the mention of `first` tag and `case`. A
+/// name in another case, or an uninflected one that goes on as its own clause, does not.
+fn same_group(tokens: &[Token], k: usize, first: usize, case: usize) -> bool {
+    let Piece::Mention(tag) = tokens[k].piece else {
+        return false;
+    };
+    if first != NOM {
+        return tag != NOM && effective_case(tokens, k, tag) == case;
+    }
+    tag == NOM
+        && (case == NOM
+            || tokens
+                .get(k + 1)
+                .is_none_or(|t| matches!(t.piece, Piece::Punct(_))))
+}
+
+/// Whether the group at `i` is only a part of a subject, as in "Klient i Anna".
+fn has_cosubject(tokens: &[Token], i: usize) -> bool {
+    const NOT_A_SUBJECT: &[&str] = &[
+        "po", "w", "we", "na", "przed", "od", "do", "dla", "z", "ze", "o", "przy", "podczas",
+        "dzięki", "według",
+    ];
+    let Some(joint) = i.checked_sub(1) else {
+        return false;
+    };
+    if !(tokens[joint].is_punct(',') || ["i", "oraz"].contains(&tokens[joint].lower().as_str())) {
+        return false;
+    }
+    let start = tokens[..joint]
+        .iter()
+        .rposition(|t| {
+            matches!(t.piece, Piece::Punct(_))
+                || ["a", "ale", "natomiast", "że"].contains(&t.lower().as_str())
+        })
+        .map_or(0, |p| p + 1);
+    let Some(first) = tokens[start..joint].first().map(Token::lower) else {
+        return false;
+    };
+    let has_verb = tokens[start..joint].iter().any(|t| {
+        let w = t.lower();
+        match_pl_verb(&w).is_some()
+            || PL_VERBS.iter().any(|(_, f)| *f == w)
+            || w == "się"
+            || ["ał", "ił", "ył", "ął", "ła", "li", "ły"]
+                .iter()
+                .any(|e| w.ends_with(e))
+    });
+    !has_verb && !NOT_A_SUBJECT.contains(&first.as_str()) && !PL_ADVERBS.contains(&first.as_str())
+}
+
 /// Turn "Name(s) [adverb] verb" into the impersonal form.
 fn impersonalise_subjects(tokens: &mut Vec<Token>) {
     let mut i = 0;
@@ -1453,6 +1526,11 @@ fn impersonalise_subjects(tokens: &mut Vec<Token>) {
             i = end;
             continue;
         };
+        // A plural verb after one person means somebody else is a subject too.
+        if (end == i + 1 && form >= 2) || has_cosubject(tokens, i) {
+            i = end;
+            continue;
+        }
         set_impersonal(tokens, v, impersonal);
         // "Adam się zgodził" reads "zgodzono się".
         let mut middle: Vec<Token> = tokens[end..v].to_vec();
@@ -1500,6 +1578,8 @@ fn drop_companions(tokens: &mut Vec<Token>) {
         "porozumie",
         "negocj",
         "porówn",
+        "umów",
+        "rozmów",
     ];
     const FOLLOWERS: &[&str] = &["około", "w", "we", "na", "do", "przed", "po", "o"];
     let mut i = 1;
@@ -1513,19 +1593,27 @@ fn drop_companions(tokens: &mut Vec<Token>) {
             i += 1;
             continue;
         }
-        let end = group_end(tokens, i, &|k| matches!(tokens[k].piece, Piece::Mention(_)));
-        let before: Vec<String> = tokens[..i].iter().map(Token::lower).collect();
-        let action = before.iter().any(|w| ACTIONS.contains(&w.as_str()));
-        let needed = before
+        let end = group_end(tokens, i, &|k| same_group(tokens, k, case, INST));
+        // The action has to stand in the same clause as the companion.
+        let action = tokens[..i - 1]
             .iter()
-            .any(|w| NEEDS_COMPANION.iter().any(|n| w.starts_with(n)));
+            .rev()
+            .take_while(|t| {
+                !matches!(t.piece, Piece::Punct(_))
+                    && !["a", "ale", "natomiast", "że", "i", "oraz"].contains(&t.lower().as_str())
+            })
+            .any(|t| ACTIONS.contains(&t.lower().as_str()));
+        let needed = tokens[..i].iter().any(|t| {
+            let w = t.lower();
+            NEEDS_COMPANION.iter().any(|n| w.starts_with(n))
+        });
         let followed = match tokens.get(end).map(|t| &t.piece) {
-            None | Some(Piece::Punct(_)) => true,
+            None | Some(Piece::Punct('.' | ',' | ';' | '!' | '?' | '…')) => true,
             Some(Piece::Word(w)) => {
                 w.starts_with(|c: char| c.is_ascii_digit())
                     || FOLLOWERS.contains(&w.to_lowercase().as_str())
             }
-            Some(Piece::Mention(_)) => false,
+            Some(Piece::Punct(_) | Piece::Mention(_)) => false,
         };
         if !(action && !needed && followed) {
             i = end;
@@ -1567,11 +1655,13 @@ fn label_mentions(tokens: &mut Vec<Token>, lang: cycle_store::Language) {
             continue;
         }
         let case = case.unwrap_or(NOM);
+        let first = match tokens[i].piece {
+            Piece::Mention(tag) => tag,
+            _ => NOM,
+        };
         let end = group_end(tokens, i, &|k| match tokens[k].piece {
-            Piece::Mention(other) => {
-                !tokens[k - 1].is_punct(',') || effective_case(tokens, k, other) == case
-            }
-            _ => pl && is_literal_team(&tokens[k]),
+            Piece::Mention(_) => !pl || same_group(tokens, k, first, case),
+            _ => pl && case == NOM && is_literal_team(&tokens[k]),
         });
         // A literal "zespół" on its own stays as written.
         if literal && end == i + 1 {
@@ -1631,7 +1721,10 @@ fn neutralize_line(line: &str, lang: cycle_store::Language) -> String {
         }
         label_mentions(&mut sentence, lang);
         let mut text = render_tokens(&sentence);
-        if (n == 0 && labelled) || render_tokens(&sentence[..sentence.len().min(1)]) != original {
+        if (n == 0 && labelled)
+            || render_tokens(&sentence[..sentence.len().min(1)]) != original
+            || (lang == cycle_store::Language::Pl && text.starts_with("zespół "))
+        {
             text = capitalize_first(&text);
         }
         if !out.is_empty() && !text.is_empty() {
@@ -2868,11 +2961,95 @@ mod tests {
     }
 
     #[test]
+    fn polish_doubtful_sentences_are_not_corrupted() {
+        for (line, expected) in [
+            (
+                "Klient i Anna ustalili termin.",
+                "Klient i zespół ustalili termin.",
+            ),
+            (
+                "Nasz zespół i Adam ustalili termin.",
+                "Nasz zespół i ktoś ustalili termin.",
+            ),
+            (
+                "Dyrektor, Anna i Tomek omówili harmonogram.",
+                "Dyrektor, zespół omówili harmonogram.",
+            ),
+            (
+                "Po spotkaniu, Anna przedstawiła plan.",
+                "Po spotkaniu, przedstawiono plan.",
+            ),
+            (
+                "Spotkanie z Markiem i Tomek ma raport.",
+                "Spotkanie z zespołem i ktoś ma raport.",
+            ),
+            (
+                "Zadanie czeka na Annę i Tomek zmontował stojak.",
+                "Zadanie czeka na zespół i ktoś zmontował stojak.",
+            ),
+            (
+                "Kasia przygotowała stację z Adamem i Tomek w piątek zmontował stojak.",
+                "Przygotowano stację z zespołem i ktoś w piątek zmontował stojak.",
+            ),
+            (
+                "Zaplanowano serię rozmów z Markiem na wtorek.",
+                "Zaplanowano serię rozmów z zespołem na wtorek.",
+            ),
+            (
+                "Omówiono budżet i umówiono się z Markiem na piątek.",
+                "Omówiono budżet i umówiono się z zespołem na piątek.",
+            ),
+            (
+                "Przygotowano ofertę, a sprawa z Adamem do wyjaśnienia.",
+                "Przygotowano ofertę, a sprawa z zespołem do wyjaśnienia.",
+            ),
+            (
+                "Anna zaplanowała montaż (z Adamem) w piątek.",
+                "Zaplanowano montaż (z zespołem) w piątek.",
+            ),
+            ("Zadanie czeka na Adama.", "Zadanie czeka na zespół."),
+            ("Chodzi o Adama.", "Chodzi o zespół."),
+            ("zespół zmontował stojak.", "Zespół zmontował stojak."),
+            ("Anna, a także Tomek ustalili termin.", "Ustalono termin."),
+            ("Zadanie dla Alicji i Mai.", "Zadanie dla zespołu."),
+        ] {
+            let names =
+                ["Adam", "Anna", "Tomek", "Kasia", "Marek", "Alicja", "Maja"].map(String::from);
+            let out = neutralize_attribution(line, &names, cycle_store::Language::Pl);
+            assert_eq!(out, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_name_needs_a_verb_right_after_it() {
+        let names = ["Jan".to_string()];
+        let pl = cycle_store::Language::Pl;
+        for line in [
+            "W Jan (przedstawił ofertę)",
+            "W Jan - przedstawił ofertę",
+            "W Jan też. Przedstawił plan.",
+            "Jan 2026 przedstawił plan.",
+            "Spotkanie dla Jana.",
+        ] {
+            assert_eq!(neutralize_attribution(line, &names, pl), line, "{line}");
+        }
+        assert_eq!(
+            neutralize_attribution("Jan również przedstawił plan.", &names, pl),
+            "Również przedstawiono plan."
+        );
+    }
+
+    #[test]
     fn english_uses_the_team_at_most_once_per_sentence() {
         let names = ["Anna", "Tomek"].map(String::from);
         let en = cycle_store::Language::En;
         assert_eq!(
             neutralize_attribution("We asked Anna and Tomek.", &names, en),
+            "We asked the team."
+        );
+        let three = ["Anna", "Piotr", "Tomek"].map(String::from);
+        assert_eq!(
+            neutralize_attribution("We asked Anna, Piotr, and Tomek.", &three, en),
             "We asked the team."
         );
         assert_eq!(
@@ -2892,6 +3069,15 @@ mod tests {
         store
             .create_participant_in(Some("BETA"), "BETA:ola", "Ola", 1_700_000_000_000)
             .unwrap();
+        // Linked to the project only through `projects`.
+        store
+            .create_participant("p-marek", "Marek", 1_700_000_000_000)
+            .unwrap();
+        for cycle in ["ALPHA", "BETA"] {
+            store
+                .add_participant_to_project("p-marek", cycle, None, 1_700_000_000_000)
+                .unwrap();
+        }
         let meeting_dir = dir.path().join("m-pp");
         fs::create_dir_all(meeting_dir.join("work")).unwrap();
         let draft = serde_json::json!({
@@ -2904,7 +3090,7 @@ mod tests {
             "language": "pl",
             "mode": "fixed",
             "short_title": "Montaż",
-            "summary": "Plan dla Adama i Ola ma gotowa.",
+            "summary": "Plan dla Adama i Ola ma gotowa. Raport od Marka.",
             "sections": [],
             "items": [],
             "status_proposals": [],
@@ -2917,7 +3103,10 @@ mod tests {
         .unwrap();
 
         let md = render_neutral_summary_markdown(&store, "m-pp", &meeting_dir).unwrap();
-        assert!(md.contains("Plan dla zespołu i Ola ma gotowa."), "{md}");
+        assert!(
+            md.contains("Plan dla zespołu i Ola ma gotowa. Raport od zespołu."),
+            "{md}"
+        );
     }
 
     #[test]
