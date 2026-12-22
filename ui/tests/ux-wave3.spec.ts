@@ -13,6 +13,8 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     const wizard = page.getByRole("dialog", { name: "Create New Project" });
     await wizard.getByLabel("Project name").fill("Orbit Launch");
     await expect(wizard.getByLabel("Project ID")).toHaveValue("ORBIT-LAUNCH");
+    // A GitHub repository is selected by default when a token is saved; this flow only needs a local project.
+    await wizard.getByRole("radio", { name: /Only on this computer/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
 
     await wizard.getByLabel("Report language").selectOption("en");
@@ -62,6 +64,8 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     await settingsModal
       .getByLabel("Model override value")
       .fill("D:\\Models\\gemma-4-12b-q4_k_m.gguf");
+    // The project keeps its audio although the global setting deletes it.
+    await settingsModal.getByLabel("Audio retention override").selectOption("keep");
     await settingsModal.getByRole("button", { name: "Save local preferences" }).click();
     await expect(settingsModal.getByRole("status")).toHaveText("Local preferences saved.");
   });
@@ -72,9 +76,12 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     await page.goto(`${MAIN}&rate=200`);
     await page.getByRole("button", { name: "Record", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Record", level: 2 })).toBeVisible();
+    await expect(page.getByLabel("Recording shortcuts")).toContainText("Ctrl+Alt+Shift+F9");
+    await page.getByRole("button", { name: "Recording tips" }).click();
     await expect(page.getByRole("complementary", { name: "Recording tips" })).toContainText(
-      "Ctrl+Alt+R",
+      "Ctrl+Alt+Shift+F9",
     );
+    await page.getByRole("button", { name: "Close recording tips" }).click();
 
     const eq = page.getByRole("img", { name: /Audio waveform/ });
     await expect(eq).toHaveAttribute("data-active", "false");
@@ -89,7 +96,7 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     await page.getByRole("button", { name: /Screenshot/ }).click();
     await expect(page.getByRole("button", { name: /Screenshot/ })).toContainText("1");
 
-    await page.getByRole("button", { name: "Stop" }).click();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
     const prompt = page.getByRole("dialog", { name: "Process now or later?" });
     await expect(prompt).toBeVisible();
     await prompt.getByRole("button", { name: "Process now" }).click();
@@ -111,13 +118,43 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     await expect(side).toContainText("Using global settings: 40% max util · 30s idle");
 
     const waitingJob = page.getByRole("article", { name: "Budget check-in" });
-    await waitingJob
-      .getByLabel("Schedule date and time for Budget check-in")
-      .fill("2026-11-15T22:30");
+    const schedule = waitingJob.locator(
+      '[role="group"][aria-label="Schedule date and time for Budget check-in"]',
+    );
+    await expect(schedule.getByLabel("Schedule date", { exact: true })).toHaveValue(
+      /^\d{4}-\d{2}-\d{2}$/,
+    );
+    await expect(schedule.getByLabel("Schedule time (24h)", { exact: true })).toHaveValue(
+      /^\d{2}:\d{2}$/,
+    );
+
+    // Reject a time in the past.
+    await schedule.getByLabel("Schedule date", { exact: true }).fill("2020-01-01");
+    await schedule.getByLabel("Schedule time (24h)", { exact: true }).fill("09:00");
+    await waitingJob.getByRole("button", { name: "Schedule", exact: true }).click();
+    await expect(waitingJob.getByRole("alert")).toContainText(
+      "Scheduled time must be in the future.",
+    );
+
+    // Use quick preset and schedule.
+    await waitingJob.getByRole("button", { name: "Tomorrow 08:00", exact: true }).click();
+    await expect(schedule.getByLabel("Schedule time (24h)", { exact: true })).toHaveValue("08:00");
     await waitingJob.getByRole("button", { name: "Schedule", exact: true }).click();
     await expect(waitingJob.getByText(/^Scheduled for /)).toBeVisible();
     await waitingJob.getByRole("button", { name: "Clear schedule" }).click();
     await expect(waitingJob.getByRole("button", { name: "Clear schedule" })).toHaveCount(0);
+
+    // N-34: Clear all appears only when Show finished is on, and clears finished/failed jobs.
+    await expect(page.getByRole("button", { name: "Clear all" })).toHaveCount(0);
+    await page.getByLabel("Show finished").check();
+    await expect(page.getByRole("button", { name: "Clear all" })).toBeVisible();
+    await page.getByRole("button", { name: "Clear all" }).click();
+    const confirmClear = page.getByRole("dialog", { name: "Clear finished jobs" });
+    await expect(confirmClear).toBeVisible();
+    await confirmClear.getByRole("button", { name: "Clear all" }).click();
+    await expect(confirmClear).toHaveCount(0);
+    await expect(page.getByRole("article", { name: "ORBIT weekly sync" })).toHaveCount(0);
+    await expect(page.getByRole("article", { name: "Ground station planning" })).toHaveCount(0);
 
     await waitingJob.getByRole("button", { name: "Force process", exact: true }).click();
     await expect(waitingJob.getByText("Processed", { exact: true })).toBeVisible({
@@ -180,13 +217,46 @@ test.describe("wave 3 UX overhaul flows on the mock backend", () => {
     );
 
     const profiles = page.getByRole("list", { name: "Voice profiles" });
-    const elena = profiles.getByRole("listitem").filter({ hasText: "Elena Vance" });
-    await expect(elena).toContainText("NOMAD");
+    const elena = profiles.getByRole("listitem").filter({
+      has: page.getByRole("button", { name: "Rename Elena Vance" }),
+    });
+    await expect(elena).toContainText("Nomad rover");
     await expect(elena).toContainText("1 sample");
 
     await elena.getByRole("button", { name: "Play sample for Elena Vance" }).click();
     await expect(elena.getByRole("button", { name: "Stop sample for Elena Vance" })).toBeVisible();
     await elena.getByRole("button", { name: "Stop sample for Elena Vance" }).click();
     await expect(elena.getByRole("button", { name: "Play sample for Elena Vance" })).toBeVisible();
+  });
+
+  test("hotkey capture in Preferences and Record, plus mouse side-button navigation", async ({
+    page,
+  }) => {
+    await page.goto(`${MAIN}&page=settings&tab=preferences`);
+    const recHotkey = page.locator("#pref-record-hotkey");
+    await expect(recHotkey).toHaveText("Ctrl+Alt+Shift+F9");
+    await recHotkey.click();
+    await expect(recHotkey).toHaveAttribute("data-hotkey-capturing", "true");
+    await page.keyboard.press("Control+F9");
+    await expect(recHotkey).toHaveText("Ctrl+F9");
+    await page.getByRole("button", { name: "Save preferences" }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Preferences saved." })).toBeVisible();
+
+    // Record tab reflects the updated hotkey and allows direct capture.
+    await page.getByRole("button", { name: "Record", exact: true }).click();
+    await expect(page.getByLabel("Recording shortcuts")).toContainText("Ctrl+F9");
+    await page.getByRole("button", { name: "Recording tips" }).click();
+    await expect(page.locator("#record-view-record-hotkey")).toHaveText("Ctrl+F9");
+
+    // Mouse side buttons navigate Back (button 3) and Forward (button 4).
+    await page.evaluate(() => {
+      window.dispatchEvent(new MouseEvent("mouseup", { button: 3, bubbles: true }));
+    });
+    await expect(page.getByRole("heading", { name: "Settings", level: 2 })).toBeVisible();
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new MouseEvent("mouseup", { button: 4, bubbles: true }));
+    });
+    await expect(page.getByRole("heading", { name: "Record", level: 2 })).toBeVisible();
   });
 });

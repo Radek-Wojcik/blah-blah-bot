@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Any
 
-from . import windows
+from . import assignment, windows
 from .lang import NAMES
 
 CALENDAR_DAYS = 28
@@ -37,17 +37,32 @@ Item types:
 
 Rules:
 - Include an item only if it was actually agreed or committed to in this window. Skip \
-proposals that were rejected or dropped, hypotheticals and small talk. If a task is handed \
+proposals that were rejected, declined, or dropped, unaccepted wishes or proposals, \
+hypotheticals and small talk. Also capture third-party assignments to a named person \
+("X has to do...", "X ma do zrobienia...") with or without a due date. If a task is handed \
 over, the assignee is the person who finally accepts it.
-- `assignee` is the id of a participant from the participant list, or null when the owner is \
-not clear. Never invent an id. Lines are written with participant names; map them to ids.
+- `assignee` is the id of a participant from `Participants (id: name)` when the owner \
+matches a participant, or null otherwise. Never invent an id. Lines are written with \
+participant names; map them to ids.
 - `due` is an ISO date (YYYY-MM-DD) or null. Resolve relative dates ("next Friday", "by the \
 end of the week", "jutro") against the meeting date with the calendar below. A weekday name alone ("do czwartku", \
 "by Thursday") is the first such day after the meeting date, and the due date is that day itself, not the \
 day after it ("do wtorku" is the Tuesday in the calendar): copy its date from the calendar, \
 do not count days yourself.
+- `assignee_name` is the spoken name of a named person who is NOT in `Participants (id: name)` \
+(e.g. `assignee = null, assignee_name = "Marek"`), or null when `assignee` is set or no named \
+person owns the item. Never put generic labels ("Speaker 2", "You", "Unknown", "participant", \
+"uczestnik", "speaker", "mówca") or group/collective words ("guys", "team", "everyone else", \
+"chłopaki", "chłopcy", "dziewczyny", "zespół", "ekipa", "wszyscy", "reszta") in `assignee`, `assignees` or \
+`assignee_name`. Tasks may only be assigned to concrete participant names or `assign_everyone: true` \
+when the whole group is meant; if context makes the concrete people clear (for example, 5 men \
+and 1 woman at the meeting and someone addresses "chłopaki"), expand to those concrete participant \
+ids in `assignees` (or concrete names in `assignee_name`), otherwise use `assign_everyone: true` \
+for whole-group terms or leave unassigned.
 - `certainty.assignee` and `certainty.due`: "stated" only if it was said literally in the \
-line, "inferred" if you deduced it from context, "unknown" when the value is null.
+line, "inferred" if you deduced it from context, "unknown" when the value is null (for \
+`certainty.assignee`, "stated" or "inferred" when either `assignee` or `assignee_name` is set, \
+and "unknown" only when both are null).
 - `section` is one of the allowed section ids, or null when there are none or none fits.
 - `relates_to` is the id of an open topic or issue from the lists when the item continues \
 it, otherwise null.
@@ -69,36 +84,48 @@ the participants really agreed or committed to, in the schema above.
 - Lines marked (screenshot) describe what was shown on screen; use them for context and \
 names, and do not treat them as something a person said.
 - Be compact. One item per commitment or decision: never report the same agreed item twice \
-and do not split one commitment into several items. Keep `text` short (one sentence, at most \
-20 words) and do not restate the quote in it.
+and do not split one commitment into several items. Keep `text` short ({text_limit}) and do \
+not restate the quote in it.
 - A commitment is one person taking one action. Every time someone accepts or takes a task, \
 that is a commitment, even when the same action was already reported for another person or \
 with another due date earlier in the meeting: report each one as a separate item with its own \
-assignee and due date, and do not skip the later ones.
+assignee and due date, and do not skip the later ones. The exception is one shared task that \
+several people take together in one breath ("Aleks i Paulina przygotują prezentację"): report \
+it as ONE task with all people in `assignees` (or comma-separated names in `assignee_name` \
+for people not in Participants), never as duplicates.
 - The `text` of a task is a verb in the infinitive followed by its object, taken from the \
 speech: "zamówić moduł GNSS", "send the report to the client". Never use a noun form \
 ("zamówienie modułu"), a full sentence or the name of the person. Leave the assignee and the \
 date out of `text`; they have their own fields. When the line only accepts ("Tak, zrobię to \
 do wtorku"), name the action from the request just before it, never "do it".
 - Write `text` and `summary` in {language}.
-- `summary` is two to four sentences about this window. In `summary` (and in non-task `text` \
+- `summary` is {window_sentences} about this window. In `summary` (and in non-task `text` \
 where who spoke matters), call named speakers by their exact name as written on the lines, \
 never by a general word like "participant", "speaker", "uczestnik" or "mówca". Keep unnamed \
 labels ("Speaker 2", "You" for the recorder) as written, and never invent a name.
+- Relevance: keep what matters for the project: key decisions and their reasons, numbers, \
+deadlines, people and their roles, and open questions. Leave out digressions, jokes, \
+technical hiccups of the call, small talk and trivia that have no bearing on the project (for \
+example a fly buzzing over someone's head), even when they were said aloud.
+- If the prompt contains project background (private notes of the application), use it only to \
+judge what matters and to spell names and terms. It is not a source of items and must never \
+be copied into `text` or `summary`.
 - If the window contains no items, return an empty list and still write the summary. \
 Always return `status_changes` too, empty when there is nothing to report.
 """
 
 SUMMARY_SYSTEM = """\
 You write the summary of a meeting from the summaries of its parts. Return JSON only. Write \
-{sentences} in {language}, without lists and without information that is not in the parts. Keep the names of people \
+{sentences} in {language}, without lists and without information that is not in the parts. \
+Keep what matters for the project (decisions and their reasons, numbers, deadlines, people, \
+open questions) and drop digressions and trivia. Keep the names of people \
 exactly as the parts write them, and never replace a name by a general word like "participant" \
 or "uczestnik". A speaker called "Speaker 2" or "You" has no known name: keep that label as it \
 is and do not invent a name."""
 
 SECTIONS_SYSTEM = """\
-You organise the items of a meeting report into sections. Return JSON only. Propose 3 to 7 \
-sections that group the items by theme, with short titles in {language}. A section id is \
+You organise the items of a meeting report into sections. Return JSON only. Propose \
+{section_range} sections that group the items by theme, with short titles in {language}. A section id is \
 lowercase letters, digits, hyphens or underscores and starts with a letter. Assign every item \
 to exactly one section by its item id."""
 
@@ -109,6 +136,56 @@ item to exactly one section by its item id."""
 
 def language_name(code: str) -> str:
     return NAMES.get(code, "English")
+
+
+STANDARD = "standard"
+LEVELS = ("short", STANDARD, "detailed")
+
+# Per detail level: the length of an item `text`, the sentences of a window summary, the
+# sentences of a part and the final meeting summary, and the number of sections.
+_DETAIL: dict[str, dict[str, str]] = {
+    "short": {
+        "text_limit": "one short sentence, at most 12 words",
+        "window": "one or two sentences",
+        "part": "1 to 2 sentences",
+        "final": "2 to 3 sentences",
+        "sections": "2 to 4",
+    },
+    STANDARD: {
+        "text_limit": "one sentence, at most 20 words",
+        "window": "two to four sentences",
+        "part": "2 to 4 sentences",
+        "final": "3 to 6 sentences",
+        "sections": "3 to 7",
+    },
+    "detailed": {
+        "text_limit": "one or two sentences, at most 35 words, with the reason, number or "
+        "deadline when it was said",
+        "window": "four to six sentences",
+        "part": "4 to 6 sentences",
+        "final": "5 to 8 sentences",
+        "sections": "4 to 8",
+    },
+}
+
+# Extra guidance of the user part of the extraction prompt, only for the non-default levels.
+_DETAIL_GUIDANCE = {
+    "short": (
+        "Report detail level: short. Report only the key decisions, tasks with an owner and "
+        "the open questions; leave out supporting detail."
+    ),
+    "detailed": (
+        "Report detail level: detailed. Besides decisions and tasks, report the reasons of "
+        "decisions, figures, deadlines, the people involved and the open questions, as long as "
+        "they matter for the project."
+    ),
+}
+
+
+def detail_of(context: dict[str, Any] | None) -> str:
+    """The report detail level of a context; anything unknown reads as the default."""
+    level = (context or {}).get("detail_level")
+    return level if level in LEVELS else STANDARD
 
 
 def calendar_text(meeting_date: str, days: int = CALENDAR_DAYS) -> str:
@@ -126,9 +203,18 @@ TRANSCRIPT_BEGIN = "<<<TRANSCRIPT BEGIN>>>"
 TRANSCRIPT_END = "<<<TRANSCRIPT END>>>"
 
 
-def extract_system(language: str) -> str:
-    return EXTRACT_SYSTEM.format(
-        language=language_name(language), begin=TRANSCRIPT_BEGIN, end=TRANSCRIPT_END
+def extract_system(language: str, detail: str = STANDARD) -> str:
+    rules = _DETAIL.get(detail, _DETAIL[STANDARD])
+    return (
+        EXTRACT_SYSTEM.format(
+            language=language_name(language),
+            begin=TRANSCRIPT_BEGIN,
+            end=TRANSCRIPT_END,
+            text_limit=rules["text_limit"],
+            window_sentences=rules["window"],
+        )
+        + assignment.EXTRACT_ASSIGNMENT_PROMPT_RULES
+        + "\n"
     )
 
 
@@ -142,10 +228,15 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+clip_text = _clip
+fence_safe = _fence_safe
+
+
 def _previous(items: list[dict[str, Any]]) -> list[str]:
     out = []
     for it in items[:MAX_PREVIOUS_ITEMS]:
-        extra = [f"assignee: {it['assignee']}"] if it.get("assignee") else []
+        owner = it.get("assignee") or it.get("assignee_name")
+        extra = [f"assignee: {owner}"] if owner else []
         if it.get("due"):
             extra.append(f"due: {it['due']}")
         if it.get("issue"):
@@ -176,6 +267,52 @@ def _corrections(items: list[dict[str, Any]]) -> list[str]:
 
 def _block(title: str, lines: list[str], empty: str = "none") -> str:
     return f"{title}\n" + ("\n".join(lines) if lines else empty)
+
+
+def _project_style_lines(project_style: dict[str, Any], *, with_sections: bool = True) -> list[str]:
+    """Compact lines describing the project's learned report style for prompt guidance."""
+    lines: list[str] = []
+    item_style = str(project_style.get("item_style") or "").strip()
+    if item_style:
+        lines.append(f"Item style: {_fence_safe(_clip(item_style, CORRECTION_TEXT_CHARS))}")
+    for sec in (project_style.get("sections") or []) if with_sections else []:
+        sid = _fence_safe(_clip(str(sec.get("id") or "").strip(), SPEAKER_LABEL_CHARS))
+        title = _fence_safe(_clip(str(sec.get("title") or "").strip(), SPEAKER_LABEL_CHARS))
+        if not sid or not title:
+            continue
+        desc = _fence_safe(_clip(str(sec.get("description") or "").strip(), PREVIOUS_TEXT_CHARS))
+        tail = f" ({desc})" if desc else ""
+        if sec.get("manual"):
+            tail += " [manual]"
+        lines.append(f"- {sid}: {title}{tail}")
+    return lines
+
+
+PROJECT_MEMORY_TITLE = (
+    "Project background (private notes of the application; use them only to judge what matters "
+    "and to spell names and terms, and never copy them into your output):"
+)
+_MEMORY_PARTS = (
+    ("goal", "Goal and assumptions"),
+    ("roles", "Roles of people"),
+    ("glossary", "Terms and abbreviations"),
+    ("topics", "Ongoing topics"),
+    ("decisions", "Key decisions"),
+)
+
+
+def project_memory_block(memory: dict[str, Any] | None) -> str | None:
+    """The hidden project memory as a prompt block, or None when there is nothing to say."""
+    if not memory:
+        return None
+    lines: list[str] = []
+    for key, label in _MEMORY_PARTS:
+        value = memory.get(key)
+        raw = [value] if isinstance(value, str) else list(value or [])
+        entries = [_fence_safe(_clip(str(e), CORRECTION_TEXT_CHARS)) for e in raw if str(e).strip()]
+        if entries:
+            lines.append(f"{label}: " + "; ".join(entries))
+    return _block(PROJECT_MEMORY_TITLE, lines) if lines else None
 
 
 def speakers_block(roster: Sequence[tuple[str, str]]) -> str:
@@ -217,6 +354,23 @@ def extract_user(
     ]
     if context["instruction"].strip():
         parts.append("Instruction from the cycle:\n" + context["instruction"].strip())
+    memory_block = project_memory_block(context.get("project_memory"))
+    if memory_block:
+        parts.append(memory_block)
+    guidance = _DETAIL_GUIDANCE.get(detail_of(context))
+    if guidance:
+        parts.append(guidance)
+    # Extraction only gets the item phrasing, and only in Auto mode: the section list is for the
+    # reduce step, where it cannot make the model skip facts that do not fit a section.
+    if context.get("project_style") and context.get("mode") == "auto":
+        style_lines = _project_style_lines(context["project_style"], with_sections=False)
+        if style_lines:
+            parts.append(
+                _block(
+                    "Project report style (guidance for phrasing):",
+                    style_lines,
+                )
+            )
     parts += [
         _block("Open topics (ids for relates_to and status_changes):", topics),
         _block("Open issues (ids for relates_to and status_changes):", issues),
@@ -234,6 +388,11 @@ def extract_user(
                 _corrections(context["corrections"]),
             )
         )
+    owner_id = context.get("owner_participant_id")
+    if owner_id:
+        parts.append(
+            f"App owner (used only for first-person tasks when speaker is unnamed): {owner_id}"
+        )
     parts.append(_block("Allowed sections (ids for section):", sections, "none: use null"))
     # Only when the window has speech, so a prompt without speakers stays what it was.
     if speakers:
@@ -245,16 +404,24 @@ def extract_user(
     return "\n\n".join(parts)
 
 
-def summary_system(language: str, final: bool) -> str:
-    sentences = "3 to 6 sentences" if final else "2 to 4 sentences"
+def summary_system(language: str, final: bool, detail: str = STANDARD) -> str:
+    rules = _DETAIL.get(detail, _DETAIL[STANDARD])
+    sentences = rules["final"] if final else rules["part"]
     return SUMMARY_SYSTEM.format(sentences=sentences, language=language_name(language))
 
 
-def summary_user(summaries: list[str], people: Sequence[str] = ()) -> str:
+def summary_user(
+    summaries: list[str],
+    people: Sequence[str] = (),
+    memory: dict[str, Any] | None = None,
+) -> str:
     head = ""
+    memory_block = project_memory_block(memory)
+    if memory_block:
+        head = memory_block + "\n\n"
     if people:
         names = ", ".join(_fence_safe(_clip(p, SPEAKER_LABEL_CHARS)) for p in people)
-        head = f"People in the meeting (use these names): {names}\n\n"
+        head += f"People in the meeting (use these names): {names}\n\n"
     return (
         head
         + "Summaries of the parts, in time order:\n"
@@ -262,8 +429,9 @@ def summary_user(summaries: list[str], people: Sequence[str] = ()) -> str:
     )
 
 
-def sections_system(language: str) -> str:
-    return SECTIONS_SYSTEM.format(language=language_name(language))
+def sections_system(language: str, detail: str = STANDARD) -> str:
+    rules = _DETAIL.get(detail, _DETAIL[STANDARD])
+    return SECTIONS_SYSTEM.format(language=language_name(language), section_range=rules["sections"])
 
 
 def item_lines(items: list[dict[str, Any]]) -> str:
@@ -272,9 +440,30 @@ def item_lines(items: list[dict[str, Any]]) -> str:
     )
 
 
-def sections_user(items: list[dict[str, Any]], instruction: str) -> str:
-    head = f"Instruction from the cycle:\n{instruction.strip()}\n\n" if instruction.strip() else ""
-    return head + "Items:\n" + item_lines(items)
+def sections_user(
+    items: list[dict[str, Any]],
+    instruction: str,
+    project_style: dict[str, Any] | None = None,
+    memory: dict[str, Any] | None = None,
+) -> str:
+    parts: list[str] = []
+    if instruction.strip():
+        parts.append(f"Instruction from the cycle:\n{instruction.strip()}")
+    memory_block = project_memory_block(memory)
+    if memory_block:
+        parts.append(memory_block)
+    if project_style:
+        style_lines = _project_style_lines(project_style)
+        if style_lines:
+            parts.append(
+                _block(
+                    "Project report style (follow this section order and naming unless the "
+                    "meeting clearly needs different sections; keep [manual] sections):",
+                    style_lines,
+                )
+            )
+    parts.append("Items:\n" + item_lines(items))
+    return "\n\n".join(parts)
 
 
 def assign_user(items: list[dict[str, Any]], sections: list[dict[str, Any]]) -> str:

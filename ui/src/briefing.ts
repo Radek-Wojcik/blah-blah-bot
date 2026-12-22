@@ -24,11 +24,51 @@ export function dueLabel(task: Pick<BriefingTask, "due" | "overdue">, today: str
   return task.due === today ? "Due today" : `Due ${task.due}`;
 }
 
-/** Where a task comes from: `Issue #12`, `Meeting 2026-11-06`, `Meeting 2026-11-06 · issue #12`. */
+/**
+ * Where a task comes from: `Issue #12`, `Meeting 2026-11-06`, `Meeting 2026-11-06 · issue #12`,
+ * `Not published yet` (a task of a local draft).
+ */
 export function sourceLabel(task: Pick<BriefingTask, "source" | "issue" | "meeting">): string {
   if (task.source === "issue") return task.issue === null ? "Issue" : `Issue #${task.issue}`;
+  if (task.source === "draft") return "Not published yet";
   const meeting = task.meeting === null ? "Meeting" : `Meeting ${task.meeting}`;
   return task.issue === null ? meeting : `${meeting} · issue #${task.issue}`;
+}
+
+/** Stable key used to hide/dismiss a task across Urgent briefing and All tasks views. */
+export function taskDismissKey(task: Pick<BriefingTask, "id" | "issue">): string {
+  return task.issue !== null ? `#${task.issue}` : task.id;
+}
+
+/**
+ * The done tasks to list as recently done: `done` without the ones archived (done before the
+ * newest processed meeting) and the dismissed ones. The full `done` list stays the source of
+ * the done state of draft items.
+ */
+export function recentDone(
+  b: Pick<Briefing, "done"> | null,
+  dismissed: ReadonlySet<string>,
+): BriefingTask[] {
+  if (!b) return [];
+  // The dismiss key is the one of `taskDismissKey` (BriefingPanels), which imports this module.
+  return b.done.filter(
+    (t) => !t.archived && !dismissed.has(t.issue !== null ? `#${t.issue}` : t.id),
+  );
+}
+
+/** Whether the last update of the briefing did not reach the remote. */
+export function updateFailed(b: Pick<Briefing, "offline" | "pull">): boolean {
+  return b.offline || b.pull === "failed";
+}
+
+/**
+ * The answer of a refresh, with the topics already on screen for the same project kept when the
+ * refresh failed and brought none.
+ */
+export function keepTopics(previous: Briefing | null, next: Briefing): Briefing {
+  if (!updateFailed(next) || next.topics.length > 0) return next;
+  if (previous?.cycleId !== next.cycleId || previous.topics.length === 0) return next;
+  return { ...next, topics: previous.topics };
 }
 
 /** `7 open tasks, 2 overdue · 3 open topics` */
@@ -54,7 +94,7 @@ export function statusLine(
     return { text: `Local repository, nothing to update.${issues}`, tone: "ok" };
   }
   const asOf = b.stateAsOf ? `State as of ${b.stateAsOf}` : "State as of an unknown date";
-  if (b.offline || b.pull === "failed") {
+  if (updateFailed(b)) {
     const why = b.error ? `: ${b.error}` : "";
     return { text: `${asOf}. Could not update${why}`, tone: "stale" };
   }

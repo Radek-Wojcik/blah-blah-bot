@@ -320,3 +320,154 @@ def test_cli_ingest_via_manifest(tmp_path: Path):
     saved = json.loads((meeting_dir / "work" / "ingest.json").read_text(encoding="utf-8"))
     assert saved["duration_ms"] == 3_000
     assert len(saved["segments"]) == 1
+
+
+def test_slide_detector_does_not_retain_frames_in_captures():
+    detector = ingest.SlideDetector(capture_initial=True)
+    s1 = slide_one()
+    s2 = slide_two()
+
+    cap1 = detector.feed(s1, 0.0)
+    assert cap1 is not None and cap1.frame is not None
+    assert detector.captures[0].frame is None
+
+    assert detector.feed(s2, 6000.0) is None
+    assert detector.feed(s2, 7000.0) is None
+    cap2 = detector.feed(s2, 8000.0)
+    assert cap2 is not None and cap2.frame is not None
+    assert len(detector.captures) == 2
+    assert all(c.frame is None for c in detector.captures)
+
+
+def test_to_gray_blurred_160x90_uses_reformat_fast_path_for_pyav_like_frames():
+    class FakePyAvFrame:
+        def __init__(self) -> None:
+            self.reformatted_args: tuple[int, int, str] | None = None
+
+        def reformat(self, *, width: int, height: int, format: str):
+            self.reformatted_args = (width, height, format)
+            return self
+
+        def to_ndarray(self, format: str | None = None) -> np.ndarray:
+            if format == "rgb24":
+                raise AssertionError("must not decode full-resolution rgb24 for thumbnailing")
+            return np.full((90, 160), 128, dtype=np.uint8)
+
+    frame = FakePyAvFrame()
+    out = ingest.to_gray_blurred_160x90(frame)
+    assert frame.reformatted_args == (160, 90, "gray8")
+    assert out.shape == (90, 160)
+    assert out.dtype == np.float32
+
+
+def test_throttled_progress_passes_first_and_last_and_spaces_the_rest():
+    now = [0.0]
+    sent: list[tuple[str, float, str]] = []
+    throttled = ingest.ThrottledProgress(
+        lambda step, frac, msg: sent.append((step, frac, msg)), interval_s=0.3, clock=lambda: now[0]
+    )
+    throttled("ingest", 0.0, "first")
+    for i in range(1, 1001):  # one event every 3 ms for 3 s
+        now[0] = i * 0.003
+        throttled("ingest", 0.5, "tick")
+    now[0] = 3.001
+    throttled("ingest", 1.0, "last")
+    assert sent[0][2] == "first"
+    assert sent[-1][2] == "last"
+    assert 9 <= len(sent) - 2 <= 11
+
+
+def test_corrupt_mkv_returns_graceful_error_via_cli(tmp_path: Path):
+    import pytest
+
+    pytest.importorskip("av")
+    bad_mkv = tmp_path / "corrupt.mkv"
+    bad_mkv.write_bytes(b"not a valid matroska container")
+    meeting_dir = tmp_path / "meeting"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "bbb_worker",
+            "ingest",
+            "--input-path",
+            str(bad_mkv),
+            "--meeting-dir",
+            str(meeting_dir),
+            "--mode",
+            "audio_and_slides",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+    )
+    # A handled failure: exit code 1 (not 2 = bad arguments, not a crash), one error event
+    # that names the file and the reason, no success event, and no half-written result.
+    assert proc.returncode == 1
+    events = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+    errors = [ev for ev in events if ev.get("event") == "error" and ev.get("step") == "ingest"]
+    assert len(errors) == 1
+    assert "could not open media file corrupt.mkv" in errors[0]["message"]
+    assert not any(ev.get("event") == "done" for ev in events)
+    assert not (meeting_dir / "work" / "ingest.json").exists()
+
+
+def test_ingest_synthetic_mkv_streams_audio_and_slides(tmp_path: Path, monkeypatch):
+    import pytest
+
+    av = pytest.importorskip("av")
+    mkv_path = tmp_path / "synthetic.mkv"
+    meeting_dir = tmp_path / "meeting"
+
+    # Build a small synthetic MKV with 8s of 16 kHz mono audio and 8s of 2 fps video
+    # transitioning from slide_one (0..3s) to slide_two (3..8s).
+    with av.open(str(mkv_path), mode="w", format="matroska") as container:
+        vstream = container.add_stream("mpeg4", rate=2)
+        vstream.width = 320
+        vstream.height = 180
+        vstream.pix_fmt = "yuv420p"
+
+        astream = container.add_stream("pcm_s16le", rate=SAMPLE_RATE)
+        astream.layout = "mono"
+
+        s1_rgb = ingest._frame_to_rgb_uint8(slide_one(320, 180))
+        s2_rgb = ingest._frame_to_rgb_uint8(slide_two(320, 180))
+
+        for i in range(16):  # 8 seconds at 2 fps
+            rgb = s1_rgb if i < 6 else s2_rgb
+            vf = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            vf.pts = i
+            for pkt in vstream.encode(vf):
+                container.mux(pkt)
+        for pkt in vstream.encode():
+            container.mux(pkt)
+
+        for sec in range(8):
+            t = np.arange(SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
+            pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 8000).astype("<i2").reshape(1, -1)
+            af = av.AudioFrame.from_ndarray(pcm, format="s16", layout="mono")
+            af.sample_rate = SAMPLE_RATE
+            af.pts = sec * SAMPLE_RATE
+            for pkt in astream.encode(af):
+                container.mux(pkt)
+        for pkt in astream.encode():
+            container.mux(pkt)
+
+    fractions: list[float] = []
+    monkeypatch.setattr(
+        protocol,
+        "progress",
+        lambda step, fraction, message="": fractions.append(fraction) if step == "ingest" else None,
+    )
+
+    doc = ingest.ingest_media(mkv_path, meeting_dir, mode="audio_and_slides", meeting_id="m-mkv")
+    assert doc["duration_ms"] >= 7_500
+    assert len(doc["segments"]) == 1
+    assert (meeting_dir / doc["segments"][0]["file"]).is_file()
+    assert len(doc["screenshots"]) >= 1
+    for shot in doc["screenshots"]:
+        assert (meeting_dir / shot["file"]).is_file()
+    assert fractions and fractions[-1] == 1.0

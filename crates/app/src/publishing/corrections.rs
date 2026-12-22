@@ -10,15 +10,16 @@
 use cycle_store::corrections::CorrectionsFile;
 use cycle_store::time::{format_utc_date, now_unix_ms};
 use cycle_store::Correction;
-use publishers::correction::{comment_key, file_key};
-use publishers::flow::{self, PreparedCorrection};
+use publishers::correction::{comment_key, discord_edit_key, file_key};
+use publishers::flow::{self, PreparedCorrection, PreparedMeetingUpdate, UpdateError};
+use publishers::gate::RepoVisibility;
 use publishers::outbox::Env;
-use publishers::rules::{PublishTarget, TargetRules, Trigger};
+use publishers::rules::{PublishTarget, Trigger};
 use serde::Serialize;
 use serde_json::Value;
 use store::{OpState, OutboxOp};
 
-use super::{mode_name, start_error, Loaded, Publishing};
+use super::{mode_name, start_error, Loaded, PlanDto, Publishing};
 use crate::ipc::{IpcError, IpcResult};
 
 /// The state of one operation of a correction, for a list.
@@ -50,6 +51,8 @@ pub struct CorrectionDto {
     pub file: Option<CorrectionStepDto>,
     /// The comment on the issue, when one is planned.
     pub comment: Option<CorrectionStepDto>,
+    /// Bot mode: the edit of the Discord summary (and the reply in its thread).
+    pub discord_edit: Option<CorrectionStepDto>,
     /// The name of the file in the meeting folder once published (`corrections-2.md`).
     pub file_name: Option<String>,
     pub url: Option<String>,
@@ -79,6 +82,33 @@ pub struct PublishCorrectionsDto {
     pub queued: usize,
     /// Things worth telling the user (an issue that gets no comment, for instance).
     pub notes: Vec<String>,
+}
+
+/// What publishing the edited report of a published meeting did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportUpdateDto {
+    /// Operations queued by this call (0 when the report was published already).
+    pub queued: usize,
+    /// The repository already holds this report (the published one, or the newest update).
+    pub up_to_date: bool,
+    pub notes: Vec<String>,
+}
+
+/// What publishing unsent edits of a published meeting across all published targets did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingUpdateDto {
+    /// Operations queued by this call (0 when already up to date).
+    pub queued: usize,
+    /// Nothing changed compared with the newest live update or the original publication.
+    pub up_to_date: bool,
+    /// Targets that received update operations (`github`, `discord`, `notion`).
+    pub targets: Vec<&'static str>,
+    /// Title of this update group.
+    pub title: String,
+    pub notes: Vec<String>,
+    pub plan: PlanDto,
 }
 
 fn step(op: &OutboxOp) -> CorrectionStepDto {
@@ -162,8 +192,10 @@ impl Publishing {
             .map(|c| {
                 let file_op = find(file_key(&c.id));
                 let comment_op = find(comment_key(&c.id));
+                let discord_edit_op = find(discord_edit_key(&c.id));
                 let file_step = file_op.map(step);
-                let state = match file_op.map(|o| o.state) {
+                let primary_op = file_op.or(discord_edit_op);
+                let state = match primary_op.map(|o| o.state) {
                     None | Some(OpState::Cancelled) => "local",
                     Some(OpState::Queued) => "queued",
                     Some(OpState::Running) => "running",
@@ -188,16 +220,19 @@ impl Publishing {
                         .map(String::from),
                     file: file_step,
                     comment: comment_op.map(step),
-                    can_delete: file_op.is_none() && comment_op.is_none(),
+                    discord_edit: discord_edit_op.map(step),
+                    can_delete: file_op.is_none()
+                        && comment_op.is_none()
+                        && discord_edit_op.is_none(),
                 }
             })
             .collect();
         Ok(CorrectionsDto {
             meeting_id,
             cycle_id: loaded.ctx.cycle.id.clone(),
-            locked: ops.iter().any(|o| o.state != OpState::Cancelled),
+            locked: flow::ops_lock_draft(&ops),
             in_repository,
-            rule: mode_name(TargetRules::of(&loaded.ctx.cycle).github),
+            rule: mode_name(flow::target_rules(self.env.as_ref(), &loaded.ctx).github),
             corrections,
         })
     }
@@ -266,8 +301,19 @@ impl Publishing {
         self.write_corrections(&loaded, &file)?;
         drop(guard);
 
-        if TargetRules::of(&loaded.ctx.cycle).allows(PublishTarget::Github, Trigger::Auto) {
-            if let Err(e) = self.queue_correction(&loaded, &correction, Trigger::Auto) {
+        let rules = flow::target_rules(self.env.as_ref(), &loaded.ctx);
+        let discord_auto = loaded
+            .ctx
+            .cycle
+            .targets
+            .discord
+            .as_ref()
+            .and_then(|d| d.bot.as_ref())
+            .is_some_and(|b| b.edit_on_correction)
+            && rules.allows(PublishTarget::Discord, Trigger::Auto);
+        if rules.allows(PublishTarget::Github, Trigger::Auto) || discord_auto {
+            let visibility = self.visibility_now(&loaded.ctx);
+            if let Err(e) = self.queue_correction(&loaded, &correction, Trigger::Auto, visibility) {
                 // A write that cannot go out yet is not an error of writing it.
                 tracing::info!(meeting = meeting_id, code = %e.code, "an automatic correction is waiting for the user");
             }
@@ -276,12 +322,13 @@ impl Publishing {
     }
 
     /// Plans and queues one correction; returns the notes of the plan and how many operations
-    /// are new.
+    /// are new. `visibility` is what GitHub just said ([`Publishing::visibility_now`]).
     fn queue_correction(
         &self,
         loaded: &Loaded,
         correction: &Correction,
         trigger: Trigger,
+        visibility: RepoVisibility,
     ) -> IpcResult<(usize, Vec<String>)> {
         let prepared = PreparedCorrection {
             meeting_id: &loaded.draft.meeting_id,
@@ -292,14 +339,21 @@ impl Publishing {
             trigger,
         };
         // The command's own check (the same rule as the plan and the dispatcher).
-        let preview =
-            self.with_store(|s| flow::preview_correction(self.env.as_ref(), s, &prepared))?;
+        let preview = self.with_store(|s| {
+            flow::preview_correction_with_visibility(self.env.as_ref(), s, &prepared, visibility)
+        })?;
         if let Some(block) = preview.blocks.first() {
             return Err(start_error(flow::StartError::Blocked(vec![block.clone()])));
         }
         let outcome = {
             let store = super::lock(&self.store);
-            flow::publish_correction(self.env.as_ref(), &store, &prepared).map_err(start_error)?
+            flow::publish_correction_with_visibility(
+                self.env.as_ref(),
+                &store,
+                &prepared,
+                visibility,
+            )
+            .map_err(start_error)?
         };
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         if queued > 0 {
@@ -356,8 +410,11 @@ impl Publishing {
         }
         let mut queued = 0;
         let mut notes = Vec::new();
+        // Asked once for all of them, now.
+        let visibility = self.visibility_now(&loaded.ctx);
         for correction in wanted {
-            let (n, more) = self.queue_correction(&loaded, correction, Trigger::Explicit)?;
+            let (n, more) =
+                self.queue_correction(&loaded, correction, Trigger::Explicit, visibility)?;
             queued += n;
             notes.extend(more);
         }
@@ -371,6 +428,109 @@ impl Publishing {
             corrections: self.corrections_view(&loaded, &file)?,
             queued,
             notes,
+        })
+    }
+
+    /// Publishes unsent edits of an already published meeting across every target whose original
+    /// publication succeeded (GitHub report + issues, Discord webhook or bot, Notion tasks).
+    /// Supersedes any queued or failed earlier update group; refuses if an update or original
+    /// publication is still running or queued.
+    pub fn publish_meeting_update(&self, meeting_id: &str) -> IpcResult<MeetingUpdateDto> {
+        self.update_published(meeting_id, false)
+    }
+
+    fn update_published(&self, meeting_id: &str, report_only: bool) -> IpcResult<MeetingUpdateDto> {
+        let loaded = self.load(meeting_id)?;
+        if cycle_store::is_inbox(&loaded.draft.cycle) {
+            return Err(IpcError::new(
+                "inbox",
+                "meetings of the Inbox stay on this computer and are not published",
+            ));
+        }
+        self.with_store_ipc(|s| crate::draft_commands::ensure_draft_idle(s, meeting_id))?;
+        if loaded.draft.meeting_id != meeting_id {
+            return Err(IpcError::new(
+                "draft_invalid",
+                "the draft belongs to another meeting",
+            ));
+        }
+        if !self.with_store(|s| flow::is_locked(s, meeting_id))? {
+            return Err(IpcError::new(
+                "not_published",
+                "the meeting is not published yet: publish it first",
+            ));
+        }
+        let material = self.material(&loaded)?;
+        let prepared = PreparedMeetingUpdate {
+            meeting_id: &loaded.draft.meeting_id,
+            meeting_rel: &loaded.meeting_rel,
+            draft: &loaded.draft,
+            ctx: &loaded.ctx,
+            report_md: &material.report_md,
+            anchors: &material.anchors,
+            report_edited: crate::draft_commands::load_report_override(&loaded.dir)?.is_some(),
+            report_only,
+        };
+        let visibility = self.visibility_now(&loaded.ctx);
+        let outcome = {
+            let store = super::lock(&self.store);
+            flow::publish_meeting_update_with_visibility(
+                self.env.as_ref(),
+                &store,
+                &prepared,
+                visibility,
+            )
+            .map_err(|e| match e {
+                UpdateError::UpdateInProgress => IpcError::new("update_in_progress", e.to_string()),
+                UpdateError::PublicationInProgress => {
+                    IpcError::new("publication_in_progress", e.to_string())
+                }
+                UpdateError::Sending => IpcError::new("publishing_now", e.to_string()),
+                UpdateError::Start(s) => start_error(s),
+            })?
+        };
+        let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
+        if queued > 0 {
+            self.wake();
+            self.env.outbox_changed();
+        }
+        let all_targets = [
+            PublishTarget::Github,
+            PublishTarget::Discord,
+            PublishTarget::Notion,
+        ];
+        // Only what the screen shows next: the remembered answer will do.
+        let visibility = self.visibility_of(&loaded.ctx);
+        let (publish_preview, facts) = self.preview_plan(
+            &loaded,
+            &material,
+            Trigger::Explicit,
+            &all_targets,
+            visibility,
+        )?;
+        let plan = self.plan_dto(&loaded, &material, &publish_preview, &facts)?;
+        Ok(MeetingUpdateDto {
+            queued,
+            // Nothing was queued and nothing more can be: either nothing differs, or the targets
+            // that could take it are off or not connected (the notes say which).
+            up_to_date: queued == 0,
+            targets: outcome.plan.targets,
+            title: outcome.plan.title,
+            notes: outcome.plan.notes,
+            plan,
+        })
+    }
+
+    /// The report-only command: the hand-edited report goes to the repository as a new file and
+    /// nothing else is sent (no issue, Discord or Notion update; the tasks are not touched). It is
+    /// the same planner and outbox keys as [`Self::publish_meeting_update`], so the report is
+    /// never sent twice, whichever command is used next.
+    pub fn publish_report_update(&self, meeting_id: &str) -> IpcResult<ReportUpdateDto> {
+        let update = self.update_published(meeting_id, true)?;
+        Ok(ReportUpdateDto {
+            queued: update.queued,
+            up_to_date: update.up_to_date,
+            notes: update.notes,
         })
     }
 

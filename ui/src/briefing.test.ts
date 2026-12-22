@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { daysBetween, dueLabel, plural, sourceLabel, statusLine, summaryLine } from "./briefing";
+import {
+  daysBetween,
+  dueLabel,
+  keepTopics,
+  plural,
+  recentDone,
+  sourceLabel,
+  statusLine,
+  summaryLine,
+} from "./briefing";
+import type { Briefing, BriefingTask } from "./ipc/types";
 
 describe("dates", () => {
   it("counts whole days, also across a month and a year", () => {
@@ -35,6 +45,9 @@ describe("wording", () => {
     expect(sourceLabel({ source: "meeting", issue: null, meeting: "2026-11-06" })).toBe(
       "Meeting 2026-11-06",
     );
+    expect(sourceLabel({ source: "draft", issue: null, meeting: "2026-11-06" })).toBe(
+      "Not published yet",
+    );
     expect(sourceLabel({ source: "meeting", issue: 12, meeting: "2026-11-06" })).toBe(
       "Meeting 2026-11-06 · issue #12",
     );
@@ -47,6 +60,23 @@ describe("wording", () => {
     expect(summaryLine({ openCount: 1, overdueCount: 0, topics: [{}] as never })).toBe(
       "1 open task · 1 open topic",
     );
+  });
+});
+
+describe("topics after a failed refresh", () => {
+  const shown = { cycleId: "A", topics: [{ id: "t1" }], offline: false, pull: null };
+  const failed = { cycleId: "A", topics: [], offline: true, pull: "failed" };
+  const keep = (previous: unknown, next: unknown) =>
+    keepTopics(previous as Briefing | null, next as Briefing).topics;
+
+  it("keeps the topics already loaded for the project", () => {
+    expect(keep(shown, failed)).toEqual(shown.topics);
+  });
+
+  it("takes the answer as it is otherwise", () => {
+    expect(keep(shown, { ...failed, offline: false, pull: "upToDate" })).toEqual([]);
+    expect(keep(shown, { ...failed, cycleId: "B" })).toEqual([]);
+    expect(keep(null, failed)).toEqual([]);
   });
 });
 
@@ -119,5 +149,33 @@ describe("the status line", () => {
         false,
       ).text,
     ).toBe("Local repository, nothing to update. Issues as of 2026-11-06.");
+  });
+});
+
+describe("recentDone", () => {
+  const task = (id: string, extra: Partial<BriefingTask> = {}): BriefingTask => ({
+    id,
+    text: id,
+    due: null,
+    overdue: false,
+    source: "draft",
+    issue: null,
+    url: null,
+    meeting: null,
+    ...extra,
+  });
+
+  it("hides archived and dismissed tasks", () => {
+    const done = [
+      task("draft:m1/i001", { archived: true }),
+      task("draft:m2/i001"),
+      task("#7", { issue: 7, source: "issue" }),
+      task("draft:m2/i002"),
+    ];
+    expect(recentDone({ done }, new Set(["#7"])).map((t) => t.id)).toEqual([
+      "draft:m2/i001",
+      "draft:m2/i002",
+    ]);
+    expect(recentDone(null, new Set())).toEqual([]);
   });
 });

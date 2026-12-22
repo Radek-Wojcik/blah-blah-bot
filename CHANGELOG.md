@@ -6,30 +6,147 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-23
+
+First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, published-meeting updates, and the fixes and improvements from stabilization.
+
 ### Added
 
+- Default local **Default (no context)** project (stable id `inbox`) for one-off meetings whose notes do not link to each other, created at startup when it does not exist yet, also for installations that already have projects. Existing installations with the previous default name `"Inbox"` are migrated automatically while keeping user renames. It cannot be deleted, publishes nowhere, carries no style or memory between meetings, has no "What to discuss next" section and lists only the owner's tasks.
 - Projects workspace: project list, project detail view (meetings, open tasks, topics), Project Settings, and a multi-step project creation wizard.
 - The project wizard can create a private GitHub repository for a new project (`POST /user/repos`, or `/orgs/{org}/repos` for an organization owner) when a GitHub token is saved: it shows what will be created (name, private, owner), asks for confirmation before any request, links the repository as the project's `origin`, and falls back to a local-only Git folder with a clear message when there is no token or GitHub refuses. Discord stays a manual optional webhook field.
+- GitHub account sign-in via the OAuth device flow in Settings > Connectors (`crates/app/src/github_connect.rs`, `crates/publishers/src/github/device.rs`, `ui/src/views/settings/GithubConnect.tsx`): requests a device code, opens `https://github.com/login/device`, polls until approved, stores the token directly in the Windows Credential Manager without exposing the token or device code to the UI or logs, and supports Disconnect. Requires `BBB_GITHUB_CLIENT_ID` in the build or runtime environment; when unset, sign-in is disabled and the manual token field stays available as a fallback.
+- "Open token page" links in Settings > Connectors for GitHub (listing the required fine-grained permissions: Administration, Contents, Issues), Hugging Face, and known cloud LLM providers (OpenAI, OpenRouter, Groq, Mistral, Google AI Studio), plus "How to fix" help in the project wizard.
 - Media import for existing audio and video files (`ffmpeg` ingest) and local Markdown note export.
 - Processing queue controls: weighted progress with granular step reporting, scheduled or deferred processing, post-stop processing prompt, pause/resume/force-run actions, and a floating tray widget.
 - Global voice profiles with voice sample clip playback and enrollment from audio files, plus key slide extraction in meeting details.
 - Recorder enhancements: `AudioSrv` session filtering, 12-bar live audio metering, and `SystemWakeLock` during active recordings.
-- NSIS Windows installer bundle with a desktop shortcut hook.
+- Windows installer: a per-user NSIS installer with a desktop shortcut hook that needs no administrator rights. It contains the application, the processing worker, the schemas, the license notices and a pinned `uv`; model files are never part of it. A release workflow builds it on a version tag only, packs the browser extension zip, writes `SHA256SUMS.txt` for both files and creates a draft release. The installer is not signed, so Windows SmartScreen shows a warning ([docs/INSTALL.md](docs/INSTALL.md), [ADR 0024](docs/decisions/0024-installer-signing.md), status Proposed).
+- First-run setup wizard (7 steps): welcome, processing environment, speech models and Hugging Face token, `llama-server`, language model, screenshot analysis (download or skip), and a summary with a Fix button for every open item. Every step can be skipped. A readiness banner appears while something that processing needs is missing, and **Run setup again** in Settings reopens the wizard.
+- Setup readiness check in the application: processing is refused up front with a stable `setup_*` code and a message that says how to fix it, instead of failing inside a job. Paths entered in the settings are checked before they are saved.
+- Option to skip screenshot analysis: with **Describe screenshots** off, the vision stage is skipped and screenshots are kept but not described.
+- Regression runner (`scripts/regression.ps1`) with a CPU part and an opt-in GPU part, a report with per-threshold verdicts and a go/no-go recommendation, and a ten hour end-to-end run script ([docs/REGRESSION.md](docs/REGRESSION.md)).
+- Requirements traceability matrix for all 52 requirements, with a script that checks its references ([docs/TRACEABILITY.md](docs/TRACEABILITY.md)).
+- Documentation: user guide, troubleshooting by error code, limitations, install guide with the clean-machine test procedure, security review, dependency audit, contributor test rules.
+- `scripts/test-all.ps1` and helpers that keep every test's temporary files inside the repository and check that none are left in the system temp folder.
+- Read-only dependency audit script, `deny.toml` and an audit job in CI.
+- `NOTICE` completed with every dependency and downloadable model.
+
+- Learned project report style: the report follows the layout of a project's recent approved meetings, and sections you wrote by hand are kept when the report is regenerated.
+- Task assignment: tasks can be assigned to speakers, to people who are only mentioned in the meeting, and to you (the owner), without guessing when the name is unclear. Assignees outside the project participant list can be added to the project people from the draft editor.
+- Continue recording: a new recording of a project can continue into its newest meeting instead of starting a new one.
+- Hidden project memory and report detail level: each project keeps a local-only memory (goal, roles, terms, ongoing topics, key decisions) that is learned after approved meetings and used only as background for the model, never published or shown. **Reset project memory** in the project settings clears it. A new project setting **Report detail level** (Short, Standard, Detailed) changes the length of the report. A `cycle.yaml` that sets `report.detail_level` is rejected by older versions.
+- Processing queue: **Clear all** for finished entries, finished entries expire after a week, waiting entries are numbered, and a date and time picker sets a scheduled start.
+- **Refresh sources** button on the Record tab, with live polling of audio sources and safer removal of a source.
+- Audio capture of whole application process trees (apps that play sound from child processes) and a system audio fallback when no application session can be captured.
+- Voice profiles: an owner flag marks the profile that is you, a refined layout and a threshold gate for automatic speaker matches.
+- Draft editor: working drag and drop, section limits and an automatic publish view; one tasks panel, a one-per-row meetings list and a recording briefing panel.
+- Notes quality: the extraction and report prompts have an explicit relevance rule (key decisions and reasons, numbers, deadlines, people, open questions; skip digressions and trivia).
+- Optional recorder and worker tuning: opt-in 100 ms microphone buffer and MMCSS registration (`BBB_MIC_TUNING`), opt-in worker batching and parallel extraction settings.
+- New project wizard with three explicit choices in step 1: a new private GitHub repository, only on this computer, or an existing repository. Step 2 keeps the report language, default report mode and local Markdown auto-save; Discord and Notion are set in Project settings.
+- Project settings > Integrations > GitHub has a **Project repository** section: it shows the local folder and the linked repository (or "Local only"), and offers a new private repository, another existing repository and Disconnect. Moving to another repository asks first, is refused while the project is busy, keeps the old meetings and issues in the old repository, and forgets the local ticks of the old issues.
+- Tasks and "What to discuss next" without a repository: the project page also reads the local drafts of meetings that are not published yet and shows their tasks (marked "Not published yet") and topics. A task ticked before publishing stays done afterwards and gets no GitHub issue.
+- Record tab: the project briefing sits in the right half, the Record button is larger, recording tips are behind a popover, sources can be ticked and unticked live, and a per-meeting **Report detail** setting (Short, Standard, Detailed) overrides the project setting.
+- Voice profiles show a colour-coded recognition confidence percentage, a **Voice samples per person** limit (3, 4 or 5) that only stops profiles from growing, and a **Trim now** button with a confirmation.
+- The queue button shows a small activity indicator while a job is processing.
+- Editable published meetings and multi-target update flow: published meetings stay editable until an update is sent, can be updated across every target where they were published, show a short per-target summary of what will be published, preview the Discord message, and list unconnected targets.
+- Cross-meeting item browsing and filtering: a **Browse all items** modal with paging, lazy meeting loading, and mark-done actions, plus a unified filter panel across meetings that splits done tasks into recent and archived.
+- **No tasks** toggle on the Record tab and per meeting, transcript filtering by clicking speakers, transcript and summary export, an image lightbox, and compact status change cards that flag undecided items.
 
 ### Changed
 
-- Redesigned main shell with a navigation sidebar, updated Record view, and tabbed Settings (General, Recording & Audio, Models & Prompts, Connectors, Voice Profiles, Detection & Extension).
+- Global hotkeys: the defaults are now Ctrl+Alt+Shift+F9 (Record / Stop) and Ctrl+Alt+Shift+F10 (region screenshot); the old Ctrl+Alt+R / Ctrl+Alt+S defaults are migrated once, unless that would give both hotkeys the same shortcut. Both can be recorded by pressing the keys in Settings > Preferences or on the Record tab; the shortcut needs Ctrl, Alt or Super (Shift alone only with F1-F24), global hotkeys are paused while a shortcut is being recorded, and a hotkey that another application has taken is reported on the Record tab.
+- Redesigned main shell with a navigation sidebar, updated Record view, and tabbed Settings (`AI Models`, `Connectors`, `When to publish`, `Preferences`, `Processing`, `Voice Profiles`; detection and browser extension settings live under `Preferences`).
+- GitHub issues no longer receive a `cycle:` label.
+- Updating a published meeting replaces `meeting.json` instead of leaving the earlier snapshot untouched; a file that somebody else changed is left alone, with a warning ([ADR 0028](docs/decisions/0028-replace-meeting-json-on-update.md)).
+- Done tasks are archived once a later recording is processed, and manual hand edits are carried to the next meeting.
 - Fluid centered layout for wide screens.
 - The interface says "project" everywhere it said "cycle" (recorder panel, Preferences, speaker header, report mode help, publishing messages); the old Cycles, Cycle editor, Briefing, Publishing, Processing and report gate screens, which nothing opened any more, are removed. Every option they offered lives in Project settings, the project page and the Settings tabs.
+- Missing `llama-server` and missing or incomplete models now produce messages that say what is missing and how to fix it.
+- Screenshot GIFs are assembled with Pillow from a `uv` environment instead of the system Python.
+- Release notes of a version are extracted from this changelog by the release workflow, and a check keeps the version numbers consistent.
+- Audio after processing: the source audio of a meeting is deleted only once the whole job succeeded and the draft exists (the `audio_cleanup` stage now runs last, after `reduce`), never while a job is unfinished or failed. Transcript, draft, key screenshots and voice sample clips are kept; a media file that an import left in the meeting folder is deleted too. Paths are checked to lie inside the meeting folder, the removed file names are logged, and the cleanup can be repeated safely.
+- Settings: **Keep audio after processing** (off by default, with a help popover) in Settings > Processing replaces the three-way audio retention choice. A value saved by an older version as `keepDays` is read as keep. A project can override the global setting in its project settings (use the global setting, keep, or delete).
 
+- Publishing: "When to publish" in Preferences is a global default per target; a project follows it and overrides it only with its own rule, and can return to the global setting with one click.
+- Voice profiles are global across projects: per-project badges, and renames and merges stay consistent across projects.
+- Recording levels are shown in dBFS with peak hold and decay on silence; idle GPU countdowns update every second, the queue view is tidier and empty queue numeric fields are rejected.
+- Mouse side buttons navigate back, and every sub-page has a back button.
+- Installer hardening: NSIS version metadata, writable install-directory checks, a guarded uninstall step in update mode, an optional signing hook, `zlib` compression and no bundled WebView2 bootstrapper.
+- Automatic processing starts when a recording stops, and failures are reported; a task can have several assignees and the queue runs one job at a time.
 ### Fixed
 
+- Continue recording speakers: appended recording parts now match their diarized speakers against the speaker centroids from earlier parts of the same meeting (persisted in `work/diarize/speaker_centroids.json`), reusing existing speaker IDs, `"Speaker N"` labels, voice profile matches, and manual assignments across both the transcript and the Speakers tab; only unmatched voices create new speaker entries.
+- Continue recording speakers, review fixes: a corrupt or unknown `speaker_centroids.json` no longer aborts speaker identification, aliases are read only from that file, manual naming and merges survive re-processing and are never overridden by an automatic alias onto a different person, ambiguous matches (less than 0.10 ahead of the runner-up) stay separate, and a stale centroid file is replaced on every run.
+- New Project wizard: "Create & auto-setup new repository" now creates the private GitHub repository by default (through the existing confirm step, exactly one creation), and without a saved token the local project is still created with a visible notice that GitHub is not connected and how to add the repository later.
+- First-run model downloads and scanning: extended the HTTPS download host allowlist to current Hugging Face CDN subdomains (`*.cdn.hf.co`, `*.cdn.huggingface.co`) with strict dot-boundary and per-hop redirect validation, expanded "Find model files" to scan Hugging Face snapshot folders (`hub/models--*/snapshots/*`), the app's own downloads/models folders (prioritized so previously downloaded models are always found), and user `Models`/`Downloads`/`Documents` folders with depth, time, count, and local-drive bounds, and aligned the step 5 language model text and `docs/INSTALL.md` (7 wizard steps) with the actual behaviour.
+- Meeting detection: answering "Not now" now applies only to the current call and resets after a short microphone-inactive debounce (5 s) or when the process ID changes, so disconnecting and starting a new call shortly after prompts again while still avoiding duplicate prompts and audio flaps within the same call.
 - Moved speaker naming instructions out of task rules and compacted the speaker line in the extraction prompt.
 - Guarded local note export against path traversal, fixed voice clip cleanup, `cycleId` handling, and vision settings persistence.
 - Fixed the NSIS installer desktop shortcut hook to target the installed executable and use an ASCII publisher name.
+- Windows NSIS installer: removed the unconditional `CreateShortcut` call in `crates/app/nsis/hooks.nsh` so unticking "Create a desktop shortcut" on the finish page (default ticked) is honoured (no shortcut is created on fresh install and any existing shortcut is removed on update/reinstall), silent installs (`/S`) keep and update the desktop shortcut only if one already existed, and the uninstaller deletes `"$DESKTOP\${PRODUCTNAME}.lnk"` under the matching `SetShellVarContext`.
+- Worker environment setup and rebuild: builds only from `uv`-managed Python, guards rebuilds against running processes, keeps the app usable while updating, hardens interpreter download handling, and reports named stages and percent progress during installation.
+- Managed `llama-server` is named after the app and stops child processes when closed; worker steps have an idle watchdog and pyannote telemetry is disabled.
+- Automatic model search cancels on user choice, covers LM Studio locations, and scans deep folders for downloaded language models.
+- Speaker names propagate across drafts, tasks, summaries, and exports; unrelated voice profiles are excluded from report participants; group and placeholder assignees are cleaned up; neutral note export keeps doubtful subjects and companions intact and avoids repeating the team.
+- Reprocessing from a saved transcript uses a single shared confirmation dialog; **Continue recording** is hidden after publishing; status decision tags are dropped and undecided status questions are skipped once a meeting is published.
+- GitHub issue reads retry on failure and explain failed refreshes plainly; repository visibility probes and git/disk work run outside the UI thread and store lock; UI repaint and re-render storms were reduced.
+- Modals render in the document body with a close button and wrapping titles; status change cards lay out side by side; the item browser and the report pane no longer share state.
+- Discord update messages list the real changes.
+- Fixed the NSIS writable-folder check (`crates/app/nsis/hooks.nsh`) by placing `/SD IDOK` after the `MessageBox` text (so `makensis` accepts the hook) and using a literal product name before `PRODUCTNAME` is defined.
+- Target gating for unconfigured publishing targets: targets without configuration (no GitHub remote or linked repository, no stored Discord webhook secret or bot channel, no Notion database) plan no operations and never lock a draft, so local-only projects stay editable. Only sent or running operations lock a draft; stale unsent local commits are cancelled at startup (releasing dependent operations), and a historical local-only commit is superseded only when a newly linked remote plans a commit.
 - The Connectors and Voice Profiles tabs now take part in the unsaved-changes prompt: a token or API key typed but not stored, an edited LLM host or model, an un-enrolled voice entry or a pending rename asks to save or discard before you leave the tab or Settings, and each field says whether it saves immediately (Store, Enroll) or is still unsaved.
 - Publishing sends only the draft's key screenshots to GitHub and Discord when the draft has any (excluded passages still win); without key screenshots nothing changes.
 - Import, voice enrollment, project folders and "Download note (.md)" use the native file, folder and Save as dialogs (`tauri-plugin-dialog`, only `dialog:allow-open` and `dialog:allow-save` for the main window); the browser file input that never gave a full path is gone, so an import no longer fails on a bare file name.
+- Region screenshot (Ctrl+Alt+S) showed a black screen over every monitor. The desktop was captured correctly; the cause was in the display path. The content security policy did not allow the page to reach the IPC protocol, so Tauri fell back to the postMessage interface, which returns binary results as an array of numbers; the overlay built its image from that array as if it were bytes, the PNG could not be decoded and the black page background was all that was left. The policy now allows the IPC protocol, binary results are converted correctly in both modes, and the frozen desktop is encoded with fast compression off the main thread.
+- The overlay no longer stays as a black sheet when something goes wrong: a capture that is all black, cannot be decoded or does not arrive within 20 seconds is reported in a message and the overlay closes itself. Escape, a click and a right click close it in every state.
+- The overlay window is read back after it is placed over the monitors and placed again when the system changed its position or size.
+- The regression report keeps the step summary of partial runs and removes its scratch files.
+
+- Voice sample clips play in the interface (the content security policy allows `blob:` media).
+- Task owners outside the participant list are kept when briefings are merged, resolved names get a higher certainty, and speaker labels with underscores are rejected.
+- Publishing: upstream tracking, pushing to an attached repository, closing issues in sync, topic layout and the Discord report.
+- A project cannot be deleted while a recording of that project is running ("Stop the recording first"); other projects delete normally.
+- Dialogs, popovers, window scaling, the setup wizard and the settings layout were polished; external links open in the default browser.
+- Model downloads from the Hugging Face content delivery hosts work again, and **Find model files** scans the usual model folders.
+- Automatic project setup creates the repository by default (after the confirmation step) and says so when no GitHub account is connected.
+- Declining the recording prompt applies only to the current call; a second call asks again.
+- Tasks with several assignees or an assignee outside the project people are kept and named correctly in drafts, Notion and GitHub issues.
+- The same speakers are recognized after **Continue recording**, and manual speaker decisions are carried over.
+- **Force process** interrupts the running stage and resumes afterwards; media import runs off the interface with percent, time left and cancel, and a half-built import is swept after a crash.
+### Security
+
+- Model downloads are pinned to one commit per repository, and the turbo Whisper model uses its new repository owner. Models downloaded by earlier versions are downloaded once more.
+- The application runs `git` without the repository's hooks, filesystem monitor and `ext::` remotes.
+- Repository folders and the recordings folder must be absolute paths on a local drive; a stored `llama-server` or `uv` path that fails the check is no longer started.
+- An external API key is never sent over plain `http` to another machine.
+- Failed stages are logged by stage and message length only; worker schema messages no longer quote model output.
+- CI and release checkouts do not keep the workflow token, and the release workflow has no default permissions.
+- Updated `url` (RUSTSEC-2026-0592) and `typescript-eslint` (minimatch advisory). Remaining advisories and why they are accepted (including `pillow 13.0.0` GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940, where `ImageMath` is never imported) are listed in [docs/DEPENDENCY-AUDIT.md](docs/DEPENDENCY-AUDIT.md).
+- Added [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md).
+
+### Known limitations
+
+- The installer is unsigned. Windows SmartScreen and Windows Defender may show a warning. The clean-machine installation test has not been done, and Windows 11 has not been tested.
+- Term recall (about 35%) and speaker separation error (about 29%) on synthetic meetings miss their targets; treat speaker labels as suggestions.
+- The microphone track of a USB microphone showed discontinuity flags in a 10 hour test although the audio was continuous.
+- The first setup downloads several GB (a processing environment of about 7.4 GB plus models).
+- Quality was measured on synthetic meetings only. The full list is in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+### Stage 7
+
+Notion task export and REST-only Discord bot publishing. Everything in Stage 7 is tested against fake servers (`FakeNotion`, `FakeDiscordBot`, fake GitHub, local bare Git repositories) and the UI mock backend only; real-service checks are provided as `#[ignore]`d release checks (`crates/app/src/release_check/integrations.rs`) and have not been run against live Notion or Discord servers yet.
+
+#### Added
+
+- Generic task export contract (`crates/publishers/src/export.rs`: `TaskKey` `bbb:v1:<cycle>:<meeting>:<item>`, `TaskRecord`, `Assignee`, `TaskExporter`, `UpsertOutcome`) so Notion and future task trackers share one idempotent export model.
+- Notion task exporter (`crates/publishers/src/notion.rs`): REST client (`Notion-Version: 2026-03-11`), database and data-source inspection, automatic property mapping suggestion and validation across `title`, `key` (`rich_text`), `assignee` (`rich_text`, `select`, `multi_select`), `due` (`date`), `status` (`status`, `select`) with `status_value`, `meeting` (`url`, `rich_text`) and `cycle` (`select`, `rich_text`), and idempotent page upsert that checks `external_refs` first, falls back to querying by the `key` property, assigns `status` only when creating a new page so manual status updates in Notion are preserved, and leaves trashed pages (`in_trash: true`) untouched.
+- Discord bot publisher (`crates/publishers/src/discord_bot.rs`): REST-only bot client (no Gateway WebSocket connection and zero privileged intents required), OAuth2 invite URL builder with minimal permissions bitmask `309237746688` (`VIEW_CHANNEL`, `SEND_MESSAGES`, `ATTACH_FILES`, `READ_MESSAGE_HISTORY`, `CREATE_PUBLIC_THREADS`, `SEND_MESSAGES_IN_THREADS`), channel and permission inspection, server member prefix search (`GET /guilds/{id}/members/search`) and role listing (`GET /guilds/{id}/roles`), deterministic message nonces (`enforce_nonce: true`) so retries do not duplicate posts, optional public thread per meeting under the summary message for issue links and screenshots, and in-place summary editing plus a thread reply when a correction is published (`edit_on_correction`).
+- Cycle configuration (`cycle.yaml`, `schemas/cycle.schema.json`): `targets.discord.bot` (`token`, `guild`, `channel`, `thread`, `edit_on_correction`, mutually exclusive with `targets.discord.webhook`) and `targets.notion` (`token`, `database`, `data_source`, `publish`, `properties`).
+- Database schema version 8 (`crates/store`): outbox rebuild migration from schema version 7 to 8 adding target `notion` and operation kinds `export_notion` and `edit_discord`, plus the `external_refs` table recording external identifiers per meeting (`notion` task page ids and `discord` bot post channel, thread and message ids).
+- Secret management and IPC commands (`crates/app`): discovery, shape validation and safe masking of `discord-bot` (`bot <first4>...`) and `notion` (`ntn_...<last4>`) secrets in the `target:` namespace of the Windows Credential Manager; commands `test_notion_access`, `notion_schema`, `set_notion_mapping`, `test_discord_bot`, `search_discord_members`, `list_discord_roles`, `set_participant_discord` and `reexport_notion`; `set_target_rule` extended to `notion`.
+- UI bindings, screens, and mock backend (`ui/`): IPC types, Tauri bindings, mock backend support (`ui/src/ipc/mock-integrations.ts`, `ui/src/ipc/mock-publish.ts`), and the Notion and Discord bot configuration screens are in the build under Project settings > Integrations and Settings > Connectors.
+- ADR 0023 (`docs/decisions/0023-discord-bot-and-notion-export.md`), Stage 7 documentation in `docs/ARCHITECTURE.md`, `docs/CYCLES.md` and `docs/TESTING.md`, in-process `FakeNotion` and `FakeDiscordBot` test servers, and `#[ignore]`d release checks in `crates/app/src/release_check/integrations.rs`.
 
 ## [0.7.0] - 2026-11-23
 

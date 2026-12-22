@@ -19,10 +19,10 @@ export const STAGE_ORDER: StageName[] = [
   "merge",
   "speaker_id",
   "clips",
-  "audio_cleanup",
   "vision",
   "extract",
   "reduce",
+  "audio_cleanup",
 ];
 
 /** Message shown next to the running stage in the mock. */
@@ -32,7 +32,7 @@ export const STAGE_MESSAGES: Record<StageName, string> = {
   merge: "Merging tracks",
   speaker_id: "Matching voices against the profiles",
   clips: "Cutting sample clips",
-  audio_cleanup: "Applying the audio retention rule",
+  audio_cleanup: "Removing the audio",
   vision: "Describing screenshots",
   extract: "Finding tasks and decisions",
   reduce: "Writing the draft report",
@@ -112,10 +112,10 @@ export function demoJobs(): JobView[] {
         merge: done(),
         speaker_id: done(),
         clips: done(),
-        audio_cleanup: done(),
         vision: done(),
         extract: done(),
         reduce: done(),
+        audio_cleanup: done(),
       }),
     ),
   ];
@@ -245,7 +245,7 @@ export function demoTranscript(meetingId: string): TranscriptData {
 export function demoProcessingSettings(): ProcessingSettings {
   return {
     processAfterRecording: "ask",
-    audioRetention: { mode: "delete", days: 30 },
+    audioRetention: { mode: "delete" },
     gpuIdleSeconds: 30,
     gpuMaxUtilPercent: 40,
     uvPath: "uv",
@@ -253,6 +253,9 @@ export function demoProcessingSettings(): ProcessingSettings {
     llamaServerPath: "C:\\Tools\\llama\\llama-server.exe",
     modelsDir: "Documents\\BlahBlahBot\\models",
     hfTokenSet: false,
+    describeScreenshots: true,
+    skipReports: false,
+    firstRunDone: true,
     visionModelPath: "",
     skipScreenshotAnalysis: false,
     voiceAccept: 0.75,
@@ -279,13 +282,6 @@ export function demoModels(): ModelStatus[] {
       cached: true,
       gated: false,
       sizeMb: 1600,
-    },
-    {
-      key: "whisper-large-v3",
-      label: "Whisper large v3 (higher accuracy)",
-      cached: false,
-      gated: false,
-      sizeMb: 3100,
     },
     {
       key: "diarization",
@@ -333,6 +329,7 @@ export function demoVoices(
       speechMs: 14 * MIN + 10_000,
       decision: "auto",
       score: 0.83,
+      matchedParticipantId: personId("alex"),
       suggestedParticipantId: null,
       assignedParticipantId: personId("alex"),
       clips: [
@@ -352,6 +349,7 @@ export function demoVoices(
       speechMs: 9 * MIN + 30_000,
       decision: "suggested",
       score: 0.61,
+      matchedParticipantId: personId("kasia"),
       suggestedParticipantId: personId("kasia"),
       assignedParticipantId: null,
       clips: [

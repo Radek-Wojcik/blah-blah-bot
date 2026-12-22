@@ -28,6 +28,17 @@ def _prepare_cuda_libraries() -> None:
                 os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
 
 
+def _env_int(name: str, default: int, low: int = 1, high: int = 64) -> int:
+    """A whole number from the environment within [low, high]; `default` when unset or invalid."""
+    import os
+
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if low <= value <= high else default
+
+
 def run(manifest: Manifest) -> None:
     protocol.progress("asr", 0.05, "loading model")
     _prepare_cuda_libraries()
@@ -36,10 +47,26 @@ def run(manifest: Manifest) -> None:
     key = models.asr_key(manifest.options.get("asr_model", "turbo"))
     path = models.local_path(key)
     model = WhisperModel(str(path), device="cuda", compute_type="int8_float16")
+    # BBB_ASR_BATCH (default unset = off): transcribe with faster-whisper's batched pipeline,
+    # N audio chunks per decoding pass. Faster; chunks follow the VAD and do not see the text
+    # of the previous one, so the words can differ slightly from the sequential run.
+    batch_size = _env_int("BBB_ASR_BATCH", 0)
+    transcriber: Any = model
+    if batch_size:
+        from faster_whisper import BatchedInferencePipeline
+
+        transcriber = BatchedInferencePipeline(model=model)
 
     language = manifest.language
     glossary = manifest.options.get("glossary") or []
-    kwargs: dict[str, Any] = {"word_timestamps": True, "vad_filter": True, "beam_size": 5}
+    kwargs: dict[str, Any] = {
+        "word_timestamps": True,
+        "vad_filter": True,
+        # BBB_ASR_BEAM (default 5): beam width; lower is faster and slightly less accurate.
+        "beam_size": _env_int("BBB_ASR_BEAM", 5),
+    }
+    if batch_size:
+        kwargs["batch_size"] = batch_size
     if language != "auto":
         kwargs["language"] = language
     if glossary:
@@ -53,12 +80,22 @@ def run(manifest: Manifest) -> None:
         track_span = 0.88 / total
         if index > 0:
             protocol.progress("asr", track_start, f"track {track.name}")
+        existing_out = out_dir / f"{track.name}.json"
+        if existing_out.is_file() and any(
+            not (manifest.meeting_dir / rel).is_file() for rel in track.segments
+        ):
+            protocol.progress(
+                "asr",
+                min(0.98, track_start + track_span),
+                f"track {track.name} reused",
+            )
+            continue
         audio = load_track_audio(manifest, track)
         duration_s = len(audio) / SAMPLE_RATE
         segments_out: list[dict[str, Any]] = []
         detected = "und"
         if duration_s > 0:
-            segments, info = model.transcribe(audio, **kwargs)
+            segments, info = transcriber.transcribe(audio, **kwargs)
             detected = info.language
             for seg in segments:
                 words = [

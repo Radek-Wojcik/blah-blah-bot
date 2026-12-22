@@ -11,8 +11,11 @@ import type {
   Topic,
 } from "./ipc/types";
 import {
+  BOT_INTENTS_NOTE,
+  BOT_PERMISSIONS_VALUE,
   CORRECTION_STATE_LABELS,
   DEFAULT_PUBLISH_RULE,
+  NOTION_FIELD_SPECS,
   RULE_HELP,
   RULE_ORDER,
   STATUS_WRITE_BACK_NOTE,
@@ -20,9 +23,12 @@ import {
   apiHost,
   autoWarning,
   blockOf,
+  botTokenProblem,
   canCancel,
   canRetry,
+  checkNotionMapping,
   chosenTargets,
+  meetingJsonWarning,
   committedOp,
   conflictRows,
   correctionAbout,
@@ -33,25 +39,39 @@ import {
   countOps,
   countProposals,
   decisionLabel,
+  discordChannelUrl,
+  isDiscordConfigured,
+  discordInviteUrl,
+  discordMemberLabel,
+  filterConnectNotes,
   issueNumber,
   isCorrectionOp,
+  isUpdateOpKey,
   issueUrl,
   lockedByOps,
+  maskBotToken,
+  maskNotionToken,
   maskWebhook,
+  missingBotPermissions,
+  notConnectedLine,
+  notionTokenProblem,
   offlineText,
   opLink,
+  opLocksDraft,
   opStatusLine,
   opsOf,
+  planTargetBlocks,
   planTopicsSummary,
-  plannedTopicLine,
   otherBlocks,
   outboxHeadline,
   parseWebhook,
   pendingStatusNote,
-  planLines,
   proposalEffect,
   publicRepoBlock,
+  publishedByOps,
+  referenceKindByName,
   repoWarning,
+  sendingByOps,
   targetKind,
   targetsSent,
   taskCounts,
@@ -63,8 +83,12 @@ import {
   topicDifference,
   topicLine,
   topicsSummary,
+  updateResultSummary,
   waitText,
   webBase,
+  safeHttpUrl,
+  safeHttpsUrl,
+  reportedLine,
 } from "./publish";
 
 const op = (id: number, patch: Partial<OutboxOp> = {}): OutboxOp => ({
@@ -89,8 +113,14 @@ const plan = (patch: Partial<PublishPlan> = {}): PublishPlan => ({
   meetingId: "m5",
   cycleId: "NOMAD",
   targets: [
-    { target: "github", mode: "on-approval", available: true },
-    { target: "discord", mode: "off", available: false },
+    {
+      target: "github",
+      mode: "on-approval",
+      source: "global",
+      global: "on-approval",
+      available: true,
+    },
+    { target: "discord", mode: "off", source: "project", global: "on-approval", available: false },
   ],
   summary: {
     commit: true,
@@ -103,6 +133,9 @@ const plan = (patch: Partial<PublishPlan> = {}): PublishPlan => ({
     topicsAdded: ["m5-i07"],
     topicsSet: [{ id: "t-1", open: false }],
     discord: false,
+    discordMode: null,
+    discordThread: false,
+    notion: [],
     proposalsPending: 2,
   },
   blocks: [],
@@ -155,7 +188,7 @@ describe("Discord webhook", () => {
     ["not a url", /not a web address/],
     ["ftp://discord.com/api/webhooks/000000000000000001/t", /must start with https/],
     ["https://example.org/api/webhooks/000000000000000001/t", /not a Discord address/],
-    ["http://example.org/api/webhooks/000000000000000001/t", /only accepted for this machine/],
+    ["http://example.org/api/webhooks/000000000000000001/t", /webhook address must use https/],
     ["https://discord.com:8443/api/webhooks/000000000000000001/t", /no port/],
     ["https://user@discord.com/api/webhooks/000000000000000001/t", /credentials/],
     ["https://discord.com/api/webhooks/000000000000000001/t?wait=true", /query or a fragment/],
@@ -206,10 +239,45 @@ describe("outbox", () => {
     expect(opsOf(null, "m5")).toEqual([]);
   });
 
-  it("locks the draft unless every operation is cancelled", () => {
+  it("locks draft edits only while an operation is running, and tracks published separately", () => {
     expect(lockedByOps([])).toBe(false);
+    expect(sendingByOps([])).toBe(false);
+    expect(publishedByOps([])).toBe(false);
     expect(lockedByOps([op(1, { state: "cancelled" })])).toBe(false);
-    expect(lockedByOps([op(1, { state: "cancelled" }), op(2, { state: "failed" })])).toBe(true);
+    expect(lockedByOps([op(1, { state: "queued" }), op(2, { state: "failed" })])).toBe(false);
+    expect(
+      lockedByOps([op(1, { kind: "commit_meeting", state: "done", result: { pushed: false } })]),
+    ).toBe(false);
+    expect(
+      publishedByOps([op(1, { kind: "commit_meeting", state: "done", result: { pushed: false } })]),
+    ).toBe(false);
+    expect(opLocksDraft(op(1, { state: "running" }))).toBe(true);
+    expect(lockedByOps([op(1, { state: "running" })])).toBe(true);
+    expect(publishedByOps([op(1, { state: "running" })])).toBe(true);
+    const doneCommit = op(1, { kind: "commit_meeting", state: "done", result: { pushed: true } });
+    expect(opLocksDraft(doneCommit)).toBe(false);
+    expect(lockedByOps([doneCommit])).toBe(false);
+    expect(publishedByOps([doneCommit])).toBe(true);
+  });
+
+  it("does not count a commit that stayed on this computer as sent", () => {
+    const local = op(1, { kind: "commit_meeting", state: "done", result: { pushed: false } });
+    expect(targetsSent([local]).has("github")).toBe(false);
+    expect(committedOp([local])).toBeNull();
+    const pushed = op(1, { kind: "commit_meeting", state: "done", result: { pushed: true } });
+    expect(targetsSent([pushed]).has("github")).toBe(true);
+    expect(committedOp([pushed])?.id).toBe(1);
+  });
+
+  it("treats a Discord webhook as configured only when its secret is stored", () => {
+    expect(isDiscordConfigured(undefined, true)).toBe(false);
+    expect(isDiscordConfigured({ webhook: "cred:discord/x" }, false)).toBe(false);
+    expect(isDiscordConfigured({ webhook: "cred:discord/x" }, true)).toBe(true);
+    expect(isDiscordConfigured({ webhook: " ", bot: null }, true)).toBe(false);
+    expect(isDiscordConfigured({ bot: { channel: " " } }, true)).toBe(false);
+    expect(isDiscordConfigured({ webhook: "cred:discord/x", bot: { channel: "1" } }, false)).toBe(
+      true,
+    );
   });
 
   it("counts and summarises", () => {
@@ -238,11 +306,34 @@ describe("outbox", () => {
     expect(waitText(3_900_000)).toBe("in 1 h 5 min");
   });
 
+  it("keeps warning about meeting.json until an update writes the file again", () => {
+    const update = (id: number, meeting_json?: "updated" | "kept_foreign") =>
+      op(id, { opKey: `report-update:${id}`, state: "done", result: { meeting_json } });
+    expect(meetingJsonWarning([])).toBeNull();
+    expect(meetingJsonWarning([update(1, "kept_foreign")])).toContain("was NOT updated");
+    // A report-only update does not touch the file.
+    expect(meetingJsonWarning([update(1, "kept_foreign"), update(2)])).toContain("NOT updated");
+    expect(meetingJsonWarning([update(2, "updated"), update(1, "kept_foreign")])).toBeNull();
+  });
+
   it("explains what an operation waits for", () => {
     expect(opStatusLine(op(1, { state: "failed", lastError: "no token" }), 0, false)).toBe(
       "no token",
     );
     expect(opStatusLine(op(1, { state: "done" }), 0, false)).toBeNull();
+    const update = (meeting_json: "updated" | "kept_foreign" | "missing") =>
+      opStatusLine(
+        op(1, { opKey: "report-update:1", state: "done", result: { meeting_json } }),
+        0,
+        false,
+      );
+    expect(update("kept_foreign")).toBe(
+      "meeting.json was NOT updated: it was edited by hand in the repository, and the app does not overwrite your changes.",
+    );
+    expect(update("missing")).toBe(
+      "meeting.json was NOT updated: it is no longer in the repository, and the app does not recreate it.",
+    );
+    expect(update("updated")).toBeNull();
     expect(opStatusLine(op(2, { afterId: 1 }), 0, false)).toBe(
       "Waits for the operations before it.",
     );
@@ -292,6 +383,15 @@ describe("outbox", () => {
       ),
     ).toEqual({ href: "https://github.com/o/r/blob/main/x/report.md", text: "commit abc1234" });
     expect(opLink(op(1, { state: "queued" }))).toBeNull();
+    expect(
+      opLink(
+        op(1, {
+          kind: "create_issue",
+          state: "done",
+          result: { number: 13, url: "javascript:alert(1)" },
+        }),
+      ),
+    ).toBeNull();
   });
 
   it("tells which targets are offline", () => {
@@ -331,25 +431,23 @@ describe("outbox", () => {
 });
 
 describe("plan", () => {
-  it("describes what will happen in the order it runs", () => {
-    const topics: Topic[] = [
-      { id: "t-1", text: "Decide the rover wheel size", status: "open", openedIn: "2026-11-06" },
-    ];
-    expect(planLines(plan(), topics)).toEqual([
-      "Commit and push 4 files to demo-org/nomad-cycles: meeting.json, report.md, 2 screenshots.",
-      'Create the issue "Update the schedule", assigned to jan-demo, due 2026-11-19.',
-      "Close issue #12 (approved status change s1).",
-      'Add the topic "m5-i07" to topics.yaml.',
-      "Close the topic t-1 (Decide the rover wheel size) in topics.yaml.",
+  it("builds one concise block per target with counts for GitHub, status changes and topics", () => {
+    expect(planTargetBlocks(plan())).toEqual([
+      {
+        id: "github",
+        target: "GitHub",
+        summary: "1 issue, report, 2 screenshots",
+        details: "1 status change · topics: 1 added, 1 changed",
+      },
     ]);
   });
 
-  it("mentions Discord and a commit without a push", () => {
+  it("summarizes GitHub local commit, local export, and Discord modes concisely", () => {
     const p = plan({
       summary: {
         ...plan().summary,
         pushes: false,
-        files: ["report.md"],
+        files: ["report.md", "transcript.md"],
         issues: [],
         statuses: [],
         topicsAdded: [],
@@ -357,9 +455,41 @@ describe("plan", () => {
         discord: true,
       },
     });
-    expect(planLines(p)).toEqual([
-      "Commit 1 file to demo-org/nomad-cycles: report.md.",
-      "Post the summary to Discord, with links to the report and the issues.",
+    expect(planTargetBlocks(p)).toEqual([
+      {
+        id: "github",
+        target: "GitHub",
+        summary: "report, transcript, local commit only",
+        details: null,
+      },
+      {
+        id: "discord",
+        target: "Discord",
+        summary: "summary",
+        details: null,
+      },
+    ]);
+
+    const localOnly = plan({
+      repo: { ...plan().repo, github: null, hasRemote: false },
+      summary: {
+        ...plan().summary,
+        pushes: false,
+        files: ["report.md", "transcript.md"],
+        issues: [],
+        statuses: [],
+        topicsAdded: [],
+        topicsSet: [],
+        discord: false,
+      },
+    });
+    expect(planTargetBlocks(localOnly)).toEqual([
+      {
+        id: "local",
+        target: "Local export",
+        summary: "report, transcript",
+        details: null,
+      },
     ]);
   });
 
@@ -367,12 +497,12 @@ describe("plan", () => {
     const blocked = plan({
       blocks: [
         { code: "public_repo_unconfirmed", message: "public", visibility: "public" },
-        { code: "discord_webhook_missing", message: "no webhook", visibility: null },
+        { code: "discord_bot_token_missing", message: "no token", visibility: null },
       ],
     });
     expect(publicRepoBlock(blocked)?.visibility).toBe("public");
     expect(blockOf(blocked, "nothing_to_publish")).toBeNull();
-    expect(otherBlocks(blocked).map((b) => b.code)).toEqual(["discord_webhook_missing"]);
+    expect(otherBlocks(blocked).map((b) => b.code)).toEqual(["discord_bot_token_missing"]);
     expect(publicRepoBlock(null)).toBeNull();
     expect(pendingStatusNote(plan())).toBe(
       "2 status changes are not approved and will not be written back.",
@@ -394,9 +524,9 @@ describe("plan", () => {
 
   it("sends only the targets that are ticked and allowed", () => {
     const p = plan();
-    expect(chosenTargets(p, { github: true, discord: true })).toEqual(["github"]);
-    expect(chosenTargets(p, { github: false, discord: true })).toEqual([]);
-    expect(chosenTargets(null, { github: true, discord: true })).toEqual([]);
+    expect(chosenTargets(p, { github: true, discord: true, notion: true })).toEqual(["github"]);
+    expect(chosenTargets(p, { github: false, discord: true, notion: true })).toEqual([]);
+    expect(chosenTargets(null, { github: true, discord: true, notion: true })).toEqual([]);
   });
 });
 
@@ -453,8 +583,22 @@ describe("status proposals", () => {
       repo: "demo-org/nomad-cycles",
       asOf: "2026-11-13",
       open: [
-        { number: 11, title: "Order valves", assignee: null, url: null, meeting: null },
-        { number: 12, title: "Finish drawings", assignee: null, url: null, meeting: null },
+        {
+          number: 11,
+          title: "Order valves",
+          assignee: null,
+          url: null,
+          meeting: null,
+          archived: false,
+        },
+        {
+          number: 12,
+          title: "Finish drawings",
+          assignee: null,
+          url: null,
+          meeting: null,
+          archived: false,
+        },
       ],
       done: [],
     };
@@ -469,6 +613,15 @@ describe("status proposals", () => {
     expect(taskOfTarget(tasks, "#12")?.title).toBe("Finish drawings");
     expect(taskOfTarget(tasks, "t-1")).toBeNull();
     expect(taskOfTarget(null, "#12")).toBeNull();
+  });
+});
+
+describe("the line of a status change card", () => {
+  it("names the speaker, or starts the sentence without one", () => {
+    expect(reportedLine("done", "Alex")).toBe("Alex: reported as done");
+    expect(reportedLine("open", "Alex")).toBe("Alex: reported as not done");
+    expect(reportedLine("done", "  ")).toBe("Reported as done");
+    expect(reportedLine("open", "")).toBe("Reported as not done");
   });
 });
 
@@ -527,10 +680,10 @@ describe("tasks", () => {
     cycleId: "NOMAD",
     repo: "demo-org/nomad-cycles",
     asOf: "2026-11-13",
-    open: [{ number: 11, title: "x", assignee: null, url: null, meeting: null }],
+    open: [{ number: 11, title: "x", assignee: null, url: null, meeting: null, archived: false }],
     done: [
-      { number: 9, title: "y", assignee: null, url: null, meeting: null },
-      { number: 10, title: "z", assignee: null, url: null, meeting: null },
+      { number: 9, title: "y", assignee: null, url: null, meeting: null, archived: false },
+      { number: 10, title: "z", assignee: null, url: null, meeting: null, archived: false },
     ],
   };
 
@@ -563,7 +716,7 @@ describe("rules and the topics of the plan", () => {
     closedIn: status === "closed" ? "2026-11-13" : null,
   });
 
-  it("describes the topic changes of a plan in a few words and each topic as a line", () => {
+  it("describes the topic changes of a plan in a few words and warns about remote overrides", () => {
     const topics = {
       againstRemote: true,
       unchanged: 2,
@@ -586,18 +739,114 @@ describe("rules and the topics of the plan", () => {
     };
     expect(planTopicsSummary(topics)).toBe("1 added, 1 changed");
     expect(planTopicsSummary({ ...topics, changes: [] })).toBeNull();
-    expect(plannedTopicLine(topics.changes[1].before)).toBe("[open] Wheel size and tyres");
-    expect(plannedTopicLine(null)).toBe("(not there)");
-    // The names stay in the list with or without the difference, which is the fallback alone.
+    // Concise block reports topic counts and remote override count without per-topic diff boxes.
     const p = plan();
-    const names = (q: PublishPlan) => planLines(q).filter((l) => l.includes("topics.yaml"));
-    expect(names(plan({ summary: { ...p.summary, topics } }))).toEqual(
-      names(plan({ summary: { ...p.summary, topics: null } })),
+    expect(planTargetBlocks(plan({ summary: { ...p.summary, topics } }))[0].details).toBe(
+      "1 status change · topics: 1 added, 1 changed (1 overriding remote)",
     );
-    expect(names(p)).toEqual([
-      'Add the topic "m5-i07" to topics.yaml.',
-      "Close the topic t-1 in topics.yaml.",
-    ]);
+    expect(planTargetBlocks(plan({ summary: { ...p.summary, topics: null } }))[0].details).toBe(
+      "1 status change · topics: 1 added, 1 changed",
+    );
+  });
+});
+
+describe("planTargetBlocks branches", () => {
+  const base = () => plan().summary;
+
+  it("returns no blocks for an empty plan", () => {
+    const s = {
+      ...base(),
+      commit: false,
+      files: [],
+      issues: [],
+      statuses: [],
+      topicsAdded: [],
+      topicsSet: [],
+      topics: null,
+      notion: [],
+      discord: false,
+    };
+    expect(planTargetBlocks(plan({ summary: s }))).toEqual([]);
+  });
+
+  it("labels a Discord bot post without thread", () => {
+    const s = {
+      ...base(),
+      commit: false,
+      issues: [],
+      statuses: [],
+      topicsAdded: [],
+      topicsSet: [],
+      discord: true,
+      discordMode: "bot" as const,
+      discordThread: false,
+    };
+    const blocks = planTargetBlocks(plan({ summary: s }));
+    expect(blocks.map((b) => b.summary)).toEqual(["summary (bot)"]);
+  });
+
+  it("words Notion all-new and all-updated tasks", () => {
+    const item = (url: string | null) => ({ itemId: "i1", title: "Task", existingUrl: url });
+    const notionOnly = (notion: ReturnType<typeof item>[]) =>
+      planTargetBlocks(
+        plan({
+          summary: {
+            ...base(),
+            commit: false,
+            issues: [],
+            statuses: [],
+            topicsAdded: [],
+            topicsSet: [],
+            discord: false,
+            notion,
+          },
+        }),
+      )[0];
+    expect(notionOnly([item(null)]).summary).toBe("1 new task");
+    expect(notionOnly([item(null), item(null)]).summary).toBe("2 new tasks");
+    expect(notionOnly([item("https://n/1")]).summary).toBe("1 task (updated)");
+    expect(notionOnly([item("https://n/1"), item("https://n/2")]).summary).toBe(
+      "2 tasks (all updated)",
+    );
+  });
+
+  it("still says files are committed when the preview lists none", () => {
+    const s = {
+      ...base(),
+      commit: true,
+      files: [],
+      issues: [],
+      statuses: [],
+      topicsAdded: [],
+      topicsSet: [],
+      notion: [],
+      discord: false,
+    };
+    expect(planTargetBlocks(plan({ summary: s }))[0].summary).toContain("meeting files");
+  });
+
+  it("does not invent topic changes when the remote comparison found none", () => {
+    const topics = { againstRemote: true, unchanged: 3, changes: [] };
+    const s = { ...base(), topics, statuses: [] };
+    expect(planTargetBlocks(plan({ summary: s }))[0].details).toBeNull();
+  });
+
+  it("carries a warning when a topic overrides a remote edit", () => {
+    const topics = {
+      againstRemote: true,
+      unchanged: 0,
+      changes: [
+        {
+          id: "t-1",
+          change: "changed" as const,
+          before: null,
+          after: null,
+          overridesRemote: true,
+        },
+      ],
+    };
+    const b = planTargetBlocks(plan({ summary: { ...base(), topics } }))[0];
+    expect(b.warning).toContain("colleague");
   });
 });
 
@@ -730,6 +979,330 @@ describe("corrections", () => {
     expect(RULE_HELP["on-approval"]).toMatch(/until you have looked at the draft/);
     expect(RULE_HELP["on-approval"]).toMatch(/used until you choose another rule/);
     expect(RULE_HELP.auto).toMatch(/cannot be taken back/);
-    expect(DEFAULT_PUBLISH_RULE).toEqual({ github: "on-approval", discord: "on-approval" });
+    expect(DEFAULT_PUBLISH_RULE).toEqual({
+      github: "on-approval",
+      discord: "on-approval",
+      notion: "on-approval",
+    });
+  });
+});
+
+describe("Stage 7: Discord bot and Notion helpers", () => {
+  const FAKE_BOT_TOKEN = [
+    "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+    "GhIjKl",
+    "MnOpQrStUvWxYz0123456789abcdef",
+  ].join(".");
+  const FAKE_NOTION_TOKEN = ["ntn", "demo_fake_token_0123456789abcdef"].join("_");
+
+  it("validates and masks Discord bot and Notion tokens without leaking them", () => {
+    expect(referenceKindByName("cred:discord-bot/nomad")).toBe("discord-bot");
+    expect(referenceKindByName("cred:discord/nomad")).toBe("discord");
+    expect(referenceKindByName("cred:notion/nomad")).toBe("notion");
+    expect(referenceKindByName("cred:other/x")).toBeNull();
+
+    expect(botTokenProblem(FAKE_BOT_TOKEN)).toBeNull();
+    expect(botTokenProblem("bad-secret-value")).not.toContain("bad-secret-value");
+    expect(maskBotToken(FAKE_BOT_TOKEN)).toBe("bot MTIz...");
+
+    expect(notionTokenProblem(FAKE_NOTION_TOKEN)).toBeNull();
+    expect(notionTokenProblem("bad-notion-secret")).not.toContain("bad-notion-secret");
+    expect(maskNotionToken(FAKE_NOTION_TOKEN)).toBe("ntn_...cdef");
+  });
+
+  it("computes the exact Discord bot permission integer, invite URL and missing permissions", () => {
+    expect(BOT_PERMISSIONS_VALUE).toBe(309237746688);
+    expect(BOT_INTENTS_NOTE).toMatch(/no privileged intents/i);
+    expect(discordInviteUrl("123456789012345678")).toBe(
+      "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot&permissions=309237746688",
+    );
+    expect(discordInviteUrl("not-an-id")).toBeNull();
+    expect(missingBotPermissions(["VIEW_CHANNEL", "SEND_MESSAGES"], true)).toEqual([
+      "ATTACH_FILES",
+      "READ_MESSAGE_HISTORY",
+      "CREATE_PUBLIC_THREADS",
+      "SEND_MESSAGES_IN_THREADS",
+    ]);
+    expect(missingBotPermissions(["VIEW_CHANNEL", "SEND_MESSAGES"], false)).toEqual([
+      "ATTACH_FILES",
+      "READ_MESSAGE_HISTORY",
+    ]);
+  });
+
+  it("formats Discord member labels, channel links and Notion field metadata", () => {
+    expect(
+      discordMemberLabel({
+        userId: "1",
+        username: "kasia_demo",
+        globalName: "Kasia Demo",
+        nick: "Kasia (comms)",
+        bot: false,
+      }),
+    ).toBe("Kasia (comms) (@kasia_demo)");
+    expect(
+      discordMemberLabel({
+        userId: "2",
+        username: "nomad_notes",
+        globalName: null,
+        nick: "Nomad notes",
+        bot: true,
+      }),
+    ).toBe("Nomad notes (@nomad_notes) [bot]");
+    expect(discordChannelUrl("111", "222")).toBe("https://discord.com/channels/111/222");
+    expect(discordChannelUrl("111", "222", "333")).toBe("https://discord.com/channels/111/222/333");
+    expect(NOTION_FIELD_SPECS.map((s) => s.field)).toEqual([
+      "title",
+      "key",
+      "assignee",
+      "due",
+      "status",
+      "meeting",
+      "cycle",
+    ]);
+  });
+
+  it("describes Notion and Discord bot plans, links, status lines and correction edits", () => {
+    const p = plan({
+      summary: {
+        ...plan().summary,
+        commit: false,
+        issues: [],
+        statuses: [],
+        topicsAdded: [],
+        topicsSet: [],
+        discord: true,
+        discordMode: "bot",
+        discordThread: true,
+        notion: [
+          { itemId: "i1", title: "Order valves", existingUrl: null },
+          {
+            itemId: "i2",
+            title: "Check mount",
+            existingUrl: "https://www.notion.so/00000000000000000000000000000001",
+          },
+        ],
+      },
+    });
+    const blocks = planTargetBlocks(p);
+    expect(blocks).toEqual([
+      {
+        id: "notion",
+        target: "Notion",
+        summary: "2 tasks (1 new, 1 updated)",
+        details: "Existing pages keep their current status.",
+      },
+      {
+        id: "discord",
+        target: "Discord",
+        summary: "summary + thread",
+        details: null,
+      },
+    ]);
+
+    const notionOp = op(1, {
+      target: "notion",
+      kind: "export_notion",
+      state: "done",
+      result: {
+        page_id: "p1",
+        url: "https://www.notion.so/p1",
+        updated: true,
+        removed: false,
+      },
+    });
+    expect(opLink(notionOp)).toEqual({ href: "https://www.notion.so/p1", text: "Notion page" });
+    expect(opStatusLine(notionOp, 0, false)).toBe("Updated the existing page (status kept).");
+
+    const removedOp = op(2, {
+      target: "notion",
+      kind: "export_notion",
+      state: "done",
+      result: { page_id: "p2", removed: true },
+    });
+    expect(opLink(removedOp)).toBeNull();
+    expect(opStatusLine(removedOp, 0, false)).toMatch(/moved to the trash/i);
+
+    const botOp = op(3, {
+      target: "discord",
+      kind: "post_discord",
+      state: "done",
+      result: { channel_id: "222", thread_id: "900", message_ids: ["900", "901"] },
+    });
+    expect(opLink(botOp, "111")).toEqual({
+      href: "https://discord.com/channels/111/900",
+      text: "Discord thread",
+    });
+    expect(opStatusLine(botOp, 0, false)).toBe("Posted through the bot with a thread.");
+
+    const editOp = op(4, {
+      target: "discord",
+      kind: "edit_discord",
+      state: "done",
+      result: { edited: true, replied: true, thread_id: "900" },
+    });
+    expect(isCorrectionOp(editOp)).toBe(true);
+    expect(targetsSent([notionOp, botOp, editOp])).toEqual(new Set(["notion", "discord"]));
+
+    const editedCorrection: Correction = {
+      id: "c1",
+      date: "2026-11-15",
+      text: "Updated delivery date",
+      item: null,
+      issue: null,
+      state: "published",
+      file: null,
+      comment: null,
+      discordEdit: {
+        opId: 4,
+        state: "done",
+        attempts: 1,
+        nextAttemptUnixMs: null,
+        lastError: null,
+        result: { edited: true, replied: true, thread_id: "900" },
+      },
+      fileName: "corrections.md",
+      url: "https://github.com/o/r/blob/main/x/corrections.md",
+      canDelete: false,
+    };
+    expect(correctionStatusLine(editedCorrection, "on-approval")).toBe(
+      "Published as corrections.md in the meeting folder. Discord summary edited and replied in the thread.",
+    );
+  });
+});
+
+describe("safeHttpsUrl", () => {
+  it("keeps https links and drops http, other schemes, junk and empty values", () => {
+    expect(safeHttpsUrl("https://discord.com/developers/applications")).toBe(
+      "https://discord.com/developers/applications",
+    );
+    expect(safeHttpsUrl("http://example.com/x")).toBeNull();
+    expect(safeHttpsUrl("javascript:alert(1)")).toBeNull();
+    expect(safeHttpsUrl("data:text/html,x")).toBeNull();
+    expect(safeHttpsUrl("not a url")).toBeNull();
+    expect(safeHttpsUrl("")).toBeNull();
+    expect(safeHttpsUrl(null)).toBeNull();
+    expect(safeHttpsUrl(undefined)).toBeNull();
+  });
+
+  it("is stricter than safeHttpUrl only about http", () => {
+    expect(safeHttpUrl("http://example.com/x")).not.toBeNull();
+  });
+});
+
+describe("checkNotionMapping", () => {
+  it("flags a missing property and a status without a value", () => {
+    const problems = checkNotionMapping({ title: "Name", key: "Key", status: "Gone" }, [
+      { name: "Name", type: "title" },
+      { name: "Key", type: "rich_text" },
+    ]);
+    expect(problems.map((p) => p.field)).toEqual(["status", "statusValue"]);
+  });
+
+  it("accepts a valid mapping", () => {
+    expect(
+      checkNotionMapping({ title: "Name", key: "Key" }, [
+        { name: "Name", type: "title" },
+        { name: "Key", type: "rich_text" },
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe("N-14 and N-15 update and preview helpers", () => {
+  it("distinguishes meeting update ops from correction ops and formats update status lines", () => {
+    const reportUpd = op(1, {
+      kind: "commit_correction",
+      opKey: "report-update:1",
+      state: "done",
+      result: {
+        file: "report-update.md",
+        url: "https://github.com/o/r/blob/main/report-update.md",
+      },
+    });
+    const discordUpd = op(2, {
+      target: "discord",
+      kind: "edit_discord",
+      opKey: "discord-update:1",
+      state: "done",
+      result: { sent_chunks: 1, messages: 1 },
+    });
+    const discordBotUpd = op(3, {
+      target: "discord",
+      kind: "edit_discord",
+      opKey: "discord-update:2",
+      state: "done",
+      result: { edited: true, thread_id: "900" },
+    });
+    const issueUpd = op(4, {
+      target: "issues",
+      kind: "create_issue",
+      opKey: "issue-update:1:i03",
+      state: "done",
+    });
+
+    expect(isUpdateOpKey(reportUpd.opKey)).toBe(true);
+    expect(isUpdateOpKey(discordUpd.opKey)).toBe(true);
+    expect(isUpdateOpKey(issueUpd.opKey)).toBe(true);
+    expect(isUpdateOpKey("correction:c1")).toBe(false);
+
+    expect(isCorrectionOp(reportUpd)).toBe(false);
+    expect(isCorrectionOp(discordUpd)).toBe(false);
+    expect(opStatusLine(discordUpd, 0, false)).toBe("Posted update to Discord.");
+    expect(opStatusLine(discordBotUpd, 0, false)).toBe(
+      "Posted update to Discord and edited the summary message.",
+    );
+    expect(opLink(reportUpd)).toEqual({
+      href: "https://github.com/o/r/blob/main/report-update.md",
+      text: "report-update.md",
+    });
+  });
+
+  it("formats the combined not-connected block and filters redundant connect hints", () => {
+    expect(notConnectedLine([])).toBeNull();
+    expect(notConnectedLine(undefined)).toBeNull();
+    expect(notConnectedLine(["github"])).toBe(
+      "Not connected: GitHub — connect it in Project settings > Integrations.",
+    );
+    expect(notConnectedLine(["github", "notion"])).toBe(
+      "Not connected: GitHub, Notion — connect them in Project settings > Integrations.",
+    );
+    expect(
+      filterConnectNotes(
+        [
+          "connect a GitHub repository first",
+          "configure a Notion database first",
+          "2 done tasks will not get a GitHub issue",
+        ],
+        ["github", "notion"],
+      ),
+    ).toEqual(["2 done tasks will not get a GitHub issue"]);
+    expect(
+      filterConnectNotes(["configure a Discord webhook or bot channel first"], ["github"]),
+    ).toEqual(["configure a Discord webhook or bot channel first"]);
+  });
+
+  it("summarises meeting update results accurately", () => {
+    expect(
+      updateResultSummary({
+        queued: 3,
+        upToDate: false,
+        targets: ["github", "discord"],
+        notes: [],
+      }),
+    ).toBe("Update queued for GitHub, Discord (3 operations).");
+    expect(
+      updateResultSummary({ queued: 1, upToDate: false, targets: ["notion"], notes: [] }),
+    ).toBe("Update queued for Notion (1 operation).");
+    expect(updateResultSummary({ queued: 0, upToDate: true, targets: [], notes: [] })).toBe(
+      "Already up to date.",
+    );
+    expect(
+      updateResultSummary({
+        queued: 0,
+        upToDate: true,
+        targets: [],
+        notes: ["GitHub is off in project settings."],
+      }),
+    ).toBe("GitHub is off in project settings.");
   });
 });

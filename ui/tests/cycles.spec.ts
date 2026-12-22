@@ -61,6 +61,8 @@ test.describe("projects and project settings on the mock backend", () => {
     const wizard = page.getByRole("dialog", { name: "Create New Project" });
     await wizard.getByLabel("Project name").fill("Rover two");
     await wizard.getByLabel("Project ID").fill("ROVER2");
+    // A GitHub repository is selected by default when a token is saved; this test only needs a local project.
+    await wizard.getByRole("radio", { name: /Only on this computer/ }).click();
     await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
@@ -108,7 +110,8 @@ test.describe("projects and project settings on the mock backend", () => {
     );
 
     // The new project and its template are usable in the report defaults.
-    const defaultTemplate = modal.getByLabel("Default template");
+    await modal.locator("details.advanced-section > summary").click();
+    const defaultTemplate = modal.getByLabel("Default template", { exact: true });
     await expect(defaultTemplate.locator("option", { hasText: "weekly" })).toHaveCount(1);
   });
 
@@ -141,6 +144,7 @@ test.describe("projects and project settings on the mock backend", () => {
     await modal.getByRole("button", { name: "Add participant" }).click();
     await modal.getByLabel("Participant 5 name").fill("No Id");
     await modal.getByRole("tab", { name: "Integrations" }).click();
+    await modal.getByRole("button", { name: "Discord details" }).click();
     await modal.getByLabel("Webhook credential reference").fill("https://discord.example/hook");
     await modal.getByRole("button", { name: "Save project settings" }).click();
     const problems = modal.getByRole("alert", { name: "Problems" });
@@ -154,9 +158,10 @@ test.describe("projects and project settings on the mock backend", () => {
     await openProjectSettings(page, "NOMAD");
     const modal = page.getByRole("dialog", { name: /Project Settings/ });
     await modal.getByRole("tab", { name: "Report & Templates" }).click();
-    await modal.getByLabel("Default report mode").selectOption("by-type");
+    await modal.locator("details.advanced-section > summary").click();
+    await modal.getByLabel("Default report mode", { exact: true }).selectOption("by-type");
     await expect(
-      modal.getByText("The meeting type picks a template of the project."),
+      modal.getByText("The meeting type picks a template of the project automatically."),
     ).toBeVisible();
     await modal.getByRole("button", { name: "Add meeting type" }).click();
     await modal.getByLabel("Meeting type 4", { exact: true }).fill("weekly");
@@ -197,7 +202,9 @@ test.describe("recorder panel report selection on the mock backend", () => {
     await expect(start).toBeDisabled();
 
     await page.getByLabel("Report mode", { exact: true }).selectOption("by-type");
-    await expect(page.getByText("The meeting type picks a template of the project.")).toBeVisible();
+    await expect(
+      page.getByText("The meeting type picks a template of the project automatically."),
+    ).toBeVisible();
     await page.getByLabel("Meeting type").selectOption("");
     await expect(start).toBeDisabled();
     await page.getByLabel("Meeting type").selectOption("budget");
@@ -218,21 +225,20 @@ test.describe("recorder panel report selection on the mock backend", () => {
 
   test("a project that needs fixing cannot be chosen", async ({ page }) => {
     await page.goto(WIDGET);
-    await expect(page.getByRole("option", { name: /OLDPROJ.*needs fixing/ })).toBeDisabled();
+    await expect(page.getByRole("option", { name: /Old project.*needs fixing/ })).toBeDisabled();
     await page.getByLabel("Project", { exact: true }).selectOption("SANDBOX");
     await expect(page.getByLabel("Report mode", { exact: true })).toHaveValue("fixed");
     await expect(page.getByRole("button", { name: "Record" })).toBeEnabled();
   });
 
-  test("a new project can be created from the recorder panel", async ({ page }) => {
+  test("recorder panel hides New project link and shows project names without IDs", async ({
+    page,
+  }) => {
     await page.goto(WIDGET);
-    await page.getByRole("button", { name: "New project…" }).click();
-    await page.getByLabel("Project ID").fill("BRAND-NEW");
-    await page.getByLabel("Name", { exact: true }).fill("Brand new");
-    await page.getByRole("button", { name: "Create project" }).click();
-    await expect(page.getByLabel("Project", { exact: true })).toHaveValue("BRAND-NEW");
-    await page.getByRole("button", { name: "Record" }).click();
-    await expect(page.getByText("Recording", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /New project/ })).toHaveCount(0);
+    await expect(page.getByRole("option", { name: "Nomad rover" })).toHaveCount(1);
+    await expect(page.getByRole("option", { name: /NOMAD/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open briefing" })).toBeVisible();
   });
 });
 
@@ -257,9 +263,10 @@ test.describe("draft editor on the mock backend", () => {
     await expect(page.getByRole("heading", { name: "Draft" })).toBeVisible();
 
     await page.goto(`${MAIN}&page=queue`);
+    await page.getByLabel("Show finished").check();
     await page.getByRole("button", { name: "Open the draft of ORBIT weekly sync" }).click();
     await expect(page.getByRole("heading", { name: "Draft" })).toBeVisible();
-    await expect(page.getByLabel("Report mode")).toHaveValue("auto");
+    await expect(page.getByLabel("Report mode", { exact: true })).toHaveValue("auto");
   });
 
   test("shows the sections, the markers and the summary", async ({ page }) => {
@@ -317,24 +324,28 @@ test.describe("draft editor on the mock backend", () => {
   }) => {
     await page.goto(DRAFT);
     const task = "Share the budget sheet before the review.";
-    const assignee = page.getByLabel(`Assignee of: ${task}`);
-    await expect(assignee.locator("option")).toHaveText([
-      "Unassigned",
+    const assignee = page.getByRole("button", { name: `Assignee of: ${task}` });
+    await expect(assignee).toContainText("Unassigned");
+    await assignee.click();
+    const dialog = page.getByRole("dialog", { name: `Select assignees (Assignee of: ${task})` });
+    await expect(dialog.locator("label")).toHaveText([
+      "Everyone",
       "Alex Demo",
       "Jan Demo",
       "Kasia Demo",
       "Piotr Demo",
     ]);
-    await assignee.selectOption("kasia");
-    await expect(assignee).toHaveValue("kasia");
+    await dialog.getByRole("checkbox", { name: "Kasia Demo" }).check();
+    await page.keyboard.press("Escape");
+    await expect(assignee).toContainText("Kasia Demo");
     await page.getByLabel(`Due date of: ${task}`).fill("2026-12-01");
     await expect(page.getByLabel(`Due date of: ${task}`)).toHaveValue("2026-12-01");
     // Both were unknown and are now stated: no marker, and the item counts as edited.
     await expect(item(page, task).getByRole("img", { name: "unknown" })).toHaveCount(0);
     await expect(item(page, task).getByRole("img", { name: "Edited by you" })).toBeVisible();
     await page.getByRole("button", { name: "Rendered report" }).click();
-    await expect(page.getByLabel("Rendered report")).toContainText(
-      "- [ ] Share the budget sheet before the review. (@Kasia Demo, due 2026-12-01)",
+    await expect(page.getByLabel("Rendered report")).toHaveValue(
+      /- \[ \] Share the budget sheet before the review\. \(@Kasia Demo, due 2026-12-01\)/,
     );
   });
 
@@ -355,7 +366,7 @@ test.describe("draft editor on the mock backend", () => {
     ).toBeVisible();
     // The rendered report follows.
     await page.getByRole("button", { name: "Rendered report" }).click();
-    await expect(page.getByLabel("Rendered report")).toContainText(
+    await expect(page.getByLabel("Rendered report")).toHaveValue(
       /## Ground segment[\s\S]*The new valve causes/,
     );
   });
@@ -379,6 +390,156 @@ test.describe("draft editor on the mock backend", () => {
     ).toHaveCount(0);
   });
 
+  test("pointer dragging with real mouse events reorders within a section and moves across sections, plus buttons and Alt+Arrow", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 1500 });
+    await page.goto(DRAFT);
+    const thrusterList = page.getByRole("list", { name: "Items of Thruster tests" });
+    const items = thrusterList.locator("li.item");
+    const firstText = (await items.nth(0).locator(".item-text").textContent())!.trim();
+    const secondText = (await items.nth(1).locator(".item-text").textContent())!.trim();
+
+    // Real mouse drag: drag first item below second item in the same section.
+    const handleBox = await items.nth(0).locator(".drag-handle").boundingBox();
+    const secondBox = await items.nth(1).boundingBox();
+    expect(handleBox).toBeTruthy();
+    expect(secondBox).toBeTruthy();
+    await page.mouse.move(
+      handleBox!.x + handleBox!.width / 2,
+      handleBox!.y + handleBox!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      secondBox!.x + secondBox!.width / 2,
+      secondBox!.y + secondBox!.height * 0.75,
+      { steps: 10 },
+    );
+    await expect(items.nth(1)).toHaveClass(/item-drop-after/);
+    await page.mouse.up();
+
+    await expect(items.nth(0).locator(".item-text")).toHaveText(secondText);
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    // Move up button restores order.
+    await items
+      .nth(1)
+      .getByRole("button", { name: `Move up: ${firstText}` })
+      .click();
+    await expect(items.nth(0).locator(".item-text")).toHaveText(firstText);
+
+    // Alt+ArrowDown moves it down again.
+    await items.nth(0).locator(".drag-handle").focus();
+    await page.keyboard.press("Alt+ArrowDown");
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    // Dropping an item on its own upper half or on the lower half of the item above it is a no-op.
+    const selfBox = await items.nth(1).boundingBox();
+    const selfHandle = await items.nth(1).locator(".drag-handle").boundingBox();
+    const aboveBox = await items.nth(0).boundingBox();
+    expect(selfBox && selfHandle && aboveBox).toBeTruthy();
+    await page.mouse.move(
+      selfHandle!.x + selfHandle!.width / 2,
+      selfHandle!.y + selfHandle!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(selfBox!.x + selfBox!.width / 2, selfBox!.y + selfBox!.height * 0.25, {
+      steps: 6,
+    });
+    await page.mouse.up();
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    const selfHandle2 = await items.nth(1).locator(".drag-handle").boundingBox();
+    await page.mouse.move(
+      selfHandle2!.x + selfHandle2!.width / 2,
+      selfHandle2!.y + selfHandle2!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      aboveBox!.x + aboveBox!.width / 2,
+      aboveBox!.y + aboveBox!.height * 0.75,
+      {
+        steps: 6,
+      },
+    );
+    await page.mouse.up();
+    await expect(items.nth(1).locator(".item-text")).toHaveText(firstText);
+
+    // Real mouse drag across sections into Follow-ups.
+    const movedHandle = await items.nth(1).locator(".drag-handle").boundingBox();
+    const targetHead = await page
+      .getByRole("region", { name: "Follow-ups" })
+      .locator(".column-head")
+      .boundingBox();
+    expect(movedHandle).toBeTruthy();
+    expect(targetHead).toBeTruthy();
+    await page.mouse.move(
+      movedHandle!.x + movedHandle!.width / 2,
+      movedHandle!.y + movedHandle!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      targetHead!.x + targetHead!.width / 2,
+      targetHead!.y + targetHead!.height / 2,
+      { steps: 12 },
+    );
+    await page.mouse.up();
+
+    await expect(
+      page
+        .getByRole("list", { name: "Items of Follow-ups" })
+        .getByRole("button", { name: firstText, exact: true }),
+    ).toBeVisible();
+  });
+
+  test("sections cap at 5 items and Browse all items opens the combined search/filter panel", async ({
+    page,
+  }) => {
+    await page.goto(DRAFT);
+    const followUps = page.getByRole("region", { name: "Follow-ups" });
+    for (let i = 1; i <= 5; i += 1) {
+      await followUps.getByRole("button", { name: "Add item to Follow-ups" }).click();
+      const form = followUps.getByRole("form", { name: "Add item to Follow-ups" });
+      await form.getByLabel("Text of the new item").fill(`Extra follow-up ${i}`);
+      await form.getByRole("button", { name: "Add", exact: true }).click();
+    }
+
+    const list = followUps.getByRole("list", { name: "Items of Follow-ups" });
+    await expect(list.locator("li.item")).toHaveCount(5);
+    await expect(followUps.getByRole("button", { name: /Show all \(/ })).toHaveCount(0);
+
+    const browseBtn = page
+      .getByRole("group", { name: "View" })
+      .getByRole("button", { name: "Browse all items", exact: true });
+    await expect(browseBtn).toBeVisible();
+    await browseBtn.click();
+
+    const panel = page.getByRole("dialog", { name: "Browse all items" });
+    await expect(panel).toBeVisible();
+
+    // Narrow to Follow-ups via the section picker -> all 8 items are listed.
+    await panel
+      .getByRole("group", { name: "Filter by section" })
+      .getByRole("button", { name: /Follow-ups/ })
+      .click();
+    await expect(panel.locator("li.item")).toHaveCount(8);
+
+    // Search narrows across all items and Export (.xlsx) opens the vertical export form.
+    await panel.getByLabel("Search items").fill("Extra follow-up 5");
+    await expect(panel.locator("li.item")).toHaveCount(1);
+    await panel.getByLabel("Search items").fill("");
+
+    await panel.getByRole("button", { name: "Export (.xlsx)", exact: true }).click();
+    const exportBox = panel.getByRole("region", { name: "Export to Excel" });
+    await expect(exportBox).toBeVisible();
+    await expect(exportBox.getByRole("button", { name: "Save Excel (.xlsx)" })).toBeVisible();
+
+    // Escape closes the modal and returns to the editor.
+    await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await expect(followUps).toBeVisible();
+  });
+
   test("the source popover shows quote, speaker, time and match, and jumps to the transcript", async ({
     page,
   }) => {
@@ -389,7 +550,9 @@ test.describe("draft editor on the mock backend", () => {
     await expect(
       pop.getByText("I will update the ground station schedule for Thursday."),
     ).toBeVisible();
-    await expect(pop.getByText("jan", { exact: true })).toBeVisible();
+    // The raw speaker id ("jan") is resolved to the participant's name.
+    await expect(pop.getByText("Jan Demo", { exact: true })).toBeVisible();
+    await expect(pop.getByText("jan", { exact: true })).toHaveCount(0);
     await expect(pop.getByText("00:00:41")).toBeVisible();
     await expect(pop.getByText("99% · found")).toBeVisible();
     // Escape closes the popover.
@@ -461,7 +624,7 @@ test.describe("draft editor on the mock backend", () => {
 
   test("the report mode changes the layout, not the items", async ({ page }) => {
     await page.goto(DRAFT);
-    await page.getByLabel("Report mode").selectOption("fixed");
+    await page.getByLabel("Report mode", { exact: true }).selectOption("fixed");
     await expect(page.getByText(/groups items by type/)).toBeVisible();
     await expect(
       page.getByLabel("Sections", { exact: true }).getByRole("region", { name: "Decisions" }),
@@ -470,10 +633,10 @@ test.describe("draft editor on the mock backend", () => {
     await expect(page.getByLabel(/^Move to section:/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Edit sections" })).toHaveCount(0);
 
-    await page.getByLabel("Report mode").selectOption("by-type");
+    await page.getByLabel("Report mode", { exact: true }).selectOption("by-type");
     await page.getByLabel("Meeting type").selectOption("budget");
     await expect(page.getByLabel("Meeting type")).toHaveValue("budget");
-    await page.getByLabel("Report mode").selectOption("template");
+    await page.getByLabel("Report mode", { exact: true }).selectOption("template");
     await page.getByLabel("Template", { exact: true }).selectOption("budget-review");
     await expect(page.getByLabel("Template", { exact: true })).toHaveValue("budget-review");
     // The items are the same, so nothing counts as edited by the mode change.
@@ -488,11 +651,11 @@ test.describe("draft editor on the mock backend", () => {
     await page.goto(DRAFT);
     await page.getByRole("button", { name: "Rendered report" }).click();
     const pre = page.getByLabel("Rendered report", { exact: true });
-    await expect(pre).toContainText("# Meeting NOMAD 2026-11-13");
-    await expect(pre).toContainText(
-      "- [ ] Update the ground station schedule for Thursday. (@Jan Demo, due 2026-11-19?)",
+    await expect(pre).toHaveValue(/# Meeting NOMAD 2026-11-13/);
+    await expect(pre).toHaveValue(
+      /- \[ \] Update the ground station schedule for Thursday\. \(@Jan Demo, due 2026-11-19\?\)/,
     );
-    await expect(pre).toContainText("(unverified quote)");
+    await expect(pre).toHaveValue(/\(unverified quote\)/);
     await page.getByLabel("Report format").selectOption("chat");
     await expect(pre).toContainText(
       "- Update the ground station schedule for Thursday. (@Jan Demo, due 2026-11-19?)",
@@ -590,9 +753,14 @@ test.describe("cloud confirmation on the mock backend", () => {
       .getByRole("button", { name: "Process", exact: true })
       .click();
     await page.getByRole("button", { name: "Queue", exact: true }).click();
+    // Finished jobs leave the main list; "Show finished" brings them back.
+    await expect(page.getByRole("article", { name: "Kickoff" })).toHaveCount(0, {
+      timeout: 20_000,
+    });
+    await page.getByLabel("Show finished").check();
     await expect(
       page.getByRole("article", { name: "Kickoff" }).getByText("Processed", { exact: true }),
-    ).toBeVisible({ timeout: 20_000 });
+    ).toBeVisible();
     await page.getByRole("button", { name: "Projects", exact: true }).click();
     await page
       .getByRole("list", { name: "Standalone meetings" })
@@ -627,11 +795,12 @@ test.describe("cloud confirmation on the mock backend", () => {
     await expect(dialog).toHaveCount(0);
     await expect(build).toBeVisible();
     await build.getByRole("button", { name: "Cancel" }).click();
-    await page.getByRole("button", { name: "Back to meetings" }).click();
+    await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.getByRole("button", { name: "Queue", exact: true }).click();
+    await page.getByLabel("Show finished").check();
     const job = page.getByRole("article", { name: "Kickoff" });
     await expect(job.getByText("Processed", { exact: true })).toBeVisible();
-    await expect(job.getByText("Skipped: the meeting has no cycle")).toHaveCount(2);
+    await expect(job.getByText("Skipped: the meeting has no project")).toHaveCount(2);
   });
 });
 
@@ -681,12 +850,69 @@ test.describe("language model settings on the mock backend", () => {
 test.describe("speakers of a project on the mock backend", () => {
   test("the header names the project and the participants are the project's", async ({ page }) => {
     await page.goto(`${MAIN}&page=speakers&meeting=m5`);
-    await expect(page.getByText("Project: Nomad rover (NOMAD)")).toBeVisible();
-    const select = page
-      .getByRole("article", { name: "SPEAKER_03" })
-      .getByLabel("Name for SPEAKER_03");
-    await expect(select.locator("option", { hasText: "Piotr Demo" })).toHaveCount(1);
-    await select.selectOption({ label: "Piotr Demo" });
+    await expect(page.getByText("Project: Nomad rover", { exact: false })).toBeVisible();
+    await expect(page.getByText("(NOMAD)")).toHaveCount(0);
+    const card = page.getByRole("article", { name: "SPEAKER_03" });
+    await card.getByRole("button", { name: "Name for SPEAKER_03" }).click();
+    const piotr = page.getByRole("option", { name: /^Piotr Demo\b/ });
+    await expect(piotr).toHaveCount(1);
+    await piotr.click();
     await expect(page.getByRole("status")).toHaveText("1 of 4 voices named");
+  });
+});
+
+test.describe("project integrations and reprocess UX", () => {
+  test("Integrations tab shows compact rows with details collapsed and fits on one screen", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openProjectSettings(page, "NOMAD");
+    const modal = page.getByRole("dialog", { name: /Project Settings/ });
+    await modal.getByRole("tab", { name: "Integrations" }).click();
+
+    await expect(modal.getByRole("button", { name: "GitHub details" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await expect(modal.getByRole("button", { name: "Discord details" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await expect(modal.getByRole("button", { name: "Notion details" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    const box = await modal.boundingBox();
+    expect(box).not.toBeNull();
+    // The repository section made the tab taller than before; it must still fit the window.
+    expect(box!.height).toBeLessThanOrEqual(768);
+  });
+
+  test("done meeting shows Reprocess with confirmation dialog and hides published ones", async ({
+    page,
+  }) => {
+    await page.goto(`${MAIN}&page=project&cycle=NOMAD`);
+    const publishedRow = page
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("link", { name: "View on GitHub" }) })
+      .first();
+    await expect(publishedRow.getByRole("button", { name: "Reprocess" })).toHaveCount(0);
+
+    await page.goto("/?view=main&backend=mock&jobms=40&page=project&cycle=SANDBOX");
+    await page.getByRole("button", { name: "+ Add meeting" }).click();
+    await page.getByLabel("Audio or video file path").fill("C:\\demo\\standup.wav");
+    await page.getByRole("button", { name: "Import meeting" }).click();
+
+    const row = page.getByRole("listitem").filter({ hasText: "standup" });
+    const unlockedReprocess = row.getByRole("button", { name: "Reprocess", exact: true }).first();
+    await expect(unlockedReprocess).toBeEnabled({ timeout: 20_000 });
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await unlockedReprocess.click();
+
+    const reprocessDialog = page.getByRole("dialog", { name: "Reprocess meeting?" });
+    await expect(reprocessDialog).toContainText("regenerates the tasks");
+    await reprocessDialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(reprocessDialog).toHaveCount(0);
   });
 });

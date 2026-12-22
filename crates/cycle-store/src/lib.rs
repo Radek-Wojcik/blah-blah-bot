@@ -21,39 +21,52 @@ pub mod error;
 mod fsutil;
 mod git;
 pub mod issues;
+pub mod memory;
 pub mod publish;
 pub mod render;
 pub mod repo;
 pub mod schema;
+pub mod style;
 pub mod template;
 pub mod time;
 pub mod topics;
 
 pub use briefing::{
-    group_tasks, issue_number, meeting_tasks, merge_tasks, open_topics, GroupKind, MergedTasks,
-    TaskEntry, TaskGroup, TaskItem, TaskOrigin,
+    covered_topic_ids, draft_key, draft_tasks, draft_topics, group_tasks, issue_number,
+    meeting_ids_in, meeting_tasks, merge_tasks, merge_tasks_with_closed, open_topics,
+    same_task_key, topic_key, GroupKind, MergedTasks, TaskEntry, TaskGroup, TaskItem, TaskOrigin,
 };
-pub use context::{build_context, Context, ContextRequest, DEFAULT_MAX_PREVIOUS_ITEMS};
+pub use context::{
+    build_context, Context, ContextRequest, TaskCompletionRecord, DEFAULT_MAX_PREVIOUS_ITEMS,
+    REPORT_EDITED_FILE, REPORT_GENERATED_FILE,
+};
 pub use corrections::{Correction, CorrectionMarker, CorrectionsFile};
+pub use cycle::normalize_notion_id;
 pub use cycle::repo_path_problem;
+pub use cycle::{is_inbox, INBOX_ID, INBOX_NAME, LEGACY_INBOX_NAME};
 pub use cycle::{
-    Cycle, DiscordRef, DiscordTarget, GithubTarget, GlossaryEntry, Languages, NotionTarget,
-    Participant, PublishMode, Report, Targets, DEFAULT_DISCORD_PUBLISH, DEFAULT_GITHUB_PUBLISH,
-    DEFAULT_MEETINGS_PATH, DEFAULT_TEMPLATE_NAME,
+    Cycle, DetailLevel, DiscordBot, DiscordMode, DiscordRef, DiscordTarget, GithubTarget,
+    GlossaryEntry, Languages, NotionProperties, NotionTarget, Participant, PublishMode, Report,
+    Targets, DEFAULT_DISCORD_PUBLISH, DEFAULT_GITHUB_PUBLISH, DEFAULT_MEETINGS_PATH,
+    DEFAULT_NOTION_KEY, DEFAULT_NOTION_PUBLISH, DEFAULT_NOTION_TITLE, DEFAULT_TEMPLATE_NAME,
 };
 pub use draft::{
-    Certainty, CertaintyLevel, Decision, Draft, Item, ItemType, Language, LanguageSetting,
-    ProposedStatus, ReportMode, Section, Source, StatusProposal, Warning, WarningCode,
+    fold_person_name, split_person_names, Certainty, CertaintyLevel, Decision, Draft, Item,
+    ItemType, Language, LanguageSetting, ProposedStatus, ReportMode, Section, Source,
+    SpeakerRefreshContext, StatusProposal, Warning, WarningCode,
 };
 pub use error::{CycleError, Result, ValidationIssue};
 pub use git::git_available;
 pub use issues::{
-    apply_fetch, fetch_open_issues, parse_issue_record, IssueCache, IssueLink, IssueList,
-    IssueRecord, ItemMarker, OpenIssue, StatusMarker,
+    apply_fetch, belongs_to_cycle, fetch_open_issues, fetch_open_issues_of_cycle,
+    parse_issue_record, IssueCache, IssueLink, IssueList, IssueRecord, ItemMarker, OpenIssue,
+    StatusMarker,
 };
+pub use memory::ProjectMemory;
 pub use publish::{
-    add_file, preview_topics, publish_meeting, AddFileRequest, FileAdded, LocalSync, PublishError,
-    PublishErrorKind, PublishFile, PublishRequest, Published, TopicsPreview,
+    add_file, preview_topics, publish_meeting, update_meeting, AddFileRequest, FileAdded,
+    LocalSync, MeetingJson, MeetingJsonUpdate, MeetingUpdated, NewFile, PublishError,
+    PublishErrorKind, PublishFile, PublishRequest, Published, TopicsPreview, UpdateMeetingRequest,
 };
 pub use render::{
     defuse_discord_mentions, is_discord_id, item_line, item_line_with, neutralise_mentions, render,
@@ -63,6 +76,9 @@ pub use repo::{
     check_remote_url, CycleEntry, PullOutcome, PullReport, Repo, RepoState, RepoStatus,
 };
 pub use schema::Schema;
+pub use style::{
+    learn_project_style, merge_manual_sections, ProjectStyle, StyleSection, MAX_STYLE_MEETINGS,
+};
 pub use template::{
     create_default_template, list_templates, parse_template, read_template, validate_body,
     validate_template, write_template, Template, TemplateSection, DEFAULT_TEMPLATE_TEXT,

@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { formatClock, matchPercent } from "../draft";
+import { HelpPopover } from "../components/HelpPopover";
+import { ExternalLink } from "./ExternalLink";
+import { formatClock, formatSourceSpeaker, matchPercent } from "../draft";
 import type {
   CycleTasks,
   ProposedStatus,
@@ -14,14 +16,16 @@ import {
   issueNumber,
   issueUrl,
   proposalEffect,
+  safeHttpUrl,
+  reportedLine,
   statusVerb,
   taskOfTarget,
 } from "../publish";
 
 /**
  * The status changes the model found in the meeting: an open issue or topic that was said to be
- * done. Each one shows the quote it rests on and what approving does; nothing is written back
- * before it is approved, and nothing is ever approved by itself. Once the meeting is published
+ * done. Each card says who reported it; the quote, the reason and what approving does are behind
+ * its details button. Nothing is written back before it is approved, and nothing is ever approved by itself. Once the meeting is published
  * the decisions are read-only.
  */
 export function StatusProposals(props: {
@@ -29,6 +33,7 @@ export function StatusProposals(props: {
   locked: boolean;
   tasks: CycleTasks | null;
   topics: Topic[];
+  speakerMap?: Record<string, string>;
   transcriptPresent: boolean;
   /** Runs a change that answers with the new draft view. */
   onDecide: (proposalId: string, decision: StatusDecision, comment?: string) => Promise<boolean>;
@@ -90,6 +95,7 @@ function ProposalCard(props: {
   proposal: StatusProposal;
   locked: boolean;
   tasks: CycleTasks | null;
+  speakerMap?: Record<string, string>;
   transcriptPresent: boolean;
   onDecide: (proposalId: string, decision: StatusDecision, comment?: string) => Promise<boolean>;
   onJump: (ms: number) => void;
@@ -98,7 +104,8 @@ function ProposalCard(props: {
   const [comment, setComment] = useState(p.comment ?? "");
   const number = issueNumber(p.target);
   const task = taskOfTarget(tasks, p.target);
-  const href = number === null || !tasks?.repo ? null : (task?.url ?? issueUrl(tasks.repo, number));
+  const href =
+    number === null || !tasks?.repo ? null : safeHttpUrl(task?.url ?? issueUrl(tasks.repo, number));
   const unverified = p.source !== null && !p.source.verified;
   const saveComment = () => {
     if (locked || comment.trim() === (p.comment ?? "")) return;
@@ -115,9 +122,9 @@ function ProposalCard(props: {
           {p.status === "done" ? "Done" : "Reopen"}
         </span>
         {href ? (
-          <a className="proposal-target" href={href} target="_blank" rel="noreferrer noopener">
+          <ExternalLink className="proposal-target" href={href}>
             {p.target}
-          </a>
+          </ExternalLink>
         ) : (
           <span className="proposal-target">{p.target}</span>
         )}
@@ -132,44 +139,55 @@ function ProposalCard(props: {
         )}
         <span className={`badge badge-decision-${p.decision}`}>{decisionLabel(p)}</span>
       </div>
-      <p className="proposal-reason">{p.reason}</p>
-      {p.source ? (
-        <>
-          <blockquote className="proposal-quote">{p.source.quote}</blockquote>
-          <p className="proposal-meta">
-            {p.source.speaker} · {formatClock(p.source.tStartMs)} · match{" "}
-            {matchPercent(p.source.match)}
-            {unverified && (
-              <span
-                className="mark mark-unverified"
-                title="The quote was not found in the transcript"
-              >
-                {" "}
-                unverified quote
-              </span>
-            )}
-            {props.transcriptPresent && (
-              <>
-                {" "}
-                <button
-                  className="btn btn-small btn-ghost"
-                  aria-label={`Jump to the quote of ${p.target}`}
-                  onClick={() => props.onJump(p.source!.tStartMs)}
-                >
-                  Jump to transcript
-                </button>
-              </>
-            )}
-          </p>
-        </>
-      ) : (
-        <p className="proposal-meta">Added by hand: there is no quote.</p>
-      )}
-      <p className="proposal-effect">{proposalEffect(p)}</p>
+      <div className="proposal-line">
+        <span>
+          {p.source
+            ? reportedLine(
+                p.status,
+                formatSourceSpeaker(p.source.speaker, {
+                  speakerMap: props.speakerMap,
+                  track: p.source.track,
+                }),
+              )
+            : "Added by hand"}
+        </span>
+        {unverified && (
+          <span className="mark mark-unverified" title="The quote was not found in the transcript">
+            unverified quote
+          </span>
+        )}
+        <HelpPopover title={`Details of ${p.target}`} label={`Details of ${p.target}`}>
+          <p className="proposal-reason">{p.reason}</p>
+          {p.source ? (
+            <>
+              <blockquote className="proposal-quote">{p.source.quote}</blockquote>
+              <p className="proposal-meta">
+                {formatClock(p.source.tStartMs)} · match {matchPercent(p.source.match)}
+                {props.transcriptPresent && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="btn btn-small btn-ghost"
+                      aria-label={`Jump to the quote of ${p.target}`}
+                      onClick={() => props.onJump(p.source!.tStartMs)}
+                    >
+                      Jump to transcript
+                    </button>
+                  </>
+                )}
+              </p>
+            </>
+          ) : (
+            <p className="proposal-meta">Added by hand: there is no quote.</p>
+          )}
+          <p className="proposal-effect">{proposalEffect(p)}</p>
+        </HelpPopover>
+      </div>
       <label className="proposal-comment">
         Comment for {p.target}
         <textarea
-          rows={2}
+          rows={1}
           value={comment}
           disabled={locked}
           placeholder="Posted with the change (optional)"

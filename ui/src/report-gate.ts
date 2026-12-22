@@ -1,5 +1,7 @@
+import { INBOX_CYCLE_ID } from "./cycles";
 import type {
   CycleListItem,
+  DetailLevel,
   LanguageSetting,
   LastReport,
   ReportChoice,
@@ -9,12 +11,31 @@ import type {
 
 export const REPORT_MODES: ReportMode[] = ["fixed", "template", "auto", "by-type"];
 
-/** One line each: what the mode does. Shown in the recorder and in the project settings. */
+export const DETAIL_LEVELS: DetailLevel[] = ["short", "standard", "detailed"];
+
+export const DETAIL_LEVEL_LABELS: Record<DetailLevel, string> = {
+  short: "Short",
+  standard: "Standard",
+  detailed: "Detailed",
+};
+
+/** One sentence each: what the mode does. Shown in the recorder, draft editor and project settings. */
 export const MODE_HELP: Record<ReportMode, string> = {
   fixed: "Built-in sections: decisions, tasks, open topics, notes, ideas and budgets.",
   template: "Sections come from a template of the project; the model puts each item in one.",
-  auto: "The model proposes the sections for this meeting; you can change them in the draft.",
-  "by-type": "The meeting type picks a template of the project.",
+  auto: "The model proposes sections for this meeting and reuses the project's learned style when available.",
+  "by-type": "The meeting type picks a template of the project automatically.",
+};
+
+/** One concrete example per report mode, shown in report mode help popovers. */
+export const MODE_EXAMPLES: Record<ReportMode, string> = {
+  auto: "Example: a recurring sprint sync learns sections like Progress, Blockers and Next steps from your last 3 meetings.",
+  fixed:
+    "Example: every meeting uses the same headings (Decisions, Tasks, Open topics, Notes, Ideas, Budgets).",
+  template:
+    "Example: every meeting uses your custom 'review' template with Progress and Risks sections.",
+  "by-type":
+    "Example: choosing 'budget' uses the budget-review template, while 'technical' uses the default template.",
 };
 
 export const MODE_NAMES: Record<ReportMode, string> = {
@@ -32,6 +53,8 @@ export interface GateForm {
   meetingType: string;
   /** Empty means the cycle's own setting. */
   outputLanguage: LanguageSetting | "";
+  /** Empty means the cycle's own detail level setting. */
+  detailLevel: DetailLevel | "";
 }
 
 export const EMPTY_FORM: GateForm = {
@@ -40,6 +63,7 @@ export const EMPTY_FORM: GateForm = {
   template: "",
   meetingType: "",
   outputLanguage: "",
+  detailLevel: "",
 };
 
 /** The form a cycle's defaults give, with the last choice for this cycle taking precedence. */
@@ -51,6 +75,7 @@ export function formFromDefaults(d: ReportDefaults): GateForm {
     template: last?.template ?? d.defaultTemplate,
     meetingType: last?.meetingType ?? d.defaultMeetingType ?? "",
     outputLanguage: "",
+    detailLevel: "",
   };
 }
 
@@ -83,6 +108,7 @@ export function toReportChoice(form: GateForm): ReportChoice {
     ...(form.mode === "template" ? { template: form.template } : {}),
     ...(form.mode === "by-type" ? { meetingType: form.meetingType } : {}),
     ...(form.outputLanguage === "" ? {} : { outputLanguage: form.outputLanguage }),
+    ...(form.detailLevel === "" ? {} : { detailLevel: form.detailLevel }),
   };
 }
 
@@ -95,13 +121,17 @@ export function usableLast(
   return cycles.some((c) => c.id === last.cycleId && c.valid) ? last : null;
 }
 
-/** The cycle the gate starts with: the last used one, else the only valid one, else none. */
+/**
+ * The cycle the gate starts with: the last used one, else the Inbox (the default target of a
+ * one-off recording), else the only valid one, else none.
+ */
 export function initialCycleId(
   last: LastReport | null | undefined,
   cycles: CycleListItem[],
 ): string {
   const usable = usableLast(last, cycles);
   if (usable) return usable.cycleId;
+  if (cycles.some((c) => c.id === INBOX_CYCLE_ID && c.valid)) return INBOX_CYCLE_ID;
   const valid = cycles.filter((c) => c.valid);
   return valid.length === 1 ? valid[0].id : "";
 }

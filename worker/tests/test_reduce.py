@@ -126,14 +126,15 @@ def test_items_are_validated_against_the_context(tmp_path):
     assert mount["relates_to"] == "#12"
     assert by_text["Use aluminium profiles"]["relates_to"] is None  # unknown link
     bob = by_text["Bob sends the invoice"]
-    assert bob["assignee"] is None and bob["certainty"]["assignee"] == "unknown"
+    assert bob["assignee"] is None and bob["assignee_name"] == "Bob"
+    assert bob["certainty"]["assignee"] == "stated"
     assert bob["due"] == "2026-11-18" and bob["certainty"]["due"] == "stated"
     old = by_text["Sam checks the schedule"]
     assert old["assignee"] == "sam" and old["due"] is None
     assert old["certainty"] == {"assignee": "stated", "due": "unknown"}
     codes = [w["code"] for w in doc["warnings"]]
     assert codes.count("assignee_unknown") == 1
-    assert "bob" in next(w for w in doc["warnings"] if w["code"] == "assignee_unknown")["message"]
+    assert "Bob" in next(w for w in doc["warnings"] if w["code"] == "assignee_unknown")["message"]
 
 
 def test_summary_is_reduced_in_groups_for_many_windows(tmp_path):
@@ -391,3 +392,335 @@ def test_helpers():
     assert not reduce.valid_due("tomorrow", "2026-11-16")
     assert reduce.first_sentence("One two. Three four.") == "One two."
     assert reduce.first_sentence("No end") == "No end"
+
+
+def _raw_task(assignee=None, assignee_name=None, cert="unknown"):
+    return {
+        "text": "Send the invoice",
+        "assignee": assignee,
+        "assignee_name": assignee_name,
+        "due": None,
+        "certainty": {"assignee": cert, "due": "unknown"},
+        "relates_to": None,
+    }
+
+
+def test_validate_items_keeps_an_outside_assignee_name_as_inferred():
+    it = _raw_task(assignee_name="  Marta   Outside ")
+    assert reduce.validate_items([it], context_doc()) == []
+    assert it["assignee"] is None
+    assert it["assignee_name"] == "Marta Outside"
+    assert it["certainty"]["assignee"] == "inferred"
+
+
+def test_validate_items_resolves_a_name_to_a_participant_and_raises_certainty():
+    it = _raw_task(assignee_name="alex kowalski")
+    reduce.validate_items([it], context_doc())
+    assert it["assignee"] == "alex"
+    assert it["assignee_name"] is None
+    assert it["certainty"]["assignee"] == "inferred"
+
+
+@pytest.mark.parametrize("label", ["Speaker", "unknown", "  "])
+def test_validate_items_drops_non_numbered_generic_speaker_labels(label):
+    it = _raw_task(assignee_name=label)
+    reduce.validate_items([it], context_doc())
+    assert it["assignee_name"] is None
+    assert it["certainty"]["assignee"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("SPEAKER_00", "Speaker_00"),
+        ("Speaker_1", "Speaker_01"),
+        ("SPEAKER_11", "Speaker_11"),
+        ("mic:SPEAKER_00", "mic:Speaker_00"),
+        ("sys:SPEAKER_00", "sys:Speaker_00"),
+        ("speaker 2", "Speaker 2"),
+        ("Mówca 3", "Speaker 3"),
+        ("SPEAKER_01, SPEAKER_02", "Speaker_01, Speaker_02"),
+        ("Speaker_01, Jan", "Speaker_01, Jan"),
+    ],
+)
+def test_validate_items_keeps_numbered_speaker_placeholders(label, expected):
+    it = _raw_task(assignee_name=label)
+    it["certainty"]["assignee"] = "stated"
+    reduce.validate_items([it], context_doc())
+    assert it["assignee_name"] == expected
+    assert it["certainty"]["assignee"] == "unknown"
+
+
+def test_numbering_keeps_the_ids_of_items_of_the_previous_draft():
+    items = [
+        {"text": "Order the wheels", "source": {"quote": "q-a"}},
+        {"text": "Design the mount (reworded)", "source": {"quote": "q-b"}},
+        {"text": "Brand new task", "source": {"quote": "q-c"}},
+    ]
+    previous = [
+        {"id": "i002", "text": "order the  wheels", "source": {"quote": "other"}},
+        {"id": "i001", "text": "Design the mount", "source": {"quote": "q-b"}},
+        {"id": "i007", "text": "Dropped task", "source": {"quote": "q-z"}},
+    ]
+    reduce.number_items(items, previous)
+    assert [i["id"] for i in items] == ["i002", "i001", "i008"]
+
+
+def test_reprocessing_keeps_item_ids_although_the_list_is_renumbered(tmp_path):
+    with FakeLlm(handler()) as fake:
+        m = run_both(tmp_path, fake)
+        doc = read_draft(m)
+        count = len(doc["items"])
+        assert count > 1
+        # The published draft carries ids that differ from a fresh numbering.
+        for n, item in enumerate(doc["items"]):
+            item["id"] = f"i{count - n + 10:03d}"
+        before = {i["text"]: i["id"] for i in doc["items"]}
+        (m.work_dir / "draft.json").write_text(json.dumps(doc), encoding="utf-8")
+        (m.work_dir / draft.BASE_HASH).unlink()
+        reduce.run(m)
+    after = {i["text"]: i["id"] for i in read_draft(m)["items"]}
+    assert after == before
+
+
+def test_project_style_reaches_prompts_and_keeps_manual_sections():
+    from bbb_worker import prompts
+
+    style = {
+        "sections": [
+            {"id": "progress", "title": "Progress", "description": "Done since last week"},
+            {"id": "risks", "title": "Risks", "manual": True},
+        ],
+        "item_style": "Concise bullet items (~8 words); tasks include assignees.",
+    }
+    ctx = {
+        "version": 1,
+        "cycle": "NOMAD",
+        "name": "Nomad",
+        "meeting_date": "2026-11-20",
+        "participants": [],
+        "glossary": [],
+        "instruction": "",
+        "output_language": "en",
+        "mode": "auto",
+        "template": None,
+        "meeting_type": None,
+        "sections": [],
+        "open_topics": [],
+        "open_issues": [],
+        "previous_items": [],
+        "project_style": style,
+    }
+
+    ext_prompt = prompts.extract_user(ctx, "00:00:01 Alex: Let's ship it.")
+    assert "Project report style" in ext_prompt
+    assert "Concise bullet items" in ext_prompt
+    # Extraction gets the item phrasing only; the section list is for the reduce step.
+    assert "risks: Risks" not in ext_prompt
+    assert "progress: Progress" not in ext_prompt
+
+    sec_prompt = prompts.sections_user(
+        [{"id": "i001", "type": "note", "text": "Finished testing"}],
+        "",
+        project_style=style,
+    )
+    assert "Project report style" in sec_prompt
+    assert "progress: Progress" in sec_prompt
+    assert "risks: Risks [manual]" in sec_prompt
+
+    # Even when the meeting has no items, manual sections persist in Auto mode.
+    empty_sections, _ = reduce.layout(None, [], ctx, "en")
+    assert [s["id"] for s in empty_sections] == ["risks"]
+
+    # When the model proposes sections omitting the manual one, it is still kept in style order.
+    merged = reduce._apply_project_style_sections(
+        [
+            {"id": "extra", "title": "Extra", "description": ""},
+            {"id": "progress", "title": "Progress", "description": ""},
+        ],
+        style,
+    )
+    assert [s["id"] for s in merged] == ["progress", "risks", "extra"]
+
+    # Without project_style, prompts do not include the project style block.
+    ctx_no_style = dict(ctx)
+    ctx_no_style.pop("project_style")
+    assert "Project report style" not in prompts.extract_user(ctx_no_style, "00:00:01 Alex: hi")
+    assert "Project report style" not in prompts.sections_user(
+        [{"id": "i001", "type": "note", "text": "hi"}], ""
+    )
+
+
+def test_project_style_null_values_do_not_raise_or_print_none():
+    from bbb_worker import prompts
+
+    assert prompts._project_style_lines({"sections": None, "item_style": None}) == []
+    lines = prompts._project_style_lines(
+        {"sections": [{"id": "a", "title": None, "description": None}, {"id": None, "title": "T"}]}
+    )
+    assert lines == []
+    assert reduce._apply_project_style_sections([], {"sections": None}) == []
+    out = reduce._apply_project_style_sections(
+        [], {"sections": [{"id": "risks", "title": None, "manual": True}]}
+    )
+    assert out == [{"id": "risks", "title": "risks", "description": ""}]
+
+
+def test_manual_section_matches_proposed_section_by_title():
+    style = {"sections": [{"id": "risks", "title": "Risks", "manual": True}]}
+    out = reduce._apply_project_style_sections(
+        [{"id": "risk-list", "title": "risks", "description": ""}], style
+    )
+    assert [s["id"] for s in out] == ["risk-list"]
+
+
+def test_extract_prompt_skips_project_style_outside_auto_mode():
+    from bbb_worker import prompts
+
+    ctx = {
+        "meeting_date": "2026-11-20",
+        "participants": [],
+        "glossary": [],
+        "instruction": "",
+        "mode": "template",
+        "sections": [],
+        "open_topics": [],
+        "open_issues": [],
+        "previous_items": [],
+        "project_style": {"item_style": "Short bullets."},
+    }
+    assert "Project report style" not in prompts.extract_user(ctx, "00:00:01 Alex: hi")
+
+
+class _Calls:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.users = []
+
+    def __call__(self, backend, *, system, user, schema, name, max_tokens, **kw):
+        self.users.append((name, user))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class _Done:
+    def __init__(self, data):
+        self.data = data
+
+
+def _style_ctx(mode="auto"):
+    return {
+        "mode": mode,
+        "instruction": "",
+        "sections": [],
+        "project_style": {
+            "sections": [
+                {"id": "progress", "title": "Progress"},
+                {"id": "risks", "title": "Risks", "manual": True},
+            ],
+            "item_style": "Short.",
+        },
+    }
+
+
+def _items(n):
+    return [
+        {"id": f"i{k:03d}", "type": "note", "text": f"note {k}", "section": None} for k in range(n)
+    ]
+
+
+def test_propose_sections_multi_batch_lets_later_batches_fill_manual_sections(monkeypatch):
+    n = reduce.prompts.SECTION_BATCH + 5
+    items = _items(n)
+    first = _Done(
+        {
+            "sections": [{"id": "progress", "title": "Progress", "description": ""}],
+            "assignments": [],
+        }
+    )
+    batch_replies = [
+        _Done({"assignments": [{"item": it["id"], "section": "risks"} for it in group]})
+        for group in reduce.chunks(items, reduce.prompts.SECTION_BATCH)
+    ]
+    calls = _Calls([first, *batch_replies])
+    monkeypatch.setattr(reduce.llm_client, "complete_json", calls)
+    sections = reduce.propose_sections(None, items, _style_ctx(), "en")
+    assert [s["id"] for s in sections] == ["progress", "risks"]
+    assert all(it["section"] == "risks" for it in items)
+    assert "risks: Risks" in calls.users[1][1]
+
+
+def test_layout_fallback_keeps_manual_sections(monkeypatch):
+    items = _items(2)
+    calls = _Calls([llm_client.LlmError("boom")])
+    monkeypatch.setattr(reduce.llm_client, "complete_json", calls)
+    sections, note = reduce.layout(object(), items, _style_ctx(), "en")
+    assert "model failed" in note
+    assert "risks" in [s["id"] for s in sections]
+
+
+def test_layout_and_propose_skip_project_style_outside_auto(monkeypatch):
+    items = _items(1)
+    done = _Done(
+        {
+            "sections": [{"id": "a", "title": "A", "description": ""}],
+            "assignments": [{"item": "i000", "section": "a"}],
+        }
+    )
+    calls = _Calls([done])
+    monkeypatch.setattr(reduce.llm_client, "complete_json", calls)
+    sections = reduce.propose_sections(None, items, _style_ctx("by_type"), "en")
+    assert [s["id"] for s in sections] == ["a"]
+    assert "Project report style" not in calls.users[0][1]
+
+
+def test_propose_sections_single_batch_keeps_assignment_to_manual_section(monkeypatch):
+    items = _items(2)
+    done = _Done(
+        {
+            "sections": [{"id": "progress", "title": "Progress", "description": ""}],
+            "assignments": [
+                {"item": "i000", "section": "progress"},
+                {"item": "i001", "section": "risks"},
+            ],
+        }
+    )
+    monkeypatch.setattr(reduce.llm_client, "complete_json", _Calls([done]))
+    sections = reduce.propose_sections(None, items, _style_ctx(), "en")
+    assert [s["id"] for s in sections] == ["progress", "risks"]
+    assert [it["section"] for it in items] == ["progress", "risks"]
+
+
+def test_missing_mode_fails_closed_for_project_style():
+    ctx = _style_ctx()
+    del ctx["mode"]
+    assert reduce._style_of(ctx) is None
+
+
+@pytest.mark.parametrize("word", ["wszyscy", "team", "Zespół", "everyone"])
+def test_validate_items_maps_whole_group_words_to_assign_everyone(word):
+    for it in (_raw_task(assignee=word), _raw_task(assignee_name=word)):
+        reduce.validate_items([it], context_doc())
+        assert it["assign_everyone"] is True
+        assert it["assignee"] is None
+        assert it["assignee_name"] is None
+
+
+@pytest.mark.parametrize("word", ["@chłopaki", "guys", "everyone else"])
+def test_validate_items_leaves_subgroup_words_unassigned(word):
+    for it in (_raw_task(assignee=word), _raw_task(assignee_name=word)):
+        reduce.validate_items([it], context_doc())
+        assert not it.get("assign_everyone")
+        assert it["assignee"] is None
+        assert it["assignee_name"] is None
+        assert it["certainty"]["assignee"] == "unknown"
+
+
+def test_validate_items_keeps_a_participant_named_like_a_collective_word():
+    ctx = context_doc(participants=[{"id": "t1", "name": "Team"}, {"id": "sam", "name": "Sam"}])
+    it = _raw_task(assignee_name="Team")
+    reduce.validate_items([it], ctx)
+    assert it["assignee"] == "t1"
+    assert not it.get("assign_everyone")

@@ -4,7 +4,7 @@
 
 use cycle_store::Repo;
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::cycles::{
     self, CycleDetails, CycleDto, CycleListItem, PullResult, RepoDto, ReportDefaults,
@@ -18,13 +18,32 @@ pub const EVENT_CYCLES: &str = "cycles-changed";
 
 fn changed(app: &AppHandle) {
     if let Err(e) = app.emit(EVENT_CYCLES, ()) {
-        tracing::warn!(error = %e, "could not emit the cycles change");
+        tracing::warn!(error = %e, "could not emit the projects change");
     }
 }
 
 #[tauri::command]
 pub fn list_cycles(state: State<'_, AppState>) -> Vec<CycleListItem> {
-    cycles::list_cycles(&state.cycle_repos())
+    let mut out = cycles::list_cycles(&state.cycle_repos());
+    if let Ok(settings) = state.settings() {
+        cycles::sort_cycles_by_order(&mut out, &settings.project_order);
+    }
+    out
+}
+
+#[tauri::command]
+pub fn set_project_order(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    order: Vec<String>,
+) -> IpcResult<Vec<String>> {
+    let normalized = cycles::normalize_project_order(order);
+    let saved = state.update_settings(|s| {
+        s.project_order = normalized.clone();
+        Ok(s.project_order.clone())
+    })?;
+    changed(&app);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -58,6 +77,13 @@ pub fn create_cycle(
     Ok(details)
 }
 
+/// "Reset project memory": forgets what the application learned about the project. The
+/// content of the memory is never sent to the UI, so this only reports whether it existed.
+#[tauri::command]
+pub fn reset_project_memory(state: State<'_, AppState>, cycle_id: String) -> IpcResult<bool> {
+    cycles::reset_project_memory(&state.recordings_root()?, &cycle_id)
+}
+
 /// Saves `cycle.yaml` when it is valid; otherwise returns the issues and writes nothing.
 #[tauri::command]
 pub fn save_cycle(
@@ -73,6 +99,76 @@ pub fn save_cycle(
         changed(&app);
     }
     Ok(result)
+}
+
+/// Async: the work (and the Shell call that moves the folder to the Recycle Bin, which can
+/// take long or ask the user) runs off the UI thread.
+#[tauri::command]
+pub async fn delete_project(
+    app: AppHandle,
+    cycle_id: String,
+    delete_meetings: bool,
+    delete_folder: bool,
+) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_project_blocking(&app, &cycle_id, delete_meetings, delete_folder)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+/// Lock order of the application is store, then settings (the publishing code takes them in
+/// that order), and the recorder's own lock before the store. So: the recorder is asked first,
+/// with nothing locked; then, in ONE store critical section, the project must be idle, the
+/// settings are changed and saved (a failing save stops everything before anything
+/// irreversible), and the database and clips go. The folder goes last, outside every lock.
+fn delete_project_blocking(
+    app: &AppHandle,
+    cycle_id: &str,
+    delete_meetings: bool,
+    delete_folder: bool,
+) -> IpcResult<()> {
+    let state = app.state::<AppState>();
+    let root = state.recordings_root()?;
+    let data_dir = state.data_dir().to_path_buf();
+    let active_meeting_id = state.recorder.meeting_id();
+    let (folder, finished) = state.with_store_ipc(|store| {
+        // Meetings being recorded, jobs and outbox operations are read from the locked store.
+        let recording_this_project =
+            cycles::is_recording_project(store, active_meeting_id.as_deref(), cycle_id)?;
+        cycles::ensure_project_idle(store, cycle_id, recording_this_project)?;
+        let folder = state.update_settings(|s| {
+            cycles::plan_project_deletion(s, &data_dir, cycle_id, delete_folder)
+        })?;
+        let finished =
+            cycles::finish_project_deletion(store, Some(root.as_path()), cycle_id, delete_meetings);
+        Ok((folder, finished))
+    })?;
+    changed(app);
+    crate::commands::emit_meetings_changed(app);
+    finished.map_err(|e| {
+        IpcError::new(
+            e.code,
+            format!(
+                "the project was removed from the list, but cleaning its data failed part way; its folder was kept: {}",
+                e.message
+            ),
+        )
+    })?;
+    if let Some(folder) = folder {
+        let moved = cycles::move_to_recycle_bin(&folder);
+        changed(app);
+        moved.map_err(|e| {
+            IpcError::new(
+                e.code,
+                format!(
+                    "the project was removed but its folder was kept: {}",
+                    e.message
+                ),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -173,7 +269,7 @@ pub async fn pull_cycle_repo(
         .cycle_repos()
         .into_iter()
         .find(|r| r.id == repo_id)
-        .ok_or_else(|| IpcError::new("not_found", "this cycle repository is not registered"))?;
+        .ok_or_else(|| IpcError::new("not_found", "this project repository is not registered"))?;
     let task = setting.clone();
     let mut result = tauri::async_runtime::spawn_blocking(move || {
         let mut result = cycles::pull_repo(&task)?;

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { useBackend } from "../backend-context";
-import { errorMessage, useOutbox } from "../hooks";
+import { ExternalLink } from "./ExternalLink";
+import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
-import type { Correction, Corrections, DraftItem, PublishPlan } from "../ipc/types";
+import type { Correction, CorrectionStep, Corrections, DraftItem, PublishPlan } from "../ipc/types";
 import {
   CORRECTION_STATE_LABELS,
   correctionAbout,
@@ -10,6 +11,9 @@ import {
   correctionProblem,
   correctionRuleHelp,
   correctionStatusLine,
+  discordChannelUrl,
+  safeHttpUrl,
+  safeHttpsUrl,
   today,
   unqueued,
 } from "../publish";
@@ -21,8 +25,8 @@ function clip(text: string, max: number): string {
 }
 
 /**
- * Corrections to a published meeting. The draft of a published meeting is locked: what was
- * published is what was approved. What changed afterwards is written here, kept with the meeting,
+ * Corrections to a published meeting. Edits to items and the report stay local until "Update
+ * published..." sends them. What changed afterwards can also be written here, kept with the meeting,
  * published as a new file in the meeting's folder (and as a comment on the issue of the task it
  * is about), and given to the next meeting as current information. A correction that was queued
  * is part of the record: it cannot be edited or deleted.
@@ -35,6 +39,7 @@ export function CorrectionsPanel(props: {
   const { meetingId, cycleId, items } = props;
   const backend = useBackend();
   const outbox = useOutbox();
+  const { discordGuildId } = useCycleFacts(cycleId);
   const [view, setView] = useState<Corrections | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<string[]>([]);
@@ -140,10 +145,11 @@ export function CorrectionsPanel(props: {
           )}
         </div>
         <p className="section-hint">
-          This draft is locked because the meeting was published, so it stays as it was approved. If
-          something changed afterwards, add a correction. It is kept with the meeting, published as
-          a new file in the meeting&apos;s folder (and as a comment on the issue, when it is about a
-          task), and the next meeting is given it as current information.
+          The meeting was published. Changes to items and the report are saved in the app and sent
+          when you click &quot;Update published...&quot;. A correction is a separate dated note: it
+          is kept with the meeting, published as a new file in the meeting&apos;s folder (and as a
+          comment on the issue, when it is about a task), and the next meeting is given it as
+          current information.
         </p>
         <p className="target-rule-help">{correctionRuleHelp(view.rule)}</p>
         {!view.inRepository && (
@@ -192,6 +198,7 @@ export function CorrectionsPanel(props: {
               <CorrectionRow
                 key={c.id}
                 c={c}
+                guildId={discordGuildId}
                 rule={view.rule}
                 canPublish={canPublish}
                 busy={busy}
@@ -330,24 +337,33 @@ function CorrectionForm(props: {
 
 function CorrectionRow(props: {
   c: Correction;
+  guildId: string | null;
   rule: Corrections["rule"];
   canPublish: boolean;
   busy: boolean;
   onPublish: () => void;
   onDelete: () => void;
   onRetry: (opId: number) => void;
-  /** The operations to drop, the comment first (it follows the file). */
+  /** The operations to drop, the comment/edit first (they follow the file). */
   onCancel: (opIds: number[]) => void;
 }) {
   const { c } = props;
   const about = correctionAbout(c);
   const line = correctionStatusLine(c, props.rule);
+  const stepWaiting = (op: CorrectionStep | null | undefined) =>
+    op != null && (op.state === "failed" || (op.state === "queued" && op.lastError !== null));
   const waitingStep =
-    c.state === "failed" || (c.state === "queued" && c.file?.lastError)
+    c.file && (c.state === "failed" || (c.state === "queued" && c.file.lastError))
       ? c.file
-      : c.comment?.state === "failed"
+      : stepWaiting(c.comment)
         ? c.comment
-        : null;
+        : stepWaiting(c.discordEdit)
+          ? c.discordEdit
+          : null;
+  const threadId = c.discordEdit?.state === "done" ? c.discordEdit.result?.thread_id : null;
+  const threadHref = safeHttpsUrl(
+    threadId && props.guildId ? discordChannelUrl(props.guildId, threadId) : null,
+  );
   return (
     <li className={`correction correction-${c.state}`} aria-label={`Correction ${c.id}`}>
       <div className="op-main">
@@ -356,11 +372,14 @@ function CorrectionRow(props: {
           {about && <span className="person-meta"> · {about}</span>}
         </span>
         <span className={correctionBadgeClass(c.state)}>{CORRECTION_STATE_LABELS[c.state]}</span>
-        {c.url && (
-          <a href={c.url} target="_blank" rel="noreferrer noopener">
-            {c.fileName ?? "correction"}
-          </a>
+        {c.discordEdit?.state === "done" && c.discordEdit.result?.edited && (
+          <span className="chip">Discord edited</span>
         )}
+        {(() => {
+          const href = safeHttpUrl(c.url);
+          return href && <ExternalLink href={href}>{c.fileName ?? "correction"}</ExternalLink>;
+        })()}
+        {threadHref && <ExternalLink href={threadHref}>Discord thread</ExternalLink>}
       </div>
       <p className="correction-text">{c.text}</p>
       {line && (
@@ -394,9 +413,11 @@ function CorrectionRow(props: {
             aria-label={`Cancel correction ${c.id}`}
             onClick={() =>
               props.onCancel(
-                [c.comment?.state === "done" ? null : c.comment?.opId, c.file!.opId].filter(
-                  (id): id is number => id !== null && id !== undefined,
-                ),
+                [
+                  c.discordEdit?.state === "done" ? null : c.discordEdit?.opId,
+                  c.comment?.state === "done" ? null : c.comment?.opId,
+                  c.file!.opId,
+                ].filter((id): id is number => id !== null && id !== undefined),
               )
             }
           >

@@ -13,6 +13,8 @@ pub enum SourceKind {
     BrowserTab,
     /// The whole browser (Chrome): the fallback when single tabs cannot be captured.
     Browser,
+    /// All system playback audio (excluding own process).
+    System,
 }
 
 /// A source that can be recorded.
@@ -23,6 +25,9 @@ pub struct SourceInfo {
     pub kind: SourceKind,
     pub label: String,
     pub active: bool,
+    /// True for recognized meeting applications and browsers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub meeting_app: bool,
     /// A short explanation shown with the source, for example why the whole browser is on
     /// offer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +44,7 @@ impl SourceInfo {
             kind,
             label,
             active,
+            meeting_app: false,
             hint: None,
             group: None,
         }
@@ -63,6 +69,8 @@ pub struct ActiveSource {
     pub status: SourceStatus,
     pub offset_ms: f64,
     pub level: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent_warning: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -82,6 +90,12 @@ pub struct RecordingState {
     pub elapsed_ms: f64,
     pub sources: Vec<ActiveSource>,
     pub screenshot_count: u32,
+    #[serde(default)]
+    pub continuing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 
 impl RecordingState {
@@ -92,6 +106,9 @@ impl RecordingState {
             elapsed_ms: 0.0,
             sources: Vec::new(),
             screenshot_count: 0,
+            continuing: false,
+            cycle_id: None,
+            project_name: None,
         }
     }
 }
@@ -102,6 +119,8 @@ pub struct RecordingLevelsDto {
     pub peak: f32,
     pub rms: f32,
     pub bars: [f32; 12],
+    #[serde(default)]
+    pub peak_hold: f32,
 }
 
 impl Default for RecordingLevelsDto {
@@ -110,6 +129,7 @@ impl Default for RecordingLevelsDto {
             peak: 0.0,
             rms: 0.0,
             bars: [0.0; 12],
+            peak_hold: 0.0,
         }
     }
 }
@@ -120,15 +140,17 @@ impl From<recorder::AudioLevels> for RecordingLevelsDto {
             peak: levels.peak,
             rms: levels.rms,
             bars: levels.bars,
+            peak_hold: levels.peak_hold,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartRecordingRequest {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub source_ids: Vec<String>,
     /// The cycle and report mode of the recording. Required: without it (and without
     /// `use_last_report`) the recording does not start (`report_mode_required`).
@@ -138,4 +160,17 @@ pub struct StartRecordingRequest {
     /// recording used (still checked against the cycle).
     #[serde(default)]
     pub use_last_report: bool,
+    /// When true, tasks are not created/processed for this recording.
+    #[serde(default)]
+    pub skip_tasks: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueRecordingRequest {
+    pub meeting_id: String,
+    pub source_ids: Vec<String>,
+    /// Must be `true` to safely abort an actively processing job for this meeting.
+    #[serde(default)]
+    pub abort_processing: bool,
 }

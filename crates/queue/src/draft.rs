@@ -13,6 +13,7 @@
 //! the draft in memory and fail without changing anything. [`DraftFiles`] loads and saves
 //! the file; saving is atomic and refuses a document that does not validate.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +35,8 @@ pub const DRAFT_FILE: &str = "draft.json";
 pub const NEW_DRAFT_FILE: &str = "draft.new.json";
 /// Hash of the bytes of the draft as `reduce` wrote it (lowercase hex SHA-256).
 pub const BASE_HASH_FILE: &str = "draft.base.sha256";
+/// The rendered report the user edited by hand; it counts as an edit of the draft.
+pub const REPORT_EDITED_FILE: &str = "report.edited.md";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DraftError {
@@ -115,10 +118,33 @@ impl DraftFiles {
         write_draft(&self.path(), draft)
     }
 
+    /// The draft, `None` when there is no `draft.json` yet; a file that cannot be read or does
+    /// not validate is an error, never "no draft".
+    pub fn load_if_present(&self) -> Result<Option<Draft>, DraftError> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        self.load().map(Some)
+    }
+
+    /// Validates and writes `draft.new.json` (same atomic write as [`Self::save`]).
+    pub fn save_new(&self, draft: &Draft) -> Result<(), DraftError> {
+        write_draft(&self.new_path(), draft)
+    }
+
     /// Whether the user changed anything in the draft: an item is marked `edited`, or the
     /// bytes of `draft.json` differ from the hash `reduce` recorded in `draft.base.sha256`.
     /// Without that file only the marks count. `false` when there is no draft.
     pub fn has_user_edits(&self) -> Result<bool, DraftError> {
+        if self.exists() && self.work.join(REPORT_EDITED_FILE).is_file() {
+            return Ok(true);
+        }
+        self.has_draft_edits()
+    }
+
+    /// [`Self::has_user_edits`] without the hand-edited report: only `draft.json` itself. For
+    /// code that rewrites the draft and keeps the recorded hash in step (speaker names).
+    pub fn has_draft_edits(&self) -> Result<bool, DraftError> {
         let bytes = match fs::read(self.path()) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -179,6 +205,168 @@ impl DraftFiles {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Substitutes speaker labels (e.g. `"Speaker 1"` -> `"Alice"`) in the draft's stored
+    /// `summary` (description) and, when `update_short_title` is true, in `short_title`.
+    /// Preserves the untouched-draft hash when the draft had no user edits beforehand.
+    /// Returns `Ok(true)` if the draft changed and was saved.
+    pub fn refresh_speaker_names(
+        &self,
+        replacements: &[(String, String)],
+        update_short_title: bool,
+    ) -> Result<bool, DraftError> {
+        if replacements.is_empty() || !self.exists() {
+            return Ok(false);
+        }
+        let had_edits = self.has_draft_edits()?;
+        let mut draft = self.load()?;
+        let mut changed = false;
+
+        let new_summary = substitute_speaker_labels(&draft.summary, replacements);
+        if new_summary != draft.summary {
+            draft.summary = new_summary;
+            changed = true;
+        }
+        if update_short_title && !draft.short_title_edited {
+            if let Some(st) = draft.short_title.as_deref() {
+                let new_st = substitute_speaker_labels(st, replacements);
+                if new_st != st {
+                    draft.short_title = Some(new_st);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.save(&draft)?;
+        if !had_edits && self.base_path().is_file() {
+            let bytes = fs::read(self.path())?;
+            write_bytes(&self.base_path(), sha256_hex(&bytes).as_bytes())?;
+        }
+        Ok(true)
+    }
+}
+
+/// Replaces whole-token occurrences of each `(from, to)` pair in `text` in a single
+/// left-to-right pass, longest `from` first, so `"Speaker 10"` is matched before `"Speaker 1"`
+/// and overlapping replacements (e.g. `("Alice", "Bob")` and `("Bob", "Charlie")`) never
+/// cause double substitution.
+pub fn substitute_speaker_labels(text: &str, replacements: &[(String, String)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = replacements
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .filter(|(a, b)| !a.is_empty() && a != b)
+        .collect();
+    if pairs.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    pairs.sort_by_key(|pair| std::cmp::Reverse(pair.0.len()));
+
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let boundary_before = prev_char.is_none_or(|c| !is_word(c));
+        let mut matched: Option<(&str, &str)> = None;
+        if boundary_before {
+            for &(from, to) in &pairs {
+                if let Some(tail) = rest.strip_prefix(from) {
+                    let after = tail.chars().next();
+                    if after.is_none_or(|c| !is_word(c)) {
+                        matched = Some((from, to));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((from, to)) = matched {
+            out.push_str(to);
+            prev_char = from.chars().next_back();
+            pos += from.len();
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            prev_char = Some(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Whether a stored meeting title looks auto-generated: empty, a default timestamp title
+/// (`Meeting YYYY-MM-DD HH:MM` / `Spotkanie YYYY-MM-DD HH:MM`), or a title containing a generic
+/// speaker label (`Speaker <N>` / `Mówca <N>`). Hand-edited titles are protected separately by
+/// the stored `title_edited` / `short_title_edited` flags.
+pub fn is_auto_generated_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    for prefix in ["Meeting ", "Spotkanie "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            // YYYY-MM-DD HH:MM (16 bytes)
+            let b = rest.as_bytes();
+            if b.len() == 16
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[10] == b' '
+                && b[13] == b':'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13) || c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    contains_generic_speaker_label(trimmed)
+}
+
+fn contains_generic_speaker_label(text: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let capitalized_prefixes = ["Speaker", "SPEAKER", "Mówca", "MÓWCA", "Mowca", "MOWCA"];
+    let lowercase_underscore_prefixes = ["speaker", "mówca", "mowca"];
+
+    for (prefixes, allow_space_or_hyphen) in [
+        (&capitalized_prefixes[..], true),
+        (&lowercase_underscore_prefixes[..], false),
+    ] {
+        for prefix in prefixes {
+            let mut offset = 0;
+            while let Some(rel) = text[offset..].find(prefix) {
+                let start = offset + rel;
+                let before_ok = text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_word(c) && c != '-');
+                let after_prefix = &text[start + prefix.len()..];
+                if before_ok {
+                    if let Some(sep) = after_prefix.chars().next() {
+                        let sep_ok =
+                            sep == '_' || (allow_space_or_hyphen && matches!(sep, ' ' | '-'));
+                        if sep_ok {
+                            let after_sep = &after_prefix[sep.len_utf8()..];
+                            let digits =
+                                after_sep.bytes().take_while(|b| b.is_ascii_digit()).count();
+                            let after_ok = after_sep[digits..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !is_word(c));
+                            if digits > 0 && after_ok {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                offset = start + prefix.len();
+            }
+        }
+    }
+    false
 }
 
 fn read_draft(path: &Path) -> Result<Draft, DraftError> {
@@ -235,7 +423,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// edited. This is only one of the signs of user edits; see [`DraftFiles::has_user_edits`]
 /// for the whole check.
 pub fn has_edited_items(draft: &Draft) -> bool {
-    draft.items.iter().any(|i| i.edited)
+    draft.short_title_edited
+        || draft.items.iter().any(|i| i.edited)
         || draft
             .status_proposals
             .iter()
@@ -250,6 +439,10 @@ pub fn has_edited_items(draft: &Draft) -> bool {
 pub struct ItemPatch {
     pub text: Option<String>,
     pub assignee: Option<Option<String>>,
+    /// Full list of participant ids when setting multiple assignees (or clearing with empty vec).
+    pub assignees: Option<Vec<String>>,
+    /// When `Some(true)`, assigns the item to everyone in the project.
+    pub assign_everyone: Option<bool>,
     pub due: Option<Option<String>>,
 }
 
@@ -306,14 +499,53 @@ pub fn update_item(draft: &mut Draft, id: &str, patch: &ItemPatch) -> Result<(),
             ));
         }
     }
+    if let Some(list) = &patch.assignees {
+        if list.iter().any(|w| w.trim().is_empty()) {
+            return Err(DraftError::Invalid(
+                "an assignee cannot be an empty id".into(),
+            ));
+        }
+    }
     let item = &mut draft.items[index];
     let mut touched = false;
     if let Some(text) = &patch.text {
         item.text = text.trim().to_string();
         touched = true;
     }
-    if let Some(assignee) = &patch.assignee {
+    if patch.assign_everyone == Some(true) {
+        item.assign_everyone = true;
+        item.assignee = None;
+        item.assignees.clear();
+        item.assignee_name = None;
+        item.certainty.assignee = CertaintyLevel::Stated;
+        touched = true;
+    } else if let Some(list) = &patch.assignees {
+        let mut deduped: Vec<String> = Vec::new();
+        for id in list {
+            let trimmed = id.trim().to_string();
+            if !deduped.contains(&trimmed) {
+                deduped.push(trimmed);
+            }
+        }
+        item.assign_everyone = false;
+        item.assignee = deduped.first().cloned();
+        item.assignees = if deduped.len() > 1 {
+            deduped
+        } else {
+            Vec::new()
+        };
+        item.assignee_name = None;
+        item.certainty.assignee = decided(&item.assignee);
+        touched = true;
+    } else if let Some(assignee) = &patch.assignee {
+        item.assign_everyone = false;
         item.assignee = assignee.clone();
+        item.assignees.clear();
+        item.assignee_name = None;
+        item.certainty.assignee = decided(&item.assignee);
+        touched = true;
+    } else if patch.assign_everyone == Some(false) {
+        item.assign_everyone = false;
         item.certainty.assignee = decided(&item.assignee);
         touched = true;
     }
@@ -374,6 +606,8 @@ pub struct NewItem {
     pub item_type: ItemType,
     pub text: String,
     pub assignee: Option<String>,
+    pub assignees: Vec<String>,
+    pub assign_everyone: bool,
     pub due: Option<String>,
     pub section: Option<String>,
 }
@@ -381,10 +615,32 @@ pub struct NewItem {
 /// Adds an item by hand: no source, marked as edited, certainty `stated` for the fields
 /// the user filled in and `unknown` for the others. Returns the new item's id.
 pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
+    add_item_reserving(draft, new, &HashSet::new())
+}
+
+/// Like [`add_item`], but never assigns an id present in `reserved` (for example, ids already
+/// frozen in a publish snapshot of the meeting).
+pub fn add_item_reserving(
+    draft: &mut Draft,
+    new: NewItem,
+    reserved: &HashSet<String>,
+) -> Result<String, DraftError> {
     if new.text.trim().is_empty() {
         return Err(DraftError::Invalid(
             "the text of an item cannot be empty".into(),
         ));
+    }
+    if new.assignees.iter().any(|w| w.trim().is_empty()) {
+        return Err(DraftError::Invalid(
+            "an assignee cannot be an empty id".into(),
+        ));
+    }
+    if let Some(who) = &new.assignee {
+        if who.trim().is_empty() {
+            return Err(DraftError::Invalid(
+                "the assignee cannot be an empty id".into(),
+            ));
+        }
     }
     if let Some(due) = &new.due {
         if !is_iso_date(due) {
@@ -394,19 +650,52 @@ pub fn add_item(draft: &mut Draft, new: NewItem) -> Result<String, DraftError> {
         }
     }
     check_section(draft, new.section.as_deref())?;
-    let id = (1..)
+    let existing: HashSet<&str> = draft.items.iter().map(|i| i.id.as_str()).collect();
+    let id = (1u64..)
         .map(|n| format!("u{n:03}"))
-        .find(|id| !draft.items.iter().any(|i| &i.id == id))
+        .find(|id| !reserved.contains(id) && !existing.contains(id.as_str()))
         .expect("an unused id exists");
+    let (assignee, assignees, assign_everyone) = if new.assign_everyone {
+        (None, Vec::new(), true)
+    } else if !new.assignees.is_empty() {
+        let mut deduped: Vec<String> = Vec::new();
+        for who in new.assignees.into_iter().chain(new.assignee) {
+            let t = who.trim().to_string();
+            if !deduped.contains(&t) {
+                deduped.push(t);
+            }
+        }
+        let primary = deduped.first().cloned();
+        let multi = if deduped.len() > 1 {
+            deduped
+        } else {
+            Vec::new()
+        };
+        (primary, multi, false)
+    } else {
+        (
+            new.assignee.map(|w| w.trim().to_string()),
+            Vec::new(),
+            false,
+        )
+    };
+    let assignee_certainty = if assign_everyone || assignee.is_some() {
+        CertaintyLevel::Stated
+    } else {
+        CertaintyLevel::Unknown
+    };
     draft.items.push(Item {
         id: id.clone(),
         item_type: new.item_type,
         text: new.text.trim().to_string(),
         certainty: Certainty {
-            assignee: decided(&new.assignee),
+            assignee: assignee_certainty,
             due: decided(&new.due),
         },
-        assignee: new.assignee,
+        assignee,
+        assignees,
+        assign_everyone,
+        assignee_name: None,
         due: new.due,
         section: new.section,
         relates_to: None,
@@ -624,6 +913,136 @@ pub fn render_report_with(
     cycle_store::render(&localized, participants, template_body, opts).map_err(schema_error)
 }
 
+/// Non-destructively removes `ItemType::Task` items (and stale `AssigneeUnknown` warnings
+/// belonging only to tasks) from an in-memory `Draft` when the recording has "Don't create tasks"
+/// enabled. The underlying `draft.json` on disk is never modified so toggling the setting off
+/// restores tasks without re-extracting.
+pub fn filter_tasks_from_draft(draft: &mut Draft) {
+    let had_tasks = draft.items.iter().any(|i| i.item_type == ItemType::Task);
+    if !had_tasks {
+        return;
+    }
+    draft.items.retain(|i| i.item_type != ItemType::Task);
+    draft
+        .warnings
+        .retain(|w| w.code != cycle_store::WarningCode::AssigneeUnknown);
+}
+
+/// How far apart (ms) the quotes of two items may start to still count as the same statement.
+const REDRAFT_SOURCE_WINDOW_MS: u64 = 3000;
+
+fn normalized(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// What makes a task item the same task: the normalised text and its owner (the participant, or
+/// the normalised spoken name).
+fn task_signature(item: &Item) -> (String, String) {
+    let owner = item
+        .assignee
+        .clone()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            item.assignee_name
+                .as_deref()
+                .map(normalized)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_default();
+    (normalized(&item.text), owner)
+}
+
+/// Pairs the task items of a draft with the ones of a newer draft of the same meeting (a
+/// re-run numbers its items from `i001` again): `(old id, new id)`, one to one. First by equal
+/// signature (text and owner; of several equal ones the pair whose quotes are closest in time
+/// goes first), then, among the items still free, by quotes that start within three seconds of
+/// each other and whose owners do not differ (the same owner goes first, then the smaller gap).
+/// Each round assigns the best candidate pairs first over all items, not in list order. Items of
+/// other types are ignored. Used to carry the done state of a task over to its new id.
+pub fn match_redrafted_tasks(old: &Draft, new: &Draft) -> Vec<(String, String)> {
+    let tasks = |d: &Draft| -> Vec<usize> {
+        d.items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.item_type == ItemType::Task)
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let old_tasks = tasks(old);
+    let new_tasks = tasks(new);
+    let mut old_taken = vec![false; old.items.len()];
+    let mut new_taken = vec![false; new.items.len()];
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let gap = |o: usize, n: usize| -> Option<u64> {
+        let a = old.items[o].source.as_ref()?.t_start_ms;
+        let b = new.items[n].source.as_ref()?.t_start_ms;
+        Some(a.abs_diff(b))
+    };
+
+    // Round 1: equal signature.
+    let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+    for &n in &new_tasks {
+        let sig = task_signature(&new.items[n]);
+        for &o in &old_tasks {
+            if task_signature(&old.items[o]) == sig {
+                candidates.push((gap(o, n).unwrap_or(u64::MAX), o, n));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, o, n) in candidates {
+        if !old_taken[o] && !new_taken[n] {
+            old_taken[o] = true;
+            new_taken[n] = true;
+            pairs.push((o, n));
+        }
+    }
+
+    // Round 2: the same statement, said about the same time, by compatible owners.
+    let mut candidates: Vec<(u8, u64, usize, usize)> = Vec::new();
+    for &n in &new_tasks {
+        if new_taken[n] {
+            continue;
+        }
+        for &o in &old_tasks {
+            if old_taken[o] {
+                continue;
+            }
+            let Some(gap) = gap(o, n).filter(|g| *g <= REDRAFT_SOURCE_WINDOW_MS) else {
+                continue;
+            };
+            let (old_owner, new_owner) = (
+                task_signature(&old.items[o]).1,
+                task_signature(&new.items[n]).1,
+            );
+            let rank = if old_owner == new_owner {
+                0
+            } else if old_owner.is_empty() || new_owner.is_empty() {
+                1
+            } else {
+                continue;
+            };
+            candidates.push((rank, gap, o, n));
+        }
+    }
+    candidates.sort_unstable();
+    for (_, _, o, n) in candidates {
+        if !old_taken[o] && !new_taken[n] {
+            old_taken[o] = true;
+            new_taken[n] = true;
+            pairs.push((o, n));
+        }
+    }
+    pairs.sort_by_key(|&(_, n)| n);
+    pairs
+        .into_iter()
+        .map(|(o, n)| (old.items[o].id.clone(), new.items[n].id.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,6 +1240,8 @@ mod tests {
                 item_type: ItemType::Task,
                 text: " Order the battery ".into(),
                 assignee: Some("alex".into()),
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: None,
                 section: Some("hardware".into()),
             },
@@ -839,6 +1260,8 @@ mod tests {
                 item_type: ItemType::Note,
                 text: "x".into(),
                 assignee: None,
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: None,
                 section: None,
             },
@@ -852,12 +1275,62 @@ mod tests {
                     item_type: ItemType::Note,
                     text: "x".into(),
                     assignee: None,
+                    assignees: Vec::new(),
+                    assign_everyone: false,
                     due: None,
                     section: Some("ghost".into()),
                 }
             ),
             Err(DraftError::NoSection(_))
         ));
+    }
+
+    #[test]
+    fn add_item_reserving_skips_reserved_and_existing_ids() {
+        let mut d = sectioned();
+        let make = |text: &str| NewItem {
+            item_type: ItemType::Task,
+            text: text.into(),
+            assignee: None,
+            assignees: Vec::new(),
+            assign_everyone: false,
+            due: None,
+            section: None,
+        };
+        let first = add_item(&mut d, make("First")).unwrap();
+        assert_eq!(first, "u001");
+        delete_item(&mut d, &first).unwrap();
+
+        // Reserving u001 prevents reuse after deletion.
+        let mut reserved = HashSet::from(["u001".to_string()]);
+        let second = add_item_reserving(&mut d, make("Second"), &reserved).unwrap();
+        assert_eq!(second, "u002");
+
+        // Reserving u001 + u003 while u002 is still in the draft jumps straight to u004.
+        reserved.insert("u003".to_string());
+        let third = add_item_reserving(&mut d, make("Third"), &reserved).unwrap();
+        assert_eq!(third, "u004");
+    }
+
+    #[test]
+    fn add_item_reserving_goes_past_three_digits() {
+        let mut d = sectioned();
+        let reserved: HashSet<String> = (1..1000).map(|n| format!("u{n:03}")).collect();
+        let id = add_item_reserving(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "Late".into(),
+                assignee: None,
+                assignees: Vec::new(),
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+            &reserved,
+        )
+        .unwrap();
+        assert_eq!(id, "u1000");
     }
 
     #[test]
@@ -951,6 +1424,8 @@ mod tests {
                 item_type: ItemType::Budget,
                 text: "Budget for tests".into(),
                 assignee: None,
+                assignees: Vec::new(),
+                assign_everyone: false,
                 due: None,
                 section: None,
             },
@@ -991,6 +1466,8 @@ mod tests {
                         item_type: ItemType::Note,
                         text: "Remember the cables".into(),
                         assignee: None,
+                        assignees: Vec::new(),
+                        assign_everyone: false,
                         due: None,
                         section: None,
                     },
@@ -1047,6 +1524,15 @@ mod tests {
         // Without a recorded hash only the marks on items count.
         fs::remove_file(dir.path().join("work").join(BASE_HASH_FILE)).unwrap();
         assert!(!files.has_user_edits().unwrap());
+    }
+
+    #[test]
+    fn a_hand_edited_report_counts_as_a_user_edit() {
+        let dir = tmp();
+        let files = reduced(dir.path());
+        assert!(!files.has_user_edits().unwrap());
+        fs::write(dir.path().join("work").join(REPORT_EDITED_FILE), "# Mine\n").unwrap();
+        assert!(files.has_user_edits().unwrap());
     }
 
     #[test]
@@ -1417,5 +1903,292 @@ mod tests {
             );
         }
         assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+    }
+
+    #[test]
+    fn substitute_speaker_labels_is_single_pass_without_double_substitution() {
+        let out = substitute_speaker_labels(
+            "Alice met Bob and Speaker 10 and Speaker 1.",
+            &[
+                ("Alice".into(), "Bob".into()),
+                ("Bob".into(), "Charlie".into()),
+                ("Speaker 1".into(), "Ola".into()),
+            ],
+        );
+        assert_eq!(out, "Bob met Charlie and Speaker 10 and Ola.");
+    }
+
+    #[test]
+    fn is_auto_generated_title_recognizes_timestamps_and_speaker_labels() {
+        assert!(is_auto_generated_title(""));
+        assert!(is_auto_generated_title("Meeting 2026-11-13 14:25"));
+        assert!(is_auto_generated_title("Spotkanie 2026-11-13 14:25"));
+        assert!(is_auto_generated_title("Speaker 1 onboarding"));
+        assert!(is_auto_generated_title("Speaker 1 and Speaker 2 sync"));
+        assert!(is_auto_generated_title("Speaker_01 and Speaker_04 sync"));
+        assert!(is_auto_generated_title("SPEAKER_00 review"));
+        assert!(is_auto_generated_title("Mówca 2 review"));
+        assert!(is_auto_generated_title("Mowca_03 notes"));
+        assert!(is_auto_generated_title("speaker_01 debrief"));
+        assert!(!is_auto_generated_title("Q4 Launch Review"));
+        assert!(!is_auto_generated_title("MySpeaker 1 review"));
+        assert!(!is_auto_generated_title("MySpeaker_01 review"));
+        assert!(!is_auto_generated_title("Fix speaker 2 audio"));
+        assert!(!is_auto_generated_title("Keynote speaker 1 notes"));
+        assert!(!is_auto_generated_title("smart-speaker-1 launch"));
+        assert!(!is_auto_generated_title("bluetooth-Speaker-2 launch"));
+    }
+
+    #[test]
+    fn short_title_edited_blocks_speaker_sync_overwrite() {
+        let mut d = draft();
+        d.short_title = Some("Speaker 1 custom roadmap".into());
+        d.short_title_edited = true;
+        assert!(has_edited_items(&d));
+
+        let dir = crate::test_util::TestDir::new("short-title-edited");
+        let files = DraftFiles::new(&dir);
+        files.save(&d).unwrap();
+        files
+            .refresh_speaker_names(&[("Speaker 1".into(), "Ola".into())], true)
+            .unwrap();
+        let after = files.load().unwrap();
+        assert_eq!(
+            after.short_title.as_deref(),
+            Some("Speaker 1 custom roadmap")
+        );
+    }
+
+    #[test]
+    fn ops_add_item_merges_assignee_and_assignees_when_both_provided() {
+        let mut d = draft();
+        let id = add_item(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "Joint review".into(),
+                assignee: Some("kate".into()),
+                assignees: vec!["alex".into(), "sam".into()],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let item = d.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(item.assignee.as_deref(), Some("alex"));
+        assert_eq!(item.assignees, vec!["alex", "sam", "kate"]);
+    }
+
+    #[test]
+    fn ops_update_item_and_add_item_support_multi_assignee_and_everyone() {
+        let mut d = draft();
+        let added_id = add_item(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "Pair review".into(),
+                assignee: None,
+                assignees: vec!["alex".into(), "sam".into(), "alex".into()],
+                assign_everyone: false,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let added = d.items.iter().find(|i| i.id == added_id).unwrap();
+        assert_eq!(added.assignee.as_deref(), Some("alex"));
+        assert_eq!(added.assignees, vec!["alex", "sam"]);
+        assert!(!added.assign_everyone);
+        assert_eq!(added.certainty.assignee, CertaintyLevel::Stated);
+
+        // Toggle assign_everyone on the added item.
+        update_item(
+            &mut d,
+            &added_id,
+            &ItemPatch {
+                assign_everyone: Some(true),
+                ..ItemPatch::default()
+            },
+        )
+        .unwrap();
+        let updated = d.items.iter().find(|i| i.id == added_id).unwrap();
+        assert!(updated.assign_everyone);
+        assert_eq!(updated.assignee, None);
+        assert!(updated.assignees.is_empty());
+        assert_eq!(updated.certainty.assignee, CertaintyLevel::Stated);
+
+        // Add an item with assign_everyone: true directly.
+        let everyone_id = add_item(
+            &mut d,
+            NewItem {
+                item_type: ItemType::Task,
+                text: "All-hands prep".into(),
+                assignee: Some("alex".into()),
+                assignees: vec!["alex".into()],
+                assign_everyone: true,
+                due: None,
+                section: None,
+            },
+        )
+        .unwrap();
+        let ev = d.items.iter().find(|i| i.id == everyone_id).unwrap();
+        assert!(ev.assign_everyone);
+        assert_eq!(ev.assignee, None);
+        assert!(ev.assignees.is_empty());
+
+        // Validate resulting document against schemas/meeting.schema.json.
+        assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+    }
+
+    #[test]
+    fn filter_tasks_from_draft_removes_tasks_and_task_warnings_validating_schema() {
+        let mut d = Draft::from_json_str(FIXTURE).unwrap();
+        d.warnings.push(cycle_store::Warning {
+            code: cycle_store::WarningCode::AssigneeUnknown,
+            message: "Speaker 1 unknown".into(),
+            t_start_ms: Some(1000),
+            t_end_ms: Some(2000),
+        });
+        assert!(d.items.iter().any(|i| i.item_type == ItemType::Task));
+        assert!(d.items.iter().any(|i| i.item_type != ItemType::Task));
+
+        filter_tasks_from_draft(&mut d);
+        assert!(d.items.iter().all(|i| i.item_type != ItemType::Task));
+        assert!(!d.items.is_empty());
+        assert!(d
+            .warnings
+            .iter()
+            .all(|w| w.code != cycle_store::WarningCode::AssigneeUnknown));
+        assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+    }
+
+    #[test]
+    fn redrafted_tasks_match_by_signature_then_by_source_time() {
+        let task = |id: &str, text: &str, who: Option<&str>, at: Option<u64>| {
+            let mut i = draft().items[1].clone();
+            i.id = id.into();
+            i.item_type = ItemType::Task;
+            i.text = text.into();
+            i.assignee = who.map(String::from);
+            i.assignee_name = None;
+            i.source = at.map(|t| Source {
+                track: "t".into(),
+                speaker: "s".into(),
+                t_start_ms: t,
+                t_end_ms: t + 1000,
+                quote: "q".into(),
+                verified: true,
+                match_score: 1.0,
+            });
+            i
+        };
+        let mut note = task("i009", "A note", None, Some(500));
+        note.item_type = ItemType::Note;
+        let mut old = draft();
+        old.items = vec![
+            task("i001", "Order the cable", Some("alex"), Some(10_000)),
+            task("i002", "Draw the diagram", Some("bob"), Some(20_000)),
+            task("i003", "Call the vendor", None, Some(30_000)),
+            task("i004", "Gone later", None, Some(90_000)),
+            note,
+        ];
+        let mut new = draft();
+        new.items = vec![
+            // A new task, matched by nothing.
+            task("i001", "Brand new", None, Some(50_000)),
+            // The ids are swapped; the text differs only in case and spacing.
+            task("i002", " draw  the DIAGRAM ", Some("bob"), Some(21_000)),
+            task("i003", "Order the cable", Some("alex"), Some(10_000)),
+            // Rephrased, with the quote at about the same time.
+            task("i004", "Phone the vendor", None, Some(31_500)),
+            // The same text and quote time as the old note: a note is not a task.
+            task("i005", "A note", None, Some(500)),
+        ];
+        new.items[4].item_type = ItemType::Note;
+
+        let pairs = match_redrafted_tasks(&old, &new);
+        assert_eq!(
+            pairs,
+            [
+                ("i002".to_string(), "i002".to_string()),
+                ("i001".to_string(), "i003".to_string()),
+                ("i003".to_string(), "i004".to_string()),
+            ]
+        );
+        // One to one: no id repeats on either side.
+        let mut olds: Vec<_> = pairs.iter().map(|p| p.0.clone()).collect();
+        olds.sort();
+        olds.dedup();
+        assert_eq!(olds.len(), pairs.len());
+    }
+
+    #[test]
+    fn redraft_matching_is_global_and_respects_owners() {
+        let task = |id: &str, text: &str, who: Option<&str>, at: u64| {
+            let mut i = draft().items[1].clone();
+            i.id = id.into();
+            i.item_type = ItemType::Task;
+            i.text = text.into();
+            i.assignee = who.map(String::from);
+            i.assignee_name = None;
+            i.source = Some(Source {
+                track: "t".into(),
+                speaker: "s".into(),
+                t_start_ms: at,
+                t_end_ms: at + 1000,
+                quote: "q".into(),
+                verified: true,
+                match_score: 1.0,
+            });
+            i
+        };
+        let with = |items: Vec<Item>| {
+            let mut d = draft();
+            d.items = items;
+            d
+        };
+        // An earlier new item (2500 ms away) must not take the old task that a later one
+        // matches at 0 ms.
+        let old = with(vec![task("i001", "Old words", None, 10_000)]);
+        let new = with(vec![
+            task("i001", "Other words", None, 12_500),
+            task("i002", "Rephrased", None, 10_000),
+        ]);
+        assert_eq!(
+            match_redrafted_tasks(&old, &new),
+            [("i001".to_string(), "i002".to_string())]
+        );
+
+        // The window is inclusive at 3000 ms and closed at 3001 ms.
+        let new = with(vec![task("i001", "Rephrased", None, 13_000)]);
+        assert_eq!(match_redrafted_tasks(&old, &new).len(), 1);
+        let new = with(vec![task("i001", "Rephrased", None, 13_001)]);
+        assert!(match_redrafted_tasks(&old, &new).is_empty());
+
+        // Two different owners within three seconds never cross-match.
+        let old = with(vec![task("i001", "Order it", Some("alex"), 10_000)]);
+        let new = with(vec![task("i001", "Buy it", Some("sam"), 10_500)]);
+        assert!(match_redrafted_tasks(&old, &new).is_empty());
+
+        // Of two equal signatures the one with the closest quote time is taken.
+        let old = with(vec![
+            task("i001", "Same", None, 1_000),
+            task("i002", "Same", None, 50_000),
+        ]);
+        let new = with(vec![task("i001", "Same", None, 50_200)]);
+        assert_eq!(
+            match_redrafted_tasks(&old, &new),
+            [("i002".to_string(), "i001".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_missing_draft_is_none_but_an_unreadable_one_is_an_error() {
+        let dir = tmp();
+        let files = DraftFiles::new(dir.path());
+        assert!(files.load_if_present().unwrap().is_none());
+        fs::write(dir.path().join("work").join(DRAFT_FILE), "not json").unwrap();
+        assert!(files.load_if_present().is_err());
     }
 }

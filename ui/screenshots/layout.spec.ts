@@ -44,7 +44,7 @@ const SCREENS: Screen[] = [
     name: "project-detail",
     query: "page=project&cycle=NOMAD",
     ready: async (page) => {
-      await expect(page.getByRole("list", { name: "Top action items" })).toBeVisible();
+      await expect(page.getByRole("list", { name: "Open tasks" })).toBeVisible();
     },
     keep: true,
   },

@@ -6,14 +6,16 @@
 //! and plain values, so every rule is tested against a temporary repository. The commands in
 //! `cycle_commands.rs` are thin wrappers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cycle_store::schema::is_identifier;
 use cycle_store::{
-    Cycle, CycleEntry, DiscordRef, DiscordTarget, GithubTarget, GlossaryEntry, IssueCache,
-    LanguageSetting, Languages, NotionTarget, Participant, PublishMode, Repo, ReportMode, Template,
-    TemplateSection, Topic, TopicStatus, ValidationIssue,
+    learn_project_style, merge_manual_sections, Cycle, CycleEntry, DiscordBot, DiscordRef,
+    DiscordTarget, Draft, GithubTarget, GlossaryEntry, IssueCache, LanguageSetting, Languages,
+    NotionProperties, NotionTarget, Participant, ProjectStyle, PublishMode, Repo, ReportMode,
+    Section, StyleSection, Template, TemplateSection, Topic, TopicStatus, ValidationIssue,
 };
 use queue::context::{CycleData, CycleSource};
 use queue::RunError;
@@ -88,6 +90,70 @@ pub struct GlossaryDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleSectionDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub render_empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectStyleDto {
+    #[serde(default)]
+    pub sections: Vec<StyleSectionDto>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_style: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned_from: Vec<String>,
+}
+
+impl From<&ProjectStyle> for ProjectStyleDto {
+    fn from(s: &ProjectStyle) -> Self {
+        Self {
+            sections: s
+                .sections
+                .iter()
+                .map(|sec| StyleSectionDto {
+                    id: sec.id.clone(),
+                    title: sec.title.clone(),
+                    description: sec.description.clone(),
+                    manual: sec.manual,
+                    render_empty: sec.render_empty,
+                })
+                .collect(),
+            item_style: s.item_style.clone(),
+            learned_from: s.learned_from.clone(),
+        }
+    }
+}
+
+impl From<ProjectStyleDto> for ProjectStyle {
+    fn from(d: ProjectStyleDto) -> Self {
+        Self {
+            sections: d
+                .sections
+                .into_iter()
+                .map(|sec| StyleSection {
+                    id: sec.id,
+                    title: sec.title,
+                    description: sec.description,
+                    manual: sec.manual,
+                    render_empty: sec.render_empty,
+                })
+                .collect(),
+            item_style: d.item_style,
+            learned_from: d.learned_from,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReportDto {
     pub default_mode: ReportMode,
@@ -95,6 +161,16 @@ pub struct ReportDto {
     pub instruction: String,
     /// Meeting type to template name.
     pub by_type: BTreeMap<String, String>,
+    /// Whether Auto mode applies the learned project style.
+    pub follow_style: bool,
+    /// Learned report structure of the project; absent when not yet learned or reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<ProjectStyleDto>,
+    /// Set by "Reset style": saving then clears the style instead of keeping the stored one.
+    #[serde(skip_serializing)]
+    pub reset_style: bool,
+    /// How much detail the report has (Short / Standard / Detailed).
+    pub detail_level: cycle_store::DetailLevel,
 }
 
 impl Default for ReportDto {
@@ -105,6 +181,10 @@ impl Default for ReportDto {
             default_template: r.default_template,
             instruction: r.instruction,
             by_type: r.by_type,
+            follow_style: r.follow_style,
+            style: r.style.as_ref().map(Into::into),
+            reset_style: false,
+            detail_level: r.detail_level,
         }
     }
 }
@@ -113,7 +193,9 @@ impl Default for ReportDto {
 #[serde(rename_all = "camelCase")]
 pub struct GithubTargetDto {
     pub path: String,
-    pub publish: PublishMode,
+    /// `None` (absent): the project follows the global rule of the preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<PublishMode>,
     /// Create issues for task items and write back status changes.
     #[serde(default = "default_true")]
     pub issues: bool,
@@ -126,18 +208,111 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordTargetDto {
-    /// A `cred:` reference, never the webhook URL.
-    pub webhook: String,
-    pub publish: PublishMode,
+    /// A `cred:` reference, never the webhook URL. Exactly one of `webhook` and `bot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<DiscordBotDto>,
+    /// `None` (absent): the project follows the global rule of the preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<PublishMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DiscordBotDto {
+    /// A `cred:` reference, never the bot token.
+    pub token: String,
+    pub guild: String,
+    pub channel: String,
+    #[serde(default = "default_true")]
+    pub thread: bool,
+    #[serde(default = "default_true")]
+    pub edit_on_correction: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NotionTargetDto {
+    /// A `cred:` reference, never the integration token.
+    pub token: String,
     pub database: String,
-    pub publish: PublishMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
+    /// `None` (absent): the project follows the global rule of the preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<PublishMode>,
+    #[serde(default)]
+    pub properties: NotionPropertiesDto,
+}
+
+/// The Notion property names of the field mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotionPropertiesDto {
+    pub title: String,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+}
+
+impl Default for NotionPropertiesDto {
+    fn default() -> Self {
+        NotionProperties::default().into()
+    }
+}
+
+impl From<NotionProperties> for NotionPropertiesDto {
+    fn from(p: NotionProperties) -> Self {
+        Self {
+            title: p.title,
+            key: p.key,
+            assignee: p.assignee,
+            due: p.due,
+            status: p.status,
+            status_value: p.status_value,
+            meeting: p.meeting,
+            cycle: p.cycle,
+        }
+    }
+}
+
+impl From<NotionPropertiesDto> for NotionProperties {
+    /// A name the user left empty is no name: the defaults for `title` and `key`, no property
+    /// for the optional fields.
+    fn from(d: NotionPropertiesDto) -> Self {
+        let defaults = NotionProperties::default();
+        let name = |value: String, default: String| {
+            if value.trim().is_empty() {
+                default
+            } else {
+                value
+            }
+        };
+        let optional = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+        Self {
+            title: name(d.title, defaults.title),
+            key: name(d.key, defaults.key),
+            assignee: optional(d.assignee),
+            due: optional(d.due),
+            status: optional(d.status),
+            status_value: optional(d.status_value),
+            meeting: optional(d.meeting),
+            cycle: optional(d.cycle),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +376,10 @@ impl From<&Cycle> for CycleDto {
                 default_template: c.report.default_template.clone(),
                 instruction: c.report.instruction.clone(),
                 by_type: c.report.by_type.clone(),
+                follow_style: c.report.follow_style,
+                style: c.report.style.as_ref().map(Into::into),
+                reset_style: false,
+                detail_level: c.report.detail_level,
             },
             targets: TargetsDto {
                 github: c.targets.github.as_ref().map(|t| GithubTargetDto {
@@ -210,12 +389,22 @@ impl From<&Cycle> for CycleDto {
                 }),
                 discord: c.targets.discord.as_ref().map(|t| DiscordTargetDto {
                     webhook: t.webhook.clone(),
+                    bot: t.bot.as_ref().map(|b| DiscordBotDto {
+                        token: b.token.clone(),
+                        guild: b.guild.clone(),
+                        channel: b.channel.clone(),
+                        thread: b.thread,
+                        edit_on_correction: b.edit_on_correction,
+                    }),
                     publish: t.publish,
                     template: t.template.clone(),
                 }),
                 notion: c.targets.notion.as_ref().map(|t| NotionTargetDto {
+                    token: t.token.clone(),
                     database: t.database.clone(),
+                    data_source: t.data_source.clone(),
                     publish: t.publish,
+                    properties: t.properties.clone().into(),
                 }),
             },
         }
@@ -257,6 +446,13 @@ impl From<CycleDto> for Cycle {
                 default_template: d.report.default_template,
                 instruction: d.report.instruction,
                 by_type: d.report.by_type,
+                follow_style: d.report.follow_style,
+                style: d
+                    .report
+                    .style
+                    .map(Into::into)
+                    .filter(|s: &ProjectStyle| !s.is_empty()),
+                detail_level: d.report.detail_level,
             },
             targets: cycle_store::Targets {
                 github: d.targets.github.map(|t| GithubTarget {
@@ -265,13 +461,23 @@ impl From<CycleDto> for Cycle {
                     issues: t.issues,
                 }),
                 discord: d.targets.discord.map(|t| DiscordTarget {
-                    webhook: t.webhook,
+                    webhook: t.webhook.filter(|w| !w.is_empty()),
+                    bot: t.bot.map(|b| DiscordBot {
+                        token: b.token,
+                        guild: b.guild,
+                        channel: b.channel,
+                        thread: b.thread,
+                        edit_on_correction: b.edit_on_correction,
+                    }),
                     publish: t.publish,
                     template: t.template.filter(|t| !t.is_empty()),
                 }),
                 notion: d.targets.notion.map(|t| NotionTarget {
+                    token: t.token,
                     database: t.database,
+                    data_source: t.data_source.filter(|s| !s.trim().is_empty()),
                     publish: t.publish,
+                    properties: t.properties.into(),
                 }),
             },
         }
@@ -426,6 +632,10 @@ pub struct RepoDto {
     pub state_as_of: Option<String>,
     pub offline: bool,
     pub last_error: Option<String>,
+    /// A side effect of the last change that did not work out (the old issue state was not
+    /// fully cleared); the change itself is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -502,6 +712,7 @@ pub fn repo_dto(setting: &CycleRepoSetting) -> RepoDto {
         state_as_of,
         offline,
         last_error,
+        warning: None,
     }
 }
 
@@ -509,7 +720,7 @@ fn find_setting<'a>(repos: &'a [CycleRepoSetting], id: &str) -> IpcResult<&'a Cy
     repos
         .iter()
         .find(|r| r.id == id)
-        .ok_or_else(|| IpcError::new("not_found", "this cycle repository is not registered"))
+        .ok_or_else(|| IpcError::new("not_found", "this project repository is not registered"))
 }
 
 /// A cycle found in a registered repository.
@@ -551,7 +762,7 @@ fn locate_or_err(repos: &[CycleRepoSetting], cycle_id: &str) -> IpcResult<Locate
     locate(repos, cycle_id)?.ok_or_else(|| {
         IpcError::new(
             "not_found",
-            format!("the cycle {cycle_id} is not in any registered repository"),
+            format!("the project {cycle_id} is not in any registered repository"),
         )
     })
 }
@@ -562,10 +773,178 @@ fn load_valid(located: &Located) -> IpcResult<Cycle> {
         (Some(c), None) => Ok(c.clone()),
         (_, Some(first)) => Err(IpcError::new(
             "cycle_invalid",
-            format!("the cycle cannot be used until it is fixed: {first}"),
+            format!("the project cannot be used until it is fixed: {first}"),
         )),
-        (None, None) => Err(IpcError::new("cycle_invalid", "the cycle cannot be read")),
+        (None, None) => Err(IpcError::new("cycle_invalid", "the project cannot be read")),
     }
+}
+
+/// Trims, drops empty entries, and deduplicates a saved project order while keeping first
+/// occurrence.
+pub fn normalize_project_order(order: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(order.len());
+    for raw in order {
+        let id = raw.trim();
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Orders `items` according to `order` (by `id`), placing any unlisted projects afterwards in
+/// their default alphabetical-by-id order. An empty `order` keeps the default order unchanged.
+pub fn sort_cycles_by_order(items: &mut [CycleListItem], order: &[String]) {
+    sort_by_saved_order(items, order);
+    // The Inbox is always first, whatever order the user saved.
+    items.sort_by_key(|i| !cycle_store::is_inbox(&i.id));
+}
+
+fn sort_by_saved_order(items: &mut [CycleListItem], order: &[String]) {
+    if order.is_empty() {
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        return;
+    }
+    let mut rank = std::collections::HashMap::with_capacity(order.len());
+    for (idx, id) in order.iter().enumerate() {
+        rank.entry(id.as_str()).or_insert(idx);
+    }
+    items.sort_by(
+        |a, b| match (rank.get(a.id.as_str()), rank.get(b.id.as_str())) {
+            (Some(ra), Some(rb)) => ra.cmp(rb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
+        },
+    );
+}
+
+#[derive(Debug, Clone)]
+struct CycleNamesCache {
+    repo_paths: Vec<String>,
+    names: HashMap<String, String>,
+    loaded_at: std::time::Instant,
+}
+
+/// The cached map plus a generation counter bumped by every invalidation. Both live under one
+/// mutex so a scan that raced with an invalidation can detect it and not store a stale map.
+#[derive(Debug, Default)]
+struct CycleNamesState {
+    generation: u64,
+    cache: Option<CycleNamesCache>,
+}
+
+/// How long a scanned map is trusted. A refresh only reads `cycle.yaml` files (no git), so it
+/// is cheap and also picks up external edits, external pulls and re-cloned repositories.
+const CYCLE_NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(not(test))]
+fn cycle_names_cache() -> &'static Mutex<CycleNamesState> {
+    static CACHE: std::sync::OnceLock<Mutex<CycleNamesState>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CycleNamesState::default()))
+}
+
+/// In tests every thread has its own slot: tests running in parallel mutate cycles and would
+/// otherwise evict or refill the entry another test is looking at.
+#[cfg(test)]
+fn cycle_names_cache() -> &'static Mutex<CycleNamesState> {
+    thread_local! {
+        static CACHE: &'static Mutex<CycleNamesState> = Box::leak(Box::default());
+    }
+    CACHE.with(|c| *c)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scans (cache misses) performed by the current thread; thread-local so parallel tests
+    /// do not disturb each other.
+    static CYCLE_NAMES_MISS_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn cycle_names_miss_count() -> usize {
+    CYCLE_NAMES_MISS_COUNT.with(std::cell::Cell::get)
+}
+
+/// Serialises tests that depend on the single global cache slot.
+#[cfg(test)]
+pub(crate) fn cycle_names_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Drop the cached `cycle_id -> project name` map. Called when `cycles-changed` is emitted
+/// or when cycles/repositories are modified.
+pub fn invalidate_cycle_names_cache() {
+    if let Ok(mut guard) = cycle_names_cache().lock() {
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.cache = None;
+    }
+}
+
+/// Cached `cycle_id -> project name` map for hot paths like `Processing::queue_state`.
+/// Reads only `cycle.yaml` on cache miss (never calls `Repo::state()` / `git rev-parse`)
+/// and reuses the cached map until `repos` change, [`invalidate_cycle_names_cache`] is called
+/// or [`CYCLE_NAMES_TTL`] elapses.
+pub fn cycle_names_cached(repos: &[CycleRepoSetting]) -> HashMap<String, String> {
+    let repo_paths: Vec<String> = repos.iter().map(|r| r.path.clone()).collect();
+    let generation = {
+        let Ok(guard) = cycle_names_cache().lock() else {
+            return scan_cycle_names(repos);
+        };
+        if let Some(entry) = guard.cache.as_ref() {
+            if entry.repo_paths == repo_paths && entry.loaded_at.elapsed() < CYCLE_NAMES_TTL {
+                return entry.names.clone();
+            }
+        }
+        guard.generation
+    };
+    let names = scan_cycle_names(repos);
+    store_cycle_names(generation, repo_paths, &names);
+    names
+}
+
+/// Stores a scan only when nothing invalidated the cache since `generation` was read, so a
+/// scan that raced with a mutation cannot pin the pre-mutation names.
+fn store_cycle_names(generation: u64, repo_paths: Vec<String>, names: &HashMap<String, String>) {
+    if let Ok(mut guard) = cycle_names_cache().lock() {
+        if guard.generation == generation {
+            guard.cache = Some(CycleNamesCache {
+                repo_paths,
+                names: names.clone(),
+                loaded_at: std::time::Instant::now(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+fn cycle_names_generation() -> u64 {
+    cycle_names_cache().lock().map_or(0, |g| g.generation)
+}
+
+fn scan_cycle_names(repos: &[CycleRepoSetting]) -> HashMap<String, String> {
+    #[cfg(test)]
+    CYCLE_NAMES_MISS_COUNT.with(|c| c.set(c.get() + 1));
+    let mut names = HashMap::new();
+    for setting in repos {
+        let Ok(repo) = Repo::open(&setting.path) else {
+            continue;
+        };
+        let Ok(entries) = repo.list_cycles() else {
+            continue;
+        };
+        for e in entries {
+            let name = e
+                .cycle
+                .as_ref()
+                .map_or_else(|| e.dir_name.clone(), |c| c.name.clone());
+            names.insert(e.dir_name, name);
+        }
+    }
+    names
 }
 
 /// Every cycle of every registered repository.
@@ -696,7 +1075,7 @@ pub fn create_cycle(
     if !is_identifier(id) {
         return Err(IpcError::new(
             "invalid",
-            "the cycle id may contain letters, digits, - and _ and must start with a letter or digit",
+            "the project id may contain letters, digits, - and _ and must start with a letter or digit",
         ));
     }
     if name.is_empty() || name.chars().count() > 120 {
@@ -708,12 +1087,79 @@ pub fn create_cycle(
     if locate(repos, id)?.is_some() {
         return Err(IpcError::new(
             "duplicate",
-            format!("a cycle with the id {id} already exists"),
+            format!("a project with the id {id} already exists"),
         ));
     }
     let repo = Repo::open(&target.path)?;
-    repo.create_cycle(&Cycle::new(id, name))?;
+    let mut cycle = Cycle::new(id, name);
+    if cycle.is_inbox() {
+        cycle.enforce_inbox_rules();
+    }
+    repo.create_cycle(&cycle)?;
+    invalidate_cycle_names_cache();
     get_cycle(std::slice::from_ref(target), id)
+}
+
+/// Creates the default local project (`inbox`, named [`cycle_store::INBOX_NAME`]) for one-off
+/// meetings in the default local repository when no project with its id exists, whatever other
+/// projects there are. Returns whether it was created. It never duplicates: an existing `inbox`
+/// project is migrated once (tracked via `settings.inbox_name_migrated`) from the legacy `"Inbox"`
+/// name to [`cycle_store::INBOX_NAME`] (keeping any user rename, including renaming back to
+/// `"Inbox"` later) and returns `Ok(false)`. A migration save error is logged as a warning and
+/// does not abort startup. It cannot be deleted (see [`plan_project_deletion`]).
+pub fn ensure_inbox(settings: &mut Settings, data_dir: &Path) -> IpcResult<bool> {
+    if let Some(located) = locate(&settings.cycle_repos, cycle_store::INBOX_ID)? {
+        if !settings.inbox_name_migrated {
+            match located.entry.cycle.clone() {
+                Some(mut cycle) => {
+                    if cycle.name == cycle_store::LEGACY_INBOX_NAME {
+                        cycle.name = cycle_store::INBOX_NAME.into();
+                        cycle.enforce_inbox_rules();
+                        match located.repo.save_cycle(&cycle) {
+                            Ok(()) => {
+                                invalidate_cycle_names_cache();
+                                settings.inbox_name_migrated = true;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "could not migrate legacy default project name; continuing startup"
+                                );
+                            }
+                        }
+                    } else {
+                        settings.inbox_name_migrated = true;
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        issues = located.entry.issues.len(),
+                        "default project cycle.yaml could not be loaded during name migration check"
+                    );
+                }
+            }
+        }
+        return Ok(false);
+    }
+    let target = resolve_target_repo(settings, None, data_dir)?;
+    create_cycle(
+        &settings.cycle_repos,
+        &target,
+        cycle_store::INBOX_ID,
+        cycle_store::INBOX_NAME,
+    )?;
+    settings.inbox_name_migrated = true;
+    Ok(true)
+}
+
+fn inbox_refuses(cycle_id: &str, what: &str) -> IpcResult<()> {
+    if cycle_store::is_inbox(cycle_id) {
+        return Err(IpcError::new(
+            "inbox",
+            format!("the {} project has no {what}", cycle_store::INBOX_NAME),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether two names are the same person's, ignoring case (Unicode-aware) and the space
@@ -793,10 +1239,25 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
     dto: CycleDto,
 ) -> IpcResult<SaveCycleResult> {
     let located = locate_or_err(repos, &dto.id)?;
+    let reset_style = dto.report.reset_style;
     let mut cycle: Cycle = dto.into();
+    // The style is learned in the background and the form never edits it, so a form opened
+    // earlier must not overwrite a newer stored style. Only an explicit reset clears it.
+    cycle.report.style = if reset_style {
+        None
+    } else {
+        located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.report.style.clone())
+    };
     cycle.name = cycle.name.trim().to_string();
     for p in &mut cycle.participants {
         p.name = p.name.trim().to_string();
+    }
+    if cycle.is_inbox() {
+        cycle.enforce_inbox_rules();
     }
     let templates = located.repo.list_templates(&cycle.id)?;
     let mut issues = cycle.validate(&templates);
@@ -825,6 +1286,7 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
             e.message
         )),
     }
+    invalidate_cycle_names_cache();
     let refreshed = locate_or_err(repos, &cycle.id)?;
     Ok(SaveCycleResult {
         saved: true,
@@ -834,49 +1296,260 @@ pub fn save_cycle<S: ParticipantSync + ?Sized>(
     })
 }
 
+/// Persists manual section edits from "Edit sections" (`before` -> `after`) into the project's
+/// `cycle.yaml` style so manually added sections carry over to later meetings. Returns `true`
+/// when `cycle.yaml` was updated.
+pub fn record_manual_sections(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    before: &[Section],
+    after: &[Section],
+) -> IpcResult<bool> {
+    let Some(located) = locate(repos, cycle_id)? else {
+        return Ok(false);
+    };
+    let Some(mut cycle) = located.entry.cycle.clone() else {
+        return Ok(false);
+    };
+    let updated = merge_manual_sections(cycle.report.style.as_ref(), before, after);
+    if updated == cycle.report.style {
+        return Ok(false);
+    }
+    cycle.report.style = updated;
+    located.repo.save_cycle(&cycle)?;
+    Ok(true)
+}
+
+/// The meeting directories (relative to the meetings root) of the locked (approved or
+/// published) meetings of `cycle_id`, as the local store knows them. Touches only the store,
+/// so a caller can release its lock before the files are read.
+pub fn locked_meeting_dirs(store: &Store, cycle_id: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(meetings) = store.list_meetings_by_cycle(cycle_id) {
+        for m in meetings {
+            if publishers::flow::is_locked(store, &m.id).unwrap_or(false) {
+                out.push((m.id.clone(), m.dir.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Updates the project's learned `report.style` in `cycle.yaml` from the last 3
+/// approved/published meetings of `cycle_id` (starting with `current_draft`). `locked` comes
+/// from `locked_meeting_dirs`. Reads only structured `meeting.json` / `draft.json` files,
+/// never rendered Markdown.
+pub fn learn_style_from_meeting(
+    repos: &[CycleRepoSetting],
+    locked: &[(String, String)],
+    meeting_root: &Path,
+    cycle_id: &str,
+    current_draft: &Draft,
+) -> IpcResult<bool> {
+    // The style is only learned from and for Auto reports; the Inbox learns none.
+    if current_draft.mode != ReportMode::Auto || cycle_store::is_inbox(cycle_id) {
+        return Ok(false);
+    }
+    let Some(located) = locate(repos, cycle_id)? else {
+        return Ok(false);
+    };
+    let Some(mut cycle) = located.entry.cycle.clone() else {
+        return Ok(false);
+    };
+
+    let mut drafts: Vec<Draft> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(current_draft.meeting_id.clone());
+
+    // Collect other published meetings from the local store (locked/published drafts) and from
+    // the repository's published meetings directory.
+    let mut candidates: Vec<(String, String, Draft)> = Vec::new();
+    for (id, dir) in locked {
+        if seen.contains(id) {
+            continue;
+        }
+        let files = queue::draft::DraftFiles::new(&meeting_root.join(dir));
+        if let Ok(d) = files.load() {
+            if d.mode == ReportMode::Auto && seen.insert(d.meeting_id.clone()) {
+                candidates.push((d.date.clone(), d.meeting_id.clone(), d));
+            }
+        }
+    }
+    if let Ok(repo_meetings) = located
+        .repo
+        .meetings_dir_at(cycle.meetings_path(), &cycle.id)
+    {
+        if let Ok(entries) = std::fs::read_dir(&repo_meetings) {
+            let mut folders: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            folders.sort();
+            for folder in folders {
+                let file = folder.join("meeting.json");
+                if !file.is_file() {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let Ok(d) = Draft::from_json_str(&text) else {
+                    continue;
+                };
+                if d.cycle != cycle_id
+                    || d.mode != ReportMode::Auto
+                    || !seen.insert(d.meeting_id.clone())
+                {
+                    continue;
+                }
+                let folder_name = folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                candidates.push((d.date.clone(), folder_name, d));
+            }
+        }
+    }
+
+    // Newest meeting first; the meeting being published wins a tie on the date, and an older
+    // meeting published late does not displace newer ones from the window.
+    candidates.push((
+        current_draft.date.clone(),
+        String::new(),
+        current_draft.clone(),
+    ));
+    drafts.clear();
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            let (ca, cb) = (
+                a.2.meeting_id == current_draft.meeting_id,
+                b.2.meeting_id == current_draft.meeting_id,
+            );
+            cb.cmp(&ca).then_with(|| b.1.cmp(&a.1))
+        })
+    });
+    for (_, _, d) in candidates {
+        drafts.push(d);
+    }
+
+    let updated = learn_project_style(&drafts, cycle.report.style.as_ref());
+    if updated == cycle.report.style {
+        return Ok(false);
+    }
+    cycle.report.style = updated;
+    located.repo.save_cycle(&cycle)?;
+    Ok(true)
+}
+
+/// Merges what an approved meeting taught into the hidden project memory (local only, in the
+/// recordings folder). `meeting_dir` is the meeting's folder. Best-effort: never fails the
+/// caller, and the error text never contains the memory.
+pub fn learn_memory_from_meeting(
+    recordings_root: &Path,
+    meeting_dir: &Path,
+    project_name: &str,
+    draft: &Draft,
+) -> Result<bool, String> {
+    // Every meeting of the Inbox stands alone: nothing is remembered.
+    if cycle_store::is_inbox(&draft.cycle) {
+        return Ok(false);
+    }
+    cycle_store::memory::learn_from_meeting(
+        recordings_root,
+        &draft.cycle,
+        project_name,
+        &meeting_dir.join("work"),
+        draft,
+    )
+}
+
+/// "Reset project memory": forgets everything the application learned about the project.
+/// Returns whether there was something to forget.
+pub fn reset_project_memory(recordings_root: &Path, cycle_id: &str) -> IpcResult<bool> {
+    cycle_store::memory::reset(recordings_root, cycle_id)
+        .map_err(|e| IpcError::new("io", format!("could not reset the project memory: {e}")))
+}
+
+/// Clears the learned/manual `report.style` in `cycle.yaml` for `cycle_id`.
+#[cfg(test)]
+pub fn reset_project_style(repos: &[CycleRepoSetting], cycle_id: &str) -> IpcResult<bool> {
+    let located = locate_or_err(repos, cycle_id)?;
+    let Some(mut cycle) = located.entry.cycle.clone() else {
+        return Ok(false);
+    };
+    if cycle.report.style.is_none() {
+        return Ok(false);
+    }
+    cycle.report.style = None;
+    located.repo.save_cycle(&cycle)?;
+    Ok(true)
+}
+
 /// Sets the publish rule of one target of a cycle (`targets.<target>.publish` of
-/// `cycle.yaml`) and nothing else, and returns the targets as they are written. The rules
+/// `cycle.yaml`) and nothing else, and returns the targets as they are written. `None` is
+/// "use the global setting": the key is removed from the file and the global rule of the
+/// preferences applies. The rules
 /// are the ones of ADR 0019: `github` covers the report, the issues and the status
 /// write-back, but no mode lets a status change go out without the user's approval and an
 /// explicit publication; the public-repository check applies to every mode.
 ///
 /// A cycle without `targets.github` gets one with the default folder and issues on. Discord
-/// needs a webhook reference, which only the cycle editor can add, so a cycle without a
-/// Discord target is refused (`no_target`). Nothing is written when the rule is already set.
+/// needs a webhook or bot reference and Notion a token and a database, which only the cycle
+/// editor can add, so a cycle without such a target is refused (`no_target`). Nothing is
+/// written when the rule is already set.
 pub fn set_target_rule(
     repos: &[CycleRepoSetting],
     cycle_id: &str,
     target: &str,
-    mode: PublishMode,
+    mode: Option<PublishMode>,
 ) -> IpcResult<TargetsDto> {
+    inbox_refuses(cycle_id, "publishing integrations")?;
     let located = locate_or_err(repos, cycle_id)?;
     let mut cycle = load_valid(&located)?;
     let changed = match target {
         "github" => {
-            let existed = cycle.targets.github.is_some();
-            let github = cycle
-                .targets
-                .github
-                .get_or_insert_with(GithubTarget::default);
-            let changed = !existed || github.publish != mode;
-            github.publish = mode;
-            changed
+            // Inheriting on a cycle that has no GitHub target needs no target: nothing to
+            // write, and the returned targets stay as they are.
+            if cycle.targets.github.is_none() && mode.is_none() {
+                false
+            } else {
+                let existed = cycle.targets.github.is_some();
+                let github = cycle
+                    .targets
+                    .github
+                    .get_or_insert_with(GithubTarget::default);
+                let changed = !existed || github.publish != mode;
+                github.publish = mode;
+                changed
+            }
         }
         "discord" => {
             let discord = cycle.targets.discord.as_mut().ok_or_else(|| {
                 IpcError::new(
                     "no_target",
-                    "this cycle has no Discord target: add one in the cycle settings first",
+                    "this project has no Discord target: add one in the project settings first",
                 )
             })?;
             let changed = discord.publish != mode;
             discord.publish = mode;
             changed
         }
+        "notion" => {
+            let notion = cycle.targets.notion.as_mut().ok_or_else(|| {
+                IpcError::new(
+                    "no_target",
+                    "this project has no Notion target: add one in the project settings first",
+                )
+            })?;
+            let changed = notion.publish != mode;
+            notion.publish = mode;
+            changed
+        }
         other => {
             return Err(IpcError::new(
                 "invalid",
-                format!("{other} is not a target with a publishing rule (github or discord)"),
+                format!(
+                    "{other} is not a target with a publishing rule (github, discord or notion)"
+                ),
             ))
         }
     };
@@ -884,6 +1557,102 @@ pub fn set_target_rule(
         located.repo.save_cycle(&cycle)?;
     }
     Ok(CycleDto::from(&cycle).targets)
+}
+
+/// Writes `targets.notion.data_source` and `targets.notion.properties` of a cycle and nothing
+/// else, returning the cycle's targets as saved. `data_source: None` (or blank) clears the
+/// data source choice. Rejects with `no_target` when the cycle has no Notion target.
+pub fn set_notion_mapping(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    data_source: Option<&str>,
+    properties: NotionPropertiesDto,
+) -> IpcResult<TargetsDto> {
+    inbox_refuses(cycle_id, "publishing integrations")?;
+    let located = locate_or_err(repos, cycle_id)?;
+    let mut cycle = load_valid(&located)?;
+    let notion = cycle.targets.notion.as_mut().ok_or_else(|| {
+        IpcError::new(
+            "no_target",
+            "this project has no Notion target: add one in the project settings first",
+        )
+    })?;
+    let next_ds = data_source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let next_props: NotionProperties = properties.into();
+    let changed = notion.data_source != next_ds || notion.properties != next_props;
+    notion.data_source = next_ds;
+    notion.properties = next_props;
+    let templates = located.repo.list_templates(&cycle.id)?;
+    let issues = cycle.validate(&templates);
+    if let Some(first) = issues.first() {
+        return Err(IpcError::new("cycle_invalid", first.to_string()));
+    }
+    if changed {
+        located.repo.save_cycle(&cycle)?;
+    }
+    Ok(CycleDto::from(&cycle).targets)
+}
+
+/// Writes `participants[].discord` of one participant and nothing else; `None` clears the
+/// mapping. Returns the cycle as saved.
+pub fn set_participant_discord(
+    repos: &[CycleRepoSetting],
+    cycle_id: &str,
+    participant_id: &str,
+    discord: Option<DiscordRefDto>,
+) -> IpcResult<CycleDto> {
+    let located = locate_or_err(repos, cycle_id)?;
+    let mut cycle = load_valid(&located)?;
+    let next = match discord {
+        None => None,
+        Some(d) => {
+            let user_id = d
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let role_id = d
+                .role_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if user_id.is_some() == role_id.is_some() {
+                return Err(IpcError::new(
+                    "invalid",
+                    "give exactly one of a Discord user id and a role id",
+                ));
+            }
+            let id = user_id.as_deref().or(role_id.as_deref()).unwrap_or("");
+            if !cycle_store::is_discord_id(id) {
+                return Err(IpcError::new(
+                    "invalid",
+                    format!("\"{id}\" is not a Discord id (digits only)"),
+                ));
+            }
+            Some(DiscordRef { user_id, role_id })
+        }
+    };
+    let person = cycle
+        .participants
+        .iter_mut()
+        .find(|p| p.id == participant_id)
+        .ok_or_else(|| IpcError::new("not_found", "this participant does not exist"))?;
+    let changed = person.discord != next;
+    person.discord = next;
+    let templates = located.repo.list_templates(&cycle.id)?;
+    let issues = cycle.validate(&templates);
+    if let Some(first) = issues.first() {
+        return Err(IpcError::new("cycle_invalid", first.to_string()));
+    }
+    if changed {
+        located.repo.save_cycle(&cycle)?;
+    }
+    Ok(CycleDto::from(&cycle))
 }
 
 /// Brings the stored participants of a cycle in line with its `cycle.yaml`. A cycle that is
@@ -957,6 +1726,10 @@ fn meeting_dirs_in(repo: &Repo, cycle: Option<&Cycle>, cycle_id: &str) -> Vec<Pa
 /// The meeting folders of a cycle in the registered repositories that exist: where earlier
 /// meetings of a cycle are kept besides the application's own drafts.
 pub fn previous_meeting_dirs(repos: &[CycleRepoSetting], cycle_id: &str) -> Vec<PathBuf> {
+    // The Inbox has no history: each meeting stands alone.
+    if cycle_store::is_inbox(cycle_id) {
+        return Vec::new();
+    }
     repos
         .iter()
         .filter_map(|setting| Repo::open(&setting.path).ok())
@@ -1020,6 +1793,8 @@ pub struct ReportChoice {
     pub meeting_type: Option<String>,
     /// `auto`, `pl` or `en`; absent means the cycle's setting.
     pub output_language: Option<String>,
+    /// `short`, `standard` or `detailed`; absent means the cycle's setting.
+    pub detail_level: Option<String>,
 }
 
 fn gate(message: impl Into<String>) -> IpcError {
@@ -1043,8 +1818,9 @@ pub fn resolve_choice(
             template: l.template.clone(),
             meeting_type: l.meeting_type.clone(),
             output_language: None,
+            detail_level: None,
         }),
-        _ => Err(gate("choose a cycle and a report mode before recording")),
+        _ => Err(gate("choose a project and a report mode before recording")),
     }
 }
 
@@ -1079,7 +1855,7 @@ pub fn validate_report(
     choice: &ReportChoice,
 ) -> IpcResult<ReportSettings> {
     if choice.cycle_id.trim().is_empty() {
-        return Err(gate("choose a cycle before recording"));
+        return Err(gate("choose a project before recording"));
     }
     let mode = parse_mode(&choice.mode)?;
     let language = match choice.output_language.as_deref() {
@@ -1087,8 +1863,13 @@ pub fn validate_report(
         Some(l @ ("auto" | "pl" | "en")) => Some(l.to_string()),
         Some(other) => return Err(gate(format!("unknown output language {other:?}"))),
     };
+    let detail_level = match choice.detail_level.as_deref() {
+        None => None,
+        Some(d @ ("short" | "standard" | "detailed")) => Some(d.to_string()),
+        Some(other) => return Err(gate(format!("unknown detail level {other:?}"))),
+    };
     let located = locate(repos, &choice.cycle_id)?
-        .ok_or_else(|| gate(format!("the cycle {} does not exist", choice.cycle_id)))?;
+        .ok_or_else(|| gate(format!("the project {} does not exist", choice.cycle_id)))?;
     let cycle = load_valid(&located).map_err(|e| gate(e.message))?;
     let templates = located.repo.list_templates(&cycle.id)?;
     let has = |name: &str| templates.iter().any(|t| t == name);
@@ -1096,7 +1877,7 @@ pub fn validate_report(
     let mut template = choice.template.clone().filter(|t| !t.is_empty());
     if let Some(t) = &template {
         if !has(t) {
-            return Err(gate(format!("the cycle has no template named {t:?}")));
+            return Err(gate(format!("the project has no template named {t:?}")));
         }
     }
     let mut meeting_type = None;
@@ -1106,7 +1887,7 @@ pub fn validate_report(
                 .clone()
                 .unwrap_or_else(|| cycle.report.default_template.clone());
             if !has(&name) {
-                return Err(gate(format!("the cycle has no template named {name:?}")));
+                return Err(gate(format!("the project has no template named {name:?}")));
             }
             template = Some(name);
         }
@@ -1118,7 +1899,7 @@ pub fn validate_report(
                 .ok_or_else(|| gate("choose the meeting type for the by-type report"))?;
             if !cycle.report.by_type.contains_key(&kind) {
                 return Err(gate(format!(
-                    "the cycle does not define the meeting type {kind:?}"
+                    "the project does not define the meeting type {kind:?}"
                 )));
             }
             // The meeting type picks the template.
@@ -1133,6 +1914,7 @@ pub fn validate_report(
         report_template: template,
         meeting_type,
         output_language: language,
+        detail_level,
     })
 }
 
@@ -1174,6 +1956,7 @@ pub struct ReportDefaults {
     pub default_template: String,
     pub default_meeting_type: Option<String>,
     pub output_language: LanguageSetting,
+    pub detail_level: cycle_store::DetailLevel,
     pub templates: Vec<TemplateSummaryDto>,
     pub meeting_types: Vec<MeetingTypeDto>,
     /// The last choice, when it was made for this cycle.
@@ -1193,6 +1976,7 @@ pub fn report_defaults(
         default_template: cycle.report.default_template.clone(),
         default_meeting_type: cycle.report.by_type.keys().next().cloned(),
         output_language: cycle.languages.output,
+        detail_level: cycle.report.detail_level,
         templates: template_summaries(&located.repo, &cycle.id)?,
         meeting_types: cycle
             .report
@@ -1224,6 +2008,7 @@ pub fn load_cycle_data(
     };
     if pull_first && located.setting.kind == RepoKind::Clone {
         log_pull(cycle_id, located.repo.pull_rebase());
+        invalidate_cycle_names_cache();
     }
     // The pull may have changed the files: read them afresh.
     let repo = &located.repo;
@@ -1350,6 +2135,8 @@ pub fn add_local_repo(settings: &mut Settings, path: &str) -> IpcResult<CycleRep
             "choose the folder of the repository",
         ));
     }
+    crate::setup::check_local_folder("Repository folder", path)
+        .map_err(|p| IpcError::new("invalid", p.message))?;
     let repo =
         Repo::open(path).map_err(|_| IpcError::new("invalid", "this folder does not exist"))?;
     let canonical = repo.root().to_string_lossy().into_owned();
@@ -1419,7 +2206,7 @@ fn log_pull(cycle_id: &str, result: cycle_store::Result<cycle_store::PullReport>
             cycle_store::PullOutcome::SkippedDirty => {
                 tracing::info!(
                     cycle = cycle_id,
-                    "cycle edits are not committed: not pulling, using the local state"
+                    "project edits are not committed: not pulling, using the local state"
                 );
             }
             other => {
@@ -1474,6 +2261,7 @@ pub fn pull_for_briefing(
     if let Ok(Some(found)) = locate(repos, cycle_id) {
         if found.setting.kind == RepoKind::Clone {
             log_pull(cycle_id, found.repo.pull_rebase());
+            invalidate_cycle_names_cache();
         }
         // The state of the cycle's issues: what was closed since the last meeting is done.
         if let Some(list) = crate::issue_sync::refresh_cycle_issues(
@@ -1505,7 +2293,9 @@ pub fn pull_for_briefing(
 pub fn pull_repo(setting: &CycleRepoSetting) -> IpcResult<PullResult> {
     let repo = Repo::open(&setting.path)
         .map_err(|_| IpcError::new("not_found", "the folder of this repository is missing"))?;
-    let report = repo.pull_rebase()?;
+    let pulled = repo.pull_rebase();
+    invalidate_cycle_names_cache();
+    let report = pulled?;
     let (outcome, error) = match report.outcome {
         cycle_store::PullOutcome::Updated => ("updated", None),
         cycle_store::PullOutcome::UpToDate => ("upToDate", None),
@@ -1514,7 +2304,7 @@ pub fn pull_repo(setting: &CycleRepoSetting) -> IpcResult<PullResult> {
         cycle_store::PullOutcome::SkippedDirty => {
             return Err(IpcError::new(
                 "repo_dirty",
-                "the cycle edits in this repository are not committed yet, so it was not updated; commit or discard them (for example in your Git client) and pull again",
+                "the project edits in this repository are not committed yet, so it was not updated; commit or discard them (for example in your Git client) and pull again",
             ));
         }
     };
@@ -1536,6 +2326,33 @@ pub fn participant_slug(name: &str, taken: &[String]) -> String {
 /// Finds a stored participant by its row id.
 pub fn find_participant(store: &Store, id: &str) -> IpcResult<Option<ParticipantInfo>> {
     Ok(store.list_participants()?.into_iter().find(|p| p.id == id))
+}
+
+/// Splits compound person names like `"Aleks i Paulina"` or `"Aleks, Paulina"` into
+/// separate participant names. Single full names like `"Aleksandra Kowalska"` stay intact.
+pub fn split_participant_names(raw: &str) -> Vec<String> {
+    cycle_store::draft::split_person_names(raw)
+}
+
+/// Adds one or more people (splitting compound names like `"Aleks i Paulina"`) to a cycle
+/// in `cycle.yaml` and in the store. Existing people with the same name are reused.
+pub fn add_cycle_participants(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    cycle_id: &str,
+    raw_name: &str,
+) -> IpcResult<Vec<ParticipantInfo>> {
+    let names = split_participant_names(raw_name);
+    if names.is_empty() {
+        return Ok(vec![add_cycle_participant(
+            repos, store, cycle_id, raw_name,
+        )?]);
+    }
+    let mut added = Vec::with_capacity(names.len());
+    for name in names {
+        added.push(add_cycle_participant(repos, store, cycle_id, &name)?);
+    }
+    Ok(added)
 }
 
 /// Adds a person to a cycle: into `cycle.yaml` (through `cycle-store`, validated) and into
@@ -1571,72 +2388,597 @@ pub fn add_cycle_participant(
         }
     };
     store.sync_cycle_participants(cycle_id, &participant_pairs(&cycle))?;
-    let key = store::cycle_participant_key(cycle_id, &id);
-    find_participant(store, &key)?
+    store
+        .participants_for_cycle(cycle_id)?
+        .into_iter()
+        .find(|p| p.cycle_participant_id.as_deref() == Some(id.as_str()))
         .ok_or_else(|| IpcError::new("internal", "the participant was not stored"))
 }
 
-/// Renames a person of a cycle in `cycle.yaml` and in the store. `duplicate` when another
-/// participant of the cycle already has the name.
-pub fn rename_cycle_participant(
+/// Links an existing participant (global or from another project) into `cycle_id`, adding
+/// them to `cycle.yaml` when a repo is configured and recording the link in `project_people`.
+pub fn add_existing_participant_to_cycle(
     repos: &[CycleRepoSetting],
     store: &Store,
-    info: &ParticipantInfo,
-    name: &str,
-) -> IpcResult<()> {
-    let (cycle_id, id) = cycle_and_id(info)?;
-    let name = name.trim();
-    let located = locate_or_err(repos, cycle_id)?;
-    let mut cycle = load_valid(&located)?;
-    if cycle
-        .participants
+    cycle_id: &str,
+    participant_id: &str,
+) -> IpcResult<ParticipantInfo> {
+    let participant = store
+        .get_participant(participant_id)?
+        .ok_or_else(|| IpcError::new("not_found", "participant not found"))?;
+    let in_cycle = store.participants_for_cycle(cycle_id)?;
+    if let Some(existing) = in_cycle.iter().find(|p| p.id == participant_id) {
+        return Ok(existing.clone());
+    }
+    if in_cycle
         .iter()
-        .any(|p| p.id != id && same_name(&p.name, name))
+        .any(|p| same_name(&p.name, &participant.name))
     {
         return Err(IpcError::new(
             "duplicate",
             "a participant with this name already exists",
         ));
     }
-    let person = cycle
-        .participants
-        .iter_mut()
-        .find(|p| p.id == id)
-        .ok_or_else(|| IpcError::new("not_found", "participant not found"))?;
-    person.name = name.to_string();
-    located.repo.save_cycle(&cycle)?;
-    store.sync_cycle_participants(cycle_id, &participant_pairs(&cycle))?;
+    let slug = if let Some(located) = locate(repos, cycle_id)? {
+        let mut cycle = load_valid(&located)?;
+        if let Some(found) = cycle
+            .participants
+            .iter()
+            .find(|p| same_name(&p.name, &participant.name))
+        {
+            if in_cycle
+                .iter()
+                .any(|p| p.cycle_participant_id.as_deref() == Some(found.id.as_str()))
+            {
+                return Err(IpcError::new(
+                    "duplicate",
+                    "a participant with this name already exists",
+                ));
+            }
+            found.id.clone()
+        } else {
+            let mut taken: Vec<String> = cycle.participants.iter().map(|p| p.id.clone()).collect();
+            for p in &in_cycle {
+                if let Some(s) = &p.cycle_participant_id {
+                    if !taken.contains(s) {
+                        taken.push(s.clone());
+                    }
+                }
+            }
+            let id = participant_slug(&participant.name, &taken);
+            cycle.participants.push(Participant {
+                id: id.clone(),
+                name: participant.name.clone(),
+                github: None,
+                discord: None,
+            });
+            located.repo.save_cycle(&cycle)?;
+            id
+        }
+    } else {
+        let taken: Vec<String> = in_cycle
+            .into_iter()
+            .filter_map(|p| p.cycle_participant_id)
+            .collect();
+        participant_slug(&participant.name, &taken)
+    };
+    store.add_participant_to_project(participant_id, cycle_id, Some(&slug), queue::now_ms())?;
+    store
+        .participants_for_cycle(cycle_id)?
+        .into_iter()
+        .find(|p| p.id == participant_id)
+        .ok_or_else(|| IpcError::new("internal", "the participant was not linked"))
+}
+
+/// Renames a participant across every project/cycle they belong to (updating every `cycle.yaml`
+/// and the store). Validates all projects for duplicate names before writing any file.
+/// Returns `duplicate` when another participant in any of those cycles already has the name,
+/// or `invalid` when the participant belongs to no cycle.
+pub fn rename_cycle_participant(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    info: &ParticipantInfo,
+    name: &str,
+) -> IpcResult<()> {
+    let name = name.trim();
+    let mut cycle_ids = info.projects.clone();
+    if let Some(cid) = info.cycle_id.as_deref() {
+        if !cycle_ids.iter().any(|c| c == cid) {
+            cycle_ids.push(cid.to_string());
+        }
+    }
+    if cycle_ids.is_empty() {
+        return Err(IpcError::new(
+            "invalid",
+            "this participant does not belong to a project",
+        ));
+    }
+
+    let mut pending_saves: Vec<(Repo, Cycle)> = Vec::new();
+    for cid in &cycle_ids {
+        let members = store.participants_for_cycle(cid)?;
+        if members
+            .iter()
+            .any(|p| p.id != info.id && same_name(&p.name, name))
+        {
+            return Err(IpcError::new(
+                "duplicate",
+                "a participant with this name already exists",
+            ));
+        }
+        let slug = members
+            .iter()
+            .find(|p| p.id == info.id)
+            .and_then(|p| p.cycle_participant_id.clone());
+        if let Some(located) = locate(repos, cid)? {
+            let mut cycle = load_valid(&located)?;
+            let target_idx = slug
+                .as_deref()
+                .and_then(|s| cycle.participants.iter().position(|p| p.id == s))
+                .or_else(|| {
+                    cycle
+                        .participants
+                        .iter()
+                        .position(|p| same_name(&p.name, &info.name))
+                });
+            if cycle
+                .participants
+                .iter()
+                .enumerate()
+                .any(|(i, p)| Some(i) != target_idx && same_name(&p.name, name))
+            {
+                return Err(IpcError::new(
+                    "duplicate",
+                    "a participant with this name already exists",
+                ));
+            }
+            if let Some(idx) = target_idx {
+                if cycle.participants[idx].name != name {
+                    cycle.participants[idx].name = name.to_string();
+                    pending_saves.push((located.repo, cycle));
+                }
+            }
+        }
+    }
+
+    for (repo, cycle) in pending_saves {
+        repo.save_cycle(&cycle)?;
+    }
+    if !store.rename_participant(&info.id, name)? {
+        return Err(IpcError::new("not_found", "participant not found"));
+    }
     Ok(())
 }
 
-/// Removes a person from `cycle.yaml` and deletes the stored participant with the voice
-/// profile.
+/// Validates and prepares `cycle.yaml` updates for all projects owned by `drop_id` when merging
+/// `drop_id` into `keep_id`, so `drop_id`'s entries carry `keep_name` and a subsequent
+/// `sync_cycle` does not overwrite `keep_id` with a stale name.
+#[cfg(test)]
+pub fn prepare_merge_cycle_updates(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    keep_id: &str,
+    keep_name: &str,
+    drop_info: &ParticipantInfo,
+) -> IpcResult<Vec<(Repo, Cycle)>> {
+    let mut drop_cycles = drop_info.projects.clone();
+    if let Some(cid) = drop_info.cycle_id.as_deref() {
+        if !drop_cycles.iter().any(|c| c == cid) {
+            drop_cycles.push(cid.to_string());
+        }
+    }
+    let mut updates: Vec<(Repo, Cycle)> = Vec::new();
+    for cid in &drop_cycles {
+        let members = store.participants_for_cycle(cid)?;
+        if members
+            .iter()
+            .any(|p| p.id != drop_info.id && p.id != keep_id && same_name(&p.name, keep_name))
+        {
+            return Err(IpcError::new(
+                "duplicate",
+                "a participant with this name already exists",
+            ));
+        }
+        let slug = members
+            .iter()
+            .find(|p| p.id == drop_info.id)
+            .and_then(|p| p.cycle_participant_id.clone());
+        if let Some(located) = locate(repos, cid)? {
+            let mut cycle = load_valid(&located)?;
+            let target_idx = slug
+                .as_deref()
+                .and_then(|s| cycle.participants.iter().position(|p| p.id == s))
+                .or_else(|| {
+                    cycle
+                        .participants
+                        .iter()
+                        .position(|p| same_name(&p.name, &drop_info.name))
+                });
+            if let Some(idx) = target_idx {
+                if cycle
+                    .participants
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| i != idx && same_name(&p.name, keep_name))
+                {
+                    return Err(IpcError::new(
+                        "duplicate",
+                        "a participant with this name already exists",
+                    ));
+                }
+                if cycle.participants[idx].name != keep_name {
+                    cycle.participants[idx].name = keep_name.to_string();
+                    updates.push((located.repo, cycle));
+                }
+            }
+        }
+    }
+    Ok(updates)
+}
+
+/// Removes a person from `cycle.yaml` and unlinks them from the project in `project_people`,
+/// keeping their global voice profile and samples intact. Handles legacy rows whose
+/// `cycle_participant_id` is `None`.
 pub fn delete_cycle_participant(
     repos: &[CycleRepoSetting],
     store: &Store,
     info: &ParticipantInfo,
 ) -> IpcResult<()> {
-    let (cycle_id, id) = cycle_and_id(info)?;
-    if let Some(located) = locate(repos, cycle_id)? {
-        let mut cycle = load_valid(&located)?;
-        let before = cycle.participants.len();
-        cycle.participants.retain(|p| p.id != id);
-        if cycle.participants.len() != before {
-            located.repo.save_cycle(&cycle)?;
+    let cycle_id = info
+        .cycle_id
+        .as_deref()
+        .ok_or_else(|| IpcError::new("invalid", "this participant does not belong to a project"))?;
+    if let Some(id) = info.cycle_participant_id.as_deref() {
+        if let Some(located) = locate(repos, cycle_id)? {
+            let mut cycle = load_valid(&located)?;
+            let before = cycle.participants.len();
+            cycle.participants.retain(|p| p.id != id);
+            if cycle.participants.len() != before {
+                located.repo.save_cycle(&cycle)?;
+            }
         }
     }
-    store.delete_participant(&info.id)?;
+    store.remove_participant_from_project(&info.id, cycle_id)?;
     Ok(())
 }
 
-fn cycle_and_id(info: &ParticipantInfo) -> IpcResult<(&str, &str)> {
-    match (info.cycle_id.as_deref(), info.cycle_participant_id()) {
-        (Some(c), Some(id)) => Ok((c, id)),
-        _ => Err(IpcError::new(
-            "invalid",
-            "this participant does not belong to a cycle",
-        )),
+/// Removes the `\\?\` prefix that `fs::canonicalize` adds on Windows, which the Shell API
+/// does not accept, but only from a local drive path (`\\?\C:\...`, any letter case, with a
+/// separator after the drive). `\\?\UNC\...`, `\\?\Volume{...}\...`, `\\?\C:foo` and
+/// everything else is returned unchanged. Works on path components, not on lossy text.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    if let (Some(Component::Prefix(p)), Some(Component::RootDir)) =
+        (comps.next(), comps.clone().next())
+    {
+        if let Prefix::VerbatimDisk(letter) = p.kind() {
+            let mut out = PathBuf::from(format!("{}:\\", letter as char));
+            for c in comps.skip(1) {
+                out.push(c);
+            }
+            return out;
+        }
     }
+    path.to_path_buf()
+}
+
+/// Whether the path is an ordinary local drive path (`C:\...`, after `strip_verbatim_prefix`).
+#[cfg(not(windows))]
+pub fn is_local_drive_path(_path: &Path) -> bool {
+    // Drive letters and network shares are a Windows notion: any absolute path is local.
+    true
+}
+
+/// Whether the path is an ordinary local drive path (`C:\...`, after `strip_verbatim_prefix`).
+#[cfg(windows)]
+pub fn is_local_drive_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let stripped = strip_verbatim_prefix(path);
+    let mut comps = stripped.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Prefix(p)), Some(Component::RootDir)) if matches!(p.kind(), Prefix::Disk(_))
+    )
+}
+
+/// Moves a local directory to the Windows Recycle Bin. It never deletes for good silently:
+/// when the Recycle Bin cannot take the folder (disabled, too big, a network share) Windows
+/// asks the user, and a refusal or any failure is returned as an error.
+#[cfg(windows)]
+pub fn move_to_recycle_bin(path: &Path) -> IpcResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+
+    if !path.exists() {
+        return Ok(());
+    }
+    if !is_local_drive_path(path) {
+        return Err(IpcError::new(
+            "io",
+            format!(
+                "{} is not on a local drive and cannot be moved to the Recycle Bin; remove it by hand",
+                path.display()
+            ),
+        ));
+    }
+    let path = strip_verbatim_prefix(path);
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: Default::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        // `FOF_WANTNUKEWARNING` keeps the permanent-delete confirmation alive even with
+        // `FOF_NOCONFIRMATION`: nothing is destroyed without the user agreeing.
+        fFlags: (FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_SILENT
+            | FOF_NOERRORUI
+            | FOF_WANTNUKEWARNING)
+            .0 as u16,
+        fAnyOperationsAborted: false.into(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.fAnyOperationsAborted.as_bool() {
+        return Err(IpcError::new(
+            "io",
+            format!(
+                "could not move {} to the Recycle Bin (code {rc}); the folder was left in place",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn move_to_recycle_bin(path: &Path) -> IpcResult<()> {
+    if path.exists() {
+        std::fs::remove_dir_all(path).map_err(|e| {
+            IpcError::new("io", format!("could not remove {}: {e}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether the entry at `path` is a symlink or a Windows junction / reparse point.
+fn is_link(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks that `target` may be moved to the Recycle Bin: an absolute path to an existing
+/// directory strictly inside the application data folder, on a local drive, reached without
+/// a link (every folder from the data folder down is checked, a trailing separator is
+/// ignored). Folders the user chose (outside the data folder) are never removed by the
+/// application. Call it before changing anything.
+pub fn managed_delete_target(data_dir: &Path, target: &Path) -> IpcResult<PathBuf> {
+    let refuse = |why: &str| {
+        IpcError::new(
+            "invalid",
+            format!(
+                "the folder {} will not be removed by the application: {why}. Remove it by hand if you want it gone",
+                target.display()
+            ),
+        )
+    };
+    if !target.is_absolute() {
+        return Err(refuse("the path is not absolute"));
+    }
+    let data = std::fs::canonicalize(data_dir)
+        .map_err(|e| IpcError::new("io", format!("cannot resolve the data folder: {e}")))?;
+    // `components()` drops a trailing separator and `.` parts.
+    let normal: PathBuf = target.components().collect();
+    let real = std::fs::canonicalize(&normal)
+        .map_err(|e| IpcError::new("io", format!("cannot resolve {}: {e}", target.display())))?;
+    if !real.is_dir() {
+        return Err(refuse("it is not a folder"));
+    }
+    if real == data || !real.starts_with(&data) {
+        return Err(refuse("it is outside the application data folder"));
+    }
+    if !is_local_drive_path(&real) {
+        return Err(refuse("it is not on a local drive"));
+    }
+    // No link on the way: walk up from the target until the data folder.
+    let data_lexical: PathBuf = data_dir.components().collect();
+    let mut cur: Option<&Path> = Some(&normal);
+    let mut reached = false;
+    while let Some(dir) = cur {
+        // A link is refused first, also one that points back into the data folder; only
+        // the data folder as the caller spelled it may itself be a link.
+        if dir != data_lexical && is_link(dir) {
+            return Err(refuse("it is, or lies behind, a link or junction"));
+        }
+        if std::fs::canonicalize(dir).is_ok_and(|c| c == data) {
+            reached = true;
+            break;
+        }
+        cur = dir.parent();
+    }
+    if !reached {
+        // An alias of the data folder (a substituted drive, say): cannot be proven safe.
+        return Err(refuse("its path does not lead through the data folder"));
+    }
+    Ok(real)
+}
+
+/// Returns `true` when `active_meeting_id` belongs to `cycle_id`.
+pub(crate) fn is_recording_project(
+    store: &Store,
+    active_meeting_id: Option<&str>,
+    cycle_id: &str,
+) -> store::Result<bool> {
+    let Some(id) = active_meeting_id else {
+        return Ok(false);
+    };
+    Ok(store
+        .get_report_settings(id)?
+        .is_some_and(|r| r.cycle_id.as_deref() == Some(cycle_id)))
+}
+
+/// Refuses to delete a project while something still works on it: a recording, a queued or
+/// running job of one of its meetings, or an outbox operation that is not finished.
+pub fn ensure_project_idle(store: &Store, cycle_id: &str, recording: bool) -> IpcResult<()> {
+    use store::MeetingState;
+    if recording {
+        return Err(IpcError::new("busy", "Stop the recording first"));
+    }
+    for m in store.list_meetings_by_cycle(cycle_id)? {
+        if m.state == MeetingState::Recording {
+            return Err(IpcError::new("busy", "Stop the recording first"));
+        }
+        // Read from the store itself, so the answer holds while the caller keeps it locked.
+        let job_active = store
+            .get_job(&m.id)?
+            .is_some_and(|job| matches!(queue::next_step(&job), queue::Next::Run { .. }));
+        if job_active {
+            return Err(IpcError::new(
+                "busy",
+                "a meeting of this project is being processed; wait for it to finish",
+            ));
+        }
+        let sending = store
+            .list_ops(Some(&m.id))?
+            .iter()
+            .any(|o| matches!(o.state, store::OpState::Queued | store::OpState::Running));
+        if sending {
+            return Err(IpcError::new(
+                "busy",
+                "a meeting of this project is being published; wait for the outbox or cancel it",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Removes a project from the database and `settings.cycle_repos`, optionally deleting its
+/// meetings. Never touches any GitHub repo. Returns the folder the caller must move to the
+/// Recycle Bin (with [`move_to_recycle_bin`], outside any lock) once this succeeded: the
+/// folder is the last thing to go, so a failure earlier loses nothing.
+#[cfg(test)]
+pub fn delete_project(
+    settings: &mut Settings,
+    store: &Store,
+    recordings_root: Option<&Path>,
+    data_dir: &Path,
+    cycle_id: &str,
+    delete_meetings: bool,
+    delete_folder: bool,
+) -> IpcResult<Option<PathBuf>> {
+    let folder = plan_project_deletion(settings, data_dir, cycle_id, delete_folder)?;
+    finish_project_deletion(store, recordings_root, cycle_id, delete_meetings)?;
+    Ok(folder)
+}
+
+/// First half of the deletion: validates everything that can refuse (the repository can be
+/// read, the folder may be removed) and then changes `settings` only. The caller saves the
+/// settings before [`finish_project_deletion`], so a failing save happens before anything
+/// irreversible. Returns the folder to move to the Recycle Bin at the very end.
+pub fn plan_project_deletion(
+    settings: &mut Settings,
+    data_dir: &Path,
+    cycle_id: &str,
+    delete_folder: bool,
+) -> IpcResult<Option<PathBuf>> {
+    if cycle_id.trim().is_empty() {
+        return Err(IpcError::new("invalid", "project id cannot be empty"));
+    }
+    if cycle_store::is_inbox(cycle_id) {
+        return Err(IpcError::new(
+            "inbox",
+            format!(
+                "the {} project cannot be deleted; you can rename it",
+                cycle_store::INBOX_NAME
+            ),
+        ));
+    }
+    let mut folder: Option<PathBuf> = None;
+    if let Some(located) = locate(&settings.cycle_repos, cycle_id)? {
+        // A root whose cycles cannot be listed is not known to be empty: never remove it.
+        let others = located
+            .repo
+            .list_cycles()
+            .map_err(|e| {
+                IpcError::new(
+                    "io",
+                    format!("cannot read the project repository, nothing was deleted: {e}"),
+                )
+            })?
+            .into_iter()
+            .filter(|c| c.dir_name != cycle_id)
+            .count();
+        if others == 0 {
+            let root = located.repo.root().to_path_buf();
+            if delete_folder && root.exists() {
+                folder = Some(managed_delete_target(data_dir, &root)?);
+            }
+            let repo_id = located.setting.id.clone();
+            settings.cycle_repos.retain(|r| r.id != repo_id);
+        } else if delete_folder {
+            let cycle_dir = located.repo.cycle_dir(cycle_id)?;
+            if cycle_dir.exists() {
+                folder = Some(managed_delete_target(data_dir, &cycle_dir)?);
+            }
+        }
+    }
+    if settings
+        .last_report
+        .as_ref()
+        .is_some_and(|l| l.cycle_id == cycle_id)
+    {
+        settings.last_report = None;
+    }
+    Ok(folder)
+}
+
+/// Second half: removes the clips and the database records of the project.
+pub fn finish_project_deletion(
+    store: &Store,
+    recordings_root: Option<&Path>,
+    cycle_id: &str,
+    delete_meetings: bool,
+) -> IpcResult<()> {
+    if delete_meetings {
+        if let Some(root) = recordings_root {
+            for m in store.list_meetings_by_cycle(cycle_id)? {
+                if let Err(e) = queue::voices::remove_clip_files(store, &m.id, root) {
+                    tracing::warn!(error = %e, meeting = %m.id, "could not remove voice clips");
+                }
+            }
+        }
+    }
+    store.delete_cycle_data(cycle_id, delete_meetings)?;
+    // The hidden memory of the project goes with it, only once the deletion succeeded.
+    if let Some(root) = recordings_root {
+        if let Err(e) = cycle_store::memory::remove(root, cycle_id) {
+            tracing::warn!(error = %e, "could not remove the project memory");
+        }
+    }
+    invalidate_cycle_names_cache();
+    Ok(())
 }
 
 // ----- tests -------------------------------------------------------------------------------
@@ -1764,7 +3106,14 @@ pub(crate) mod tests {
             .join("cycles")
             .join("NOMAD");
         assert!(root.join("cycle.yaml").is_file());
-        assert!(root.join("topics.yaml").is_file());
+        assert!(lab
+            .dir
+            .path()
+            .join(DEFAULT_REPO_DIR)
+            .join("meetings")
+            .join("NOMAD")
+            .join("topics.yaml")
+            .is_file());
         assert!(root.join("templates").join("default.md").is_file());
 
         let list = list_cycles(lab.repos());
@@ -1791,51 +3140,89 @@ pub(crate) mod tests {
         assert!(!before.contains("targets"), "a new cycle has no targets");
 
         // GitHub: the target is created with the default folder, then only the rule changes.
-        let t = set_target_rule(lab.repos(), "NOMAD", "github", PublishMode::Auto).unwrap();
+        let t = set_target_rule(lab.repos(), "NOMAD", "github", Some(PublishMode::Auto)).unwrap();
         let github = t.github.unwrap();
         assert_eq!(
             (github.publish, github.path.as_str(), github.issues),
-            (PublishMode::Auto, "meetings", true)
+            (Some(PublishMode::Auto), "meetings", true)
         );
         let written = repo.load_cycle("NOMAD").unwrap();
-        assert_eq!(written.targets.github.unwrap().publish, PublishMode::Auto);
-        let t = set_target_rule(lab.repos(), "NOMAD", "github", PublishMode::Off).unwrap();
-        assert_eq!(t.github.unwrap().publish, PublishMode::Off);
+        assert_eq!(
+            written.targets.github.unwrap().publish,
+            Some(PublishMode::Auto)
+        );
+        let t = set_target_rule(lab.repos(), "NOMAD", "github", Some(PublishMode::Off)).unwrap();
+        assert_eq!(t.github.unwrap().publish, Some(PublishMode::Off));
         // Setting the value it already has writes nothing.
         let text = yaml(&repo);
-        set_target_rule(lab.repos(), "NOMAD", "github", PublishMode::Off).unwrap();
+        set_target_rule(lab.repos(), "NOMAD", "github", Some(PublishMode::Off)).unwrap();
         assert_eq!(yaml(&repo), text);
 
         // Discord needs a target with a webhook reference.
-        let e = set_target_rule(lab.repos(), "NOMAD", "discord", PublishMode::Auto).unwrap_err();
+        let e =
+            set_target_rule(lab.repos(), "NOMAD", "discord", Some(PublishMode::Auto)).unwrap_err();
         assert_eq!(e.code, "no_target");
         let mut cycle = repo.load_cycle("NOMAD").unwrap();
         cycle.targets.discord = Some(DiscordTarget {
-            webhook: "cred:discord/nomad".into(),
-            publish: PublishMode::OnApproval,
+            webhook: Some("cred:discord/nomad".into()),
+            bot: None,
+            publish: Some(PublishMode::OnApproval),
             template: Some("short".into()),
         });
         repo.save_cycle(&cycle).unwrap();
-        let t = set_target_rule(lab.repos(), "NOMAD", "discord", PublishMode::Auto).unwrap();
+        let t = set_target_rule(lab.repos(), "NOMAD", "discord", Some(PublishMode::Auto)).unwrap();
         let discord = t.discord.unwrap();
-        assert_eq!(discord.publish, PublishMode::Auto);
+        assert_eq!(discord.publish, Some(PublishMode::Auto));
         assert_eq!(
-            discord.webhook, "cred:discord/nomad",
+            discord.webhook.as_deref(),
+            Some("cred:discord/nomad"),
             "the reference is kept"
         );
         assert_eq!(discord.template.as_deref(), Some("short"));
 
-        // The rest of the file is as it was, and the other target kept its rule.
+        // Notion needs a target with a token and a database.
+        let e =
+            set_target_rule(lab.repos(), "NOMAD", "notion", Some(PublishMode::Auto)).unwrap_err();
+        assert_eq!(e.code, "no_target");
+        let mut cycle = repo.load_cycle("NOMAD").unwrap();
+        cycle.targets.notion = Some(NotionTarget {
+            token: "cred:notion/nomad".into(),
+            database: "0123456789abcdef0123456789abcdef".into(),
+            data_source: None,
+            publish: Some(PublishMode::OnApproval),
+            properties: NotionProperties::default(),
+        });
+        repo.save_cycle(&cycle).unwrap();
+        let t = set_target_rule(lab.repos(), "NOMAD", "notion", Some(PublishMode::Off)).unwrap();
+        let notion = t.notion.unwrap();
+        assert_eq!(notion.publish, Some(PublishMode::Off));
+        assert_eq!(notion.token, "cred:notion/nomad", "the reference is kept");
+        assert_eq!(notion.properties, NotionPropertiesDto::default());
+        let text = yaml(&repo);
+        set_target_rule(lab.repos(), "NOMAD", "notion", Some(PublishMode::Off)).unwrap();
+        assert_eq!(yaml(&repo), text, "the same rule writes nothing");
+
+        // The rest of the file is as it was, and the other targets kept their rules.
         let after = repo.load_cycle("NOMAD").unwrap();
-        assert_eq!(after.targets.github.unwrap().publish, PublishMode::Off);
+        assert_eq!(
+            after.targets.github.unwrap().publish,
+            Some(PublishMode::Off)
+        );
+        assert_eq!(
+            after.targets.discord.unwrap().publish,
+            Some(PublishMode::Auto),
+            "a Notion rule leaves Discord alone"
+        );
         assert_eq!(after.name, "Nomad rover");
 
         // Other targets and unknown cycles are refused.
-        for bad in ["notion", "", "Github", "slack"] {
-            let e = set_target_rule(lab.repos(), "NOMAD", bad, PublishMode::Auto).unwrap_err();
+        for bad in ["", "Github", "slack"] {
+            let e =
+                set_target_rule(lab.repos(), "NOMAD", bad, Some(PublishMode::Auto)).unwrap_err();
             assert_eq!(e.code, "invalid", "{bad:?}");
         }
-        let e = set_target_rule(lab.repos(), "GHOST", "github", PublishMode::Auto).unwrap_err();
+        let e =
+            set_target_rule(lab.repos(), "GHOST", "github", Some(PublishMode::Auto)).unwrap_err();
         assert_eq!(e.code, "not_found");
     }
 
@@ -1854,9 +3241,37 @@ targets:
         )
         .unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
-        let e = set_target_rule(lab.repos(), "NOMAD", "github", PublishMode::Auto).unwrap_err();
+        let e =
+            set_target_rule(lab.repos(), "NOMAD", "github", Some(PublishMode::Auto)).unwrap_err();
         assert_eq!(e.code, "cycle_invalid");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn inheriting_removes_the_rule_from_cycle_yaml_and_is_the_new_cycles_default() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let repo = lab.repo();
+        let yaml = |repo: &Repo| {
+            std::fs::read_to_string(repo.cycle_dir("NOMAD").unwrap().join("cycle.yaml")).unwrap()
+        };
+        // Inheriting on a cycle without a GitHub target writes nothing.
+        let before = yaml(&repo);
+        let t = set_target_rule(lab.repos(), "NOMAD", "github", None).unwrap();
+        assert!(t.github.is_none(), "no target is invented");
+        assert_eq!(yaml(&repo), before);
+        // An explicit rule is written, inheriting removes the key again.
+        set_target_rule(lab.repos(), "NOMAD", "github", Some(PublishMode::Auto)).unwrap();
+        assert!(yaml(&repo).contains("publish: auto"));
+        let t = set_target_rule(lab.repos(), "NOMAD", "github", None).unwrap();
+        assert_eq!(t.github.unwrap().publish, None);
+        assert!(!yaml(&repo).contains("publish"), "{}", yaml(&repo));
+        // The UI form round trip keeps the absence: no key in, no key out.
+        let json =
+            serde_json::to_string(&CycleDto::from(&repo.load_cycle("NOMAD").unwrap())).unwrap();
+        assert!(!json.contains("\"publish\""), "{json}");
+        let back: CycleDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(Cycle::from(back).targets.github.unwrap().publish, None);
     }
 
     #[test]
@@ -1900,8 +3315,9 @@ targets:
         }];
         dto.report.by_type.insert("budget".into(), "default".into());
         dto.targets.discord = Some(DiscordTargetDto {
-            webhook: "cred:discord/nomad".into(),
-            publish: PublishMode::OnApproval,
+            webhook: Some("cred:discord/nomad".into()),
+            bot: None,
+            publish: Some(PublishMode::OnApproval),
             template: None,
         });
         let r = save_cycle(lab.repos(), &lab.store, dto.clone()).unwrap();
@@ -1926,6 +3342,77 @@ targets:
         )
         .unwrap();
         assert!(yaml.contains("cred:discord/nomad"));
+    }
+
+    #[test]
+    fn the_bot_and_notion_targets_round_trip_through_the_dto() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let mut dto = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        dto.targets.discord = Some(DiscordTargetDto {
+            webhook: None,
+            bot: Some(DiscordBotDto {
+                token: "cred:discord-bot/team".into(),
+                guild: "111111111111111111".into(),
+                channel: "222222222222222222".into(),
+                thread: true,
+                edit_on_correction: false,
+            }),
+            publish: Some(PublishMode::OnApproval),
+            template: None,
+        });
+        dto.targets.notion = Some(NotionTargetDto {
+            token: "cred:notion/nomad".into(),
+            database: "0123456789abcdef0123456789abcdef".into(),
+            data_source: Some("fedcba98-7654-3210-fedc-ba9876543210".into()),
+            publish: Some(PublishMode::Auto),
+            properties: NotionPropertiesDto {
+                assignee: Some("Assignee".into()),
+                status: Some("Status".into()),
+                status_value: Some("Not started".into()),
+                ..NotionPropertiesDto::default()
+            },
+        });
+        let r = save_cycle(lab.repos(), &lab.store, dto.clone()).unwrap();
+        assert!(r.saved, "{:?}", r.issues);
+        assert_eq!(r.details.as_ref().unwrap().cycle, dto);
+
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["targets"]["discord"]["bot"]["editOnCorrection"], false);
+        assert_eq!(json["targets"]["discord"]["bot"]["thread"], true);
+        assert!(json["targets"]["discord"].get("webhook").is_none());
+        assert_eq!(json["targets"]["notion"]["properties"]["title"], "Name");
+        assert_eq!(
+            json["targets"]["notion"]["properties"]["statusValue"],
+            "Not started"
+        );
+        assert!(json["targets"]["notion"]["properties"].get("due").is_none());
+        assert_eq!(
+            json["targets"]["notion"]["dataSource"],
+            "fedcba98-7654-3210-fedc-ba9876543210"
+        );
+
+        // Empty names and ids from the editor mean "not set".
+        let mut blank = dto.clone();
+        {
+            let notion = blank.targets.notion.as_mut().unwrap();
+            notion.data_source = Some("  ".into());
+            notion.properties.assignee = Some(String::new());
+            notion.properties.title = String::new();
+            notion.properties.status = None;
+            notion.properties.status_value = None;
+        }
+        let cycle = Cycle::from(blank);
+        let notion = cycle.targets.notion.unwrap();
+        assert_eq!(notion.data_source, None);
+        assert_eq!(notion.properties, NotionProperties::default());
+
+        // Both a webhook and a bot is refused by the schema, nothing is written.
+        let mut both = dto;
+        both.targets.discord.as_mut().unwrap().webhook = Some("cred:discord/nomad".into());
+        let r = save_cycle(lab.repos(), &lab.store, both).unwrap();
+        assert!(!r.saved);
+        assert!(r.issues.iter().any(|i| i.path == "targets.discord"));
     }
 
     #[test]
@@ -1982,7 +3469,7 @@ targets:
         let rows = lab.store.participants_for_cycle("NOMAD").unwrap();
         let names: Vec<&str> = rows.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Alex", "Sam"]);
-        assert_eq!(rows[0].cycle_participant_id(), Some("alex"));
+        assert_eq!(rows[0].cycle_participant_id.as_deref(), Some("alex"));
 
         // A rename keeps the row, so the voice profile stays.
         let mut dto = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
@@ -2161,6 +3648,11 @@ targets:
         // A bad language.
         refused(ReportChoice {
             output_language: Some("de".into()),
+            ..choice("fixed")
+        });
+        // An unknown detail level.
+        refused(ReportChoice {
+            detail_level: Some("verbose".into()),
             ..choice("fixed")
         });
         // A template that does not exist, in any mode.
@@ -2426,6 +3918,7 @@ targets:
                     matched_participant: None,
                     assigned_participant: None,
                     confirmed: false,
+                    auto_confirmed: false,
                     merged_into: None,
                 }],
             )
@@ -2475,8 +3968,10 @@ targets:
         assert_eq!(data.cycle.id, "NOMAD");
         assert_eq!(data.templates.len(), 1);
         assert!(data.topics.is_empty() && data.issues.is_empty());
-        // No meetings folder yet: nothing to read.
-        assert!(data.previous_dirs.is_empty());
+        // The folder only holds topics.yaml (written at creation): no earlier meeting inside.
+        assert!(data.previous_dirs.iter().all(|dir| std::fs::read_dir(dir)
+            .unwrap()
+            .all(|entry| !entry.unwrap().path().is_dir())));
 
         // Cached issues come from inside .git; the meetings folder once it exists.
         let repo = lab.repo();
@@ -2698,6 +4193,13 @@ targets:
             add_local_repo(&mut settings, " ").unwrap_err().code,
             "invalid"
         );
+        // A network share or a relative path is refused before anything touches it.
+        for bad in [r"\\host\share\repo", r"relative\repo"] {
+            assert_eq!(
+                add_local_repo(&mut settings, bad).unwrap_err().code,
+                "invalid"
+            );
+        }
 
         // Cycles of both repositories are listed together; ids are global.
         Repo::init_local(&other).unwrap();
@@ -2938,9 +4440,9 @@ targets:
         assert!(r.warnings[0].contains("alexander"), "{:?}", r.warnings);
         let rows = lab.store.participants_for_cycle("NOMAD").unwrap();
         let alex = rows.iter().find(|p| p.name == "Alex").unwrap();
-        assert_eq!(alex.id, store::cycle_participant_key("NOMAD", "alexander"));
+        assert_eq!(alex.id, old);
+        assert_eq!(alex.cycle_participant_id.as_deref(), Some("alexander"));
         assert_eq!(alex.sample_count, 1, "the voice profile came along");
-        assert!(rows.iter().all(|p| p.id != old));
 
         // Later syncs (a pull, a recording) work and say nothing more.
         assert!(sync_repo(&lab.settings.cycle_repos[0], &lab.store).is_empty());
@@ -2961,5 +4463,933 @@ targets:
         let r = list_repos(&settings);
         assert!(!r[0].available);
         assert!(locate(&settings, "NOMAD").unwrap().is_none());
+    }
+
+    fn meeting_in(lab: &Lab, id: &str, cycle: &str) {
+        let m = Meeting {
+            id: id.into(),
+            title: "Standup".into(),
+            started_unix_ms: 100,
+            duration_ms: None,
+            state: MeetingState::Stopped,
+            dir: id.into(),
+        };
+        lab.store.create_meeting(&m).unwrap();
+        lab.store
+            .set_report_settings(
+                id,
+                &ReportSettings {
+                    cycle_id: Some(cycle.into()),
+                    report_mode: None,
+                    report_template: None,
+                    meeting_type: None,
+                    output_language: None,
+                    detail_level: None,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn delete_project_removes_settings_and_handles_meetings_and_folder() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        meeting_in(&lab, "m-del-1", "NOMAD");
+        lab.settings.last_report = Some(LastReport {
+            cycle_id: "NOMAD".into(),
+            mode: "fixed".into(),
+            template: None,
+            meeting_type: None,
+        });
+
+        let repo_root = PathBuf::from(&lab.settings.cycle_repos[0].path);
+        let folder = delete_project(
+            &mut lab.settings,
+            &lab.store,
+            None,
+            lab.dir.path(),
+            "NOMAD",
+            false,
+            true,
+        )
+        .unwrap();
+
+        assert!(lab.settings.cycle_repos.is_empty());
+        assert_eq!(lab.settings.last_report, None);
+        assert_eq!(
+            folder.map(|f| strip_verbatim_prefix(&f)),
+            Some(strip_verbatim_prefix(
+                &std::fs::canonicalize(&repo_root).unwrap()
+            ))
+        );
+        // The folder is returned for the caller, not removed here.
+        assert!(repo_root.exists());
+        // Meeting kept as standalone.
+        assert!(lab.store.get_meeting("m-del-1").unwrap().is_some());
+        assert_eq!(
+            lab.store
+                .get_report_settings("m-del-1")
+                .unwrap()
+                .unwrap()
+                .cycle_id,
+            None
+        );
+    }
+
+    #[test]
+    fn delete_project_with_other_cycles_returns_only_the_cycle_folder_and_can_delete_meetings() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        lab.make_cycle("OTHER");
+        meeting_in(&lab, "m-del-2", "NOMAD");
+        let folder = delete_project(
+            &mut lab.settings,
+            &lab.store,
+            None,
+            lab.dir.path(),
+            "NOMAD",
+            true,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(folder.ends_with("NOMAD"));
+        assert_eq!(lab.settings.cycle_repos.len(), 1);
+        assert!(lab.store.get_meeting("m-del-2").unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_project_refuses_a_folder_outside_the_data_dir() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let outside = test_tmp::TestDir::new("cycles-outside");
+        // A user folder registered as a local repository.
+        lab.settings.cycle_repos[0].path = outside.path().to_string_lossy().into_owned();
+        Repo::init_local(outside.path()).unwrap();
+        lab.make_cycle("NOMAD2");
+        meeting_in(&lab, "m-keep", "NOMAD2");
+
+        let err = delete_project(
+            &mut lab.settings,
+            &lab.store,
+            None,
+            lab.dir.path(),
+            "NOMAD2",
+            false,
+            true,
+        );
+        // Another cycle may remain, so only the cycle folder is a candidate, and it is
+        // outside the data folder too.
+        let err = err.unwrap_err();
+        assert_eq!(err.code, "invalid");
+        // Nothing changed.
+        assert_eq!(lab.settings.cycle_repos.len(), 1);
+        assert_eq!(
+            lab.store
+                .get_report_settings("m-keep")
+                .unwrap()
+                .unwrap()
+                .cycle_id
+                .as_deref(),
+            Some("NOMAD2")
+        );
+        assert!(outside.path().exists());
+    }
+
+    #[test]
+    fn managed_delete_target_rejects_the_data_dir_itself_and_outside_paths() {
+        let data = test_tmp::TestDir::new("cycles-data");
+        let other = test_tmp::TestDir::new("cycles-other");
+        let inside = data.path().join("projects").join("p");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert!(managed_delete_target(data.path(), &inside).is_ok());
+        assert!(managed_delete_target(data.path(), data.path()).is_err());
+        assert!(managed_delete_target(data.path(), other.path()).is_err());
+        assert!(managed_delete_target(data.path(), &data.path().join("missing")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_delete_target_rejects_a_junction() {
+        let data = test_tmp::TestDir::new("cycles-junction");
+        let other = test_tmp::TestDir::new("cycles-junction-target");
+        let link = data.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(other.path())
+            .output();
+        if status.map(|o| o.status.success()).unwrap_or(false) {
+            assert!(managed_delete_target(data.path(), &link).is_err());
+            // Remove the junction itself, never its target.
+            let _ = std::fs::remove_dir(&link);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\data\p")),
+            PathBuf::from(r"C:\data\p")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share")),
+            PathBuf::from(r"\\?\UNC\srv\share")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("plain")),
+            PathBuf::from("plain")
+        );
+    }
+
+    #[test]
+    fn delete_project_fails_when_the_repository_cannot_be_listed() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        // Break the repository: its folder disappears.
+        std::fs::remove_dir_all(&lab.settings.cycle_repos[0].path).unwrap();
+        let before = lab.settings.cycle_repos.clone();
+        let res = delete_project(
+            &mut lab.settings,
+            &lab.store,
+            None,
+            lab.dir.path(),
+            "NOMAD",
+            false,
+            true,
+        );
+        // Either the project is not found (nothing to remove) or the call fails; it must
+        // never ask to remove a folder.
+        match res {
+            Ok(folder) => assert!(folder.is_none()),
+            Err(_) => assert_eq!(lab.settings.cycle_repos, before),
+        }
+    }
+
+    #[test]
+    fn ensure_project_idle_blocks_recording_jobs_and_outbox() {
+        let lab = Lab::new();
+        meeting_in(&lab, "m-idle", "NOMAD");
+        assert!(ensure_project_idle(&lab.store, "NOMAD", false).is_ok());
+        assert_eq!(
+            ensure_project_idle(&lab.store, "NOMAD", true)
+                .unwrap_err()
+                .code,
+            "busy"
+        );
+        let stages: Vec<&str> = queue::STAGES.iter().map(|s| s.as_str()).collect();
+        // A job that still has a stage to run blocks, and it blocks only its own project.
+        lab.store.create_job("m-idle", &stages, "{}", 1).unwrap();
+        assert!(ensure_project_idle(&lab.store, "NOMAD", false).is_err());
+        assert!(ensure_project_idle(&lab.store, "OTHER", false).is_ok());
+        // A failed job waits for a retry from the queue and does not block.
+        lab.store
+            .set_stage_status(
+                "m-idle",
+                stages[0],
+                store::StageStatus::Failed,
+                Some("x"),
+                2,
+            )
+            .unwrap();
+        assert!(ensure_project_idle(&lab.store, "NOMAD", false).is_ok());
+        // A finished job does not block.
+        for stage in &stages {
+            lab.store
+                .set_stage_status("m-idle", stage, store::StageStatus::Done, None, 3)
+                .unwrap();
+        }
+        assert!(ensure_project_idle(&lab.store, "NOMAD", false).is_ok());
+        // A queued outbox operation blocks until it is done or cancelled.
+        let (op, _) = lab
+            .store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: "m-idle".into(),
+                    target: store::OutboxTarget::Issues,
+                    kind: store::OutboxKind::CreateIssue,
+                    op_key: "k".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                4,
+            )
+            .unwrap();
+        assert_eq!(
+            ensure_project_idle(&lab.store, "NOMAD", false)
+                .unwrap_err()
+                .code,
+            "busy"
+        );
+        lab.store.cancel_op(op.id, 5).unwrap();
+        assert!(ensure_project_idle(&lab.store, "NOMAD", false).is_ok());
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_delete_target_rejects_trailing_separator_and_intermediate_junctions() {
+        let data = test_tmp::TestDir::new("cycles-junction2");
+        // The junction lives INSIDE the data folder and points to a folder inside it too, so
+        // the "outside the data folder" rule cannot be what rejects it.
+        let real_dir = data.path().join("real");
+        std::fs::create_dir_all(real_dir.join("deep")).unwrap();
+        let link = data.path().join("link");
+        if !junction(&link, &real_dir) {
+            eprintln!("skipped: cannot create a junction here");
+            return;
+        }
+        let with_sep = PathBuf::from(format!("{}\\", link.display()));
+        assert!(managed_delete_target(data.path(), &with_sep).is_err());
+        assert!(managed_delete_target(data.path(), &link).is_err());
+        // An intermediate junction below the data folder.
+        assert!(managed_delete_target(data.path(), &link.join("deep")).is_err());
+        // The real folder itself is fine.
+        assert!(managed_delete_target(data.path(), &real_dir.join("deep")).is_ok());
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_delete_target_rejects_a_junction_that_points_back_to_the_data_dir() {
+        let data = test_tmp::TestDir::new("cycles-junction3");
+        std::fs::create_dir_all(data.path().join("sub")).unwrap();
+        let link = data.path().join("link");
+        if !junction(&link, data.path()) {
+            eprintln!("skipped: cannot create a junction here");
+            return;
+        }
+        assert!(managed_delete_target(data.path(), &link.join("sub")).is_err());
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    #[test]
+    fn managed_delete_target_requires_an_absolute_path() {
+        let data = test_tmp::TestDir::new("cycles-rel");
+        assert!(managed_delete_target(data.path(), Path::new("projects/p")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_and_volume_paths_are_not_local_drive_paths() {
+        for p in [
+            r"\\?\unc\srv\share\p",
+            r"\\?\UNC\srv\share\p",
+            r"\\?\Volume{1234}\p",
+            r"\\srv\share\p",
+            r"\\?\C:foo",
+        ] {
+            assert!(!is_local_drive_path(Path::new(p)), "{p}");
+            assert_eq!(strip_verbatim_prefix(Path::new(p)), PathBuf::from(p));
+        }
+        assert!(is_local_drive_path(Path::new(r"\\?\c:\data\p")));
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\c:\data\p")),
+            PathBuf::from(r"c:\data\p")
+        );
+    }
+
+    #[test]
+    fn a_refused_deletion_changes_nothing_and_a_planned_one_changes_only_settings() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        meeting_in(&lab, "m-plan", "NOMAD");
+        let folder =
+            plan_project_deletion(&mut lab.settings, lab.dir.path(), "NOMAD", true).unwrap();
+        assert!(folder.is_some());
+        assert!(lab.settings.cycle_repos.is_empty());
+        // The database is untouched until the second half runs.
+        assert_eq!(
+            lab.store
+                .get_report_settings("m-plan")
+                .unwrap()
+                .unwrap()
+                .cycle_id
+                .as_deref(),
+            Some("NOMAD")
+        );
+        finish_project_deletion(&lab.store, None, "NOMAD", false).unwrap();
+        assert_eq!(
+            lab.store
+                .get_report_settings("m-plan")
+                .unwrap()
+                .unwrap()
+                .cycle_id,
+            None
+        );
+    }
+
+    #[test]
+    fn ensure_project_idle_blocks_a_meeting_being_recorded() {
+        let lab = Lab::new();
+        meeting_in(&lab, "m-rec", "NOMAD");
+        lab.store
+            .set_meeting_state("m-rec", MeetingState::Recording, None)
+            .unwrap();
+        let err = ensure_project_idle(&lab.store, "NOMAD", false).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert_eq!(err.message, "Stop the recording first");
+    }
+
+    #[test]
+    fn recording_blocks_only_its_owning_project() {
+        let lab = Lab::new();
+        meeting_in(&lab, "m-rec", "NOMAD");
+        meeting_in(&lab, "m-other", "OTHER");
+        lab.store
+            .set_meeting_state("m-rec", MeetingState::Recording, None)
+            .unwrap();
+
+        assert!(is_recording_project(&lab.store, Some("m-rec"), "NOMAD").unwrap());
+        assert!(!is_recording_project(&lab.store, Some("m-rec"), "OTHER").unwrap());
+        assert!(!is_recording_project(&lab.store, None, "NOMAD").unwrap());
+
+        let err = ensure_project_idle(&lab.store, "NOMAD", true).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert_eq!(err.message, "Stop the recording first");
+        assert!(ensure_project_idle(&lab.store, "OTHER", false).is_ok());
+    }
+
+    #[test]
+    fn project_style_learns_from_last_three_meetings_persists_manual_sections_and_resets() {
+        let lab = Lab::new();
+        let make_draft = |id: &str, date: &str, secs: Vec<(&str, &str)>| {
+            let mut d = Draft {
+                version: 1,
+                meeting_id: id.into(),
+                cycle: "NOMAD".into(),
+                date: date.into(),
+                language: cycle_store::Language::En,
+                mode: ReportMode::Auto,
+                template: None,
+                meeting_type: None,
+                sections: secs
+                    .into_iter()
+                    .map(|(sid, title)| Section {
+                        id: sid.into(),
+                        title: title.into(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                summary: "Summary.".into(),
+                short_title: None,
+                short_title_edited: false,
+                items: vec![],
+                status_proposals: vec![],
+                warnings: vec![],
+                key_screenshots: vec![],
+            };
+            d.items.push(cycle_store::Item {
+                id: "i001".into(),
+                item_type: cycle_store::ItemType::Note,
+                text: format!("Note from {id}"),
+                assignee: None,
+                assignees: vec![],
+                assign_everyone: false,
+                assignee_name: None,
+                due: None,
+                certainty: cycle_store::Certainty {
+                    assignee: cycle_store::CertaintyLevel::Unknown,
+                    due: cycle_store::CertaintyLevel::Unknown,
+                },
+                section: d.sections.first().map(|s| s.id.clone()),
+                relates_to: None,
+                source: None,
+                edited: false,
+            });
+            d
+        };
+
+        // Create the project and seed 3 earlier published meetings in the repo's meetings dir.
+        create_cycle(lab.repos(), &lab.repos()[0], "NOMAD", "Nomad").unwrap();
+        let repo = Repo::open(&lab.repos()[0].path).unwrap();
+        let cycle = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        let c: Cycle = cycle.into();
+        let mdir = repo.meetings_dir_at(c.meetings_path(), &c.id).unwrap();
+        for (folder, id, date, sec) in [
+            ("2026-11-01", "m1", "2026-11-01", ("legacy", "Legacy")),
+            ("2026-11-08", "m2", "2026-11-08", ("budget", "Budget")),
+            ("2026-11-15", "m3", "2026-11-15", ("risks", "Risks")),
+        ] {
+            let dir = mdir.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let d = make_draft(id, date, vec![sec]);
+            std::fs::write(
+                dir.join("meeting.json"),
+                serde_json::to_string_pretty(&d.to_value()).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Publish m4: learns from m4, m3, m2 (ignores m1, the 4th oldest).
+        let m4 = make_draft("m4", "2026-11-22", vec![("progress", "Progress")]);
+        assert!(learn_style_from_meeting(
+            lab.repos(),
+            &locked_meeting_dirs(&lab.store, "NOMAD"),
+            lab.dir.path(),
+            "NOMAD",
+            &m4,
+        )
+        .unwrap());
+        let details = get_cycle(lab.repos(), "NOMAD").unwrap();
+        let style = details.cycle.report.style.as_ref().unwrap();
+        assert_eq!(style.learned_from, vec!["m4", "m3", "m2"]);
+        let ids: Vec<&str> = style.sections.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["progress", "risks", "budget"]);
+
+        // Manual section added via Edit sections persists across later meetings.
+        let before = vec![Section {
+            id: "progress".into(),
+            title: "Progress".into(),
+            description: String::new(),
+        }];
+        let after = vec![
+            Section {
+                id: "progress".into(),
+                title: "Progress".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "custom-qa".into(),
+                title: "QA checklist".into(),
+                description: String::new(),
+            },
+        ];
+        assert!(record_manual_sections(lab.repos(), "NOMAD", &before, &after).unwrap());
+        let m5 = make_draft("m5", "2026-11-29", vec![("progress", "Progress")]);
+        assert!(learn_style_from_meeting(
+            lab.repos(),
+            &locked_meeting_dirs(&lab.store, "NOMAD"),
+            lab.dir.path(),
+            "NOMAD",
+            &m5,
+        )
+        .unwrap());
+        let details = get_cycle(lab.repos(), "NOMAD").unwrap();
+        let style = details.cycle.report.style.as_ref().unwrap();
+        assert!(
+            style
+                .sections
+                .iter()
+                .any(|s| s.id == "custom-qa" && s.manual),
+            "{style:?}"
+        );
+
+        // Saving a form (with a stale or missing style) keeps the stored style.
+        let stored = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        assert!(stored.report.style.is_some());
+        let mut dto = stored.clone();
+        dto.report.style = None;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        assert_eq!(
+            get_cycle(lab.repos(), "NOMAD").unwrap().cycle.report.style,
+            stored.report.style
+        );
+        let mut dto = stored.clone();
+        dto.report.style = Some(ProjectStyleDto::default());
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        assert_eq!(
+            get_cycle(lab.repos(), "NOMAD").unwrap().cycle.report.style,
+            stored.report.style
+        );
+
+        // An explicit reset clears it, even when the form still carries a style.
+        let mut dto = stored;
+        dto.report.reset_style = true;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        let details = get_cycle(lab.repos(), "NOMAD").unwrap();
+        assert!(details.cycle.report.style.is_none());
+        assert!(!reset_project_style(lab.repos(), "NOMAD").unwrap());
+
+        // Switching follow_style off persists in cycle.yaml.
+        let mut dto = details.cycle;
+        dto.report.follow_style = false;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        let reloaded = get_cycle(lab.repos(), "NOMAD").unwrap().cycle;
+        assert!(!reloaded.report.follow_style);
+    }
+    fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn project_memory_is_local_only_never_published_and_resets() {
+        const MARKER: &str = "MEMORY-MARKER-7f3a91";
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let recordings = lab.dir.path().join("recordings");
+        let meeting = recordings.join("m1");
+        std::fs::create_dir_all(meeting.join("work")).unwrap();
+        let mut draft = Draft::from_json_str(include_str!(
+            "../../../worker/tests/fixtures/meeting.valid.json"
+        ))
+        .unwrap();
+        draft.cycle = "NOMAD".into();
+        std::fs::write(
+            meeting
+                .join("work")
+                .join(cycle_store::memory::PROPOSED_FILE),
+            format!(
+                r#"{{"goal":"{MARKER}","roles":["Alex: {MARKER}"],"basis":{}}}"#,
+                serde_json::json!(cycle_store::memory::basis_of(&draft))
+            ),
+        )
+        .unwrap();
+
+        // Learning from the approved meeting stores the memory in the recordings folder.
+        assert!(learn_memory_from_meeting(&recordings, &meeting, "Nomad rover", &draft).unwrap());
+        let stored = cycle_store::memory::load(&recordings, "NOMAD").unwrap();
+        assert_eq!(stored.goal, MARKER);
+
+        // Nothing of it reaches the repository of the project or the published report.
+        let located = locate(lab.repos(), "NOMAD").unwrap().unwrap();
+        let (report, _) = crate::draft_commands::render(
+            Some(&located),
+            &[],
+            &draft,
+            cycle_store::Variant::Markdown,
+        )
+        .unwrap();
+        assert!(!report.contains(MARKER));
+        let mut files = Vec::new();
+        files_under(Path::new(&lab.repos()[0].path), &mut files);
+        assert!(!files.is_empty());
+        for f in files {
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                assert!(!text.contains(MARKER), "{} holds the memory", f.display());
+            }
+        }
+        // The cycle sent to the UI carries no memory either.
+        let json = serde_json::to_string(&get_cycle(lab.repos(), "NOMAD").unwrap()).unwrap();
+        assert!(!json.contains(MARKER));
+
+        // "Reset project memory" forgets it; resetting again is a no-op.
+        assert!(reset_project_memory(&recordings, "NOMAD").unwrap());
+        assert!(cycle_store::memory::load(&recordings, "NOMAD").is_none());
+        assert!(!reset_project_memory(&recordings, "NOMAD").unwrap());
+    }
+
+    #[test]
+    fn deleting_a_project_removes_its_memory_file() {
+        let lab = Lab::new();
+        let recordings = lab.dir.path().join("recordings");
+        let mut memory = cycle_store::ProjectMemory::seed("Nomad");
+        memory.decisions.push("Use CAN bus".into());
+        cycle_store::memory::save(&recordings, "NOMAD", &memory).unwrap();
+        let path = cycle_store::memory::memory_path(&recordings, "NOMAD").unwrap();
+        assert!(path.is_file());
+        finish_project_deletion(&lab.store, Some(recordings.as_path()), "NOMAD", false).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn detail_level_is_saved_and_defaults_to_standard() {
+        let lab = Lab::new();
+        let details = lab.make_cycle("NOMAD");
+        assert_eq!(
+            details.cycle.report.detail_level,
+            cycle_store::DetailLevel::Standard
+        );
+        let mut dto = details.cycle;
+        dto.report.detail_level = cycle_store::DetailLevel::Detailed;
+        assert!(save_cycle(lab.repos(), &lab.store, dto).unwrap().saved);
+        let stored = get_cycle(lab.repos(), "NOMAD").unwrap();
+        assert_eq!(
+            stored.cycle.report.detail_level,
+            cycle_store::DetailLevel::Detailed
+        );
+        // A form of an older UI without the key reads as Standard.
+        let old: ReportDto = serde_json::from_str(r#"{"defaultMode":"fixed"}"#).unwrap();
+        assert_eq!(old.detail_level, cycle_store::DetailLevel::Standard);
+    }
+
+    #[test]
+    fn project_order_normalizes_and_sorts_cycles_preserving_default_for_unlisted() {
+        assert_eq!(
+            normalize_project_order(vec![
+                " BETA ".into(),
+                "".into(),
+                "ALPHA".into(),
+                "BETA".into(),
+                "   ".into(),
+            ]),
+            vec!["BETA", "ALPHA"]
+        );
+
+        let make_item = |id: &str| CycleListItem {
+            id: id.into(),
+            name: id.into(),
+            repo_id: "r1".into(),
+            participants_count: 0,
+            default_mode: None,
+            valid: true,
+            issues: vec![],
+            state_as_of: None,
+            offline: false,
+        };
+        let mut items = vec![
+            make_item("GAMMA"),
+            make_item("ALPHA"),
+            make_item("DELTA"),
+            make_item("BETA"),
+        ];
+
+        // Empty order keeps default alphabetical-by-id order.
+        sort_cycles_by_order(&mut items, &[]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["ALPHA", "BETA", "DELTA", "GAMMA"]);
+
+        // Custom order puts listed projects first, ignores unknown IDs, and keeps unlisted sorted.
+        let order = vec!["GAMMA".into(), "UNKNOWN".into(), "BETA".into()];
+        sort_cycles_by_order(&mut items, &order);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["GAMMA", "BETA", "ALPHA", "DELTA"]);
+    }
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::tests::Lab;
+    use super::*;
+
+    #[test]
+    fn the_inbox_is_created_once_on_a_fresh_install() {
+        let dir = test_tmp::TestDir::new("inbox-ensure");
+        let mut settings = Settings::default();
+        assert!(ensure_inbox(&mut settings, dir.path()).unwrap());
+        assert!(settings.inbox_name_migrated);
+        let listed = list_cycles(&settings.cycle_repos);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, cycle_store::INBOX_ID);
+        assert_eq!(listed[0].name, cycle_store::INBOX_NAME);
+        let details = get_cycle(&settings.cycle_repos, cycle_store::INBOX_ID).unwrap();
+        assert!(!details.cycle.report.follow_style);
+        assert!(details.cycle.targets.github.is_none());
+        // Again: no duplicate, no error.
+        assert!(!ensure_inbox(&mut settings, dir.path()).unwrap());
+        assert_eq!(list_cycles(&settings.cycle_repos).len(), 1);
+
+        // Renaming keeps it the Inbox, and it is still not created a second time.
+        let mut renamed = details.cycle.clone();
+        renamed.name = "One-offs".into();
+        let lab_store = Store::open_in_memory().unwrap();
+        let saved = save_cycle(&settings.cycle_repos, &lab_store, renamed).unwrap();
+        assert!(saved.saved, "{:?}", saved.issues);
+        assert!(!ensure_inbox(&mut settings, dir.path()).unwrap());
+        assert_eq!(list_cycles(&settings.cycle_repos)[0].name, "One-offs");
+    }
+
+    #[test]
+    fn the_inbox_is_added_next_to_existing_projects_once() {
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        let mut settings = lab.settings.clone();
+        assert!(ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert!(locate(&settings.cycle_repos, cycle_store::INBOX_ID)
+            .unwrap()
+            .is_some());
+        assert!(locate(&settings.cycle_repos, "NOMAD").unwrap().is_some());
+        // The second start creates no duplicate.
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert_eq!(list_cycles(&settings.cycle_repos).len(), 2);
+    }
+
+    #[test]
+    fn the_inbox_cannot_be_deleted() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        ensure_inbox(&mut settings, lab.dir.path()).unwrap();
+        let before = settings.clone();
+        let e = plan_project_deletion(&mut settings, lab.dir.path(), "inbox", true).unwrap_err();
+        assert_eq!(e.code, "inbox");
+        assert_eq!(settings, before);
+        assert_eq!(list_cycles(&settings.cycle_repos).len(), 1);
+    }
+
+    #[test]
+    fn saving_the_inbox_drops_integrations_and_style() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        ensure_inbox(&mut settings, lab.dir.path()).unwrap();
+        let mut dto = get_cycle(&settings.cycle_repos, "inbox").unwrap().cycle;
+        dto.targets.github = Some(GithubTargetDto {
+            path: "meetings".into(),
+            publish: None,
+            issues: true,
+        });
+        dto.report.follow_style = true;
+        let saved = save_cycle(&settings.cycle_repos, &lab.store, dto).unwrap();
+        assert!(saved.saved, "{:?}", saved.issues);
+        let cycle = saved.details.unwrap().cycle;
+        assert!(cycle.targets.github.is_none());
+        assert!(!cycle.report.follow_style);
+        // Publishing rules cannot be added behind the form's back either.
+        let e = set_target_rule(&settings.cycle_repos, "inbox", "github", None).unwrap_err();
+        assert_eq!(e.code, "inbox");
+        let e = set_notion_mapping(
+            &settings.cycle_repos,
+            "inbox",
+            None,
+            NotionPropertiesDto::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "inbox");
+    }
+
+    #[test]
+    fn the_inbox_has_no_history_and_is_listed_first() {
+        let lab = Lab::new();
+        lab.make_cycle("ALPHA");
+        create_cycle(
+            lab.repos(),
+            &lab.repos()[0],
+            cycle_store::INBOX_ID,
+            cycle_store::INBOX_NAME,
+        )
+        .unwrap();
+        assert!(previous_meeting_dirs(lab.repos(), "inbox").is_empty());
+
+        let mut items = list_cycles(lab.repos());
+        sort_cycles_by_order(&mut items, &["ALPHA".into(), "inbox".into()]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["inbox", "ALPHA"]);
+    }
+
+    #[test]
+    fn ensure_inbox_migrates_legacy_inbox_name_once_and_respects_user_renames() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        assert!(!settings.inbox_name_migrated);
+        create_cycle(
+            &settings.cycle_repos,
+            &settings.cycle_repos[0],
+            cycle_store::INBOX_ID,
+            cycle_store::LEGACY_INBOX_NAME,
+        )
+        .unwrap();
+        assert_eq!(
+            list_cycles(&settings.cycle_repos)[0].name,
+            cycle_store::LEGACY_INBOX_NAME
+        );
+
+        // Existing install with exact name "Inbox" is migrated to INBOX_NAME once.
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert!(settings.inbox_name_migrated);
+        assert_eq!(
+            list_cycles(&settings.cycle_repos)[0].name,
+            cycle_store::INBOX_NAME
+        );
+
+        // Second call is a no-op.
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert_eq!(
+            list_cycles(&settings.cycle_repos)[0].name,
+            cycle_store::INBOX_NAME
+        );
+
+        // A user rename (including renaming deliberately back to "Inbox") is preserved.
+        for custom in ["My scratchpad", cycle_store::LEGACY_INBOX_NAME] {
+            let mut renamed = get_cycle(&settings.cycle_repos, cycle_store::INBOX_ID)
+                .unwrap()
+                .cycle;
+            renamed.name = custom.into();
+            let saved = save_cycle(&settings.cycle_repos, &lab.store, renamed).unwrap();
+            assert!(saved.saved, "{:?}", saved.issues);
+
+            assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+            assert_eq!(list_cycles(&settings.cycle_repos)[0].name, custom);
+        }
+    }
+
+    #[test]
+    fn ensure_inbox_leaves_non_exact_legacy_names_untouched() {
+        for name in ["inbox", "Inbox ", "My Inbox"] {
+            let lab = Lab::new();
+            let mut settings = lab.settings.clone();
+            let repo = Repo::open(&settings.cycle_repos[0].path).unwrap();
+            let mut cycle = Cycle::new(cycle_store::INBOX_ID, name);
+            cycle.enforce_inbox_rules();
+            repo.create_cycle(&cycle).unwrap();
+            assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+            assert!(settings.inbox_name_migrated);
+            assert_eq!(list_cycles(&settings.cycle_repos)[0].name, name);
+        }
+    }
+
+    #[test]
+    fn ensure_inbox_does_not_fail_when_cycle_entry_is_unreadable() {
+        let lab = Lab::new();
+        let mut settings = lab.settings.clone();
+        let inbox_dir = Path::new(&settings.cycle_repos[0].path)
+            .join("cycles")
+            .join(cycle_store::INBOX_ID);
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        std::fs::write(inbox_dir.join("cycle.yaml"), ":::not valid yaml[[[").unwrap();
+
+        assert!(!ensure_inbox(&mut settings, lab.dir.path()).unwrap());
+        assert!(!settings.inbox_name_migrated);
+    }
+
+    #[test]
+    fn cycle_names_cache_ignores_scan_that_raced_with_invalidation() {
+        let _guard = cycle_names_test_lock();
+        invalidate_cycle_names_cache();
+        let generation = cycle_names_generation();
+        // A mutation invalidates while the scan (started at `generation`) is reading files.
+        invalidate_cycle_names_cache();
+        let stale = HashMap::from([("X".to_string(), "Old".to_string())]);
+        store_cycle_names(generation, vec!["p".into()], &stale);
+        assert!(cycle_names_cache().lock().unwrap().cache.is_none());
+        // An unraced scan is stored.
+        store_cycle_names(cycle_names_generation(), vec!["p".into()], &stale);
+        assert!(cycle_names_cache().lock().unwrap().cache.is_some());
+        invalidate_cycle_names_cache();
+    }
+
+    #[test]
+    fn cycle_names_cache_refreshes_after_ttl_without_invalidation() {
+        let _guard = cycle_names_test_lock();
+        let lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        invalidate_cycle_names_cache();
+        let repos = lab.repos();
+        let first = cycle_names_cached(repos);
+        let id = "NOMAD".to_string();
+        assert!(first.contains_key(&id));
+        // Fake a stale entry for the same repo set: it is served while fresh ...
+        {
+            let mut g = cycle_names_cache().lock().unwrap();
+            let entry = g.cache.as_mut().unwrap();
+            entry.names.insert(id.clone(), "Stale".into());
+        }
+        assert_eq!(cycle_names_cached(repos)[&id], "Stale");
+        // ... and rescanned from cycle.yaml once the TTL has passed.
+        {
+            let mut g = cycle_names_cache().lock().unwrap();
+            let entry = g.cache.as_mut().unwrap();
+            entry.loaded_at = std::time::Instant::now()
+                .checked_sub(CYCLE_NAMES_TTL + std::time::Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(cycle_names_cached(repos)[&id], first[&id]);
+        invalidate_cycle_names_cache();
     }
 }

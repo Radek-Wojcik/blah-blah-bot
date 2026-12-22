@@ -48,6 +48,8 @@ pub struct RecoveredMeeting {
     pub tracks: Vec<RecoveredTrack>,
     /// Screenshots as `(file, offset_ms)`.
     pub screenshots: Vec<(String, f64)>,
+    /// Session-clock offsets (ms) where continuation recordings started.
+    pub continuations: Vec<f64>,
     /// Journal lines that could not be read (a torn last line after a crash).
     pub bad_lines: usize,
 }
@@ -117,6 +119,7 @@ pub fn recover(dir: &Path) -> Result<RecoveredMeeting> {
         clean: replay.session_ended,
         tracks,
         screenshots: replay.screenshots,
+        continuations: replay.continuations,
         bad_lines: replay.bad_lines,
     })
 }

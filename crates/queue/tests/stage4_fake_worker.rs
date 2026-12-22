@@ -19,7 +19,7 @@ use queue::voices::VoiceSettings;
 use queue::worker::{JobOptions, Launcher, LlmOptions, Secret, WorkerConfig};
 use queue::{GateDecision, GpuGate, RunError, Stage, StageRunner, StepOutcome, Supervisor, STAGES};
 use serde_json::Value;
-use store::{LlmKind, Meeting, MeetingState, ReportSettings, StageStatus, Store};
+use store::{LlmKind, Meeting, MeetingState, ReportSettings, Segment, StageStatus, Store, Track};
 
 const TRANSCRIPT: &str = include_str!("../../../worker/tests/fixtures/transcript.json");
 const DRAFT: &str = include_str!("../../../worker/tests/fixtures/meeting.valid.json");
@@ -31,7 +31,7 @@ const API_KEY: &str = "sk-fake-test-key-123";
 /// --meeting-dir D`. It records the call, writes what the real step would write and speaks
 /// the worker's line protocol.
 const FAKE_WORKER: &str = r#"
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, sys, time
 
 fixture, step = sys.argv[1], sys.argv[2]
 args = dict(zip(sys.argv[3::2], sys.argv[4::2]))
@@ -51,6 +51,9 @@ with open(meeting / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(call) + "\n")
 
 print(json.dumps({"event": "progress", "step": step, "fraction": 0.5, "message": "working"}), flush=True)
+if step == "extract" and (meeting / "slow-extract").exists():
+    (work / "extract.started").write_text("started", encoding="utf-8")
+    time.sleep(30)
 if step == "extract":
     (work / "extract").mkdir(parents=True, exist_ok=True)
     windows = []
@@ -172,15 +175,28 @@ fn cycle_source() -> Arc<dyn CycleSource> {
     })
 }
 
-/// A meeting with a finished transcript whose first seven stages are already done, so a
-/// run goes straight to `extract` and `reduce`.
+/// A meeting with a finished transcript whose first six stages are already done, so a run
+/// goes straight to `extract`, `reduce` and the audio cleanup. The global retention policy is
+/// "keep", so the audio of these labs stays unless a test says otherwise.
 fn lab(
     options: &JobOptions,
     cycle: Option<&str>,
     gate: Arc<dyn GpuGate>,
     key: Option<&str>,
 ) -> Lab {
-    lab_inner(options, cycle, gate, key, None)
+    lab_inner(options, cycle, gate, key, None, AudioRetention::Keep)
+}
+
+/// A lab with the given global retention policy, for a meeting of the cycle `TEAM`.
+fn lab_with_retention(retention: AudioRetention) -> Lab {
+    lab_inner(
+        &llm(LlmKind::External),
+        Some("TEAM"),
+        Arc::new(Allow),
+        None,
+        None,
+        retention,
+    )
 }
 
 /// A lab for an external backend whose key comes from `resolver`; the settings hold a key
@@ -195,6 +211,7 @@ fn lab_with_resolver(
         Arc::new(Allow),
         Some("key-from-the-settings"),
         Some(Box::new(resolver)),
+        AudioRetention::Keep,
     )
 }
 
@@ -206,12 +223,18 @@ fn lab_inner(
     gate: Arc<dyn GpuGate>,
     key: Option<&str>,
     resolver: Option<Resolver>,
+    retention: AudioRetention,
 ) -> Lab {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("fake_worker.py"), FAKE_WORKER).unwrap();
     fs::write(root.path().join("draft.fixture.json"), DRAFT).unwrap();
     fs::create_dir_all(root.path().join("m1/work")).unwrap();
     fs::write(root.path().join("m1/work/transcript.json"), TRANSCRIPT).unwrap();
+    // The recorded audio, a sample clip and a key screenshot.
+    for file in ["m1/mic/000000.wav", "m1/clips/a.wav", "m1/img/slide.png"] {
+        fs::create_dir_all(root.path().join(file).parent().unwrap()).unwrap();
+        fs::write(root.path().join(file), b"x").unwrap();
+    }
 
     let store = Store::open_in_memory().unwrap();
     store
@@ -223,6 +246,32 @@ fn lab_inner(
             state: MeetingState::Stopped,
             dir: "m1".into(),
         })
+        .unwrap();
+    store
+        .upsert_track(
+            "m1",
+            &Track {
+                name: "mic".into(),
+                source: "microphone".into(),
+                pid: None,
+                offset_ms: 0.0,
+                ended: true,
+                end_offset_ms: None,
+                total_samples: None,
+            },
+        )
+        .unwrap();
+    store
+        .add_segment(
+            "m1",
+            &Segment {
+                track: "mic".into(),
+                segment: 0,
+                file: "mic/000000.wav".into(),
+                offset_ms: 0.0,
+                samples: 1,
+            },
+        )
         .unwrap();
     store
         .set_report_settings(
@@ -241,6 +290,9 @@ fn lab_inner(
         store.clone(),
         move || RunnerSettings {
             worker: WorkerConfig {
+                uv_cache_dir: None,
+                uv_python_dir: None,
+                managed_python: false,
                 uv: PathBuf::from("uv-is-not-used"),
                 worker_dir: PathBuf::from("worker"),
                 env_dir: PathBuf::from("env"),
@@ -251,7 +303,7 @@ fn lab_inner(
                 llm_api_key: key.clone(),
             },
             meeting_root: meeting_root.clone(),
-            retention: AudioRetention::Keep,
+            retention,
             voice: VoiceSettings::default(),
         },
         |_, _, _, _| {},
@@ -274,13 +326,21 @@ fn lab_inner(
         fn run(&self, meeting_id: &str, stage: Stage) -> Result<(), RunError> {
             self.0.run(meeting_id, stage)
         }
+        fn run_cancellable(
+            &self,
+            meeting_id: &str,
+            stage: Stage,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), RunError> {
+            self.0.run_cancellable(meeting_id, stage, cancel)
+        }
     }
     let sup = Supervisor::new(store.clone(), Arc::new(Delegate(runner.clone())), gate, 3);
     sup.enqueue("m1", &serde_json::to_string(options).unwrap())
         .unwrap();
     {
         let s = store.lock().unwrap();
-        for stage in &STAGES[..7] {
+        for stage in &STAGES[..6] {
             s.set_stage_status("m1", stage.as_str(), StageStatus::Done, None, 1)
                 .unwrap();
         }
@@ -383,7 +443,8 @@ fn a_managed_backend_waits_for_the_gpu() {
         lab.sup.drive("m1").unwrap(),
         StepOutcome::Waiting {
             stage: Stage::Extract,
-            reason: "GPU busy".into()
+            reason: "GPU busy".into(),
+            countdown: false,
         }
     );
     assert!(lab.calls().is_empty(), "no worker was started");
@@ -470,7 +531,7 @@ fn a_meeting_without_a_cycle_skips_both_stages_as_done() {
         let row = lab.stage(stage);
         assert_eq!(row.status, StageStatus::Done);
         assert_eq!(row.error, None);
-        assert_eq!(row.note.as_deref(), Some("the meeting has no cycle"));
+        assert_eq!(row.note.as_deref(), Some("the meeting has no project"));
     }
 }
 
@@ -549,4 +610,219 @@ fn the_key_is_chosen_from_the_options_of_the_job_that_runs() {
     let lab = lab_with_resolver(&llm(LlmKind::External), |_: &LlmOptions| None);
     assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
     assert!(lab.calls().iter().all(|c| c["key"] == Value::Null));
+}
+
+/// What is left of the meeting's files, as `(audio, clip, screenshot, draft)`.
+fn files_left(lab: &Lab) -> (bool, bool, bool, bool) {
+    let dir = lab.dir();
+    (
+        dir.join("mic/000000.wav").exists(),
+        dir.join("clips/a.wav").exists(),
+        dir.join("img/slide.png").exists(),
+        dir.join("work/draft.json").exists(),
+    )
+}
+
+fn set_project_override(lab: &Lab, value: Option<&str>) {
+    lab.with_store(|s| {
+        let mut prefs = s.get_project_prefs("TEAM").unwrap();
+        prefs.audio_retention = value.map(str::to_string);
+        s.set_project_prefs(&prefs).unwrap();
+    });
+}
+
+#[test]
+fn the_audio_goes_after_the_draft_exists_and_the_clips_and_screenshots_stay() {
+    let lab = lab_with_retention(AudioRetention::Delete);
+    // Run up to and including the draft: the audio is still there.
+    for expected in [Stage::Extract, Stage::Reduce] {
+        assert_eq!(
+            lab.sup.step("m1").unwrap(),
+            StepOutcome::Ran { stage: expected }
+        );
+        assert!(
+            files_left(&lab).0,
+            "the audio went before the draft: {expected:?}"
+        );
+    }
+    assert!(files_left(&lab).3);
+    assert_eq!(
+        lab.sup.step("m1").unwrap(),
+        StepOutcome::Ran {
+            stage: Stage::AudioCleanup
+        }
+    );
+    assert_eq!(files_left(&lab), (false, true, true, true));
+    assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+}
+
+#[test]
+fn a_failed_job_keeps_its_audio_until_a_retry_succeeds() {
+    let lab = lab_with_retention(AudioRetention::Delete);
+    fs::write(lab.dir().join("all-windows-skipped"), "").unwrap();
+    assert!(matches!(
+        lab.sup.drive("m1").unwrap(),
+        StepOutcome::Failed {
+            stage: Stage::Extract,
+            ..
+        }
+    ));
+    assert!(files_left(&lab).0, "a failed job lost its audio");
+    assert_eq!(lab.stage(Stage::AudioCleanup).status, StageStatus::Pending);
+
+    fs::remove_file(lab.dir().join("all-windows-skipped")).unwrap();
+    lab.sup.retry("m1").unwrap();
+    assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert_eq!(files_left(&lab), (false, true, true, true));
+}
+
+#[test]
+fn the_global_keep_setting_keeps_the_audio() {
+    let lab = lab_with_retention(AudioRetention::Keep);
+    assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert_eq!(files_left(&lab), (true, true, true, true));
+}
+
+#[test]
+fn a_project_override_beats_the_global_setting_in_both_directions() {
+    // The project keeps although the global setting deletes.
+    let lab = lab_with_retention(AudioRetention::Delete);
+    set_project_override(&lab, Some("keep"));
+    assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert!(files_left(&lab).0);
+
+    // The project deletes although the global setting keeps.
+    let lab = lab_with_retention(AudioRetention::Keep);
+    set_project_override(&lab, Some("delete"));
+    assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert_eq!(files_left(&lab), (false, true, true, true));
+
+    // No override: the global setting decides.
+    let lab = lab_with_retention(AudioRetention::Delete);
+    set_project_override(&lab, None);
+    assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert!(!files_left(&lab).0);
+}
+
+#[test]
+fn force_process_preempts_running_job_preserves_progress_and_resumes_later() {
+    let lab = lab_with_retention(AudioRetention::Keep);
+    // Add a second meeting m2 in the same lab/store.
+    let m2_dir = lab.root.path().join("m2");
+    fs::create_dir_all(m2_dir.join("work")).unwrap();
+    fs::write(m2_dir.join("work/transcript.json"), TRANSCRIPT).unwrap();
+    {
+        let store = lab.store.lock().unwrap();
+        store
+            .create_meeting(&Meeting {
+                id: "m2".into(),
+                title: "Urgent".into(),
+                started_unix_ms: 1_794_564_060_000,
+                duration_ms: Some(60_000),
+                state: MeetingState::Stopped,
+                dir: "m2".into(),
+            })
+            .unwrap();
+        store
+            .set_report_settings(
+                "m2",
+                &ReportSettings {
+                    cycle_id: Some("TEAM".into()),
+                    ..ReportSettings::default()
+                },
+            )
+            .unwrap();
+    }
+    let opts = serde_json::to_string(&llm(LlmKind::External)).unwrap();
+    lab.sup.enqueue("m2", &opts).unwrap();
+    {
+        let store = lab.store.lock().unwrap();
+        for stage in [
+            Stage::Asr,
+            Stage::Diarize,
+            Stage::Merge,
+            Stage::SpeakerId,
+            Stage::Clips,
+            Stage::Vision,
+        ] {
+            store
+                .set_stage_status("m2", stage.as_str(), StageStatus::Done, None, 1)
+                .unwrap();
+        }
+    }
+
+    // Make m1's extract stage block until preempted.
+    let m1_dir = lab.dir();
+    fs::write(m1_dir.join("slow-extract"), "").unwrap();
+
+    let sup = Arc::new(lab.sup);
+    let sup_worker = sup.clone();
+    let started_marker = m1_dir.join("work/extract.started");
+    let handle = std::thread::spawn(move || sup_worker.step("m1"));
+
+    // Wait until the fake worker is actively inside m1's extract stage.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started_marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake worker did not start m1 extract in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Force-process m2 while m1 is running: must preempt m1 immediately.
+    let preempted_at = std::time::Instant::now();
+    let preempted = sup.force_and_preempt("m2");
+    assert_eq!(preempted.as_deref(), Some("m1"));
+
+    let outcome = handle.join().unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        StepOutcome::Preempted {
+            stage: Stage::Extract
+        }
+    );
+    assert!(
+        preempted_at.elapsed() < Duration::from_secs(10),
+        "preemption took too long: {:?}",
+        preempted_at.elapsed()
+    );
+
+    // Data safety: m1 still exists, prior Done stages are untouched, Extract is Pending, work dir intact.
+    {
+        let store = lab.store.lock().unwrap();
+        let job1 = store.get_job("m1").unwrap().expect("m1 job was lost");
+        for prior in [
+            Stage::Asr,
+            Stage::Diarize,
+            Stage::Merge,
+            Stage::SpeakerId,
+            Stage::Clips,
+            Stage::Vision,
+        ] {
+            let row = job1
+                .stages
+                .iter()
+                .find(|s| s.stage == prior.as_str())
+                .unwrap();
+            assert_eq!(row.status, StageStatus::Done, "prior stage {prior:?} lost");
+        }
+        let extract_row = job1
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Extract.as_str())
+            .unwrap();
+        assert_eq!(extract_row.status, StageStatus::Pending);
+        assert_eq!(extract_row.error, None);
+    }
+    assert!(m1_dir.join("work/transcript.json").is_file());
+
+    // m2 runs immediately to completion.
+    assert_eq!(sup.drive("m2").unwrap(), StepOutcome::Finished);
+    assert!(m2_dir.join("work/draft.json").is_file());
+
+    // Resume m1 later without slow-extract: finishes cleanly with its draft.
+    fs::remove_file(m1_dir.join("slow-extract")).unwrap();
+    assert_eq!(sup.drive("m1").unwrap(), StepOutcome::Finished);
+    assert!(m1_dir.join("work/draft.json").is_file());
 }

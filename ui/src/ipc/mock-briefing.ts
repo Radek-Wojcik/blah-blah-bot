@@ -17,6 +17,7 @@ interface RawTask {
   source: "issue" | "meeting";
   github?: string;
   participant?: string;
+  assigneeName?: string;
   due?: string;
   issue?: number;
   meeting?: string;
@@ -130,6 +131,8 @@ function groupRaw(tasks: RawTask[], people: CycleParticipant[]): BriefingGroup[]
       return { kind: "other", participantId: null, name: `@${t.github}`, github: t.github };
     if (t.participant)
       return { kind: "other", participantId: null, name: t.participant, github: null };
+    if (t.assigneeName?.trim())
+      return { kind: "other", participantId: null, name: t.assigneeName.trim(), github: null };
     return { kind: "unassigned", participantId: null, name: "Unassigned", github: null };
   };
   const groups = new Map<string, BriefingGroup>();
@@ -156,7 +159,29 @@ function groupRaw(tasks: RawTask[], people: CycleParticipant[]): BriefingGroup[]
 
 export function createMockBriefing(cycles: CycleStore) {
   const openers = new Set<(cycleId: string) => void>();
+  const completions = new Map<string, Map<string, string | null>>();
+
+  const cycleCompletions = (cycleId: string) => {
+    let map = completions.get(cycleId);
+    if (!map) {
+      map = new Map();
+      completions.set(cycleId, map);
+    }
+    return map;
+  };
   return {
+    /** Local ticks of GitHub issues (`#N`) of a project, for the repository change. */
+    issueTicks: {
+      has: (cycleId: string, taskKey: string): boolean => cycleCompletions(cycleId).has(taskKey),
+      count: (cycleId: string): number =>
+        [...cycleCompletions(cycleId).keys()].filter((k) => k.startsWith("#")).length,
+      forget: (cycleId: string): number => {
+        const map = cycleCompletions(cycleId);
+        const keys = [...map.keys()].filter((k) => k.startsWith("#"));
+        keys.forEach((k) => map.delete(k));
+        return keys.length;
+      },
+    },
     /**
      * The recorder window asks the main window to show a briefing. The mock has one page per
      * window, so without a main window listening the page itself becomes the main window.
@@ -179,7 +204,7 @@ export function createMockBriefing(cycles: CycleStore) {
     getBriefing: async (cycleId: string, refresh: boolean): Promise<Briefing> => {
       const details = cycles.getCycle(cycleId);
       const repo = cycles.listRepos().find((r) => r.id === details.repoId);
-      if (!repo) fail("not_found", "this cycle repository is not registered");
+      if (!repo) fail("not_found", "this project repository is not registered");
       let pull: Briefing["pull"] = null;
       let error = repo.lastError;
       let current = repo;
@@ -196,26 +221,43 @@ export function createMockBriefing(cycles: CycleStore) {
       }
       const demo = cycleId === "NOMAD";
       const groups = groupRaw(demo ? NOMAD_OPEN : [], details.cycle.participants);
+      const doneList = demo
+        ? groupRaw(NOMAD_DONE, details.cycle.participants).flatMap((g) => g.tasks)
+        : [];
+      const doneKeys = cycleCompletions(cycleId);
+      for (const g of groups) {
+        const remaining = [];
+        for (const t of g.tasks) {
+          if (doneKeys.has(t.id)) {
+            doneList.push({ ...t, closedByMeeting: doneKeys.get(t.id) ?? null });
+          } else {
+            remaining.push(t);
+          }
+        }
+        g.tasks = remaining;
+        g.overdueCount = g.tasks.filter((t) => t.overdue).length;
+      }
+      const activeGroups = groups.filter((g) => g.tasks.length > 0);
       const warnings = details.issues
         .slice(0, 1)
         .map(
           (i) =>
-            `the cycle has problems, so people may be missing from the groups: ${i.path}: ${i.message}`,
+            `the project has problems, so people may be missing from the groups: ${i.path}: ${i.message}`,
         );
       return {
         cycleId,
         cycleName: details.cycle.name,
         today: MOCK_TODAY,
-        groups,
-        openCount: groups.reduce((n, g) => n + g.tasks.length, 0),
-        overdueCount: groups.reduce((n, g) => n + g.overdueCount, 0),
-        done: demo ? groupRaw(NOMAD_DONE, details.cycle.participants).flatMap((g) => g.tasks) : [],
+        groups: activeGroups,
+        openCount: activeGroups.reduce((n, g) => n + g.tasks.length, 0),
+        overdueCount: activeGroups.reduce((n, g) => n + g.overdueCount, 0),
+        done: doneList,
         // The demo cycle has one more open topic here than in the cycle store, which the
         // publishing mock shares and whose topic list its tests fix.
         topics: [
           ...details.topics.filter((t) => t.status === "open"),
           ...(demo ? [DEMO_BRIEFING_TOPIC] : []),
-        ],
+        ].filter((t) => !completions.has(`topic:${t.id}`) && !completions.has(t.id)),
         hasRemote: current.remote !== null,
         stateAsOf: current.stateAsOf,
         offline: current.offline,
@@ -224,6 +266,28 @@ export function createMockBriefing(cycles: CycleStore) {
         error,
         warnings,
       };
+    },
+    setTaskDone: async (cycleId: string, taskKey: string, done: boolean): Promise<void> => {
+      const map = cycleCompletions(cycleId);
+      if (done) {
+        map.set(taskKey, null);
+      } else {
+        map.delete(taskKey);
+      }
+    },
+    setTopicAddressed: async (
+      cycleId: string,
+      topicId: string,
+      addressed: boolean,
+    ): Promise<void> => {
+      const map = cycleCompletions(cycleId);
+      const key = `topic:${topicId}`;
+      if (addressed) {
+        map.set(key, null);
+      } else {
+        map.delete(key);
+        map.delete(topicId);
+      }
     },
   };
 }

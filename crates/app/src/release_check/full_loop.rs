@@ -14,7 +14,7 @@
 //!
 //! What stays behind on the real services: three commits on `main` of the test repository
 //! (the earlier meeting, the demo meeting and its correction, in folders of a cycle that only
-//! exists for this run), closed issues labelled `cycle:RC<time>` and two messages in the test
+//! exists for this run), closed issues carrying the marker for `RC<time>` and two messages in the test
 //! channel. The issues are closed again at the end, also when a step fails.
 
 use std::io::Write;
@@ -392,12 +392,13 @@ impl Rig {
         ];
         dto.targets.github = Some(GithubTargetDto {
             path: DEFAULT_MEETINGS_PATH.to_string(),
-            publish: PublishMode::OnApproval,
+            publish: Some(PublishMode::OnApproval),
             issues: true,
         });
         dto.targets.discord = Some(DiscordTargetDto {
-            webhook: webhook_ref.to_string(),
-            publish: PublishMode::OnApproval,
+            webhook: Some(webhook_ref.to_string()),
+            bot: None,
+            publish: Some(PublishMode::OnApproval),
             template: None,
         });
         let saved = cycles::save_cycle(&repos, &*self.store.lock().unwrap(), dto).unwrap();
@@ -429,6 +430,7 @@ impl Rig {
                 ),
                 segment(1, 900_000, "The antenna arrived, so that one is done."),
             ],
+            continuations: vec![],
         };
         std::fs::write(
             dir.join("work/transcript.json"),
@@ -833,7 +835,7 @@ fn run(world: &World, log: Option<Captured>) {
         std::fs::read_to_string(verify.join(&folder_in_repo).join("transcript.md")).unwrap();
     assert!(transcript.contains("t-00-12-25"), "anchors of the quotes");
     let topics =
-        std::fs::read_to_string(verify.join(format!("cycles/{cycle_id}/topics.yaml"))).unwrap();
+        std::fs::read_to_string(verify.join(format!("meetings/{cycle_id}/topics.yaml"))).unwrap();
     assert!(
         topics.contains("Battery supplier for the rover"),
         "{topics}"
@@ -851,7 +853,6 @@ fn run(world: &World, log: Option<Captured>) {
     println!("the demo meeting is commit {sha} on main of {}", world.repo);
 
     // ----- the issues ---------------------------------------------------------------------------
-    let label = format!("cycle:{cycle_id}");
     let camera_op = op(&ops, "issue:i1");
     let wheels_op = op(&ops, "issue:i2");
     let (camera_n, wheels_n) = (number_of(camera_op), number_of(wheels_op));
@@ -864,7 +865,7 @@ fn run(world: &World, log: Option<Captured>) {
         .iter()
         .filter_map(|l| l["name"].as_str())
         .collect();
-    assert!(labels.contains(&label.as_str()), "{labels:?}");
+    assert!(labels.is_empty(), "expected no labels, got {labels:?}");
     let body = issue["body"].as_str().unwrap();
     assert!(body.contains("Due: 2026-11-20"), "the due line: {body}");
     assert_eq!(

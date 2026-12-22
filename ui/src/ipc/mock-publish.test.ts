@@ -198,8 +198,30 @@ describe("plan and the public repository gate", () => {
     await approveAll(b);
     const plan = await b.publishPlan("m5");
     expect(plan.targets).toEqual([
-      { target: "github", mode: "on-approval", available: true },
-      { target: "discord", mode: "on-approval", available: true },
+      {
+        target: "github",
+        mode: "on-approval",
+        source: "global",
+        global: "on-approval",
+        available: true,
+        configured: true,
+      },
+      {
+        target: "discord",
+        mode: "on-approval",
+        source: "project",
+        global: "on-approval",
+        available: true,
+        configured: true,
+      },
+      {
+        target: "notion",
+        mode: null,
+        source: "global",
+        global: "on-approval",
+        available: false,
+        configured: false,
+      },
     ]);
     expect(plan.summary.commit && plan.summary.pushes).toBe(true);
     expect(plan.summary.files).toContain("transcript.md");
@@ -253,20 +275,20 @@ describe("plan and the public repository gate", () => {
     });
   });
 
-  it("blocks Discord without a webhook and a target the rules turn off", async () => {
+  it("leaves Discord out without a stored webhook and blocks a target the rules turn off", async () => {
     const b = fresh();
     await b.confirmPublicRepo("NOMAD");
     await b.clearTargetSecret("cred:discord/nomad");
     expect((await b.publishPlan("m5", ["discord"])).blocks.map((x) => x.code)).toEqual([
-      "discord_webhook_missing",
+      "nothing_to_publish",
     ]);
-    expect(await codeOf(b.publishMeeting("m5", ["discord"]))).toBe("discord_webhook_missing");
+    expect(await codeOf(b.publishMeeting("m5", ["discord"]))).toBe("nothing_to_publish");
     const cycle = (await b.getCycle("NOMAD")).cycle;
     cycle.targets.github = { path: "meetings", publish: "off" };
     cycle.targets.discord = { webhook: "cred:discord/nomad", publish: "off" };
     expect((await b.saveCycle(cycle)).saved).toBe(true);
     const off = await b.publishPlan("m5");
-    expect(off.targets.map((t) => t.available)).toEqual([false, false]);
+    expect(off.targets.map((t) => t.available)).toEqual([false, false, false]);
     expect(off.blocks.map((x) => x.code)).toEqual(["nothing_to_publish"]);
     expect(await codeOf(b.publishMeeting("m5", ["github"]))).toBe("nothing_to_publish");
   });
@@ -333,22 +355,27 @@ describe("the full loop", () => {
     expect(posts[0].content).toContain("Issues: #13, #14, #15, #16");
   });
 
-  it("locks the draft once operations exist", async () => {
+  it("keeps items and report mode editable after publication, while locking status decisions and new drafts", async () => {
     const b = fresh();
     await approveAll(b);
     await publishAll(b);
+    await settled(b);
     const view = await b.getDraft("m5");
-    expect(view.locked).toBe(true);
+    expect(view.locked).toBe(false);
+    expect(view.published).toBe(true);
     for (const attempt of [
-      b.updateDraftItem("m5", "i01", { text: "changed" }),
-      b.deleteDraftItem("m5", "i01"),
-      b.addDraftItem("m5", { type: "note", text: "late" }),
       b.setStatusDecision("m5", "s1", "rejected"),
       b.addStatusProposal("m5", "#20", "done"),
-      b.setReportMode("m5", "fixed"),
       b.discardNewDraft("m5"),
     ])
       expect(await codeOf(attempt)).toBe("published");
+    // Items, sections, and report mode stay editable after publication.
+    const edited = await b.updateDraftItem("m5", "i01", { text: "changed after publish" });
+    expect(edited.draft.items.find((i) => i.id === "i01")?.text).toBe("changed after publish");
+    const added = await b.addDraftItem("m5", { type: "note", text: "late note" });
+    expect(added.draft.items.some((i) => i.text === "late note")).toBe(true);
+    const modeChanged = await b.setReportMode("m5", "fixed");
+    expect(modeChanged.draft.mode).toBe("fixed");
     expect((await b.publishPlan("m5")).locked).toBe(true);
   });
 
@@ -425,6 +452,36 @@ describe("a closed issue is done in the next context", () => {
     const context = hooks().nextContext("NOMAD");
     expect(context.map((i) => i.issue)).toEqual(["#10", "#13", "#14", "#16"]);
     expect(context.map((i) => i.issue)).not.toContain("#15");
+  });
+
+  it("marks an archived issue in the done tasks and clears the mark on reopening", async () => {
+    const b = fresh();
+    hooks().archiveIssue(11);
+    await b.pullCycleRepo("team-cycles");
+    let tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.done.map((t) => [t.number, t.archived])).toEqual([
+      [9, false],
+      [11, true],
+    ]);
+    expect(tasks.open.every((t) => !t.archived)).toBe(true);
+    hooks().reopenIssue(11);
+    await b.pullCycleRepo("team-cycles");
+    tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.open.find((t) => t.number === 11)?.archived).toBe(false);
+  });
+
+  it("shows an issue ticked here as done before GitHub closes it", async () => {
+    const b = fresh();
+    await b.setTaskDone("NOMAD", "#11", true);
+    let tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.open.map((t) => t.number)).toEqual([10, 12]);
+    expect(tasks.done.map((t) => [t.number, t.archived])).toEqual([
+      [9, false],
+      [11, false],
+    ]);
+    await b.setTaskDone("NOMAD", "#11", false);
+    tasks = await b.cycleTasks("NOMAD");
+    expect(tasks.open.map((t) => t.number)).toEqual([10, 11, 12]);
   });
 
   it("does not read the issues while the network is off", async () => {
@@ -506,7 +563,7 @@ describe("offline, retry, cancel", () => {
     expect(done.ops.every((o) => o.state === "done")).toBe(true);
   });
 
-  it("cancels waiting operations and unlocks the draft with the last one", async () => {
+  it("cancels waiting operations without locking the draft while queued", async () => {
     const b = fresh();
     await b.confirmPublicRepo("NOMAD");
     hooks().setOffline(true);
@@ -515,15 +572,10 @@ describe("offline, retry, cancel", () => {
       () => b.outboxState(),
       (s) => s.offline.length > 0,
     );
-    expect((await b.getDraft("m5")).locked).toBe(true);
-    const unlocks: string[] = [];
-    await b.onDraftChanged((id) => unlocks.push(id));
-    const ids = (await b.outboxState()).ops.map((o) => o.id);
-    for (const id of ids.slice(0, -1)) await b.cancelOutboxOp(id);
-    expect((await b.getDraft("m5")).locked).toBe(true);
-    await b.cancelOutboxOp(ids[ids.length - 1]);
     expect((await b.getDraft("m5")).locked).toBe(false);
-    expect(unlocks).toContain("m5");
+    const ids = (await b.outboxState()).ops.map((o) => o.id);
+    for (const id of ids) await b.cancelOutboxOp(id);
+    expect((await b.getDraft("m5")).locked).toBe(false);
     await b.updateDraftItem("m5", "i01", { text: "An edit after cancelling" });
     expect(await codeOf(b.cancelOutboxOp(ids[0]))).toBe("invalid");
     expect(await codeOf(b.cancelOutboxOp(12345))).toBe("not_found");
@@ -618,7 +670,8 @@ describe("the publishing rule of a target", () => {
     await b.onCyclesChanged(() => void (changes += 1));
     const targets = await b.setTargetRule("NOMAD", "discord", "auto");
     expect(targets.discord).toMatchObject({ webhook: "cred:discord/nomad", publish: "auto" });
-    expect(targets.github).toMatchObject({ publish: "on-approval", path: "meetings" });
+    expect(targets.github).toMatchObject({ path: "meetings" });
+    expect(targets.github?.publish).toBeUndefined();
     expect(changes).toBe(1);
     const saved = (await b.getCycle("NOMAD")).cycle;
     expect(saved.targets.discord?.publish).toBe("auto");
@@ -627,6 +680,7 @@ describe("the publishing rule of a target", () => {
     expect(plan.targets.map((t) => [t.target, t.mode, t.available])).toEqual([
       ["github", "on-approval", true],
       ["discord", "auto", true],
+      ["notion", null, false],
     ]);
   });
 
@@ -636,9 +690,10 @@ describe("the publishing rule of a target", () => {
     expect((await b.getCycle("PLAIN")).cycle.targets.github ?? null).toBeNull();
     const targets = await b.setTargetRule("PLAIN", "github", "auto");
     expect(targets.github).toEqual({ path: "meetings", publish: "auto" });
-    // Discord needs a webhook reference that only the cycle editor adds.
+    // Discord and Notion need a target that only the cycle editor adds.
     expect(await codeOf(b.setTargetRule("PLAIN", "discord", "auto"))).toBe("no_target");
-    expect(await codeOf(b.setTargetRule("PLAIN", "notion" as never, "auto"))).toBe("invalid");
+    expect(await codeOf(b.setTargetRule("PLAIN", "notion", "auto"))).toBe("no_target");
+    expect(await codeOf(b.setTargetRule("PLAIN", "slack" as never, "auto"))).toBe("invalid");
     expect(await codeOf(b.setTargetRule("PLAIN", "github", "sometimes" as never))).toBe("invalid");
     expect(await codeOf(b.setTargetRule("GHOST", "github", "auto"))).toBe("not_found");
   });
@@ -664,7 +719,9 @@ describe("the publishing rule of a target", () => {
     await b.setTargetRule("NOMAD", "github", "off");
     await b.setTargetRule("NOMAD", "discord", "off");
     const plan = await b.publishPlan("m5");
-    expect(plan.targets.every((t) => t.mode === "off" && !t.available)).toBe(true);
+    expect(plan.targets.every((t) => (t.mode === "off" || t.mode === null) && !t.available)).toBe(
+      true,
+    );
     expect(await codeOf(b.publishMeeting("m5", ["github", "discord"]))).toBe("nothing_to_publish");
   });
 
@@ -677,6 +734,92 @@ describe("the publishing rule of a target", () => {
     const plan = await b.publishPlan("m5");
     expect(plan.summary.statuses).toEqual([]);
     expect(plan.summary.proposalsPending).toBe(3);
+  });
+});
+
+describe("the global publishing rule (BUG-23)", () => {
+  const rule = async (b: Backend, target: "github" | "discord") =>
+    (await b.effectivePublishRules("NOMAD")).find((r) => r.target === target)!;
+
+  it("a project without its own rule follows the global one and an explicit rule overrides it", async () => {
+    const b = fresh();
+    // The demo project follows the global GitHub rule and has its own Discord rule.
+    expect(await rule(b, "github")).toEqual({
+      target: "github",
+      project: null,
+      global: "on-approval",
+      mode: "on-approval",
+      source: "global",
+    });
+    expect((await rule(b, "discord")).source).toBe("project");
+    expect((await b.getSettings()).publishRules).toEqual({
+      github: "on-approval",
+      discord: "on-approval",
+      notion: "on-approval",
+    });
+
+    // Changing the global rule changes the project that inherits it, and only that one.
+    expect(await b.setGlobalPublishRule("github", "auto")).toMatchObject({ github: "auto" });
+    await b.setGlobalPublishRule("discord", "off");
+    expect(await rule(b, "github")).toMatchObject({ mode: "auto", source: "global" });
+    expect(await rule(b, "discord")).toMatchObject({
+      mode: "on-approval",
+      project: "on-approval",
+      global: "off",
+      source: "project",
+    });
+    const plan = await b.publishPlan("m5");
+    expect(plan.targets.map((t) => [t.target, t.mode, t.source, t.global])).toEqual([
+      ["github", "auto", "global", "auto"],
+      ["discord", "on-approval", "project", "off"],
+      ["notion", null, "global", "on-approval"],
+    ]);
+
+    // An explicit rule beats the global one; going back removes the key.
+    await b.setTargetRule("NOMAD", "github", "off");
+    expect(await rule(b, "github")).toMatchObject({ mode: "off", source: "project" });
+    const back = await b.setTargetRule("NOMAD", "github", null);
+    expect(back.github?.publish).toBeUndefined();
+    expect("publish" in (back.github ?? {})).toBe(false);
+    expect(await rule(b, "github")).toMatchObject({ mode: "auto", source: "global" });
+  });
+
+  it("Off as the global rule blocks an inheriting project, also for a click", async () => {
+    const b = fresh();
+    await b.setGlobalPublishRule("github", "off");
+    const plan = await b.publishPlan("m5");
+    expect(plan.targets.find((t) => t.target === "github")).toMatchObject({
+      mode: "off",
+      available: false,
+    });
+    expect(await codeOf(b.publishMeeting("m5", ["github"]))).toBe("nothing_to_publish");
+  });
+
+  it("an unconfigured target stays unavailable whatever the global rule is", async () => {
+    const b = fresh();
+    await b.setGlobalPublishRule("github", "auto");
+    await b.setGlobalPublishRule("notion", "auto");
+    const plan = await b.publishPlan("m5");
+    expect(plan.targets.find((t) => t.target === "notion")).toMatchObject({
+      mode: null,
+      available: false,
+      configured: false,
+    });
+  });
+
+  it("refuses an unknown target or rule, and a missing target keeps inheriting", async () => {
+    const b = fresh();
+    expect(await codeOf(b.setGlobalPublishRule("slack" as never, "auto"))).toBe("invalid");
+    expect(await codeOf(b.setGlobalPublishRule("github", "sometimes" as never))).toBe("invalid");
+    await b.createCycle("PLAIN", "Plain");
+    // Inheriting on a cycle that has no GitHub target writes no target.
+    const t = await b.setTargetRule("PLAIN", "github", null);
+    expect(t.github ?? null).toBeNull();
+    expect(await codeOf(b.setTargetRule("PLAIN", "discord", null))).toBe("no_target");
+    // The effective rules of a cycle without targets still show GitHub, from the global rule.
+    expect((await b.effectivePublishRules("PLAIN")).map((r) => [r.target, r.source])).toEqual([
+      ["github", "global"],
+    ]);
   });
 });
 
@@ -722,6 +865,7 @@ describe("corrections to a published meeting", () => {
     const b = fresh();
     expect(await codeOf(b.addCorrection("m5", "Moved."))).toBe("not_published");
     await publishAll(b);
+    await settled(b);
     expect(await codeOf(b.addCorrection("m5", "   "))).toBe("invalid");
     expect(await codeOf(b.addCorrection("m5", "x", "i99"))).toBe("not_found");
     expect(await codeOf(b.addCorrection("m5", "x", undefined, "twelve"))).toBe("invalid");
@@ -785,6 +929,54 @@ describe("corrections to a published meeting", () => {
     expect(await codeOf(b.publishCorrections("m5"))).toBe("nothing_to_publish");
   });
 
+  it("publishes the whole edited report as its own file, never twice, without a correction note", async () => {
+    const b = await published();
+    // The published report already has this text.
+    expect(await b.publishReportUpdate("m5")).toMatchObject({ queued: 0, upToDate: true });
+    const long = `# Edited\n\n${"A long line of the report.\n".repeat(300)}`;
+    expect(long.length).toBeGreaterThan(2000);
+    await b.saveReportMarkdown("m5", long);
+    const first = await b.publishReportUpdate("m5");
+    expect(first).toMatchObject({ queued: 1, upToDate: false });
+    // Asked again before it is out: nothing new.
+    expect(await b.publishReportUpdate("m5")).toMatchObject({ queued: 0, upToDate: true });
+    await settled(b);
+    const files = hooks().correctionFiles();
+    expect(files).toHaveLength(1);
+    expect(files[0].path).toMatch(/report-update\.md$/);
+    expect(files[0].text).toBe(long);
+    // No correction note was written for it.
+    expect((await b.listCorrections("m5")).corrections).toEqual([]);
+    // A later edit is the next file.
+    await b.saveReportMarkdown("m5", `${long}more\n`);
+    expect((await b.publishReportUpdate("m5")).queued).toBe(1);
+    await settled(b);
+    expect(
+      hooks()
+        .correctionFiles()
+        .map((f) => f.path.split("/").pop()),
+    ).toEqual(["report-update.md", "report-update-2.md"]);
+    // Back to the first text: a new numbered file, so the newest file is the one published last.
+    await b.saveReportMarkdown("m5", long);
+    expect((await b.publishReportUpdate("m5")).queued).toBe(1);
+    await settled(b);
+    const last = hooks().correctionFiles().pop()!;
+    expect(last.path).toMatch(/report-update-3\.md$/);
+    expect(last.text).toBe(long);
+  });
+
+  it("sends no report update the repository cannot take and says why", async () => {
+    const b = createMockBackend({ clockRate: 0, jobStepMs: 1 });
+    await b.saveReportMarkdown("m5", "# Mine");
+    expect(await codeOf(b.publishReportUpdate("m5"))).toBe("not_published");
+    const c = await published();
+    await c.saveReportMarkdown("m5", "# Changed");
+    await c.setTargetRule("NOMAD", "github", "off");
+    // Nothing is sent and the notes say why (no error).
+    expect(await c.publishReportUpdate("m5")).toMatchObject({ queued: 0, upToDate: true });
+    expect((await c.publishReportUpdate("m5")).notes[0]).toMatch(/GitHub is off/);
+  });
+
   it("deletes only a correction that was never queued", async () => {
     const b = await published();
     await b.addCorrection("m5", "Typo.");
@@ -843,6 +1035,7 @@ describe("corrections to a published meeting", () => {
     const b = fresh();
     await b.confirmPublicRepo("NOMAD");
     await b.publishMeeting("m5", ["discord"]);
+    await settled(b);
     const view = await b.addCorrection("m5", "Moved.");
     expect(view.inRepository).toBe(false);
     expect(await codeOf(b.publishCorrections("m5"))).toBe("not_in_repository");
@@ -851,6 +1044,10 @@ describe("corrections to a published meeting", () => {
   it("waits for the issue of its item and survives the network going away", async () => {
     const b = fresh();
     await publishAll(b);
+    await until(
+      () => b.outboxState(),
+      (s) => s.ops.some((o) => o.state === "done" || o.state === "running"),
+    );
     const task = (await b.getDraft("m5")).draft.items.find((i) => i.type === "task")!;
     await b.addCorrection("m5", "Moved.", task.id);
     // Queued before the meeting finished: the comment still finds the issue that gets made.
@@ -888,15 +1085,335 @@ describe("corrections to a published meeting", () => {
     ]);
   });
 
-  it("keeps the corrections out of a locked draft", async () => {
+  it("keeps the corrections out of the published draft", async () => {
     const b = await published();
     const before = await b.getDraft("m5");
     await b.addCorrection("m5", "Moved.");
     const after = await b.getDraft("m5");
     expect(after.draft).toEqual(before.draft);
-    expect(after.locked).toBe(true);
-    expect(await codeOf(b.updateDraftItem("m5", before.draft.items[0].id, { text: "x" }))).toBe(
-      "published",
+    expect(after.published).toBe(true);
+    expect(after.locked).toBe(false);
+    expect(await codeOf(b.setStatusDecision("m5", "s1", "rejected"))).toBe("published");
+  });
+});
+
+describe("Stage 7: Notion and Discord bot integrations", () => {
+  const NOTION_TOKEN = ["ntn", "demoSecretIntegrationToken0123456789"].join("_");
+  const BOT_TOKEN = [
+    "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+    "Gdemo1",
+    "DemoBotSecretSignature0123456789abcdef",
+  ].join(".");
+
+  it("validates, stores, masks and tests Notion tokens, schema and mapping", async () => {
+    const b = fresh();
+    expect(await codeOf(b.testNotionAccess("NOMAD"))).toBe("no_target");
+    const cycle = (await b.getCycle("NOMAD")).cycle;
+    cycle.targets.notion = {
+      token: "cred:notion/nomad",
+      database: "0123456789abcdef0123456789abcdef",
+      publish: "on-approval",
+      properties: { title: "Name", key: "BBB key" },
+    };
+    expect((await b.saveCycle(cycle)).saved).toBe(true);
+
+    expect(await codeOf(b.setTargetSecret("cred:notion/nomad", "bad-token"))).toBe(
+      "invalid_notion_token",
     );
+    await b.setTargetSecret("cred:notion/nomad", NOTION_TOKEN);
+    const secrets = await b.publishingSecrets();
+    const notionSecret = secrets.targets.find((t) => t.kind === "notion")!;
+    expect(notionSecret).toMatchObject({
+      reference: "cred:notion/nomad",
+      set: true,
+      masked: "ntn_...6789",
+    });
+
+    const access = await b.testNotionAccess("NOMAD");
+    expect(access).toMatchObject({
+      ok: true,
+      botName: "Nomad notes",
+      databaseTitle: "Tasks",
+      tokenSet: true,
+    });
+    const schema = await b.notionSchema("NOMAD");
+    expect(schema.proposed).toMatchObject({
+      title: "Name",
+      key: "BBB key",
+      assignee: "Assignee",
+      due: "Due",
+      status: "Status",
+      statusValue: "Not started",
+      meeting: "Meeting",
+    });
+    const savedTargets = await b.setNotionMapping("NOMAD", null, schema.proposed);
+    expect(savedTargets.notion?.properties).toEqual(schema.proposed);
+  });
+
+  it("exports tasks to Notion idempotently and re-exports while keeping status and skipping trashed pages", async () => {
+    const b = fresh();
+    await b.confirmPublicRepo("NOMAD");
+    const cycle = (await b.getCycle("NOMAD")).cycle;
+    cycle.targets.notion = {
+      token: "cred:notion/nomad",
+      database: "0123456789abcdef0123456789abcdef",
+      publish: "on-approval",
+      properties: {
+        title: "Name",
+        key: "BBB key",
+        assignee: "Assignee",
+        due: "Due",
+        status: "Status",
+        statusValue: "Not started",
+        meeting: "Meeting",
+      },
+    };
+    await b.saveCycle(cycle);
+    await b.setTargetSecret("cred:notion/nomad", NOTION_TOKEN);
+
+    const first = await b.publishMeeting("m5", ["github", "notion"]);
+    expect(first.queued).toBe(9);
+    await settled(b);
+
+    const pages = hooks().notionPages();
+    expect(pages).toHaveLength(4);
+    expect(pages[0]).toMatchObject({
+      key: "bbb:v1:NOMAD:m5:i03",
+      status: "Not started",
+      trashed: false,
+    });
+
+    // Second publish queues nothing and creates no duplicate pages.
+    const again = await b.publishMeeting("m5", ["notion"]);
+    expect(again.queued).toBe(0);
+    expect(hooks().notionPages()).toHaveLength(4);
+
+    // User changes status of page 0 to "In progress" and trashes page 1 in Notion.
+    hooks().setNotionProperty(pages[0].id, "Status", "In progress");
+    hooks().trashNotionPage(pages[1].id);
+
+    const reexported = await b.reexportNotion("m5");
+    expect(reexported.queued).toBe(4);
+    await settled(b);
+
+    const after = hooks().notionPages();
+    expect(after).toHaveLength(4);
+    expect(after[0].status).toBe("In progress");
+    expect(after[1].trashed).toBe(true);
+    const ops = (await b.outboxState()).ops.filter((o) => o.kind === "export_notion");
+    expect(ops.find((o) => o.opKey === "notion:i03")?.result).toMatchObject({
+      updated: true,
+      created: false,
+      removed: false,
+    });
+    expect(ops.find((o) => o.opKey === "notion:i04")?.result).toMatchObject({
+      removed: true,
+      created: false,
+      updated: false,
+    });
+  });
+
+  it("checks Discord bot permissions, searches members and roles, posts a thread and edits on correction", async () => {
+    const b = fresh();
+    await b.confirmPublicRepo("NOMAD");
+    const cycle = (await b.getCycle("NOMAD")).cycle;
+    cycle.targets.discord = {
+      bot: {
+        token: "cred:discord-bot/nomad",
+        guild: "111111111111111111",
+        channel: "222222222222222222",
+        thread: true,
+        editOnCorrection: true,
+      },
+      publish: "on-approval",
+    };
+    expect((await b.saveCycle(cycle)).saved).toBe(true);
+
+    expect(await codeOf(b.setTargetSecret("cred:discord-bot/nomad", "not-a-bot-token"))).toBe(
+      "invalid_bot_token",
+    );
+    await b.setTargetSecret("cred:discord-bot/nomad", BOT_TOKEN);
+
+    const check = await b.testDiscordBot("NOMAD");
+    expect(check).toMatchObject({
+      ok: true,
+      botName: "Nomad notes",
+      guildName: "Nomad team",
+      channelName: "meetings",
+      missing: [],
+    });
+
+    hooks().setBotPermissions(["VIEW_CHANNEL", "SEND_MESSAGES"]);
+    const missing = await b.testDiscordBot("NOMAD");
+    expect(missing.ok).toBe(false);
+    expect(missing.missing).toContain("CREATE_PUBLIC_THREADS");
+    hooks().setBotPermissions([
+      "VIEW_CHANNEL",
+      "SEND_MESSAGES",
+      "ATTACH_FILES",
+      "READ_MESSAGE_HISTORY",
+      "CREATE_PUBLIC_THREADS",
+      "SEND_MESSAGES_IN_THREADS",
+    ]);
+
+    const members = await b.searchDiscordMembers("NOMAD", "al");
+    expect(members.map((m) => m.username)).toEqual(["alex_demo", "alexandra_sample", "alek_test"]);
+    const roles = await b.listDiscordRoles("NOMAD");
+    expect(roles.map((r) => r.name)).toContain("Mechanics");
+
+    const updatedCycle = await b.setParticipantDiscord("NOMAD", "alex", {
+      userId: members[0].userId,
+    });
+    expect(updatedCycle.participants.find((p) => p.id === "alex")?.discord).toEqual({
+      userId: "000000000000000001",
+    });
+
+    await b.publishMeeting("m5", ["github", "discord"]);
+    await settled(b);
+
+    const threads = hooks().discordThreads();
+    expect(threads).toHaveLength(1);
+    expect(hooks().discordBotMessages().length).toBeGreaterThanOrEqual(2);
+
+    await b.addCorrection("m5", "Delivery moved to Monday.", undefined, undefined, "2026-11-16");
+    const pubCorr = await b.publishCorrections("m5");
+    expect(pubCorr.queued).toBe(2);
+    await settled(b);
+
+    const corrView = await b.listCorrections("m5");
+    expect(corrView.corrections[0].discordEdit).toMatchObject({
+      state: "done",
+      result: {
+        edited: true,
+        replied: true,
+        thread_id: threads[0].id,
+      },
+    });
+    const botMsgs = hooks().discordBotMessages();
+    expect(botMsgs[0].content).toContain("Corrections:");
+    expect(botMsgs[0].content).toContain("Delivery moved to Monday.");
+    expect(botMsgs.at(-1)?.content).toContain("Correction (2026-11-16): Delivery moved to Monday.");
+  });
+});
+
+describe("W8: unlocked published meetings, update everywhere, and plan preview", () => {
+  it("reports notConnected targets and renders Discord preview with reportLinkPending", async () => {
+    const b = fresh();
+    const initial = await b.publishPlan("m5");
+    expect(initial.notConnected).toEqual([]);
+    expect(initial.discordPreview).not.toBeNull();
+    expect(initial.discordPreview).toMatchObject({
+      mode: "webhook",
+      destination: "discord.com webhook 0000...0007",
+      thread: false,
+      reportLinkPending: true,
+    });
+    expect(initial.discordPreview!.messages.length).toBeGreaterThanOrEqual(1);
+    expect(initial.discordPreview!.messages[0]).toContain("Meeting NOMAD 2026-11-13");
+    expect(initial.update).toBeNull();
+
+    // Clearing the Discord webhook moves Discord into notConnected and removes its preview.
+    await b.clearTargetSecret("cred:discord/nomad");
+    const disconnected = await b.publishPlan("m5");
+    expect(disconnected.notConnected).toEqual(["discord"]);
+    expect(disconnected.discordPreview).toBeNull();
+  });
+
+  it("plans and fans out meeting updates across GitHub report, issues, and Discord without reusing ids", async () => {
+    const b = fresh();
+    await publishAll(b);
+    await settled(b);
+
+    // Nothing edited yet -> no unsent changes.
+    const cleanPlan = await b.publishPlan("m5");
+    expect(cleanPlan.update?.unsentChanges).toBe(false);
+    expect(cleanPlan.update?.title).toBe("Update to the meeting from 2026-11-13");
+
+    // Edit an existing task's assignee and text, add a new task, and delete another published task.
+    await b.updateDraftItem("m5", "i03", {
+      text: "Update the ground station schedule for Friday.",
+      assignee: "kasia",
+    });
+    await b.deleteDraftItem("m5", "i04");
+    const addedView = await b.addDraftItem("m5", {
+      type: "task",
+      text: "Verify valve telemetry",
+      assignee: "alex",
+    });
+    const newTask = addedView.draft.items.find((i) => i.text === "Verify valve telemetry")!;
+    expect(newTask.id).not.toBe("i04");
+
+    const dirtyPlan = await b.publishPlan("m5");
+    expect(dirtyPlan.update?.unsentChanges).toBe(true);
+    expect(dirtyPlan.update?.targets).toEqual(["github", "discord"]);
+    expect(dirtyPlan.update?.lines.map((l) => l.target)).toEqual([
+      "github",
+      "issues",
+      "issues",
+      "discord",
+    ]);
+    expect(dirtyPlan.update?.notes.some((n) => /stays open on GitHub/.test(n))).toBe(true);
+    expect(dirtyPlan.update?.lines[0].line).toBe(
+      "Add report-update.md and update meeting.json in the repository and push",
+    );
+
+    // Send the update across every published target.
+    const res = await b.publishMeetingUpdate("m5");
+    expect(res.upToDate).toBe(false);
+    expect(res.queued).toBe(4);
+    expect(res.targets).toEqual(["github", "discord"]);
+    expect(res.title).toBe("Update to the meeting from 2026-11-13");
+    await settled(b);
+
+    // GitHub report-update file written, issue updated in place, new issue created, Discord updated.
+    const files = hooks().correctionFiles();
+    expect(files.some((f) => f.path.endsWith("/report-update.md"))).toBe(true);
+    const updatedIssue = hooks()
+      .issues()
+      .find((i) => i.meeting === "m5" && i.item === "i03")!;
+    expect(updatedIssue.title).toBe("Update the ground station schedule for Friday.");
+    expect(updatedIssue.assignee).toBe("kasia-demo");
+    const createdIssue = hooks()
+      .issues()
+      .find((i) => i.meeting === "m5" && i.item === newTask.id);
+    expect(createdIssue?.title).toBe("Verify valve telemetry");
+    const posts = hooks().discordPosts();
+    expect(posts).toHaveLength(2);
+    expect(posts[1].content).toContain("**Update to the meeting from 2026-11-13**");
+    expect(posts[1].content).toContain("**Added tasks**");
+    expect(posts[1].content).toContain("Verify valve telemetry");
+    expect(posts[1].content).toContain(`[#${createdIssue!.number}](`);
+    expect(posts[1].content).toContain("**Updated tasks**");
+    expect(posts[1].content).toContain("Update the ground station schedule for Friday.");
+    expect(posts[1].content).toContain("**Removed tasks**");
+    expect(posts[1].content).toContain("stays open on GitHub");
+    expect(posts[1].content).toContain("[Updated report](");
+
+    // Second call with no further edits is up to date and queues nothing.
+    const again = await b.publishMeetingUpdate("m5");
+    expect(again.upToDate).toBe(true);
+    expect(again.queued).toBe(0);
+    expect(again.plan.update?.unsentChanges).toBe(false);
+  });
+
+  it("keeps the report edit next to task changes and neutralises untrusted text in the Discord update", async () => {
+    const b = fresh();
+    await publishAll(b);
+    await settled(b);
+
+    await b.updateDraftItem("m5", "i03", {
+      text: "See [the spec](spec.md) **now**\n@everyone <@123>",
+    });
+    await b.saveReportMarkdown("m5", "# Edited report\n");
+    await b.publishMeetingUpdate("m5");
+    await settled(b);
+
+    const posts = hooks().discordPosts();
+    const content = posts[posts.length - 1].content;
+    expect(content).toContain("**Updated tasks**");
+    expect(content).toContain("**Other changes**\n- Report text updated");
+    expect(content).not.toContain("Meeting updated.");
+    expect(content).toContain("See the spec **now** @\u200beveryone <\u200b@123>");
+    expect(content).not.toContain("spec.md");
   });
 });

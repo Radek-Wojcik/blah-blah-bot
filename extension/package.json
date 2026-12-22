@@ -1,7 +1,7 @@
 {
   "name": "blah-blah-bot-extension",
   "private": true,
-  "version": "0.7.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "Chrome extension that streams tab audio to Blah Blah Bot",
   "scripts": {
@@ -24,7 +24,7 @@
     "eslint": "^10.15.0",
     "prettier": "^3.10.1",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.72.2",
+    "typescript-eslint": "^8.73.0",
     "vitest": "^5.1.0"
   }
 }

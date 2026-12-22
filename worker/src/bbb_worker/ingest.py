@@ -7,8 +7,10 @@ optionally extracts stable, deduplicated presentation slides at ~1 fps into `img
 
 from __future__ import annotations
 
+import contextlib
 import json
 import struct
+import time
 import wave
 import zlib
 from collections.abc import Callable, Iterable
@@ -121,6 +123,14 @@ def box_blur_3x3(gray: np.ndarray) -> np.ndarray:
 
 def to_gray_blurred_160x90(frame: Any) -> np.ndarray:
     """Downscale `frame` to `160x90` grayscale `float32` (`shape == (90, 160)`) + `3x3` box blur."""
+    # Fast C-level downscale for PyAV VideoFrame: avoids allocating full-resolution RGB/float32
+    # arrays (which can exceed 250 MB per 4K frame) before shrinking to 160x90.
+    if hasattr(frame, "reformat") and hasattr(frame, "to_ndarray"):
+        small_u8 = frame.reformat(
+            width=THUMB_WIDTH, height=THUMB_HEIGHT, format="gray8"
+        ).to_ndarray()
+        small = small_u8.astype(np.float32) / 255.0
+        return box_blur_3x3(small)
     gray = _frame_to_gray_float32(frame)
     small = _resize_2d(gray, THUMB_HEIGHT, THUMB_WIDTH)
     return box_blur_3x3(small)
@@ -181,6 +191,12 @@ def _encode_png_rgb(rgb: np.ndarray) -> bytes:
 
 def save_slide_png(frame: Any, out_path: Path, max_width: int = MAX_SLIDE_WIDTH) -> None:
     """Save `frame` as a PNG image at `out_path`, downscaling proportionally if wider than 1280px."""
+    if hasattr(frame, "reformat") and hasattr(frame, "width") and hasattr(frame, "height"):
+        w = int(frame.width)
+        h = int(frame.height)
+        if w > max_width and w > 0 and h > 0:
+            new_h = max(1, round(h * max_width / w))
+            frame = frame.reformat(width=max_width, height=new_h, format="rgb24")
     rgb = _frame_to_rgb_uint8(frame)
     height, width, _ = rgb.shape
     try:
@@ -250,7 +266,8 @@ class SlideDetector:
         ms_int = max(0, round(offset_ms))
         rel = f"img/slide-{idx:04d}-{ms_int}.png"
         cap = SlideCapture(index=idx, offset_ms=ms_int, file=rel, frame=frame)
-        self.captures.append(cap)
+        # Store metadata only in self.captures so decoded video frames are not pinned in RAM.
+        self.captures.append(SlideCapture(index=idx, offset_ms=ms_int, file=rel, frame=None))
         self._accepted_blurred = blurred
         self._accepted_vectors.append(vec)
         self._last_capture_ms = float(offset_ms)
@@ -277,7 +294,9 @@ class SlideDetector:
                 ms_int = max(0, round(offset_ms))
                 rel = f"img/slide-{idx:04d}-{ms_int}.png"
                 cap = SlideCapture(index=idx, offset_ms=ms_int, file=rel, frame=frame)
-                self.captures.append(cap)
+                self.captures.append(
+                    SlideCapture(index=idx, offset_ms=ms_int, file=rel, frame=None)
+                )
                 self._last_capture_ms = float(offset_ms)
                 return cap
             return None
@@ -458,10 +477,17 @@ def _decode_audio_pyav(
         total_samples += samples
         index += 1
 
-    with av.open(str(input_path)) as container:
+    try:
+        container = av.open(str(input_path))
+    except av.FFmpegError as exc:
+        raise ValueError(f"could not open media file {input_path.name}: {exc}") from exc
+
+    with container:
         if not container.streams.audio:
             raise ValueError(f"{input_path.name}: no audio stream found")
         audio_stream = container.streams.audio[0]
+        with contextlib.suppress(Exception):
+            audio_stream.codec_context.thread_type = "AUTO"
         duration_s = (
             float(container.duration) / 1_000_000.0
             if container.duration
@@ -473,6 +499,20 @@ def _decode_audio_pyav(
         )
         expected_samples = max(1, int(duration_s * SAMPLE_RATE)) if duration_s > 0 else 0
         resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+        progress_step_samples = SAMPLE_RATE * 5  # emit bounded progress ~every 5s of audio
+        last_reported_samples = 0
+
+        def report_audio_progress(force: bool = False) -> None:
+            nonlocal last_reported_samples
+            buffered_samples = total_samples + (len(buffer) // 2)
+            if not force and (buffered_samples - last_reported_samples) < progress_step_samples:
+                return
+            last_reported_samples = buffered_samples
+            if expected_samples > 0:
+                frac = min(1.0, buffered_samples / expected_samples)
+            else:
+                frac = min(0.95, index / (index + 2))
+            on_progress(frac, f"decoding audio ({index} segments)")
 
         def consume_resampled(rframes: Iterable[Any]) -> None:
             for rf in rframes:
@@ -482,20 +522,33 @@ def _decode_audio_pyav(
                     piece = bytes(buffer[:chunk_bytes])
                     del buffer[:chunk_bytes]
                     flush_chunk(piece)
-                    if expected_samples > 0:
-                        frac = min(1.0, total_samples / expected_samples)
-                    else:
-                        frac = min(0.95, index / (index + 2))
-                    on_progress(frac, f"audio segment {index}")
+                    report_audio_progress(force=True)
+                report_audio_progress(force=False)
 
-        for frame in container.decode(audio=0):
-            consume_resampled(resampler.resample(frame))
+        for packet in container.demux(audio_stream):
+            if packet.dts is None:
+                continue
+            try:
+                frames = packet.decode()
+            except av.FFmpegError:
+                # Skip isolated corrupt packets instead of crashing the whole import.
+                continue
+            for frame in frames:
+                consume_resampled(resampler.resample(frame))
+        try:
+            for frame in audio_stream.codec_context.decode(None):
+                consume_resampled(resampler.resample(frame))
+        except av.FFmpegError:
+            pass
         consume_resampled(resampler.resample(None))
 
     if buffer:
         flush_chunk(bytes(buffer))
         buffer.clear()
         on_progress(1.0, f"audio segment {index}")
+
+    if total_samples == 0:
+        raise ValueError(f"{input_path.name}: no decodable audio frames found")
 
     total_duration_ms = round(total_samples * 1000.0 / SAMPLE_RATE)
     return segments, total_duration_ms
@@ -530,36 +583,77 @@ def _extract_video_slides_pyav(
         if not container.streams.video:
             return []
         video_stream = container.streams.video[0]
+        with contextlib.suppress(Exception):
+            video_stream.codec_context.thread_type = "AUTO"
+            # Skip non-reference (B) frames to cut decode cost on long recordings while keeping
+            # every reference frame intact.
+            video_stream.codec_context.skip_frame = "NONREF"
         rate = float(video_stream.average_rate or 25.0)
         detector = SlideDetector(capture_initial=True)
         screenshots: list[dict[str, Any]] = []
         last_sample_ms: float | None = None
+        frame_idx = 0
 
-        for frame_idx, frame in enumerate(container.decode(video=0)):
-            if frame.time is not None:
-                offset_ms = float(frame.time) * 1000.0
-            elif frame.pts is not None and video_stream.time_base is not None:
-                offset_ms = float(frame.pts * video_stream.time_base) * 1000.0
-            else:
-                offset_ms = frame_idx * (1000.0 / max(1.0, rate))
-
-            if last_sample_ms is not None and (offset_ms - last_sample_ms) < 950.0:
+        for packet in container.demux(video_stream):
+            if packet.dts is None:
                 continue
-            last_sample_ms = offset_ms
+            try:
+                frames = packet.decode()
+            except av.FFmpegError:
+                continue
+            for frame in frames:
+                if frame.time is not None:
+                    offset_ms = float(frame.time) * 1000.0
+                elif frame.pts is not None and video_stream.time_base is not None:
+                    offset_ms = float(frame.pts * video_stream.time_base) * 1000.0
+                else:
+                    offset_ms = frame_idx * (1000.0 / max(1.0, rate))
+                frame_idx += 1
 
-            cap = detector.feed(frame, offset_ms)
-            if cap is not None:
-                save_slide_png(cap.frame, meeting_dir / cap.file)
-                screenshots.append({"file": cap.file, "offset_ms": cap.offset_ms})
-            if duration_ms > 0:
-                on_progress(
-                    min(1.0, offset_ms / duration_ms),
-                    f"scanning slides ({len(screenshots)} captured)",
-                )
-            if len(screenshots) >= MAX_SLIDES:
-                break
+                if last_sample_ms is not None and (offset_ms - last_sample_ms) < 950.0:
+                    continue
+                last_sample_ms = offset_ms
+
+                cap = detector.feed(frame, offset_ms)
+                if cap is not None:
+                    save_slide_png(cap.frame, meeting_dir / cap.file)
+                    screenshots.append({"file": cap.file, "offset_ms": cap.offset_ms})
+                if duration_ms > 0:
+                    on_progress(
+                        min(1.0, offset_ms / duration_ms),
+                        f"scanning slides ({len(screenshots)} captured)",
+                    )
+                if len(screenshots) >= MAX_SLIDES:
+                    return screenshots
 
     return screenshots
+
+
+PROGRESS_MIN_INTERVAL_S = 0.3
+
+
+class ThrottledProgress:
+    """Forwards progress at most once per interval, so a multi-hour file cannot flood stdout.
+
+    The first call and any call that reaches fraction 1.0 always pass; `force=True` also passes.
+    """
+
+    def __init__(
+        self,
+        emit: Callable[[str, float, str], None],
+        interval_s: float = PROGRESS_MIN_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._emit = emit
+        self._interval_s = interval_s
+        self._clock = clock
+        self._last: float | None = None
+
+    def __call__(self, step: str, fraction: float, message: str, force: bool = False) -> None:
+        now = self._clock()
+        if force or fraction >= 1.0 or self._last is None or (now - self._last) >= self._interval_s:
+            self._last = now
+            self._emit(step, fraction, message)
 
 
 def ingest_media(
@@ -577,7 +671,8 @@ def ingest_media(
     if mode not in ("audio_only", "audio_and_slides"):
         raise ValueError(f"unsupported ingest mode: {mode}")
 
-    protocol.progress(STEP, 0.05, f"decoding audio from {input_path.name}")
+    progress = ThrottledProgress(protocol.progress)
+    progress(STEP, 0.05, f"decoding audio from {input_path.name}")
     want_slides = mode == "audio_and_slides" and input_path.suffix.lower() not in (
         ".wav",
         ".mp3",
@@ -589,22 +684,22 @@ def ingest_media(
     audio_span = 0.45 if want_slides else 0.90
 
     def audio_progress(frac: float, msg: str) -> None:
-        protocol.progress(STEP, 0.05 + audio_span * min(1.0, max(0.0, frac)), msg)
+        progress(STEP, 0.05 + audio_span * min(1.0, max(0.0, frac)), msg)
 
     segments, duration_ms = decode_audio_segments(input_path, meeting_dir, audio_progress)
-    protocol.progress(STEP, 0.05 + audio_span, f"{len(segments)} audio segments")
+    progress(STEP, 0.05 + audio_span, f"{len(segments)} audio segments", force=True)
 
     screenshots: list[dict[str, Any]] = []
     if want_slides:
-        protocol.progress(STEP, 0.52, "extracting slides")
+        progress(STEP, 0.52, "extracting slides", force=True)
 
         def slide_progress(frac: float, msg: str) -> None:
-            protocol.progress(STEP, 0.52 + 0.43 * min(1.0, max(0.0, frac)), msg)
+            progress(STEP, 0.52 + 0.43 * min(1.0, max(0.0, frac)), msg)
 
         screenshots = _extract_video_slides_pyav(
             input_path, meeting_dir, duration_ms, slide_progress
         )
-        protocol.progress(STEP, 0.95, f"{len(screenshots)} slides extracted")
+        progress(STEP, 0.95, f"{len(screenshots)} slides extracted", force=True)
 
     tracks = [
         {

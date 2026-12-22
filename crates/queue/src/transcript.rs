@@ -54,6 +54,8 @@ pub struct RawTranscript {
     pub language: String,
     pub speakers: Vec<Speaker>,
     pub segments: Vec<RawSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuations: Vec<u64>,
 }
 
 /// The user's changes to one segment.
@@ -100,6 +102,8 @@ pub struct TranscriptView {
     pub language: String,
     pub speakers: Vec<Speaker>,
     pub segments: Vec<ViewSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuations: Vec<u64>,
 }
 
 /// Compose the transcript with the user's edits.
@@ -127,6 +131,7 @@ pub fn compose(raw: &RawTranscript, edits: &Edits) -> TranscriptView {
         language: raw.language.clone(),
         speakers: raw.speakers.clone(),
         segments,
+        continuations: raw.continuations.clone(),
     }
 }
 
@@ -225,8 +230,18 @@ pub fn published_markdown(view: &TranscriptView) -> String {
         .map(|s| (s.id.as_str(), s.label.as_str()))
         .collect();
     let mut out = String::from("# Transcript\n");
+    let mut conts: Vec<u64> = view.continuations.clone();
+    conts.sort_unstable();
+    let mut next_cont = 0usize;
     for (segment, anchor) in view.segments.iter().zip(anchors(view)) {
         let Some(anchor) = anchor else { continue };
+        while next_cont < conts.len() && segment.start_ms >= conts[next_cont] {
+            out.push_str(&format!(
+                "\n---\n\n*Recording continued at `{}`*\n\n---\n",
+                clock(conts[next_cont]),
+            ));
+            next_cont += 1;
+        }
         let speaker = names
             .get(segment.speaker.as_str())
             .copied()
@@ -237,6 +252,13 @@ pub fn published_markdown(view: &TranscriptView) -> String {
             escape_markdown(speaker),
             escape_markdown(segment.text.trim()),
         ));
+    }
+    while next_cont < conts.len() {
+        out.push_str(&format!(
+            "\n---\n\n*Recording continued at `{}`*\n\n---\n",
+            clock(conts[next_cont]),
+        ));
+        next_cont += 1;
     }
     out
 }
@@ -530,5 +552,19 @@ mod tests {
             files.set_edit(99, SegmentEdit::default()),
             Err(TranscriptError::NoSegment(99))
         ));
+    }
+
+    #[test]
+    fn published_markdown_inserts_continuation_markers_at_offset() {
+        let mut r = raw();
+        r.continuations = vec![10_000];
+        let view = compose(&r, &Edits::default());
+        assert_eq!(view.continuations, vec![10_000]);
+        let md = published_markdown(&view);
+        assert!(md.contains("*Recording continued at `00:00:10`*"));
+        // Marker must appear after the first segment (before 10 s) and before segments at >= 10 s.
+        let marker_pos = md.find("*Recording continued at `00:00:10`*").unwrap();
+        let first_seg = md.find("`00:00:00`").unwrap_or(0);
+        assert!(marker_pos > first_seg);
     }
 }

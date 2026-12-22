@@ -5,6 +5,7 @@ The microphone track is never diarized: it is the user.
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
 from typing import Any
@@ -13,7 +14,7 @@ import numpy as np
 
 from .. import models, protocol
 from ..manifest import SAMPLE_RATE, Manifest, load_track_audio
-from . import write_json
+from . import speaker_match, write_json
 
 STEP_RANGES: dict[str, tuple[float, float]] = {
     "segmentation": (0.05, 0.45),
@@ -99,9 +100,6 @@ def finite_embeddings(embeddings: Any) -> list[list[float]]:
 
 
 def run(manifest: Manifest) -> None:
-    import torch
-    from pyannote.audio import Pipeline
-
     tracks = [t for t in manifest.tracks if not t.is_microphone]
     out_dir = manifest.work_dir / "diarize"
     if not tracks:
@@ -110,16 +108,38 @@ def run(manifest: Manifest) -> None:
         protocol.progress("diarize", 1.0, "done")
         return
 
+    # Heavy imports only when there is something to diarize: they cost seconds (or much more
+    # on a cold start) and are pointless for an empty stage.
+    import torch
+    from pyannote.audio import Pipeline
+
     protocol.progress("diarize", 0.05, "loading model")
     path = models.local_path("diarization")
     pipeline = Pipeline.from_pretrained(str(path))
     pipeline.to(torch.device("cuda"))
+    # BBB_DIARIZE_SEG_BATCH and BBB_DIARIZE_EMB_BATCH (default unset = the model's own
+    # settings): batch sizes of the segmentation and the speaker embedding passes. Larger
+    # batches are faster and use more GPU memory; the result does not change.
+    for variable, attribute in (
+        ("BBB_DIARIZE_SEG_BATCH", "segmentation_batch_size"),
+        ("BBB_DIARIZE_EMB_BATCH", "embedding_batch_size"),
+    ):
+        size = os.environ.get(variable, "")
+        if size.isdigit() and 1 <= int(size) <= 256:
+            setattr(pipeline, attribute, int(size))
 
     max_speakers = manifest.options.get("max_speakers")
     bounds: dict[str, Any] = {"max_speakers": max_speakers} if max_speakers else {}
 
     total_tracks = len(tracks)
     for index, track in enumerate(tracks):
+        existing_out = out_dir / f"{track.name}.json"
+        if existing_out.is_file() and any(
+            not (manifest.meeting_dir / rel).is_file() for rel in track.segments
+        ):
+            done_frac = 0.05 + 0.93 * ((index + 1) / total_tracks)
+            protocol.progress("diarize", min(0.98, done_frac), f"track {track.name} reused")
+            continue
         audio = load_track_audio(manifest, track)
         turns: list[dict[str, Any]] = []
         embeddings: list[list[float]] = []
@@ -150,4 +170,5 @@ def run(manifest: Manifest) -> None:
         )
         done_frac = 0.05 + 0.93 * ((index + 1) / total_tracks)
         protocol.progress("diarize", min(0.98, done_frac), f"track {track.name}")
+    speaker_match.reconcile_and_save(manifest, diarization_regenerated=True)
     protocol.progress("diarize", 1.0, "done")

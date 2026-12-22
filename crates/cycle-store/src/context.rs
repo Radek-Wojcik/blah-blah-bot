@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::corrections::{self, CorrectionsFile};
-use crate::cycle::Cycle;
+use crate::cycle::{Cycle, DetailLevel};
 use crate::draft::{Draft, ItemType, LanguageSetting, ReportMode};
 use crate::error::{CycleError, Result, ValidationIssue};
 use crate::issues::{IssueLink, OpenIssue};
+use crate::memory::ProjectMemory;
 use crate::schema::{self, Schema};
 use crate::template::Template;
 use crate::time::is_iso_date;
@@ -21,6 +22,25 @@ use crate::topics::{Topic, TopicStatus};
 pub const DEFAULT_MAX_PREVIOUS_ITEMS: usize = 80;
 /// Default cap on the corrections of earlier meetings put into the context.
 pub const DEFAULT_MAX_CORRECTIONS: usize = 30;
+/// The report the user edited by hand, next to `meeting.json` of an earlier meeting.
+pub const REPORT_EDITED_FILE: &str = "report.edited.md";
+/// The report as it was generated when the user first edited it: the base for the diff.
+pub const REPORT_GENERATED_FILE: &str = "report.generated.md";
+/// Most hand-edited report lines taken from one meeting.
+const MAX_REPORT_EDIT_LINES: usize = 8;
+/// Longest hand-edited report line, in characters (the worker clips a correction at 300 with
+/// the prefix).
+const MAX_REPORT_EDIT_CHARS: usize = 280;
+const REPORT_EDIT_PREFIX: &str = "Hand-edited report: ";
+
+/// Local completion state of a task or discussion topic (mirrors `store::TaskCompletion`
+/// without pulling the database crate into `cycle-store`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCompletionRecord {
+    pub task_key: String,
+    pub done: bool,
+    pub updated_unix_ms: i64,
+}
 
 /// Inputs of [`build_context`].
 pub struct ContextRequest<'a> {
@@ -48,11 +68,26 @@ pub struct ContextRequest<'a> {
     pub template: Option<&'a str>,
     /// Overrides the cycle's output language.
     pub output_language: Option<LanguageSetting>,
+    /// Overrides the cycle's report detail level.
+    pub detail_level: Option<DetailLevel>,
     /// Directories holding one `<date>/meeting.json` per earlier meeting, typically
     /// `meetings/<ID>`.
     pub previous_dirs: &'a [PathBuf],
+    /// The one of `previous_dirs` that holds the application's own copies of its meetings. For a
+    /// meeting that is also in the repository, its items replace the repository's (the user's
+    /// latest edits), as long as it still has every item id of the published copy; the entry
+    /// keeps the repository's folder name for `<folder>/<item>` completion keys.
+    pub local_previous_dir: Option<&'a Path>,
     /// A meeting never to include (the one being processed).
     pub exclude_meeting_id: Option<&'a str>,
+    /// Participant id in `cycle.participants` marked as "This is me / owner", when present.
+    pub owner_participant_id: Option<&'a str>,
+    /// The hidden project memory, background for the model only (never published).
+    pub project_memory: Option<&'a ProjectMemory>,
+    /// Local completion rows (`done` and `open`, with timestamps) from the application store.
+    /// Tasks and topics marked done are dropped from `open_issues`, `open_topics` and
+    /// `previous_items`.
+    pub task_completions: &'a [TaskCompletionRecord],
     pub max_previous_items: usize,
     pub max_corrections: usize,
 }
@@ -71,8 +106,13 @@ impl<'a> ContextRequest<'a> {
             meeting_type: None,
             template: None,
             output_language: None,
+            detail_level: None,
             previous_dirs: &[],
+            local_previous_dir: None,
             exclude_meeting_id: None,
+            owner_participant_id: None,
+            project_memory: None,
+            task_completions: &[],
             max_previous_items: DEFAULT_MAX_PREVIOUS_ITEMS,
             max_corrections: DEFAULT_MAX_CORRECTIONS,
         }
@@ -121,21 +161,33 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         _ => Vec::new(),
     };
 
+    let completions = CompletionLookup::new(req.task_completions);
+    let earlier = read_earlier(req, &mut warnings);
+    let folders_by_meeting: HashMap<&str, &str> = earlier
+        .iter()
+        .map(|e| (e.draft.meeting_id.as_str(), e.dir_name.as_str()))
+        .collect();
     let open_topics: Vec<Value> = req
         .topics
         .iter()
-        .filter(|t| t.status == TopicStatus::Open)
+        .filter(|t| t.status == TopicStatus::Open && !completions.is_topic_done(&t.id))
         .map(|t| json!({"id": t.id, "text": t.text}))
         .collect();
     let open_issues: Vec<Value> = req
         .issues
         .iter()
+        .filter(|i| !completions.is_issue_done(i.number, req.issue_links, &folders_by_meeting))
         .map(|i| json!({"id": i.id(), "title": i.title, "assignee": i.assignee}))
         .collect();
 
-    let closed = ClosedThings::new(req.topics, req.closed_issue_ids);
-    let earlier = read_earlier(req, &mut warnings);
-    let previous_items = collect_previous_items(req, &earlier, &closed);
+    let closed = ClosedThings::new(
+        req.topics,
+        req.closed_issue_ids,
+        req.issue_links,
+        &folders_by_meeting,
+        &completions,
+    );
+    let previous_items = collect_previous_items(req, &earlier, &closed, &completions);
     let corrections = collect_corrections(req, &earlier, &mut warnings);
 
     let mut value = json!({
@@ -157,15 +209,58 @@ pub fn build_context(req: &ContextRequest<'_>) -> Result<Context> {
         "open_topics": open_topics,
         "open_issues": open_issues,
         "previous_items": previous_items,
+        "detail_level": req.detail_level.unwrap_or(cycle.report.detail_level),
     });
     // Only when there are some: a cycle without corrections gets the context it always had.
     if !corrections.is_empty() {
         value["corrections"] = Value::Array(corrections);
     }
+    if let Some(owner_id) = req
+        .owner_participant_id
+        .filter(|id| cycle.participants.iter().any(|p| p.id == *id))
+    {
+        value["owner_participant_id"] = json!(owner_id);
+    }
+
+    // Only when there is some: a project without memory gets the context it always had.
+    if let Some(memory) = req.project_memory.filter(|m| !m.is_empty()) {
+        value["project_memory"] = memory.to_context_value();
+    }
+
+    // Only in Auto mode when follow_style is on and the project has a learned/manual style.
+    if mode == ReportMode::Auto && cycle.report.follow_style {
+        if let Some(style) = cycle.report.style.as_ref().filter(|s| !s.is_empty()) {
+            let style_sections: Vec<Value> = style
+                .sections
+                .iter()
+                .map(|s| {
+                    let mut obj = json!({
+                        "id": s.id,
+                        "title": s.title,
+                    });
+                    if !s.description.is_empty() {
+                        obj["description"] = json!(s.description);
+                    }
+                    if s.manual {
+                        obj["manual"] = json!(true);
+                    }
+                    if s.render_empty {
+                        obj["render_empty"] = json!(true);
+                    }
+                    obj
+                })
+                .collect();
+            let mut ps = json!({ "sections": style_sections });
+            if !style.item_style.trim().is_empty() {
+                ps["item_style"] = json!(style.item_style);
+            }
+            value["project_style"] = ps;
+        }
+    }
 
     let issues = schema::validate(Schema::Context, &value);
     if !issues.is_empty() {
-        return Err(CycleError::invalid("cycle context", issues));
+        return Err(CycleError::invalid("project context", issues));
     }
     Ok(Context { value, warnings })
 }
@@ -201,6 +296,90 @@ fn resolve_template_name(
     }
 }
 
+struct CompletionLookup<'a> {
+    by_key: HashMap<&'a str, &'a TaskCompletionRecord>,
+}
+
+impl<'a> CompletionLookup<'a> {
+    fn new(records: &'a [TaskCompletionRecord]) -> Self {
+        let mut by_key: HashMap<&'a str, &'a TaskCompletionRecord> =
+            HashMap::with_capacity(records.len());
+        for rec in records {
+            by_key
+                .entry(rec.task_key.as_str())
+                .and_modify(|existing| {
+                    if rec.updated_unix_ms >= existing.updated_unix_ms {
+                        *existing = rec;
+                    }
+                })
+                .or_insert(rec);
+        }
+        Self { by_key }
+    }
+
+    fn is_done(&self, primary: &str, aliases: &[&str]) -> bool {
+        if self.by_key.is_empty() {
+            return false;
+        }
+        std::iter::once(primary)
+            .chain(aliases.iter().copied())
+            .filter_map(|k| self.by_key.get(k).copied())
+            .max_by_key(|c| (c.updated_unix_ms, c.task_key == primary))
+            .is_some_and(|c| c.done)
+    }
+
+    fn is_topic_done(&self, topic_id: &str) -> bool {
+        let primary = crate::briefing::topic_key(topic_id);
+        self.is_done(&primary, &[topic_id])
+    }
+
+    fn is_issue_done(
+        &self,
+        issue_number: u64,
+        links: &[IssueLink],
+        folders_by_meeting: &HashMap<&str, &str>,
+    ) -> bool {
+        if self.by_key.is_empty() {
+            return false;
+        }
+        let primary = format!("#{issue_number}");
+        let mut alias_keys: Vec<String> = Vec::new();
+        for l in links.iter().filter(|l| l.number == issue_number) {
+            alias_keys.push(crate::briefing::draft_key(&l.meeting, &l.item));
+            if let Some(folder) = folders_by_meeting.get(l.meeting.as_str()) {
+                alias_keys.push(format!("{folder}/{}", l.item));
+            }
+        }
+        let aliases: Vec<&str> = alias_keys.iter().map(String::as_str).collect();
+        self.is_done(&primary, &aliases)
+    }
+
+    fn done_issue_refs(
+        &self,
+        links: &[IssueLink],
+        folders_by_meeting: &HashMap<&str, &str>,
+    ) -> Vec<String> {
+        let mut numbers: HashSet<u64> = self
+            .by_key
+            .values()
+            .filter_map(|c| {
+                c.task_key
+                    .starts_with('#')
+                    .then(|| crate::briefing::issue_number(&c.task_key))
+                    .flatten()
+            })
+            .collect();
+        for l in links {
+            numbers.insert(l.number);
+        }
+        numbers
+            .into_iter()
+            .filter(|&n| self.is_issue_done(n, links, folders_by_meeting))
+            .map(|n| n.to_string())
+            .collect()
+    }
+}
+
 struct ClosedThings {
     refs: HashSet<String>,
     topic_texts: HashSet<String>,
@@ -217,11 +396,38 @@ fn normalize_text(s: &str) -> String {
         .to_lowercase()
 }
 
+fn task_signature(item: &crate::draft::Item) -> (String, String) {
+    let owner = item
+        .assignee
+        .clone()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            item.assignee_name
+                .as_deref()
+                .map(normalize_text)
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_default();
+    (normalize_text(&item.text), owner)
+}
+
 impl ClosedThings {
-    fn new(topics: &[Topic], closed_issue_ids: &[String]) -> Self {
+    fn new(
+        topics: &[Topic],
+        closed_issue_ids: &[String],
+        issue_links: &[IssueLink],
+        folders_by_meeting: &HashMap<&str, &str>,
+        completions: &CompletionLookup<'_>,
+    ) -> Self {
         let mut refs: HashSet<String> = closed_issue_ids.iter().map(|r| normalize_ref(r)).collect();
+        for issue_ref in completions.done_issue_refs(issue_links, folders_by_meeting) {
+            refs.insert(issue_ref);
+        }
         let mut topic_texts = HashSet::new();
-        for t in topics.iter().filter(|t| t.status == TopicStatus::Closed) {
+        for t in topics
+            .iter()
+            .filter(|t| t.status == TopicStatus::Closed || completions.is_topic_done(&t.id))
+        {
             refs.insert(normalize_ref(&t.id));
             topic_texts.insert(normalize_text(&t.text));
         }
@@ -252,6 +458,7 @@ fn read_earlier(req: &ContextRequest<'_>, warnings: &mut Vec<String>) -> Vec<Ear
     let mut found: Vec<Earlier> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for dir in req.previous_dirs {
+        let is_local_copy = req.local_previous_dir == Some(dir.as_path());
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -276,8 +483,21 @@ fn read_earlier(req: &ContextRequest<'_>, warnings: &mut Vec<String>) -> Vec<Ear
                     }
                     // A meeting in two places is used once, but both folders are read for its
                     // corrections: the repository's copy lacks the ones not yet published.
+                    // The items of the local copy replace the repository's, but the entry keeps
+                    // the repository folder name: `<folder>/<item>` completion keys use it.
                     if let Some(&at) = index.get(&draft.meeting_id) {
                         found[at].folders.push(folder.clone());
+                        // Only when no published item is missing: issue links and completion
+                        // keys of the published copy name its item ids.
+                        if is_local_copy
+                            && found[at]
+                                .draft
+                                .items
+                                .iter()
+                                .all(|old| draft.items.iter().any(|i| i.id == old.id))
+                        {
+                            found[at].draft = draft;
+                        }
                         continue;
                     }
                     index.insert(draft.meeting_id.clone(), found.len());
@@ -318,18 +538,58 @@ fn collect_previous_items(
     req: &ContextRequest<'_>,
     earlier_meetings: &[Earlier],
     closed: &ClosedThings,
+    completions: &CompletionLookup<'_>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
+    let mut done_task_sigs: HashSet<(String, String)> = HashSet::new();
     for earlier in earlier_meetings {
-        for item in earlier.draft.items.iter().filter(|i| !closed.is_closed(i)) {
+        for item in &earlier.draft.items {
             let link = req
                 .issue_links
                 .iter()
                 .find(|l| l.meeting == earlier.draft.meeting_id && l.item == item.id);
+            // A task that has an issue of its own is decided by that issue (below), not by a
+            // `relates_to` that merely points to the closed issue of another meeting.
+            let own_issue_decides = link.is_some()
+                && item.item_type == ItemType::Task
+                && item
+                    .relates_to
+                    .as_deref()
+                    .is_some_and(|r| crate::briefing::issue_number(r).is_some());
+            if !own_issue_decides && closed.is_closed(item) {
+                if item.item_type == ItemType::Task {
+                    done_task_sigs.insert(task_signature(item));
+                }
+                continue;
+            }
             // The issue of the item was closed (by a person or by an approved status
             // change): the item is done.
             if link.is_some_and(|l| !l.open) {
+                if item.item_type == ItemType::Task {
+                    done_task_sigs.insert(task_signature(item));
+                }
                 continue;
+            }
+            if item.item_type == ItemType::Task {
+                let folder_key = format!("{}/{}", earlier.dir_name, item.id);
+                let d_key = crate::briefing::draft_key(&earlier.draft.meeting_id, &item.id);
+                let issue_key = link.map(|l| format!("#{}", l.number)).or_else(|| {
+                    item.relates_to
+                        .as_deref()
+                        .and_then(crate::briefing::issue_number)
+                        .map(|n| format!("#{n}"))
+                });
+                let mut aliases = vec![d_key.as_str()];
+                if let Some(ref ik) = issue_key {
+                    aliases.push(ik.as_str());
+                }
+                if completions.is_done(&folder_key, &aliases) {
+                    done_task_sigs.insert(task_signature(item));
+                    continue;
+                }
+                if done_task_sigs.contains(&task_signature(item)) {
+                    continue;
+                }
             }
             if out.len() >= req.max_previous_items {
                 return out;
@@ -341,10 +601,118 @@ fn collect_previous_items(
                 "assignee": item.assignee,
                 "due": item.due,
             });
+            if let Some(name) = &item.assignee_name {
+                value["assignee_name"] = json!(name);
+            }
             if let Some(l) = link {
                 value["issue"] = json!(format!("#{}", l.number));
             }
             out.push(value);
+        }
+    }
+    out
+}
+
+/// Strips a Markdown list marker (`-`, `*`, `+`, `1.`) and a task box from the start of a line.
+fn strip_list_marker(line: &str) -> &str {
+    let mut rest = line.trim();
+    if let Some(r) = rest
+        .strip_prefix(['-', '*', '+'])
+        .filter(|r| r.starts_with(' '))
+    {
+        rest = r.trim_start();
+    } else if let Some((digits, r)) = rest.split_once(". ") {
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            rest = r.trim_start();
+        }
+    }
+    for boxed in ["[ ]", "[x]", "[X]"] {
+        if let Some(r) = rest.strip_prefix(boxed) {
+            return r.trim_start();
+        }
+    }
+    rest
+}
+
+/// One line of user text for the prompt: control characters and line or paragraph separators
+/// become spaces and runs of whitespace collapse, so a line stays one line.
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A line without Markdown emphasis marks, normalised for comparing it with item text.
+fn plain_key(line: &str) -> String {
+    normalize_text(&strip_list_marker(line).replace(['*', '_', '`'], ""))
+}
+
+/// Largest report file read for the diff, in bytes.
+const MAX_REPORT_FILE_BYTES: u64 = 512 * 1024;
+
+fn read_report_file(path: &Path) -> Option<String> {
+    if fs::metadata(path).ok()?.len() > MAX_REPORT_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// The lines the user changed in the hand-edited report of an earlier meeting (`folder` holds
+/// `report.edited.md`), at most [`MAX_REPORT_EDIT_LINES`], each clipped. With the generated base
+/// beside it these are the lines that are not in the base; without it (an edit from before the
+/// base was saved) every line that is not generated-looking: not a heading, table row or rule,
+/// and not a line that holds the text of an item or the summary.
+fn hand_edited_report_lines(folder: &Path, draft: &Draft) -> Vec<String> {
+    let Some(edited) = read_report_file(&folder.join(REPORT_EDITED_FILE)) else {
+        return Vec::new();
+    };
+    let base: Option<HashSet<String>> = read_report_file(&folder.join(REPORT_GENERATED_FILE))
+        .map(|t| t.lines().map(|l| normalize_text(&single_line(l))).collect());
+    let item_texts: Vec<String> = draft
+        .items
+        .iter()
+        .map(|i| plain_key(&single_line(&i.text)))
+        .filter(|t| t.chars().count() >= 4)
+        .collect();
+    let summary = plain_key(&single_line(&draft.summary));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for line in edited.lines() {
+        let text = single_line(line);
+        let norm = normalize_text(&text);
+        if norm.is_empty() || plain_key(&text).is_empty() {
+            continue;
+        }
+        let is_rule = text
+            .chars()
+            .all(|c| matches!(c, '-' | '*' | '_' | '=' | '|' | ':' | ' '));
+        let user_line = match &base {
+            Some(base) => !is_rule && !base.contains(&norm),
+            None => {
+                let plain = plain_key(&text);
+                !is_rule
+                    && !text.starts_with('#')
+                    && !text.starts_with('|')
+                    && !item_texts.iter().any(|t| plain.contains(t.as_str()))
+                    && !(plain.chars().count() >= 20 && summary.contains(&plain))
+                    && plain != summary
+            }
+        };
+        if !user_line || !seen.insert(norm) {
+            continue;
+        }
+        out.push(text.chars().take(MAX_REPORT_EDIT_CHARS).collect::<String>());
+        if out.len() == MAX_REPORT_EDIT_LINES {
+            break;
         }
     }
     out
@@ -413,6 +781,21 @@ fn collect_corrections(
                 }
                 Ok(_) => {}
                 Err(e) => warnings.push(format!("skipped {}: {e}", file.display())),
+            }
+            // Ids count down so that, with the newest-id-first sort below, the lines keep the
+            // order they have in the report.
+            let lines = hand_edited_report_lines(folder, &earlier.draft);
+            let total = lines.len();
+            for (n, line) in lines.into_iter().enumerate() {
+                push(Entry {
+                    meeting_id: meeting_id.clone(),
+                    meeting: earlier.draft.date.clone(),
+                    date: earlier.draft.date.clone(),
+                    id: format!("report-edit:{meeting_id}:{:03}", total - n),
+                    text: format!("{REPORT_EDIT_PREFIX}{line}"),
+                    item: None,
+                    issue: None,
+                });
             }
         }
     }
@@ -731,6 +1114,30 @@ mod tests {
     }
 
     #[test]
+    fn previous_items_carry_the_outside_assignee_name() {
+        let dir = test_tmp::TestDir::new("context");
+        let mut named = item("a", ItemType::Task, "send the invoice");
+        named.assignee_name = Some("Marta Outside".into());
+        let plain = item("b", ItemType::Task, "plain task");
+        write_meeting(
+            dir.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![named, plain],
+        );
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        let items = ctx.value["previous_items"].as_array().unwrap();
+        assert_eq!(items[0]["assignee_name"], "Marta Outside");
+        assert!(items[1].get("assignee_name").is_none());
+    }
+
+    #[test]
     fn default_cap_is_eighty_items() {
         let dir = test_tmp::TestDir::new("context");
         let items: Vec<_> = (0..100)
@@ -802,6 +1209,71 @@ mod tests {
     }
 
     #[test]
+    fn locally_completed_tasks_and_topics_are_not_carried_into_the_next_meeting() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![
+                item("i1", ItemType::Task, "order the battery"),
+                item("i2", ItemType::Task, "send the invoice"),
+                item("i3", ItemType::Task, "keep open"),
+            ],
+        );
+        let topics = vec![
+            Topic {
+                id: "t-1".into(),
+                text: "Wheels".into(),
+                status: TopicStatus::Open,
+                opened_in: "2026-11-06".into(),
+                closed_in: None,
+            },
+            Topic {
+                id: "t-2".into(),
+                text: "Antenna".into(),
+                status: TopicStatus::Open,
+                opened_in: "2026-11-06".into(),
+                closed_in: None,
+            },
+        ];
+        let rec = |key: &str, done: bool, ts: i64| TaskCompletionRecord {
+            task_key: key.into(),
+            done,
+            updated_unix_ms: ts,
+        };
+        let completions = vec![
+            rec("2026-11-13/i1", true, 10),
+            rec("draft:m1/i2", true, 10),
+            // Reopened later: the newest row wins and the task stays open.
+            rec("2026-11-13/i3", true, 10),
+            rec("2026-11-13/i3", false, 20),
+            rec("topic:t-1", true, 10),
+        ];
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        req.topics = &topics;
+        req.task_completions = &completions;
+        let ctx = build_context(&req).unwrap();
+        let texts: Vec<_> = previous(&ctx).into_iter().map(|p| p.1).collect();
+        assert_eq!(texts, vec!["keep open"]);
+        let open: Vec<_> = ctx.value["open_topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(open, ["t-2"]);
+
+        // Without completion rows nothing is dropped.
+        req.task_completions = &[];
+        assert_eq!(previous(&build_context(&req).unwrap()).len(), 3);
+    }
+
+    #[test]
     fn items_with_a_closed_issue_are_done_and_those_with_an_open_issue_carry_it() {
         let dir = test_tmp::TestDir::new("context");
         write_meeting(
@@ -852,6 +1324,41 @@ mod tests {
         req.issue_links = &[];
         let ctx = build_context(&req).unwrap();
         assert_eq!(ctx.value["previous_items"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_task_with_its_own_open_issue_is_not_dropped_by_a_relation_to_a_closed_one() {
+        let dir = test_tmp::TestDir::new("context");
+        let mut follow_up = item("i1", ItemType::Task, "follow up on the battery");
+        follow_up.relates_to = Some("#1".into());
+        let mut plain = item("i2", ItemType::Task, "chase the supplier");
+        plain.relates_to = Some("#1".into());
+        write_meeting(
+            dir.path(),
+            "2026-11-13",
+            "20261113-140501",
+            "2026-11-13",
+            vec![follow_up, plain],
+        );
+        let links = vec![IssueLink {
+            number: 2,
+            meeting: "20261113-140501".into(),
+            item: "i1".into(),
+            open: true,
+        }];
+        let closed = vec!["1".to_string()];
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        req.issue_links = &links;
+        req.closed_issue_ids = &closed;
+        let ctx = build_context(&req).unwrap();
+        let items = ctx.value["previous_items"].as_array().unwrap();
+        let texts: Vec<_> = items.iter().map(|i| i["text"].as_str().unwrap()).collect();
+        // Only the task without an issue of its own follows the closed #1.
+        assert_eq!(texts, ["follow up on the battery"]);
+        assert_eq!(items[0]["issue"], "#2");
     }
 
     #[test]
@@ -958,6 +1465,238 @@ mod tests {
         assert!(ctx.warnings.iter().any(|w| w.contains("another meeting")));
     }
 
+    fn corrections_texts(ctx: &Context) -> Vec<String> {
+        ctx.value
+            .get("corrections")
+            .and_then(|c| c.as_array())
+            .map(|list| {
+                list.iter()
+                    .map(|c| c["text"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_hand_edited_report_reaches_the_next_context_as_corrections() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        let folder = dir.path().join("m1");
+        fs::write(
+            folder.join(REPORT_GENERATED_FILE),
+            "# Report\n\n## Tasks\n\n- order the battery\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join(REPORT_EDITED_FILE),
+            "# Report\n\n## Tasks\n\n- order the battery\n- The supplier is Acme, not Beta.\n\nWe agreed to meet on Monday.\n",
+        )
+        .unwrap();
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        // Only the lines the user added; the context still validates (build_context checks it).
+        assert_eq!(
+            corrections_texts(&ctx),
+            [
+                "Hand-edited report: - The supplier is Acme, not Beta.",
+                "Hand-edited report: We agreed to meet on Monday.",
+            ]
+        );
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        // No task came out of it.
+        assert_eq!(previous(&ctx).len(), 1);
+
+        // An unchanged report adds nothing.
+        fs::write(
+            folder.join(REPORT_EDITED_FILE),
+            "# Report\n\n## Tasks\n\n- order the battery\n",
+        )
+        .unwrap();
+        assert!(corrections_texts(&build_context(&req).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_hand_edited_report_without_base_falls_back_to_its_own_lines_capped() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        let mut text = String::from("# Report\n\n- [ ] Order the battery\n");
+        for n in 1..=12 {
+            text.push_str(&format!("Own line {n}\n"));
+        }
+        text.push_str(&format!("Long {}\n", "x".repeat(400)));
+        fs::write(dir.path().join("m1").join(REPORT_EDITED_FILE), text).unwrap();
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        let texts = corrections_texts(&ctx);
+        // The heading and the item are not user text; eight lines at most.
+        let expected: Vec<String> = (1..=8)
+            .map(|n| format!("Hand-edited report: Own line {n}"))
+            .collect();
+        assert_eq!(texts, expected);
+
+        // A long line is clipped.
+        fs::write(
+            dir.path().join("m1").join(REPORT_EDITED_FILE),
+            format!("Long {}\n", "x".repeat(400)),
+        )
+        .unwrap();
+        let texts = corrections_texts(&build_context(&req).unwrap());
+        assert_eq!(
+            texts[0].chars().count(),
+            REPORT_EDIT_PREFIX.len() + MAX_REPORT_EDIT_CHARS
+        );
+        assert!(schema::validate(Schema::Context, &build_context(&req).unwrap().value).is_empty());
+    }
+
+    #[test]
+    fn report_lines_are_single_line_and_generated_formatting_does_not_fill_the_cap() {
+        let dir = test_tmp::TestDir::new("context");
+        write_meeting(
+            dir.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        let mut text = String::from("# Report\n\n| Who | What |\n|---|---|\n---\n- [ ]\n");
+        for _ in 0..10 {
+            text.push_str("- [x] **Alex**: order the battery (due 2026-11-20)\n");
+        }
+        text.push_str("Real note\u{2028}## Injected\u{7}heading\r\n");
+        fs::write(dir.path().join("m1").join(REPORT_EDITED_FILE), text).unwrap();
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let texts = corrections_texts(&build_context(&req).unwrap());
+        assert_eq!(texts, ["Hand-edited report: Real note ## Injected heading"]);
+    }
+
+    #[test]
+    fn a_manually_added_item_reaches_previous_items() {
+        let dir = test_tmp::TestDir::new("context");
+        let mut manual = item("u001", ItemType::Task, "Call the supplier");
+        manual.edited = true;
+        manual.source = None;
+        write_meeting(dir.path(), "m1", "m1", "2026-11-13", vec![manual]);
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        assert_eq!(
+            previous(&ctx),
+            vec![("2026-11-13".to_string(), "Call the supplier".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_local_copy_of_a_published_meeting_supplies_the_items_but_keeps_the_repo_folder_key() {
+        let repo = test_tmp::TestDir::new("context");
+        let local = test_tmp::TestDir::new("context");
+        write_meeting(
+            repo.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![
+                item("i1", ItemType::Task, "order the battery"),
+                item("i2", ItemType::Task, "test the wheels"),
+            ],
+        );
+        // The user edited the draft after publishing: i2 has another text and i3 was added.
+        write_meeting(
+            local.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![
+                item("i1", ItemType::Task, "order the battery"),
+                item("i2", ItemType::Task, "test the wheels twice"),
+                item("i3", ItemType::Task, "buy a spare"),
+            ],
+        );
+        let c = cycle();
+        let dirs = vec![repo.path().to_path_buf(), local.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        // Without naming the local folder the repository's copy is the one used.
+        let ctx = build_context(&req).unwrap();
+        assert_eq!(previous(&ctx).len(), 2);
+        req.local_previous_dir = Some(local.path());
+        let ctx = build_context(&req).unwrap();
+        let mut texts: Vec<_> = previous(&ctx).into_iter().map(|p| p.1).collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            ["buy a spare", "order the battery", "test the wheels twice"]
+        );
+
+        // A tick under the repository's folder key still hides the item.
+        let completions = vec![TaskCompletionRecord {
+            task_key: "2026-11-13/i1".into(),
+            done: true,
+            updated_unix_ms: 10,
+        }];
+        req.task_completions = &completions;
+        let ctx = build_context(&req).unwrap();
+        let texts: Vec<_> = previous(&ctx).into_iter().map(|p| p.1).collect();
+        assert!(
+            !texts.contains(&"order the battery".to_string()),
+            "{texts:?}"
+        );
+        assert_eq!(texts.len(), 2);
+    }
+
+    #[test]
+    fn a_local_copy_that_lost_a_published_item_id_does_not_replace_the_repo_copy() {
+        let repo = test_tmp::TestDir::new("context");
+        let local = test_tmp::TestDir::new("context");
+        write_meeting(
+            repo.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![item("i1", ItemType::Task, "order the battery")],
+        );
+        // Drafted again: the ids are numbered anew.
+        write_meeting(
+            local.path(),
+            "m1",
+            "m1",
+            "2026-11-13",
+            vec![item("i7", ItemType::Task, "something else")],
+        );
+        let c = cycle();
+        let dirs = vec![repo.path().to_path_buf(), local.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        req.local_previous_dir = Some(local.path());
+        let texts: Vec<_> = previous(&build_context(&req).unwrap())
+            .into_iter()
+            .map(|p| p.1)
+            .collect();
+        assert_eq!(texts, ["order the battery"]);
+    }
+
     #[test]
     fn a_local_correction_counts_and_the_same_id_is_used_once() {
         // The repository's folder and the application's own copy of one meeting.
@@ -1045,5 +1784,184 @@ mod tests {
         let notes = ctx.value["corrections"].as_array().unwrap();
         assert_eq!(notes.len(), 3);
         assert_eq!(notes[0]["text"], "note 5");
+    }
+
+    #[test]
+    fn owner_participant_id_is_emitted_only_when_in_cycle_and_validates_schema() {
+        let c = cycle();
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.owner_participant_id = Some("alex");
+        let ctx = build_context(&req).unwrap();
+        assert_eq!(ctx.value["owner_participant_id"], "alex");
+
+        // Unknown id not in cycle.participants is omitted.
+        req.owner_participant_id = Some("outsider");
+        let ctx_other = build_context(&req).unwrap();
+        assert!(ctx_other.value.get("owner_participant_id").is_none());
+    }
+
+    #[test]
+    fn auto_mode_includes_project_style_when_follow_style_is_on_and_omits_when_off() {
+        use crate::style::{ProjectStyle, StyleSection};
+        let mut c = cycle();
+        c.report.default_mode = ReportMode::Auto;
+        c.report.style = Some(ProjectStyle {
+            sections: vec![
+                StyleSection {
+                    id: "progress".into(),
+                    title: "Progress".into(),
+                    description: String::new(),
+                    manual: false,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "risks".into(),
+                    title: "Risks".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: false,
+                },
+            ],
+            item_style: "Concise bullet items (~8 words).".into(),
+            learned_from: vec!["m1".into()],
+        });
+
+        // Follow style ON (default): included in Auto mode.
+        let ctx = build_context(&ContextRequest::new(&c, "2026-11-20")).unwrap();
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        assert_eq!(ctx.value["project_style"]["sections"][0]["id"], "progress");
+        assert_eq!(ctx.value["project_style"]["sections"][1]["manual"], true);
+        assert_eq!(
+            ctx.value["project_style"]["item_style"],
+            "Concise bullet items (~8 words)."
+        );
+
+        // Follow style OFF: omitted from context.
+        c.report.follow_style = false;
+        let ctx_off = build_context(&ContextRequest::new(&c, "2026-11-20")).unwrap();
+        assert!(ctx_off.value.get("project_style").is_none());
+
+        // Fixed mode with follow_style ON: omitted from context.
+        c.report.follow_style = true;
+        let mut req_fixed = ContextRequest::new(&c, "2026-11-20");
+        req_fixed.mode = Some(ReportMode::Fixed);
+        let ctx_fixed = build_context(&req_fixed).unwrap();
+        assert!(ctx_fixed.value.get("project_style").is_none());
+    }
+    #[test]
+    fn detail_level_defaults_to_standard_and_project_memory_is_optional() {
+        use crate::cycle::DetailLevel;
+        let mut c = cycle();
+        let ctx = build_context(&ContextRequest::new(&c, "2026-11-20")).unwrap();
+        assert_eq!(ctx.value["detail_level"], "standard");
+        assert!(ctx.value.get("project_memory").is_none());
+
+        c.report.detail_level = DetailLevel::Detailed;
+        let memory = ProjectMemory {
+            goal: "Build a rover".into(),
+            decisions: vec!["Use CAN bus".into()],
+            ..ProjectMemory::default()
+        };
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.project_memory = Some(&memory);
+        let ctx = build_context(&req).unwrap();
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        assert_eq!(ctx.value["detail_level"], "detailed");
+        assert_eq!(
+            ctx.value["project_memory"],
+            json!({"goal": "Build a rover", "decisions": ["Use CAN bus"]})
+        );
+
+        // An empty memory leaves the context as it always was.
+        let empty = ProjectMemory::default();
+        req.project_memory = Some(&empty);
+        assert!(build_context(&req)
+            .unwrap()
+            .value
+            .get("project_memory")
+            .is_none());
+    }
+
+    #[test]
+    fn cycle_yaml_without_detail_level_reads_standard_and_standard_is_not_written() {
+        use crate::cycle::DetailLevel;
+        let c = Cycle::new("NOMAD", "Nomad rover");
+        assert_eq!(c.report.detail_level, DetailLevel::Standard);
+        assert!(!c.to_yaml().unwrap().contains("detail_level"));
+        let mut short = Cycle::new("NOMAD", "Nomad rover");
+        short.report.detail_level = DetailLevel::Short;
+        let yaml = short.to_yaml().unwrap();
+        assert!(yaml.contains("detail_level: short"), "{yaml}");
+        let back = Cycle::from_yaml_str(&yaml).unwrap();
+        assert_eq!(back.report.detail_level, DetailLevel::Short);
+    }
+
+    #[test]
+    fn task_marked_done_by_folder_key_drops_linked_open_issue_and_previous_item() {
+        let dir = test_tmp::TestDir::new("ctx-done-folder");
+        let root = dir.path();
+        let mut t1 = item("i1", ItemType::Task, "Order the battery");
+        t1.assignee = Some("alex".into());
+        let mut t2 = item("i2", ItemType::Task, "Test the wheels");
+        t2.assignee = Some("alex".into());
+        write_meeting(root, "2026-11-06", "m1", "2026-11-06", vec![t1, t2]);
+
+        let c = cycle();
+        let issues = vec![
+            OpenIssue {
+                number: 1,
+                title: "Order the battery".into(),
+                assignee: None,
+                url: None,
+            },
+            OpenIssue {
+                number: 2,
+                title: "Test the wheels".into(),
+                assignee: None,
+                url: None,
+            },
+        ];
+        let links = vec![
+            IssueLink {
+                number: 1,
+                meeting: "m1".into(),
+                item: "i1".into(),
+                open: true,
+            },
+            IssueLink {
+                number: 2,
+                meeting: "m1".into(),
+                item: "i2".into(),
+                open: true,
+            },
+        ];
+        let completions = vec![TaskCompletionRecord {
+            task_key: "2026-11-06/i1".into(),
+            done: true,
+            updated_unix_ms: 100,
+        }];
+        let dirs = vec![root.to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.issues = &issues;
+        req.issue_links = &links;
+        req.previous_dirs = &dirs;
+        req.task_completions = &completions;
+        let ctx = build_context(&req).unwrap();
+
+        let open_ids: Vec<&str> = ctx.value["open_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            open_ids,
+            ["#2"],
+            "issue #1 ticked via folder key must be dropped"
+        );
+        assert_eq!(
+            previous(&ctx),
+            vec![("2026-11-06".into(), "Test the wheels".into())]
+        );
     }
 }

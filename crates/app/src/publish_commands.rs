@@ -6,12 +6,15 @@
 use tauri::{AppHandle, Emitter, State};
 
 use crate::cycle_commands::EVENT_CYCLES;
-use crate::cycles::{self, RepoDto, TargetsDto};
+use crate::cycles::{self, CycleDto, DiscordRefDto, NotionPropertiesDto, RepoDto, TargetsDto};
 use crate::ipc::{IpcError, IpcResult};
-use crate::publish_secrets::{self, GithubAccessDto, PublishingSecretsDto, WebhookCheckDto};
+use crate::publish_secrets::{
+    self, DiscordBotCheckDto, DiscordMemberDto, DiscordRoleDto, GithubAccessDto, NotionAccessDto,
+    NotionSchemaDto, PublishingSecretsDto, WebhookCheckDto,
+};
 use crate::publishing::{
-    ConfirmDto, CorrectionsDto, CycleTasksDto, OutboxStateDto, PlanDto, PublishCorrectionsDto,
-    PublishResultDto,
+    ConfirmDto, CorrectionsDto, CycleTasksDto, MeetingUpdateDto, OutboxStateDto, PlanDto,
+    PublishCorrectionsDto, PublishResultDto, ReportUpdateDto,
 };
 use crate::secrets::Credentials;
 use crate::state::AppState;
@@ -56,7 +59,9 @@ pub async fn test_github_access(
 }
 
 /// Links a registered repository to a GitHub repository (`owner/name`) and API address, or
-/// clears the link with empty values.
+/// clears the link with empty values. Switching a linked project to a different repository is
+/// refused while the project is busy and clears the old repository's issue cache and the local
+/// ticks of its issues.
 #[tauri::command]
 pub fn set_github_repo(
     app: AppHandle,
@@ -65,18 +70,33 @@ pub fn set_github_repo(
     github_repo: Option<String>,
     github_api: Option<String>,
 ) -> IpcResult<RepoDto> {
-    let setting = state.update_settings(|s| {
-        publish_secrets::set_github_repo(
-            &mut s.cycle_repos,
-            &repo_id,
-            github_repo.as_deref(),
-            github_api.as_deref(),
-        )
+    // The recorder is asked first, with nothing locked. Lock order of the application: store,
+    // then settings. The old issue state is cleared only after the settings were saved.
+    let active = state.recorder.meeting_id();
+    let (setting, warning) = state.with_store_ipc(|store| {
+        let (setting, switching) = state.update_settings(|s| {
+            crate::project_github::apply_github_repo(
+                store,
+                s,
+                &repo_id,
+                github_repo.as_deref(),
+                github_api.as_deref(),
+                active.as_deref(),
+            )
+        })?;
+        let warning = if switching {
+            crate::project_github::clear_with_warning(store, &setting)
+        } else {
+            None
+        };
+        Ok((setting, warning))
     })?;
     if let Err(e) = app.emit(EVENT_CYCLES, ()) {
-        tracing::warn!(error = %e, "could not emit the cycles change");
+        tracing::warn!(error = %e, "could not emit the projects change");
     }
-    Ok(cycles::repo_dto(&setting))
+    let mut dto = cycles::repo_dto(&setting);
+    dto.warning = warning;
+    Ok(dto)
 }
 
 /// Stores the value behind a `cred:` reference of a cycle (a Discord webhook is validated
@@ -106,7 +126,8 @@ pub async fn test_discord_webhook(reference: String) -> IpcResult<WebhookCheckDt
 }
 
 /// Sets when a target of a cycle is published (`targets.<target>.publish` of `cycle.yaml`:
-/// `auto`, `on-approval` or `off`) and returns the cycle's targets as saved. Status changes
+/// `auto`, `on-approval` or `off`; no `mode` means "use the global setting") and returns the
+/// cycle's targets as saved. Status changes
 /// are never written back automatically with any value, and the public-repository check
 /// applies to all of them.
 #[tauri::command]
@@ -115,13 +136,177 @@ pub fn set_target_rule(
     state: State<'_, AppState>,
     cycle_id: String,
     target: String,
-    mode: PublishMode,
+    mode: Option<PublishMode>,
 ) -> IpcResult<TargetsDto> {
     let targets = cycles::set_target_rule(&state.cycle_repos(), &cycle_id, &target, mode)?;
     if let Err(e) = app.emit(EVENT_CYCLES, ()) {
-        tracing::warn!(error = %e, "could not emit the cycles change");
+        tracing::warn!(error = %e, "could not emit the projects change");
     }
     Ok(targets)
+}
+
+/// Sets the global rule of one target: what it does in every project that has no rule of its
+/// own. Returns the global rules as saved.
+#[tauri::command]
+pub fn set_global_publish_rule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target: String,
+    mode: PublishMode,
+) -> IpcResult<publishers::rules::GlobalPublishRules> {
+    let rules =
+        state.update_settings(|s| crate::publish_rules::set_global_rule(s, &target, mode))?;
+    if let Err(e) = app.emit(EVENT_CYCLES, ()) {
+        tracing::warn!(error = %e, "could not emit the projects change");
+    }
+    Ok(rules)
+}
+
+/// The rule in force for each target of a cycle and where it comes from (the project's own
+/// rule or the global one).
+#[tauri::command]
+pub fn effective_publish_rules(
+    state: State<'_, AppState>,
+    cycle_id: String,
+) -> IpcResult<Vec<crate::publish_rules::EffectiveRuleDto>> {
+    crate::publish_rules::effective_rules_of(&state.settings()?, &cycle_id)
+}
+
+// ----- Notion and Discord bot setup -------------------------------------------------------
+
+/// Asks Notion whether the stored token can reach the database of the cycle's Notion target.
+/// Nothing is written. Expected failures are returned as a result with a message.
+#[tauri::command]
+pub async fn test_notion_access(
+    state: State<'_, AppState>,
+    cycle_id: String,
+) -> IpcResult<NotionAccessDto> {
+    let repos = state.cycle_repos();
+    tauri::async_runtime::spawn_blocking(move || {
+        publish_secrets::test_notion_access(&Credentials, &repos, &cycle_id, HttpClient::new())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Reads the properties of the cycle's Notion data source, proposes a field mapping and lists
+/// any problems with the current mapping.
+#[tauri::command]
+pub async fn notion_schema(
+    state: State<'_, AppState>,
+    cycle_id: String,
+) -> IpcResult<NotionSchemaDto> {
+    let repos = state.cycle_repos();
+    tauri::async_runtime::spawn_blocking(move || {
+        publish_secrets::notion_schema(&Credentials, &repos, &cycle_id, HttpClient::new())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Writes `targets.notion.data_source` and `targets.notion.properties` of the cycle and
+/// nothing else, returning the cycle's targets as saved.
+#[tauri::command]
+pub fn set_notion_mapping(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cycle_id: String,
+    data_source: Option<String>,
+    properties: NotionPropertiesDto,
+) -> IpcResult<TargetsDto> {
+    let targets = cycles::set_notion_mapping(
+        &state.cycle_repos(),
+        &cycle_id,
+        data_source.as_deref(),
+        properties,
+    )?;
+    if let Err(e) = app.emit(EVENT_CYCLES, ()) {
+        tracing::warn!(error = %e, "could not emit the projects change");
+    }
+    Ok(targets)
+}
+
+/// Checks the Discord bot token against the guild and channel of the cycle's Discord bot
+/// target and lists any missing channel permissions. Nothing is posted.
+#[tauri::command]
+pub async fn test_discord_bot(
+    state: State<'_, AppState>,
+    cycle_id: String,
+) -> IpcResult<DiscordBotCheckDto> {
+    let repos = state.cycle_repos();
+    tauri::async_runtime::spawn_blocking(move || {
+        publish_secrets::test_discord_bot(&Credentials, &repos, &cycle_id, HttpClient::new())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Searches Discord guild members whose username or nickname starts with `query` (at least 2
+/// characters, at most 10 results).
+#[tauri::command]
+pub async fn search_discord_members(
+    state: State<'_, AppState>,
+    cycle_id: String,
+    query: String,
+) -> IpcResult<Vec<DiscordMemberDto>> {
+    let repos = state.cycle_repos();
+    tauri::async_runtime::spawn_blocking(move || {
+        publish_secrets::search_discord_members(
+            &Credentials,
+            &repos,
+            &cycle_id,
+            &query,
+            HttpClient::new(),
+        )
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Lists the roles of the Discord server (excluding `@everyone`), for mapping a participant
+/// to a role mention.
+#[tauri::command]
+pub async fn list_discord_roles(
+    state: State<'_, AppState>,
+    cycle_id: String,
+) -> IpcResult<Vec<DiscordRoleDto>> {
+    let repos = state.cycle_repos();
+    tauri::async_runtime::spawn_blocking(move || {
+        publish_secrets::list_discord_roles(&Credentials, &repos, &cycle_id, HttpClient::new())
+    })
+    .await
+    .map_err(join_error)?
+}
+
+/// Writes `participants[].discord` of one participant and nothing else (`None` removes the
+/// mapping), returning the cycle as saved.
+#[tauri::command]
+pub fn set_participant_discord(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cycle_id: String,
+    participant_id: String,
+    discord: Option<DiscordRefDto>,
+) -> IpcResult<CycleDto> {
+    let cycle =
+        cycles::set_participant_discord(&state.cycle_repos(), &cycle_id, &participant_id, discord)?;
+    if let Err(e) = app.emit(EVENT_CYCLES, ()) {
+        tracing::warn!(error = %e, "could not emit the projects change");
+    }
+    Ok(cycle)
+}
+
+/// Re-exports the tasks of a published meeting to Notion: updates mapped fields on existing
+/// pages while preserving their status, and leaves trashed pages untouched.
+#[tauri::command]
+pub async fn reexport_notion(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<PublishResultDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.reexport_notion(&meeting_id))
+        .await
+        .map_err(join_error)?
 }
 
 // ----- the publication ---------------------------------------------------------------------
@@ -192,8 +377,11 @@ pub fn cancel_outbox_op(state: State<'_, AppState>, id: i64) -> IpcResult<Outbox
 
 /// Open and done tasks of a cycle as the last read of its GitHub issues has them.
 #[tauri::command]
-pub fn cycle_tasks(state: State<'_, AppState>, cycle_id: String) -> IpcResult<CycleTasksDto> {
-    state.publishing().cycle_tasks(&cycle_id)
+pub async fn cycle_tasks(state: State<'_, AppState>, cycle_id: String) -> IpcResult<CycleTasksDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.cycle_tasks(&cycle_id))
+        .await
+        .map_err(join_error)?
 }
 
 // ----- corrections to a published meeting -------------------------------------------------
@@ -248,6 +436,33 @@ pub async fn publish_corrections(
     })
     .await
     .map_err(join_error)?
+}
+
+/// Publishes unsent edits of an already published meeting across every target that was
+/// published (GitHub report update + issues, Discord update, Notion task updates).
+#[tauri::command]
+pub async fn publish_meeting_update(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<MeetingUpdateDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.publish_meeting_update(&meeting_id))
+        .await
+        .map_err(join_error)?
+}
+
+/// Publishes the edited report of a published meeting as a new file in the meeting's folder
+/// (no correction note, nothing cut). The same rule and public-repository check as for the
+/// meeting; asking again for the same report queues nothing.
+#[tauri::command]
+pub async fn publish_report_update(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<ReportUpdateDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.publish_report_update(&meeting_id))
+        .await
+        .map_err(join_error)?
 }
 
 /// Deletes a correction that was never queued.

@@ -1,7 +1,7 @@
 //! Issues: creating one per task item, writing a status change back, and reading the state of
 //! the cycle's issues.
 //!
-//! * An issue carries the label `cycle:<id>`, the participant's GitHub login as assignee
+//! * An issue carries no label, the participant's GitHub login as assignee
 //!   (GitHub drops a login that cannot be assigned; the outcome says so), the due date, a
 //!   link to the report and to the passage of the transcript, the quote, and a hidden marker
 //!   `<!-- bbb:v1 cycle=.. meeting=.. item=.. t=.. -->` that ties it to its item.
@@ -29,7 +29,9 @@
 
 use std::time::Duration;
 
-use cycle_store::issues::{parse_issue_record, IssueRecord, ItemMarker, StatusMarker, MAX_PAGES};
+use cycle_store::issues::{
+    belongs_to_cycle, parse_issue_record, IssueRecord, ItemMarker, StatusMarker, MAX_PAGES,
+};
 use cycle_store::CorrectionMarker;
 use serde_json::{json, Value};
 
@@ -135,8 +137,10 @@ pub struct IssueSpec {
     pub meeting_id: String,
     pub item_id: String,
     pub title: String,
-    /// The GitHub login of the assignee.
+    /// Primary GitHub login of the assignee.
     pub assignee: Option<String>,
+    /// Additional or full list of GitHub logins to assign to the issue.
+    pub assignees: Vec<String>,
     /// `YYYY-MM-DD`.
     pub due: Option<String>,
     /// `YYYY-MM-DD`, the day of the meeting.
@@ -221,15 +225,15 @@ pub struct IssueOutcome {
     pub due: DueOutcome,
 }
 
-fn label_of(cycle_id: &str) -> Result<String, HttpError> {
+fn validate_cycle_id(cycle_id: &str) -> Result<(), HttpError> {
     let ok = !cycle_id.is_empty()
         && cycle_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if ok {
-        Ok(format!("cycle:{cycle_id}"))
+        Ok(())
     } else {
-        Err(invalid("the cycle id is not usable as a label"))
+        Err(invalid("the project id is not usable"))
     }
 }
 
@@ -248,50 +252,84 @@ impl Github {
 
     // ----- reading ---------------------------------------------------------------------------
 
-    /// The cycle's issues of every state, most recently updated first, over at most
-    /// `max_pages` pages of 100 (never more than [`MAX_PAGES`]). Pull requests are left out.
+    /// The cycle's issues of every state: the open ones first, then the closed ones, each
+    /// most recently updated first, over at most `max_pages` pages of 100 per state (never
+    /// more than [`MAX_PAGES`]). Pull requests are left out.
+    ///
+    /// Open and closed issues are queried separately, so closed issues and merged pull
+    /// requests can never push an open issue out of the budget. Issues are queried without
+    /// a `labels=` filter and matched client-side: an issue is kept when its hidden
+    /// [`ItemMarker`] belongs to `cycle_id`, or when it has no marker at all and no
+    /// `cycle:<other>` label of an earlier version (so hand-made issues remain visible in
+    /// briefings). Known limit: a state with more than `MAX_PAGES` pages of issues is
+    /// read only in part (the 500 most recently updated).
     pub fn list_cycle_issues(
         &self,
         repo: &RepoRef,
         cycle_id: &str,
         max_pages: u32,
     ) -> Result<Vec<IssueRecord>, HttpError> {
-        let label = label_of(cycle_id)?;
+        self.scan_cycle_issues(repo, cycle_id, max_pages, &|_| false)
+    }
+
+    /// [`Github::list_cycle_issues`] that stops reading as soon as `stop` accepts a record,
+    /// which is then the last one returned.
+    fn scan_cycle_issues(
+        &self,
+        repo: &RepoRef,
+        cycle_id: &str,
+        max_pages: u32,
+        stop: &dyn Fn(&IssueRecord) -> bool,
+    ) -> Result<Vec<IssueRecord>, HttpError> {
+        validate_cycle_id(cycle_id)?;
         let mut out = Vec::new();
-        for page in 1..=max_pages.clamp(1, MAX_PAGES) {
-            let url = format!(
-                "{}/issues?state=all&labels={}&sort=updated&direction=desc&per_page={PER_PAGE}&page={page}",
-                self.repo_path(repo),
-                label.replace(':', "%3A")
-            );
-            let value = self.send_json(Request::get(url))?;
-            let list = value
-                .as_array()
-                .ok_or_else(|| invalid("the list of issues is malformed"))?;
-            out.extend(list.iter().filter_map(parse_issue_record));
-            if list.len() < PER_PAGE {
-                break;
+        for state in ["open", "closed"] {
+            for page in 1..=max_pages.clamp(1, MAX_PAGES) {
+                let url = format!(
+                    "{}/issues?state={state}&sort=updated&direction=desc&per_page={PER_PAGE}&page={page}",
+                    self.repo_path(repo),
+                );
+                let value = self.send_json(Request::get(url))?;
+                let list = value
+                    .as_array()
+                    .ok_or_else(|| invalid("the list of issues is malformed"))?;
+                for entry in list {
+                    let Some(record) = parse_issue_record(entry) else {
+                        continue;
+                    };
+                    if !belongs_to_cycle(entry, record.marker.as_ref(), cycle_id) {
+                        continue;
+                    }
+                    let done = stop(&record);
+                    out.push(record);
+                    if done {
+                        return Ok(out);
+                    }
+                }
+                if list.len() < PER_PAGE {
+                    break;
+                }
             }
         }
         Ok(out)
     }
 
-    /// The issue made from this item, found by its marker among the most recent issues of
-    /// the cycle. A list can miss an issue that was created seconds ago.
+    /// The issue made from this item, found by its marker among the issues of the
+    /// repository (up to [`MAX_PAGES`] pages per state, most recently updated first; the
+    /// scan ends at the first match). A list can miss an issue that was created seconds
+    /// ago; a caller that knows the number should use [`Github::find_known_issue`].
     pub fn find_issue_by_marker(
         &self,
         repo: &RepoRef,
         marker: &ItemMarker,
     ) -> Result<Option<IssueRecord>, HttpError> {
-        let found = self
-            .list_cycle_issues(repo, &marker.cycle, 2)?
-            .into_iter()
-            .find(|r| {
-                r.marker.as_ref().is_some_and(|m| {
-                    m.cycle == marker.cycle && m.meeting == marker.meeting && m.item == marker.item
-                })
-            });
-        Ok(found)
+        let is_it = |r: &IssueRecord| {
+            r.marker.as_ref().is_some_and(|m| {
+                m.cycle == marker.cycle && m.meeting == marker.meeting && m.item == marker.item
+            })
+        };
+        let scanned = self.scan_cycle_issues(repo, &marker.cycle, MAX_PAGES, &is_it)?;
+        Ok(scanned.into_iter().find(|r| is_it(r)))
     }
 
     /// The issue with this number, when it carries the marker of this item; `None` when it
@@ -394,7 +432,22 @@ impl Github {
         known: Option<u64>,
         on_created: &mut dyn FnMut(u64),
     ) -> Result<IssueOutcome, HttpError> {
-        let label = label_of(&spec.cycle_id)?;
+        self.publish_issue_tracked_with_update(repo, spec, scan_first, known, false, on_created)
+    }
+
+    /// Like [`Github::publish_issue_tracked`], and when `update_existing` is `true` and an
+    /// issue carrying this item's marker already exists, updates its title, body and assignees
+    /// in place without creating a duplicate and without ever changing its open/closed state.
+    pub fn publish_issue_tracked_with_update(
+        &self,
+        repo: &RepoRef,
+        spec: &IssueSpec,
+        scan_first: bool,
+        known: Option<u64>,
+        update_existing: bool,
+        on_created: &mut dyn FnMut(u64),
+    ) -> Result<IssueOutcome, HttpError> {
+        validate_cycle_id(&spec.cycle_id)?;
         let title = one_line(&defuse_mentions(&spec.title), TITLE_CHARS);
         if title.is_empty() {
             return Err(invalid("the issue has no title"));
@@ -407,14 +460,103 @@ impl Github {
         if existing.is_none() && scan_first {
             existing = self.find_issue_by_marker(repo, &marker)?;
         }
+        let mut requested_logins: Vec<String> = Vec::new();
+        if let Some(login) = &spec.assignee {
+            let trimmed = login.trim();
+            if !trimmed.is_empty() {
+                requested_logins.push(trimmed.to_string());
+            }
+        }
+        for login in &spec.assignees {
+            let trimmed = login.trim();
+            if !trimmed.is_empty()
+                && !requested_logins
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                requested_logins.push(trimmed.to_string());
+            }
+        }
         if let Some(found) = existing {
+            if !update_existing {
+                return Ok(IssueOutcome {
+                    number: found.number,
+                    url: found.url.unwrap_or_default(),
+                    created: false,
+                    assigned: found.assignee,
+                    assignee_dropped: false,
+                    due: DueOutcome::Existing,
+                });
+            }
+            let field = spec.due.as_ref().and_then(|_| self.due_field(repo));
+            let due_line = spec.due.is_some() && field.is_none();
+            let mut patch_body = json!({
+                "title": title,
+                "body": issue_body(spec, due_line)?,
+            });
+            if !requested_logins.is_empty() {
+                patch_body["assignees"] = json!(requested_logins);
+            }
+            let patch_url = format!("{}/issues/{}", self.repo_path(repo), found.number);
+            let patched = match self.send_json(Request::patch_json(patch_url.clone(), &patch_body))
+            {
+                Err(e) if e.status == Some(422) && !requested_logins.is_empty() => {
+                    if let Some(fields) = patch_body.as_object_mut() {
+                        fields.remove("assignees");
+                    }
+                    self.send_json(Request::patch_json(patch_url, &patch_body))?
+                }
+                other => other?,
+            };
+            let url = patched
+                .get("html_url")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or(found.url)
+                .unwrap_or_default();
+            let returned_logins: Vec<String> = patched
+                .get("assignees")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(login_of).map(String::from).collect())
+                .unwrap_or_default();
+            let assigned = returned_logins.first().cloned().or(found.assignee);
+            let assignee_dropped = requested_logins.iter().any(|req| {
+                !returned_logins
+                    .iter()
+                    .any(|got| got.eq_ignore_ascii_case(req))
+            });
+            // A due date held in a custom field is not part of the body: write it there too.
+            let due = match (&spec.due, field) {
+                (Some(date), Some(field_id)) => {
+                    if self
+                        .set_due_field(repo, found.number, field_id, date)
+                        .is_ok()
+                    {
+                        DueOutcome::Field
+                    } else {
+                        // The field did not take it: write the line after all.
+                        let with_line = issue_body(spec, true)?;
+                        let patch = Request::patch_json(
+                            format!("{}/issues/{}", self.repo_path(repo), found.number),
+                            &json!({ "body": with_line }),
+                        );
+                        if self.send_json(patch).is_ok() {
+                            DueOutcome::Line
+                        } else {
+                            DueOutcome::Missing
+                        }
+                    }
+                }
+                (Some(_), None) => DueOutcome::Line,
+                (None, _) => DueOutcome::NotRequested,
+            };
             return Ok(IssueOutcome {
                 number: found.number,
-                url: found.url.unwrap_or_default(),
+                url,
                 created: false,
-                assigned: found.assignee,
-                assignee_dropped: false,
-                due: DueOutcome::Existing,
+                assigned,
+                assignee_dropped,
+                due,
             });
         }
         // Where the due date goes: the field when the organisation has one, else the body.
@@ -423,17 +565,16 @@ impl Github {
         let mut body = json!({
             "title": title,
             "body": issue_body(spec, due_line)?,
-            "labels": [label],
         });
-        if let Some(login) = &spec.assignee {
-            body["assignees"] = json!([login]);
+        if !requested_logins.is_empty() {
+            body["assignees"] = json!(requested_logins);
         }
         let url = format!("{}/issues", self.repo_path(repo));
         let created = match self.send_json(Request::post_json(url.clone(), &body)) {
             // A login that does not exist is refused with 422 (one that exists but cannot be
             // assigned is dropped silently): the issue is worth more than its assignee, so
             // it is made without one and the outcome says so.
-            Err(e) if e.status == Some(422) && spec.assignee.is_some() => {
+            Err(e) if e.status == Some(422) && !requested_logins.is_empty() => {
                 if let Some(fields) = body.as_object_mut() {
                     fields.remove("assignees");
                 }
@@ -451,13 +592,17 @@ impl Github {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let assigned = created
+        let returned_logins: Vec<String> = created
             .get("assignees")
             .and_then(Value::as_array)
-            .and_then(|list| list.first())
-            .and_then(login_of)
-            .map(String::from);
-        let assignee_dropped = spec.assignee.is_some() && assigned.is_none();
+            .map(|list| list.iter().filter_map(login_of).map(String::from).collect())
+            .unwrap_or_default();
+        let assigned = returned_logins.first().cloned();
+        let assignee_dropped = requested_logins.iter().any(|req| {
+            !returned_logins
+                .iter()
+                .any(|got| got.eq_ignore_ascii_case(req))
+        });
 
         let due = match (&spec.due, field) {
             (None, _) => DueOutcome::NotRequested,
@@ -518,6 +663,19 @@ impl Github {
         number: u64,
         spec: &StatusSpec,
     ) -> Result<StatusOutcome, HttpError> {
+        self.set_issue_status_with_issue(repo, number, spec)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Same as [`Self::set_issue_status`], also returning the parsed [`cycle_store::OpenIssue`]
+    /// from the GitHub response so callers can refresh their local issue cache without an extra
+    /// HTTP round-trip.
+    pub fn set_issue_status_with_issue(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        spec: &StatusSpec,
+    ) -> Result<(StatusOutcome, Option<cycle_store::OpenIssue>), HttpError> {
         let marker = StatusMarker {
             meeting: spec.meeting_id.clone(),
             proposal: spec.proposal_id.clone(),
@@ -530,14 +688,22 @@ impl Github {
         let current = self.send_json(Request::get(issue_url.clone()))?;
         let is_open = current.get("state").and_then(Value::as_str) != Some("closed");
         let changed = is_open != spec.open;
-        if changed {
+        let latest = if changed {
             let body = if spec.open {
                 json!({"state": "open", "state_reason": "reopened"})
             } else {
                 json!({"state": "closed", "state_reason": "completed"})
             };
-            self.send_json(Request::patch_json(issue_url, &body))?;
-        }
+            self.send_json(Request::patch_json(issue_url, &body))?
+        } else {
+            current
+        };
+        let issue = parse_issue_record(&latest).map(|r| cycle_store::OpenIssue {
+            number: r.number,
+            title: r.title,
+            assignee: r.assignee,
+            url: r.url,
+        });
 
         let commented = self.comment_once(
             repo,
@@ -545,7 +711,7 @@ impl Github {
             &format!("{}\n\n{marker_comment}\n", spec.comment_text()),
             |body| StatusMarker::parse(body).is_some_and(|m| m == marker),
         )?;
-        Ok(StatusOutcome { changed, commented })
+        Ok((StatusOutcome { changed, commented }, issue))
     }
 
     /// Posts `text` as a comment on issue `number` unless a comment that `is_ours` accepts is

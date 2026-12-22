@@ -174,6 +174,7 @@ fn request<'a>(files: &'a [PublishFile], topics: Option<&'a [Topic]>) -> Publish
         topics,
         message: "Add meeting {folder}",
         auth: None,
+        update_folder: None,
     }
 }
 
@@ -337,8 +338,10 @@ fn the_meeting_folder_goes_under_the_configured_path() {
         "# Report ONE"
     );
     assert!(
-        lab.paths().iter().all(|p| !p.starts_with("meetings/")),
-        "nothing went to the default folder: {:?}",
+        lab.paths()
+            .iter()
+            .all(|p| !p.starts_with("meetings/NOMAD/2026-11-13")),
+        "nothing went to the default meeting folder: {:?}",
         lab.paths()
     );
     // The suffix is chosen among the folders of that path, and publishing again is idempotent.
@@ -506,7 +509,10 @@ fn the_push_is_tried_three_times_and_then_left_for_later() {
     .unwrap_err();
     assert_eq!(calls, MAX_ATTEMPTS);
     assert!(err.is_transient(), "{err}");
-    assert!(!lab.paths().iter().any(|p| p.starts_with("meetings/")));
+    assert!(!lab
+        .paths()
+        .iter()
+        .any(|p| p.starts_with("meetings/NOMAD/2026-11-13")));
     // Nothing changed locally either.
     assert_eq!(g(repo.root(), &["rev-parse", "HEAD"]), head);
     assert!(status(&repo).is_empty());
@@ -551,7 +557,7 @@ fn topics_are_merged_per_topic_and_the_dirty_topics_file_still_fast_forwards() {
 
     let merge = published.topics.clone().expect("a topic merge");
     // Ours wins for t-1; the colleague's t-2 stays; our new topic follows.
-    let result = topics::parse_topics(&lab.show("cycles/NOMAD/topics.yaml")).unwrap();
+    let result = topics::parse_topics(&lab.show("meetings/NOMAD/topics.yaml")).unwrap();
     assert_eq!(result, merge.topics);
     assert_eq!(result[0].id, "t-1");
     assert_eq!(result[0].text, "Wheel size");
@@ -648,7 +654,7 @@ fn a_repository_without_a_remote_gets_a_local_commit() {
         tracked.contains("meetings/NOMAD/2026-11-13/report.md"),
         "{tracked}"
     );
-    assert!(tracked.contains("cycles/NOMAD/topics.yaml"));
+    assert!(tracked.contains("meetings/NOMAD/topics.yaml"));
     // Other cycle files were not committed (they are not the publisher's to commit).
     assert!(!tracked.contains("cycle.yaml"), "{tracked}");
     assert!(repo
@@ -713,7 +719,7 @@ fn an_unreachable_remote_is_a_transient_error_and_recovery_works() {
         head,
         "nothing was committed locally"
     );
-    assert!(!repo.root().join("meetings").exists());
+    assert!(!repo.root().join("meetings/NOMAD/2026-11-13").exists());
 
     fs::rename(&away, &lab.remote).unwrap();
     let published = publish_meeting(&repo, &request(&snap.files, None)).unwrap();
@@ -799,7 +805,7 @@ fn bad_requests_are_refused_before_git_is_touched() {
     assert!(refused(&r).contains("YYYY-MM-DD"));
     let mut r = request(&snap.files, None);
     r.cycle_id = "../x";
-    assert!(refused(&r).contains("cycle id"));
+    assert!(refused(&r).contains("project id"));
     assert!(refused(&request(&[], None)).contains("nothing to publish"));
 
     for rel in [
@@ -844,12 +850,106 @@ fn bad_requests_are_refused_before_git_is_touched() {
 fn a_broken_topics_file_on_the_remote_is_a_permanent_error() {
     let lab = Lab::new();
     let repo = lab.clone("clone");
-    lab.colleague("t", &[("cycles/NOMAD/topics.yaml", "- id: [\n")]);
+    lab.colleague("t", &[("meetings/NOMAD/topics.yaml", "- id: [\n")]);
     let snap = snapshot(lab.tmp.path(), r"ab", "A");
     let ours = vec![topic("n", "New", TopicStatus::Open)];
     let err = publish_meeting(&repo, &request(&snap.files, Some(&ours))).unwrap_err();
     assert!(!err.is_transient());
     assert!(err.message.contains("topics.yaml on the remote"), "{err}");
+}
+
+#[test]
+fn first_push_to_empty_bare_remote_sets_upstream_and_pull_succeeds() {
+    let tmp = test_tmp::TestDir::new("publish-first-push-upstream");
+    let bare = tmp.path().join("remote.git");
+    fs::create_dir(&bare).unwrap();
+    g(&bare, &["init", "--bare", "--quiet"]);
+    g(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let repo = Repo::init_local(tmp.path().join("local")).unwrap();
+    repo.create_cycle(&Cycle::new("NOMAD", "Nomad")).unwrap();
+    repo.set_remote("origin", &bare.to_string_lossy()).unwrap();
+
+    let snap = snapshot(tmp.path(), "s1", "First");
+    let ours = vec![topic("t-1", "Wheel size", TopicStatus::Open)];
+    let published = publish_meeting(&repo, &request(&snap.files, Some(&ours))).unwrap();
+    assert!(published.pushed);
+    assert_eq!(published.local, LocalSync::Updated);
+
+    // Upstream is now configured on main, so pull_rebase succeeds cleanly.
+    let upstream = g(
+        repo.root(),
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    );
+    assert_eq!(upstream, "origin/main");
+
+    let pull = repo.pull_rebase().unwrap();
+    assert_eq!(pull.outcome, crate::PullOutcome::UpToDate, "{pull:?}");
+    assert!(pull.state.last_pull_error.is_none());
+
+    // Remote has meetings/NOMAD/topics.yaml and no cycles/ directory.
+    let remote_paths: Vec<String> = g(&bare, &["ls-tree", "-r", "--name-only", "main"])
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(remote_paths.contains(&"meetings/NOMAD/topics.yaml".to_string()));
+    assert!(
+        remote_paths.iter().all(|p| !p.starts_with("cycles/")),
+        "remote must not contain cycles/: {remote_paths:?}"
+    );
+}
+
+#[test]
+fn publish_reads_legacy_cycles_topics_fallback_and_writes_new_path_without_deleting_legacy() {
+    let tmp = test_tmp::TestDir::new("publish-legacy-topics");
+    let bare = tmp.path().join("remote.git");
+    fs::create_dir(&bare).unwrap();
+    g(&bare, &["init", "--bare", "--quiet"]);
+    g(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    // Seed remote with a legacy `cycles/NOMAD/topics.yaml` only.
+    let seed = tmp.path().join("seed");
+    let seed_repo = Repo::init_local(&seed).unwrap();
+    seed_repo
+        .create_cycle(&Cycle::new("NOMAD", "Nomad"))
+        .unwrap();
+    fs::remove_file(seed_repo.topics_file("NOMAD").unwrap()).unwrap();
+    write(
+        &seed_repo.legacy_topics_file("NOMAD").unwrap(),
+        "- id: t-old\n  text: Existing topic\n  status: open\n  opened_in: \"2026-11-01\"\n",
+    );
+    g(&seed, &["add", "-A"]);
+    g(&seed, &["commit", "--quiet", "-m", "legacy"]);
+    g(&seed, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    g(&seed, &["push", "--quiet", "-u", "origin", "main"]);
+
+    let repo = Repo::clone(&bare.to_string_lossy(), tmp.path().join("clone")).unwrap();
+    let snap = snapshot(tmp.path(), "s1", "After legacy");
+    let ours = vec![
+        topic("t-old", "Existing topic", TopicStatus::Open),
+        topic("t-new", "Added topic", TopicStatus::Open),
+    ];
+    let published = publish_meeting(&repo, &request(&snap.files, Some(&ours))).unwrap();
+    assert!(published.pushed);
+
+    let remote_paths: Vec<String> = g(&bare, &["ls-tree", "-r", "--name-only", "main"])
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(remote_paths.contains(&"meetings/NOMAD/topics.yaml".to_string()));
+    assert!(
+        remote_paths.contains(&"cycles/NOMAD/topics.yaml".to_string()),
+        "legacy file must not be deleted automatically"
+    );
+    let merged =
+        topics::parse_topics(&g(&bare, &["show", "main:meetings/NOMAD/topics.yaml"])).unwrap();
+    let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["t-old", "t-new"]);
 }
 
 // ----- credentials and classification ----------------------------------------------------------
@@ -878,7 +978,7 @@ fn the_token_goes_into_the_environment_only_for_its_own_remote() {
     };
     let env = auth_env("https://github.com/owner/rover.git", &auth);
     let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    assert_eq!(get("GIT_CONFIG_COUNT"), Some("1"));
+    assert_eq!(get("GIT_CONFIG_COUNT"), Some("2"));
     assert_eq!(
         get("GIT_CONFIG_KEY_0"),
         Some("http.https://github.com/.extraheader")
@@ -893,6 +993,8 @@ fn the_token_goes_into_the_environment_only_for_its_own_remote() {
             .as_str()
         )
     );
+    assert_eq!(get("GIT_CONFIG_KEY_1"), Some("http.followRedirects"));
+    assert_eq!(get("GIT_CONFIG_VALUE_1"), Some("false"));
     // A look-alike host, a plain path, ssh and another server never get it.
     for url in [
         "https://github.com.evil.example/owner/rover.git",
@@ -947,6 +1049,7 @@ fn git_output_is_scrubbed_of_the_token_and_of_url_credentials() {
     let git = Git {
         root: Path::new("."),
         env: Vec::new(),
+        auth_env: Vec::new(),
         secrets: vec![token.to_string()],
     };
     let out = Output {
@@ -1279,4 +1382,175 @@ fn a_remote_that_has_not_caught_up_with_the_meeting_is_waited_for() {
     let added = add_file(&repo, &add_request(&file)).unwrap();
     assert!(added.pushed && !added.already_published);
     assert_eq!(added.file, "corrections.md");
+}
+
+// ----- updating a published meeting ---------------------------------------------------------------
+
+const JSON_PATH: &str = "meetings/NOMAD/2026-11-13/meeting.json";
+
+/// A published meeting with its snapshot, the next `meeting.json` and the next report.
+struct Updating {
+    lab: Lab,
+    repo: Repo,
+    known: Vec<PathBuf>,
+    next: PathBuf,
+    report: PathBuf,
+}
+
+impl Updating {
+    fn new() -> Updating {
+        let lab = Lab::new();
+        let repo = lab.clone("clone");
+        let snap = snapshot(lab.tmp.path(), "ab", "A");
+        publish_meeting(&repo, &request(&snap.files, None)).unwrap();
+        let known = vec![snap.files[0].path.clone()];
+        let next = note(lab.tmp.path(), "next.json", "{\"meeting\": \"B\"}\n");
+        let report = note(lab.tmp.path(), "update.md", "what changed\n");
+        Updating {
+            lab,
+            repo,
+            known,
+            next,
+            report,
+        }
+    }
+
+    fn request(&self, with_report: bool) -> UpdateMeetingRequest<'_> {
+        UpdateMeetingRequest {
+            cycle_id: "NOMAD",
+            base_path: "meetings",
+            folder: "2026-11-13",
+            add: with_report.then_some(NewFile {
+                stem: "report-update",
+                ext: "md",
+                path: &self.report,
+            }),
+            meeting_json: Some(MeetingJsonUpdate {
+                path: &self.next,
+                known: &self.known,
+            }),
+            message: "Update the meeting",
+            auth: None,
+        }
+    }
+
+    fn changed(&self) -> String {
+        g(&self.lab.remote, &["diff", "--name-only", "main~1", "main"])
+    }
+}
+
+#[test]
+fn an_update_replaces_meeting_json_and_adds_the_report_in_one_commit() {
+    let u = Updating::new();
+    let report = u.lab.show("meetings/NOMAD/2026-11-13/report.md");
+    let count = u.lab.count();
+
+    let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert_eq!(done.meeting_json, Some(MeetingJson::Updated));
+    assert_eq!(done.file.as_deref(), Some("report-update.md"));
+    assert!(done.pushed && !done.already_published);
+    assert_eq!(done.local, LocalSync::Updated);
+    assert_eq!(u.lab.count(), count + 1);
+    assert_eq!(u.lab.show(JSON_PATH), "{\"meeting\": \"B\"}");
+    assert_eq!(u.lab.show("meetings/NOMAD/2026-11-13/report.md"), report);
+    assert_eq!(
+        u.changed(),
+        "meetings/NOMAD/2026-11-13/meeting.json\nmeetings/NOMAD/2026-11-13/report-update.md"
+    );
+    assert!(status(&u.repo).is_empty(), "{}", status(&u.repo));
+
+    // The answer was lost: the retry commits nothing.
+    let again = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert!(again.already_published);
+    assert_eq!(again.meeting_json, Some(MeetingJson::Unchanged));
+    assert_eq!(again.file.as_deref(), Some("report-update.md"));
+    assert_eq!(again.commit, done.commit);
+    assert_eq!(again.local, LocalSync::Updated);
+    assert_eq!(u.lab.count(), count + 1);
+}
+
+#[test]
+fn a_meeting_json_edited_by_somebody_else_is_never_overwritten() {
+    let u = Updating::new();
+    u.lab
+        .colleague("edit", &[(JSON_PATH, "{\"meeting\": \"by hand\"}\n")]);
+    let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert_eq!(done.meeting_json, Some(MeetingJson::KeptForeign));
+    assert_eq!(u.lab.show(JSON_PATH), "{\"meeting\": \"by hand\"}");
+    assert_eq!(u.changed(), "meetings/NOMAD/2026-11-13/report-update.md");
+
+    // Without a report there is then nothing to commit.
+    let count = u.lab.count();
+    let data = update_meeting(&u.repo, &u.request(false)).unwrap();
+    assert_eq!(data.meeting_json, Some(MeetingJson::KeptForeign));
+    assert!(data.already_published && data.pushed);
+    assert_eq!(data.local, LocalSync::Updated);
+    assert_eq!(u.lab.count(), count);
+}
+
+#[test]
+fn the_guard_is_checked_again_when_the_push_is_refused() {
+    let u = Updating::new();
+    let done = update_meeting_observed(&u.repo, &u.request(true), &mut |attempt| {
+        if attempt == 1 {
+            u.lab
+                .colleague("race", &[(JSON_PATH, "{\"meeting\": \"by hand\"}\n")]);
+        }
+    })
+    .unwrap();
+    assert_eq!(done.attempts, 2);
+    assert_eq!(done.meeting_json, Some(MeetingJson::KeptForeign));
+    assert_eq!(u.lab.show(JSON_PATH), "{\"meeting\": \"by hand\"}");
+
+    let u = Updating::new();
+    let done = update_meeting_observed(&u.repo, &u.request(false), &mut |attempt| {
+        if attempt == 1 {
+            u.lab.colleague("other", &[("notes.txt", "theirs\n")]);
+        }
+    })
+    .unwrap();
+    assert_eq!(done.attempts, 2);
+    assert_eq!(done.meeting_json, Some(MeetingJson::Updated));
+    assert_eq!(u.lab.show("notes.txt"), "theirs");
+    assert_eq!(u.changed(), "meetings/NOMAD/2026-11-13/meeting.json");
+}
+
+#[test]
+fn a_deleted_meeting_json_or_folder_is_not_recreated_but_the_report_is_added() {
+    for whole_folder in [false, true] {
+        let u = Updating::new();
+        let dir = u.lab.tmp.path().join("remover");
+        let repo = Repo::clone(u.lab.remote.to_str().unwrap(), &dir).unwrap();
+        set_identity(repo.root());
+        let gone = if whole_folder {
+            "meetings/NOMAD/2026-11-13"
+        } else {
+            JSON_PATH
+        };
+        g(&dir, &["rm", "-r", "--quiet", gone]);
+        g(&dir, &["commit", "--quiet", "-m", "remove"]);
+        g(&dir, &["push", "--quiet", "origin", "main"]);
+
+        let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+        assert_eq!(done.meeting_json, Some(MeetingJson::Missing));
+        assert!(!u.lab.paths().iter().any(|p| p == JSON_PATH));
+        assert_eq!(u.changed(), "meetings/NOMAD/2026-11-13/report-update.md");
+    }
+}
+
+#[test]
+fn an_uncommitted_edit_of_meeting_json_keeps_the_clone_behind_and_is_not_lost() {
+    let u = Updating::new();
+    write(&u.repo.root().join(JSON_PATH), "my edit\n");
+    let done = update_meeting(&u.repo, &u.request(true)).unwrap();
+    assert_eq!(done.meeting_json, Some(MeetingJson::Updated));
+    assert!(
+        matches!(done.local, LocalSync::Behind(_)),
+        "{:?}",
+        done.local
+    );
+    assert_eq!(
+        fs::read_to_string(u.repo.root().join(JSON_PATH)).unwrap(),
+        "my edit\n"
+    );
 }

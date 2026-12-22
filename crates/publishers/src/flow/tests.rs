@@ -36,6 +36,7 @@ fn plan_for(visibility: RepoVisibility, confirmed: bool, snapshot: &str) -> plan
         meeting_id: MEETING,
         draft: &d,
         cycle: &c,
+        global_rules: Default::default(),
         local_topics: &[],
         repo: &RepoFacts {
             github: Some(GithubIdentity {
@@ -47,6 +48,9 @@ fn plan_for(visibility: RepoVisibility, confirmed: bool, snapshot: &str) -> plan
             confirmed,
         },
         discord_webhook_set: false,
+        discord_bot_token_set: false,
+        notion_token_set: false,
+        existing_refs: &[],
         anchors: &BTreeMap::new(),
         snapshot: &SnapshotRef {
             dir: snapshot.into(),
@@ -55,6 +59,8 @@ fn plan_for(visibility: RepoVisibility, confirmed: bool, snapshot: &str) -> plan
         existing: &[],
         trigger: Trigger::Explicit,
         targets: &[PublishTarget::Github],
+        speakers_confirmed: true,
+        locally_done: &[],
     })
 }
 
@@ -120,6 +126,29 @@ fn freezing_copies_what_goes_out_and_numbers_the_snapshots() {
     assert_eq!(second.files, ["meeting.json", "report.md"]);
     assert!(first.dir.is_dir(), "an earlier snapshot is never touched");
     assert!(first.dir.starts_with(meeting.join(SNAPSHOT_DIR)));
+}
+
+#[test]
+fn a_new_snapshot_always_gets_a_folder_nobody_else_holds() {
+    let tmp = test_tmp::TestDir::new("flow-tests");
+    let meeting = tmp.path().join(MEETING);
+    // A folder with a higher number is on disk (for instance after a gap): the next snapshot goes
+    // above it, so it can never land in a folder that earlier operations point to.
+    fs::create_dir_all(meeting.join(SNAPSHOT_DIR).join("7")).unwrap();
+    fs::write(meeting.join(SNAPSHOT_DIR).join("7/meeting.json"), b"kept").unwrap();
+    let d = draft(MEETING, vec![], vec![]);
+    let input = SnapshotInput {
+        draft: &d,
+        report_md: "# Report\n",
+        transcript_md: None,
+        images: &[],
+    };
+    let frozen = freeze(&meeting, &input).unwrap();
+    assert_eq!(frozen.n, 8);
+    assert_eq!(
+        fs::read(meeting.join(SNAPSHOT_DIR).join("7/meeting.json")).unwrap(),
+        b"kept"
+    );
 }
 
 #[test]
@@ -202,13 +231,104 @@ fn starting_queues_the_plan_and_records_the_publication() {
     let row = s.get_publication(MEETING).unwrap().unwrap();
     assert_eq!(row.snapshot_dir, "m/work/publish/1");
     assert_eq!(row.repo_key.as_deref(), Some("github.com/owner/rover"));
+    // Queued (unsent) operations do not lock the draft.
+    assert_eq!(lock_reason(&s, MEETING).unwrap(), None);
+    assert!(!is_locked(&s, MEETING).unwrap());
+
+    // Claiming (Running) or finishing (Done) an external operation locks the draft.
+    let claimed = s.claim_next_op(15, &[]).unwrap().unwrap();
     assert!(lock_reason(&s, MEETING).unwrap().is_some());
+    assert!(is_locked(&s, MEETING).unwrap());
+    s.complete_op(claimed.id, r#"{"pushed":true}"#, 16).unwrap();
     assert!(is_locked(&s, MEETING).unwrap());
 
     // Starting again changes nothing.
     let again = start(&s, &begin("m/work/publish/1"), &plan, 20).unwrap();
     assert!(again.iter().all(|(_, created)| !created));
     assert_eq!(s.list_ops(Some(MEETING)).unwrap().len(), 2);
+}
+
+#[test]
+fn done_local_only_commit_without_push_does_not_lock_draft() {
+    let s = store();
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    let commit = s.claim_next_op(11, &[]).unwrap().unwrap();
+    s.complete_op(commit.id, r#"{"pushed":false}"#, 12).unwrap();
+    assert!(
+        !is_locked(&s, MEETING).unwrap(),
+        "an unsent local-only commit (pushed: false) must not lock the draft"
+    );
+}
+
+#[test]
+fn is_sending_is_true_only_while_an_op_is_running() {
+    let s = store();
+    // No ops.
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+
+    // Queued ops: not sending.
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+
+    // Claimed (Running): sending!
+    let commit = s.claim_next_op(11, &[]).unwrap().unwrap();
+    assert!(is_sending(&s, MEETING).unwrap());
+    let reason = sending_reason(&s, MEETING).unwrap().unwrap();
+    assert!(reason.contains("wait until sending finishes"), "{reason}");
+
+    // Completed (Done, pushed: true): no longer sending, though still published (`is_locked`).
+    s.complete_op(commit.id, r#"{"pushed":true}"#, 12).unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
+    assert!(is_locked(&s, MEETING).unwrap());
+
+    // Second op (issue) claimed while first is Done: sending again.
+    let issue = s.claim_next_op(13, &[]).unwrap().unwrap();
+    assert!(is_sending(&s, MEETING).unwrap());
+
+    // Failed op: not sending.
+    s.fail_op(issue.id, store::Failure::Permanent, "boom", 14)
+        .unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+
+    // Cancelled op: not sending.
+    s.cancel_op(issue.id, 15).unwrap();
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert!(is_locked(&s, MEETING).unwrap());
+}
+
+#[test]
+fn a_running_op_of_another_meeting_does_not_mean_sending() {
+    let s = store();
+    s.create_meeting(&Meeting {
+        id: "other".into(),
+        title: "Other".into(),
+        started_unix_ms: 1,
+        duration_ms: None,
+        state: MeetingState::Stopped,
+        dir: "other".into(),
+    })
+    .unwrap();
+    s.enqueue_op(
+        &store::NewOp {
+            meeting_id: "other".into(),
+            target: store::OutboxTarget::Discord,
+            kind: store::OutboxKind::PostDiscord,
+            op_key: "discord".into(),
+            payload: "{}".into(),
+            after_op_key: None,
+        },
+        1,
+    )
+    .unwrap();
+    s.claim_next_op(2, &[]).unwrap().unwrap();
+    assert!(is_sending(&s, "other").unwrap());
+    assert!(!is_sending(&s, MEETING).unwrap());
+    assert_eq!(sending_reason(&s, MEETING).unwrap(), None);
 }
 
 #[test]
@@ -245,6 +365,9 @@ fn cancelling_every_operation_unlocks_the_draft_and_a_new_snapshot_replaces_the_
         s.get_publication(MEETING).unwrap().unwrap().snapshot_dir,
         "m/work/publish/2"
     );
+    // Still unlocked while queued; locks once claimed/running.
+    assert!(!is_locked(&s, MEETING).unwrap());
+    let _ = s.claim_next_op(21, &[]).unwrap().unwrap();
     assert!(is_locked(&s, MEETING).unwrap());
 }
 
@@ -259,6 +382,43 @@ fn a_publication_in_progress_keeps_its_snapshot() {
         s.get_publication(MEETING).unwrap().unwrap().snapshot_dir,
         "m/work/publish/1"
     );
+}
+
+/// Publishes, records a folder, cancels everything and starts again with `second`.
+fn republish_with(second: Start<'_>) -> Option<String> {
+    let s = store();
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    let started = start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    let mut row = s.get_publication(MEETING).unwrap().unwrap();
+    row.folder = Some("2026-11-13".into());
+    s.put_publication(&row).unwrap();
+    for (op, _) in &started {
+        s.cancel_op(op.id, 11).unwrap();
+    }
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/2");
+    start(&s, &second, &plan, 20).unwrap();
+    s.get_publication(MEETING).unwrap().unwrap().folder
+}
+
+#[test]
+fn a_republication_keeps_its_folder_only_in_the_same_project_and_repository() {
+    // Same project and repository: the folder is updated in place.
+    assert_eq!(
+        republish_with(begin("m/work/publish/2")).as_deref(),
+        Some("2026-11-13")
+    );
+    // Another project: the old folder name must not be reused, or it would be written over.
+    let other_cycle = Start {
+        cycle_id: "OTHER",
+        ..begin("m/work/publish/2")
+    };
+    assert_eq!(republish_with(other_cycle), None);
+    // Another repository: same.
+    let other_repo = Start {
+        repo_key: Some("github.com/owner/other".into()),
+        ..begin("m/work/publish/2")
+    };
+    assert_eq!(republish_with(other_repo), None);
 }
 
 // ----- the plan of topics.yaml -------------------------------------------------------------------
@@ -329,7 +489,7 @@ mod topics_plan {
         assert!(!lab
             .remote_paths()
             .iter()
-            .any(|p| p.starts_with("meetings/")));
+            .any(|p| p.starts_with("meetings/NOMAD/2026-11-13")));
     }
 
     #[test]
@@ -393,5 +553,131 @@ mod topics_plan {
         assert!(plan.summary.commit);
         assert!(plan.summary.topics.is_none());
         assert!(plan.notes.is_empty());
+    }
+}
+
+#[test]
+fn only_the_ticks_of_this_meeting_reach_the_plan() {
+    let s = store();
+    for (key, done) in [
+        (format!("draft:{MEETING}/i1"), true),
+        (format!("draft:{MEETING}/i2"), false),
+        ("draft:other-meeting/i3".to_string(), true),
+        ("2026-11-13/i4".to_string(), true),
+        ("#12".to_string(), true),
+    ] {
+        s.set_task_done("NOMAD", &key, done, None, 5).unwrap();
+    }
+    s.set_task_done("OTHER", &format!("draft:{MEETING}/i9"), true, None, 5)
+        .unwrap();
+    assert_eq!(locally_done_items(&s, "NOMAD", MEETING).unwrap(), ["i1"]);
+    assert!(locally_done_items(&s, "NONE", MEETING).unwrap().is_empty());
+}
+
+#[test]
+fn a_queued_issue_of_a_task_ticked_in_the_app_is_cancelled() {
+    let s = store();
+    let plan = plan_for(RepoVisibility::NotPublic, false, "m/work/publish/1");
+    start(&s, &begin("m/work/publish/1"), &plan, 10).unwrap();
+    let state_of = |key: &str| {
+        s.list_ops(Some(MEETING))
+            .unwrap()
+            .into_iter()
+            .find(|o| o.op_key == key)
+            .map(|o| o.state)
+    };
+    assert_eq!(state_of("issue:i1"), Some(store::OpState::Queued));
+
+    // Another task is ticked: nothing changes.
+    assert_eq!(
+        cancel_issue_ops_of_done_tasks(&s, MEETING, &["i2".into()], 20).unwrap(),
+        0
+    );
+    assert_eq!(state_of("issue:i1"), Some(store::OpState::Queued));
+
+    assert_eq!(
+        cancel_issue_ops_of_done_tasks(&s, MEETING, &["i1".into()], 21).unwrap(),
+        1
+    );
+    assert_eq!(state_of("issue:i1"), Some(store::OpState::Cancelled));
+    assert_eq!(state_of("commit"), Some(store::OpState::Queued));
+}
+
+// ----- the visibility cache ---------------------------------------------------------------------
+
+mod visibility_cache {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::testing::lab::{Lab, LabOptions};
+
+    fn probe_counting<'a>(
+        calls: &'a Cell<u32>,
+        answer: RepoVisibility,
+    ) -> impl Fn(&dyn Env, &RepoContext) -> RepoVisibility + 'a {
+        move |_, _| {
+            calls.set(calls.get() + 1);
+            answer
+        }
+    }
+
+    #[test]
+    fn an_answer_is_kept_within_the_ttl_and_asked_again_after_it() {
+        let lab = Lab::new(LabOptions::default());
+        let ctx = lab.env.context("NOMAD").unwrap();
+        assert!(probe_needs_network(&ctx));
+        let cache = VisibilityCache::with_ttl_ms(1_000);
+        let calls = Cell::new(0);
+        let env: &dyn Env = lab.env.as_ref();
+        let ask = |answer| cache.visibility(env, &ctx, probe_counting(&calls, answer));
+
+        assert_eq!(ask(RepoVisibility::NotPublic), RepoVisibility::NotPublic);
+        lab.env.advance(999);
+        // Within the TTL the old answer stands, whatever the probe would say now.
+        assert_eq!(ask(RepoVisibility::Public), RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 1);
+        lab.env.advance(1);
+        assert_eq!(ask(RepoVisibility::Public), RepoVisibility::Public);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn invalidating_a_changed_token_or_a_refresh_asks_again() {
+        let lab = Lab::new(LabOptions::default());
+        let ctx = lab.env.context("NOMAD").unwrap();
+        let cache = VisibilityCache::default();
+        let calls = Cell::new(0);
+        let env: &dyn Env = lab.env.as_ref();
+        let ask = |answer| cache.visibility(env, &ctx, probe_counting(&calls, answer));
+
+        ask(RepoVisibility::NotPublic);
+        ask(RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 1);
+        cache.invalidate();
+        ask(RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 2);
+        // Another token is another key.
+        *lab.env.token.lock().unwrap() = Some("another-token".into());
+        ask(RepoVisibility::NotPublic);
+        assert_eq!(calls.get(), 3);
+        // A refresh asks although the answer is fresh, and keeps the new answer.
+        let fresh = cache.refresh(env, &ctx, probe_counting(&calls, RepoVisibility::Public));
+        assert_eq!((fresh, calls.get()), (RepoVisibility::Public, 4));
+        assert_eq!(ask(RepoVisibility::NotPublic), RepoVisibility::Public);
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn an_unknown_answer_is_never_kept() {
+        let lab = Lab::new(LabOptions::default());
+        let ctx = lab.env.context("NOMAD").unwrap();
+        let cache = VisibilityCache::default();
+        let calls = Cell::new(0);
+        let env: &dyn Env = lab.env.as_ref();
+        for _ in 0..2 {
+            let v = cache.visibility(env, &ctx, probe_counting(&calls, RepoVisibility::Unknown));
+            assert_eq!(v, RepoVisibility::Unknown);
+        }
+        assert_eq!(calls.get(), 2);
     }
 }

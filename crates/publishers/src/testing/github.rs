@@ -319,6 +319,17 @@ impl FakeGithub {
 
     /// An issue that exists before the bot acts, as created by a person.
     pub fn add_issue(&self, full_name: &str, title: &str, labels: &[&str]) -> u64 {
+        self.add_issue_with_body(full_name, title, "", labels)
+    }
+
+    /// An issue with a custom body that exists before the bot acts.
+    pub fn add_issue_with_body(
+        &self,
+        full_name: &str,
+        title: &str,
+        body: &str,
+        labels: &[&str],
+    ) -> u64 {
         let mut state = lock(&self.state);
         let at = state.tick();
         let repo = state
@@ -326,7 +337,7 @@ impl FakeGithub {
             .get_mut(&full_name.to_ascii_lowercase())
             .unwrap_or_else(|| panic!("the fake has no repository {full_name}"));
         let labels: Vec<String> = labels.iter().map(|s| (*s).to_string()).collect();
-        new_issue(repo, title, "", &labels, &[], false, at)
+        new_issue(repo, title, body, &labels, &[], false, at)
     }
 
     /// A pull request, which the issues endpoint lists among issues.
@@ -1109,20 +1120,20 @@ mod tests {
                 &gh,
                 "/issues",
                 json!({"title": "Order the battery", "body": "Due: 2026-11-20",
-                       "labels": ["cycle:NOMAD"], "assignees": ["alex-example"]}),
+                       "labels": ["tag:hw"], "assignees": ["alex-example"]}),
             ))
             .unwrap();
         assert_eq!(r.status, 201);
         let v = r.json().unwrap();
         assert_eq!(v["number"], 1);
         assert_eq!(v["state"], "open");
-        assert_eq!(v["labels"][0]["name"], "cycle:NOMAD");
+        assert_eq!(v["labels"][0]["name"], "tag:hw");
         assert_eq!(v["assignee"]["login"], "alex-example");
         assert!(v["html_url"]
             .as_str()
             .unwrap()
             .ends_with("/owner/rover/issues/1"));
-        assert_eq!(gh.labels(REPO), ["cycle:NOMAD"]);
+        assert_eq!(gh.labels(REPO), ["tag:hw"]);
         let stored = gh.issue(REPO, 1).unwrap();
         assert_eq!(stored.body, "Due: 2026-11-20");
         assert_eq!(create(&gh, "Second", &[])["number"], 2);
@@ -1267,10 +1278,10 @@ mod tests {
     #[test]
     fn the_list_filters_by_state_and_labels_and_includes_pull_requests() {
         let gh = fake();
-        gh.add_issue(REPO, "One", &["cycle:NOMAD"]);
-        gh.add_issue(REPO, "Two", &["cycle:NOMAD", "hw"]);
-        gh.add_issue(REPO, "Other cycle", &["cycle:OTHER"]);
-        gh.add_pull_request(REPO, "A pull request", &["cycle:NOMAD"]);
+        gh.add_issue(REPO, "One", &["tag:alpha"]);
+        gh.add_issue(REPO, "Two", &["tag:alpha", "hw"]);
+        gh.add_issue(REPO, "Other tag", &["tag:other"]);
+        gh.add_pull_request(REPO, "A pull request", &["tag:alpha"]);
         gh.close_issue(REPO, 1);
         let titles = |path: &str| -> Vec<String> {
             client()
@@ -1286,15 +1297,15 @@ mod tests {
         };
         // Newest first by default; the label may be percent-encoded as the client sends it.
         assert_eq!(
-            titles("/issues?labels=cycle%3ANOMAD"),
+            titles("/issues?labels=tag%3Aalpha"),
             ["A pull request", "Two"]
         );
-        assert_eq!(titles("/issues?state=closed&labels=cycle:NOMAD"), ["One"]);
+        assert_eq!(titles("/issues?state=closed&labels=tag:alpha"), ["One"]);
         assert_eq!(
-            titles("/issues?state=all&labels=cycle:NOMAD&direction=asc"),
+            titles("/issues?state=all&labels=tag:alpha&direction=asc"),
             ["One", "Two", "A pull request"]
         );
-        assert_eq!(titles("/issues?labels=cycle:NOMAD,hw"), ["Two"]);
+        assert_eq!(titles("/issues?labels=tag:alpha,hw"), ["Two"]);
         let all = client()
             .send(&get(&gh, "/issues?state=all"))
             .unwrap()
@@ -1474,22 +1485,14 @@ mod tests {
     #[test]
     fn a_person_closing_an_issue_is_visible_to_the_next_listing() {
         let gh = fake();
-        gh.add_issue(REPO, "Mount", &["cycle:NOMAD"]);
-        let open = client()
-            .send(&get(&gh, "/issues?labels=cycle:NOMAD"))
-            .unwrap()
-            .json()
-            .unwrap();
+        gh.add_issue(REPO, "Mount", &[]);
+        let open = client().send(&get(&gh, "/issues")).unwrap().json().unwrap();
         assert_eq!(open.as_array().unwrap().len(), 1);
         gh.close_issue(REPO, 1);
-        let open = client()
-            .send(&get(&gh, "/issues?labels=cycle:NOMAD"))
-            .unwrap()
-            .json()
-            .unwrap();
+        let open = client().send(&get(&gh, "/issues")).unwrap().json().unwrap();
         assert!(open.as_array().unwrap().is_empty());
         let all = client()
-            .send(&get(&gh, "/issues?state=all&labels=cycle:NOMAD"))
+            .send(&get(&gh, "/issues?state=all"))
             .unwrap()
             .json()
             .unwrap();

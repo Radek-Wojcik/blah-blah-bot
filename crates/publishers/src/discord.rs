@@ -30,10 +30,12 @@
 //! never arrived, and a webhook has no idempotency key, so a retry after such a failure can
 //! post a message twice. This is rare and harmless, and cheaper than losing a message.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use cycle_store::{
-    is_discord_id, render, Draft, Participant, RenderOptions, ValidationIssue, Variant,
+    defuse_discord_mentions, is_discord_id, item_line_with, neutralise_mentions, render, Draft,
+    Item, ItemType, Language, Participant, RenderOptions, ValidationIssue, Variant,
     SHORT_TEMPLATE_TEXT,
 };
 use serde_json::{json, Value};
@@ -73,12 +75,81 @@ pub struct TextSpec<'a> {
     /// Lines that link the issues made from the meeting (`Issues:` and a list), already safe
     /// to post; empty when there are none. They follow the template.
     pub issue_links: &'a str,
+    /// Whether `report.md` is actually attached to the Discord message(s); controls whether a
+    /// relative `[Full report](...)` link becomes `"Full report attached."` or plain `"Full report"`.
+    pub report_attached: bool,
 }
 
 /// Shown where the short message was cut.
 const SHORTENED_NOTE: &str = "_(shortened, the rest is in the full report)_";
 /// Starts the paragraph of the built-in template that links the report.
 const REPORT_LINK_PARAGRAPH: &str = "[Full report](";
+/// Plain-text footer used when no remote URL is available and the report is attached instead.
+pub const REPORT_ATTACHED_NOTE: &str = "Full report attached.";
+
+/// Whether `url` is an absolute `http://` or `https://` URL usable as a Discord link.
+pub fn is_absolute_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+/// Replaces relative or empty Markdown links `[label](target)` so Discord never displays raw
+/// relative paths like `[Full report](report.md)`. Absolute `http://`/`https://` links are
+/// kept intact. Balanced parentheses inside `target` (e.g. `report(1).md`) are handled.
+fn sanitize_relative_links(text: &str, report_attached: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_bracket = &rest[open_bracket + 1..];
+        let Some(close_bracket) = after_bracket.find("](") else {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        };
+        let label = &after_bracket[..close_bracket];
+        if label.contains('\n') || label.contains('[') || label.contains(']') {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        }
+        let after_paren = &after_bracket[close_bracket + 2..];
+        let mut depth = 0usize;
+        let mut close_paren = None;
+        for (idx, ch) in after_paren.char_indices() {
+            match ch {
+                '\n' => break,
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        close_paren = Some(idx);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(close_paren) = close_paren else {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        };
+        let target = &after_paren[..close_paren];
+        if is_absolute_http_url(target) {
+            out.push_str(
+                &rest[open_bracket..open_bracket + 1 + close_bracket + 2 + close_paren + 1],
+            );
+        } else if label.trim().eq_ignore_ascii_case("Full report") && report_attached {
+            out.push_str(REPORT_ATTACHED_NOTE);
+        } else {
+            out.push_str(label);
+        }
+        rest = &after_paren[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
 
 /// The text of the message, before it is split.
 ///
@@ -89,10 +160,15 @@ const REPORT_LINK_PARAGRAPH: &str = "[Full report](";
 /// template of the cycle is the cycle's own choice and is not cut here; it is split into
 /// messages instead (see [`build_plan`]).
 pub fn render_text(spec: &TextSpec<'_>) -> Result<String, Vec<ValidationIssue>> {
+    let report_link = if is_absolute_http_url(spec.report_link) {
+        spec.report_link.trim().to_string()
+    } else {
+        String::new()
+    };
     let opts = RenderOptions {
         title: spec.title.to_string(),
         variant: Variant::Chat,
-        report_link: spec.report_link.to_string(),
+        report_link,
         discord_mentions: true,
         ..RenderOptions::default()
     };
@@ -102,7 +178,7 @@ pub fn render_text(spec: &TextSpec<'_>) -> Result<String, Vec<ValidationIssue>> 
         spec.template_body.unwrap_or(SHORT_TEMPLATE_TEXT),
         &opts,
     )?;
-    let mut text = rendered;
+    let mut text = sanitize_relative_links(&rendered, spec.report_attached);
     let links = spec.issue_links.trim();
     if !links.is_empty() {
         text = format!("{}\n\n{links}", text.trim_end());
@@ -113,13 +189,298 @@ pub fn render_text(spec: &TextSpec<'_>) -> Result<String, Vec<ValidationIssue>> 
     Ok(text)
 }
 
+/// Reference to a GitHub issue associated with a task item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRef {
+    pub number: u64,
+    pub url: String,
+}
+
+/// Inputs for rendering a concise Discord update changelog.
+pub struct UpdateChangelogSpec<'a> {
+    pub baseline: &'a Draft,
+    pub current: &'a Draft,
+    pub participants: &'a [Participant],
+    pub title: &'a str,
+    pub meeting_line: &'a str,
+    /// Map of task `item_id` -> issue reference from `Done` `CreateIssue` outbox ops.
+    pub item_issues: &'a HashMap<String, IssueRef>,
+    /// Whether `report.md` changed relative to the last delivered Discord state.
+    pub report_changed: bool,
+    /// URL of the updated (or original) report, if available.
+    pub report_link: &'a str,
+}
+
+fn format_issue_ref(issue: &IssueRef) -> String {
+    let url = issue.url.trim();
+    if is_absolute_http_url(url) {
+        format!("[#{}]({url})", issue.number)
+    } else {
+        format!("#{}", issue.number)
+    }
+}
+
+/// Untrusted text (title, summary, date) as one plain line: whitespace and line breaks are
+/// collapsed, `**` cannot open or close bold, relative links are reduced to their label, and
+/// mentions are defused.
+fn safe_inline(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let plain = sanitize_relative_links(&one_line, false).replace("**", "");
+    neutralise_mentions(&defuse_discord_mentions(&plain))
+}
+
+/// A task line with relative Markdown links reduced to their labels (as in [`render_text`]).
+fn task_line(item: &Item, participants: &[Participant], opts: &RenderOptions) -> String {
+    sanitize_relative_links(&item_line_with(item, participants, opts), false)
+}
+
+/// Renders a concise, structured changelog for a Discord meeting update (`discord-update:<seq>`).
+///
+/// The output is NOT truncated through [`fit_in_one_message`]; callers pass it to [`build_plan`]
+/// so Discord messages split cleanly at [`MAX_CONTENT_UNITS`] UTF-16 units without dropping
+/// newly added or changed tasks.
+pub fn render_update_changelog(spec: &UpdateChangelogSpec<'_>) -> String {
+    let pl = spec.current.language == Language::Pl;
+    let delta = crate::update::diff(spec.baseline, "", spec.current, "");
+    let item_opts = RenderOptions {
+        variant: Variant::Chat,
+        discord_mentions: true,
+        ..RenderOptions::default()
+    };
+
+    let safe_title = safe_inline(spec.title);
+    let safe_mline = safe_inline(spec.meeting_line);
+    let mut sections: Vec<String> = vec![format!("**{safe_title}**\n{safe_mline}")];
+
+    let current_tasks: HashMap<&str, &Item> = spec
+        .current
+        .items
+        .iter()
+        .filter(|i| i.item_type == ItemType::Task)
+        .map(|i| (i.id.as_str(), i))
+        .collect();
+    let baseline_tasks: HashMap<&str, &Item> = spec
+        .baseline
+        .items
+        .iter()
+        .filter(|i| i.item_type == ItemType::Task)
+        .map(|i| (i.id.as_str(), i))
+        .collect();
+
+    if !delta.tasks_added.is_empty() {
+        let heading = if pl {
+            "**Dodane zadania**"
+        } else {
+            "**Added tasks**"
+        };
+        let mut lines = vec![heading.to_string()];
+        for id in &delta.tasks_added {
+            if let Some(item) = current_tasks.get(id.as_str()) {
+                let mut line = task_line(item, spec.participants, &item_opts);
+                if let Some(issue) = spec.item_issues.get(id) {
+                    line.push(' ');
+                    line.push_str(&format_issue_ref(issue));
+                }
+                lines.push(line);
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !delta.tasks_changed.is_empty() {
+        let heading = if pl {
+            "**Zaktualizowane zadania**"
+        } else {
+            "**Updated tasks**"
+        };
+        let mut lines = vec![heading.to_string()];
+        for id in &delta.tasks_changed {
+            if let Some(item) = current_tasks.get(id.as_str()) {
+                let mut line = task_line(item, spec.participants, &item_opts);
+                if let Some(issue) = spec.item_issues.get(id) {
+                    line.push(' ');
+                    line.push_str(&format_issue_ref(issue));
+                }
+                lines.push(line);
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !delta.tasks_removed.is_empty() {
+        let heading = if pl {
+            "**Usunięte zadania**"
+        } else {
+            "**Removed tasks**"
+        };
+        let mut lines = vec![heading.to_string()];
+        for id in &delta.tasks_removed {
+            if let Some(item) = baseline_tasks.get(id.as_str()) {
+                let mut line = task_line(item, spec.participants, &item_opts);
+                if let Some(issue) = spec.item_issues.get(id) {
+                    let link = format_issue_ref(issue);
+                    if pl {
+                        line.push_str(&format!(
+                            " (zgłoszenie {link} pozostaje otwarte na GitHubie)"
+                        ));
+                    } else {
+                        line.push_str(&format!(" (issue {link} stays open on GitHub)"));
+                    }
+                }
+                lines.push(line);
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    let mut other_lines: Vec<String> = Vec::new();
+    if delta.other_changed {
+        if spec.baseline.date != spec.current.date {
+            let old_date = safe_inline(&spec.baseline.date);
+            let new_date = safe_inline(&spec.current.date);
+            other_lines.push(if pl {
+                format!("- Zmieniono datę: {old_date} -> {new_date}")
+            } else {
+                format!("- Date changed: {old_date} -> {new_date}")
+            });
+        }
+        if spec.baseline.short_title != spec.current.short_title {
+            let new_title = spec
+                .current
+                .short_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            other_lines.push(match new_title {
+                Some(t) => {
+                    let safe_t = safe_inline(t);
+                    if pl {
+                        format!("- Zaktualizowano tytuł: {safe_t}")
+                    } else {
+                        format!("- Title updated: {safe_t}")
+                    }
+                }
+                None => {
+                    if pl {
+                        "- Usunięto tytuł".to_string()
+                    } else {
+                        "- Title cleared".to_string()
+                    }
+                }
+            });
+        }
+        if spec.baseline.summary != spec.current.summary {
+            let summary = spec.current.summary.trim();
+            other_lines.push(if summary.is_empty() {
+                if pl {
+                    "- Usunięto podsumowanie".to_string()
+                } else {
+                    "- Summary cleared".to_string()
+                }
+            } else {
+                let safe_s = safe_inline(summary);
+                if pl {
+                    format!("- Podsumowanie: {safe_s}")
+                } else {
+                    format!("- Summary: {safe_s}")
+                }
+            });
+        }
+        for (kind, en_label, pl_label) in [
+            (
+                ItemType::Decision,
+                "Decisions updated",
+                "Zaktualizowano decyzje",
+            ),
+            (
+                ItemType::Topic,
+                "Open topics updated",
+                "Zaktualizowano otwarte tematy",
+            ),
+            (ItemType::Note, "Notes updated", "Zaktualizowano notatki"),
+            (ItemType::Idea, "Ideas updated", "Zaktualizowano pomysły"),
+            (
+                ItemType::Budget,
+                "Budgets updated",
+                "Zaktualizowano budżety",
+            ),
+        ] {
+            if crate::update::items_of_type_changed(spec.baseline, spec.current, kind) {
+                other_lines.push(format!("- {}", if pl { pl_label } else { en_label }));
+            }
+        }
+        if spec.baseline.sections != spec.current.sections
+            || spec.baseline.mode != spec.current.mode
+        {
+            other_lines.push(if pl {
+                "- Zaktualizowano sekcje".to_string()
+            } else {
+                "- Sections updated".to_string()
+            });
+        }
+        if other_lines.is_empty() {
+            // Only the order of the items, or who or when of a note, changed.
+            other_lines.push(if pl {
+                "- Zmieniono kolejność lub szczegóły pozycji".to_string()
+            } else {
+                "- Items reordered or edited".to_string()
+            });
+        }
+    }
+
+    let report_line = if pl {
+        "Zaktualizowano treść raportu"
+    } else {
+        "Report text updated"
+    };
+    // A report edit alone is a sentence of its own; next to other changes it is a bullet.
+    let report_alone = spec.report_changed && other_lines.is_empty() && sections.len() == 1;
+    if spec.report_changed && !report_alone {
+        other_lines.push(format!("- {report_line}"));
+    }
+    if !other_lines.is_empty() {
+        let heading = if pl {
+            "**Inne zmiany**"
+        } else {
+            "**Other changes**"
+        };
+        let mut block = vec![heading.to_string()];
+        block.extend(other_lines);
+        sections.push(block.join("\n"));
+    }
+
+    if sections.len() == 1 {
+        sections.push(if report_alone {
+            format!("{report_line}.")
+        } else if pl {
+            "Spotkanie zostało zaktualizowane.".to_string()
+        } else {
+            "Meeting updated.".to_string()
+        });
+    }
+
+    if is_absolute_http_url(spec.report_link) {
+        let label = if pl {
+            "Zaktualizowany raport"
+        } else {
+            "Updated report"
+        };
+        sections.push(format!("[{label}]({})", spec.report_link.trim()));
+    }
+
+    sections.join("\n\n")
+}
+
 /// `text` cut to one message of at most `limit` units: see [`render_text`]. Text that fits,
 /// or that has no report link paragraph to keep, is returned as it is.
 pub fn fit_in_one_message(text: &str, limit: usize) -> String {
     if content_units(text) <= limit {
         return text.to_string();
     }
-    let Some(at) = text.rfind(&format!("\n\n{REPORT_LINK_PARAGRAPH}")) else {
+    let Some(at) = text
+        .rfind(&format!("\n\n{REPORT_LINK_PARAGRAPH}"))
+        .or_else(|| text.rfind(&format!("\n\n{REPORT_ATTACHED_NOTE}")))
+    else {
         return text.to_string();
     };
     let head = &text[..at];
@@ -201,16 +562,19 @@ pub fn split_content(text: &str, limit: usize) -> Vec<String> {
             end = i + c.len_utf8();
         }
         let window = &rest[..end];
+        let next = rest[end..].chars().next();
         let (cut, skip) = if let Some(i) = window.rfind('\n').filter(|&i| i > 0) {
-            (i, 1)
+            // A section heading (`**Added tasks**`) stays with the lines under it.
+            (before_trailing_heading(window, i), 1)
         } else if let Some((i, c)) = window
             .char_indices()
             .rev()
             .find(|(i, c)| *i > 0 && c.is_whitespace())
         {
-            (i, c.len_utf8())
+            let at = before_open_link(window, i);
+            (at, if at == i { c.len_utf8() } else { 0 })
         } else {
-            (hard_cut(window), 0)
+            (before_open_link(window, hard_cut(window, next)), 0)
         };
         let piece = rest[..cut].trim_end();
         if !piece.trim().is_empty() {
@@ -224,14 +588,78 @@ pub fn split_content(text: &str, limit: usize) -> Vec<String> {
     pieces
 }
 
+/// `cut` (the index of a line break in `window`), moved before the last line of the piece when
+/// that line is a bold section heading and there is something before it.
+fn before_trailing_heading(window: &str, cut: usize) -> usize {
+    let piece = &window[..cut];
+    let start = piece.rfind('\n').map_or(0, |i| i + 1);
+    let last = piece[start..].trim();
+    if start > 0 && last.len() > 4 && last.starts_with("**") && last.ends_with("**") {
+        start - 1
+    } else {
+        cut
+    }
+}
+
+/// `cut` moved before a Markdown link `[label](url)` that the cut would split in two, when
+/// there is something before it.
+fn before_open_link(window: &str, cut: usize) -> usize {
+    let piece = &window[..cut];
+    let Some(open) = piece.rfind('[') else {
+        return cut;
+    };
+    let tail = &piece[open..];
+    let closed = tail.find("](").is_some_and(|i| tail[i..].contains(')'));
+    if open > 0 && !closed && tail.len() <= 300 && !tail.contains('\n') {
+        open
+    } else {
+        cut
+    }
+}
+
+fn is_extending(c: char) -> bool {
+    matches!(c,
+        '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{0300}'..='\u{036F}'
+        | '\u{20D0}'..='\u{20FF}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}')
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
 /// Where to cut a window that has no line break and no space: at its end, or before a mention
-/// (`<@...`) that would be cut in two.
-fn hard_cut(window: &str) -> usize {
+/// (`<@...`) that would be cut in two, and never inside one emoji or letter with its marks
+/// (a joiner sequence, a variation selector, a skin tone, a combining mark, a flag).
+/// `next` is the character after the window.
+fn hard_cut(window: &str, next: Option<char>) -> usize {
+    let mut end = window.len();
     if let Some(open) = window.rfind('<') {
         let tail = &window[open..];
         if open > 0 && tail.len() <= 30 && !tail.contains('>') {
-            return open;
+            end = open;
         }
+    }
+    while end > 0 {
+        let Some(prev) = window[..end].chars().next_back() else {
+            break;
+        };
+        let after = if end == window.len() {
+            next
+        } else {
+            window[end..].chars().next()
+        };
+        let flags = window[..end]
+            .chars()
+            .rev()
+            .take_while(|c| is_regional_indicator(*c))
+            .count();
+        let inside = after.is_some_and(is_extending)
+            || prev == '\u{200D}'
+            || (after.is_some_and(is_regional_indicator) && flags % 2 == 1);
+        if !inside {
+            return end;
+        }
+        end -= prev.len_utf8();
     }
     window.len()
 }
@@ -324,6 +752,7 @@ impl Attachment {
             Some("jpg" | "jpeg") => "image/jpeg",
             Some("gif") => "image/gif",
             Some("webp") => "image/webp",
+            Some("md" | "markdown") => "text/markdown; charset=utf-8",
             _ => "application/octet-stream",
         }
     }
@@ -454,6 +883,56 @@ impl OutMessage {
     }
 }
 
+/// The title of the Discord message of a meeting: `Spotkanie <cycle> <date>` or
+/// `Meeting <cycle> <date>`, by the language of the draft.
+pub fn meeting_title(draft: &Draft) -> String {
+    let word = match draft.language {
+        cycle_store::Language::Pl => "Spotkanie",
+        cycle_store::Language::En => "Meeting",
+    };
+    format!("{word} {} {}", draft.cycle, draft.date)
+}
+
+/// The messages that a post of the meeting consists of, shared by the real post and the
+/// preview so both show the same thing. Without `thread` (a webhook, or a bot without a
+/// thread) the text, with the issue links after it, is split into messages and the files
+/// follow. With `thread` (a bot) the summary comes first without the issue links, and the
+/// issue links and the files follow in the thread. The second value is the number of files
+/// that were left out.
+pub fn meeting_messages(
+    spec: &TextSpec<'_>,
+    thread: bool,
+    files: Vec<Attachment>,
+) -> Result<(Vec<OutMessage>, usize), Vec<ValidationIssue>> {
+    if !thread {
+        let text = render_text(spec)?;
+        let plan = build_plan(&text, Vec::new(), files, spec.participants);
+        return Ok((plan.messages, plan.skipped.len()));
+    }
+    let summary_text = render_text(&TextSpec {
+        draft: spec.draft,
+        participants: spec.participants,
+        template_body: spec.template_body,
+        title: spec.title,
+        report_link: spec.report_link,
+        issue_links: "",
+        report_attached: spec.report_attached,
+    })?;
+    let summary_plan = build_plan(&summary_text, Vec::new(), Vec::new(), spec.participants);
+    let thread_plan = build_plan(spec.issue_links, Vec::new(), files, spec.participants);
+    let mut messages = summary_plan.messages;
+    if messages.is_empty() {
+        messages.push(OutMessage {
+            content: spec.title.to_string(),
+            allowed_mentions: json!({"parse": []}),
+            embeds: Vec::new(),
+            files: Vec::new(),
+        });
+    }
+    messages.extend(thread_plan.messages);
+    Ok((messages, thread_plan.skipped.len()))
+}
+
 /// Everything to post for a meeting, in order, and the files that were left out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
@@ -567,17 +1046,31 @@ pub fn multipart_body(boundary: &str, payload: &Value, files: &[Attachment]) -> 
     body
 }
 
+/// The content type and the bytes of the request body for a message: JSON, or a hand-built
+/// `multipart/form-data` body when there are files. Shared by the webhook and the bot.
+pub fn message_request_body(message: &OutMessage) -> (String, Vec<u8>) {
+    payload_request_body(&message.payload(), &message.files)
+}
+
+/// Like [`message_request_body`] for a payload that was built (or extended) by the caller.
+pub fn payload_request_body(payload: &Value, files: &[Attachment]) -> (String, Vec<u8>) {
+    if files.is_empty() {
+        return (
+            "application/json".to_string(),
+            payload.to_string().into_bytes(),
+        );
+    }
+    let boundary = pick_boundary(payload.to_string().as_bytes(), files);
+    (
+        format!("multipart/form-data; boundary={boundary}"),
+        multipart_body(&boundary, payload, files),
+    )
+}
+
 fn request_for(hook: &Webhook, message: &OutMessage) -> Request {
     let url = format!("{}?wait=true", hook.url());
-    let payload = message.payload();
-    if message.files.is_empty() {
-        return Request::post_json(url, &payload);
-    }
-    let boundary = pick_boundary(payload.to_string().as_bytes(), &message.files);
-    Request::new(Method::Post, url).bytes(
-        &format!("multipart/form-data; boundary={boundary}"),
-        multipart_body(&boundary, &payload, &message.files),
-    )
+    let (content_type, body) = message_request_body(message);
+    Request::new(Method::Post, url).bytes(&content_type, body)
 }
 
 // ----- sending ---------------------------------------------------------------------------
@@ -619,7 +1112,8 @@ pub struct SendFailure {
     pub sent: usize,
 }
 
-fn rate_limit_wait(error: &HttpError) -> Option<Duration> {
+/// The wait of a rate-limit error, when it names one.
+pub fn rate_limit_wait(error: &HttpError) -> Option<Duration> {
     match (error.kind, error.failure) {
         (
             ErrorKind::RateLimited,
@@ -632,7 +1126,7 @@ fn rate_limit_wait(error: &HttpError) -> Option<Duration> {
 }
 
 /// The wait Discord announces before the next request, when this one used up the bucket.
-fn bucket_wait(response: &Response) -> Option<Duration> {
+pub fn bucket_wait(response: &Response) -> Option<Duration> {
     if response.header("x-ratelimit-remaining")? != "0" {
         return None;
     }
@@ -644,17 +1138,16 @@ fn bucket_wait(response: &Response) -> Option<Duration> {
     (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs))
 }
 
-fn send_one(
-    client: &HttpClient,
-    hook: &Webhook,
-    message: &OutMessage,
+/// Runs `attempt`; a rate limit with a short wait is slept through and the attempt repeated
+/// (at most [`Pacing::max_inline_retries`] times), anything else is returned as it is.
+pub fn retry_rate_limited<T>(
     pacing: &Pacing,
-) -> Result<Response, HttpError> {
-    let request = request_for(hook, message);
+    mut attempt: impl FnMut() -> Result<T, HttpError>,
+) -> Result<T, HttpError> {
     let mut retries = 0;
     loop {
-        match client.send(&request) {
-            Ok(response) => return Ok(response),
+        match attempt() {
+            Ok(value) => return Ok(value),
             Err(error) => match rate_limit_wait(&error) {
                 Some(wait)
                     if wait <= pacing.max_inline_wait && retries < pacing.max_inline_retries =>
@@ -666,6 +1159,25 @@ fn send_one(
             },
         }
     }
+}
+
+/// Sends one request; a rate limit with a short wait is slept through and the request is
+/// repeated, see [`retry_rate_limited`].
+pub fn send_with_pacing(
+    client: &HttpClient,
+    request: &Request,
+    pacing: &Pacing,
+) -> Result<Response, HttpError> {
+    retry_rate_limited(pacing, || client.send(request))
+}
+
+fn send_one(
+    client: &HttpClient,
+    hook: &Webhook,
+    message: &OutMessage,
+    pacing: &Pacing,
+) -> Result<Response, HttpError> {
+    send_with_pacing(client, &request_for(hook, message), pacing)
 }
 
 /// Posts `messages[start..]` in order. `on_sent(count, id)` is called after each message that

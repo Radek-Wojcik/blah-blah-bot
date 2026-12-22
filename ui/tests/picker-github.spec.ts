@@ -21,8 +21,7 @@ async function openWizardOnGithubStep(page: Page, query: string) {
   await page.getByRole("button", { name: "New Project" }).click();
   const wizard = page.getByRole("dialog", { name: "Create New Project" });
   await wizard.getByLabel("Project name").fill("Lunar Scout");
-  await wizard.getByRole("button", { name: "Next" }).click();
-  await wizard.getByLabel("Create a private GitHub repository").check();
+  await wizard.getByRole("radio", { name: /New private GitHub repository/ }).click();
   return wizard;
 }
 
@@ -44,7 +43,10 @@ test.describe("import a meeting with the file picker", () => {
     await page.getByRole("button", { name: "Queue", exact: true }).click();
     const job = page.getByRole("article", { name: "ground-station-sync" });
     await expect(job).toBeVisible();
-    await expect(job.getByText("Processed", { exact: true })).toBeVisible({ timeout: 20_000 });
+    // Finished jobs leave the main list; they are shown with "Show finished".
+    await expect(job).toHaveCount(0, { timeout: 20_000 });
+    await page.getByLabel("Show finished").check();
+    await expect(job.getByText("Processed", { exact: true })).toBeVisible();
   });
 
   test("a cancelled dialog changes nothing and nothing is imported", async ({ page }) => {
@@ -69,6 +71,7 @@ test.describe("project wizard: private GitHub repository", () => {
   test("a saved token: confirm step first, then the repository is created", async ({ page }) => {
     const wizard = await openWizardOnGithubStep(page, "");
     await expect(wizard.getByText("A saved GitHub token was found")).toBeVisible();
+    await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
     const confirm = wizard.getByRole("region", { name: "Confirm the new GitHub repository" });
@@ -85,12 +88,13 @@ test.describe("project wizard: private GitHub repository", () => {
 
   test("no saved token: a local-only project is created with a message", async ({ page }) => {
     const wizard = await openWizardOnGithubStep(page, "&ghtoken=none");
-    await expect(wizard.getByText("No GitHub token is saved yet")).toBeVisible();
+    await expect(wizard.getByText("GitHub is not connected")).toBeVisible();
+    await wizard.getByRole("button", { name: "Next" }).click();
     await wizard.getByRole("button", { name: "Create project" }).click();
 
-    // Nothing to confirm without a token, so there is no confirm step.
+    // Nothing to confirm once the token is known to be missing, so there is no confirm step.
     const status = wizard.getByRole("status");
-    await expect(status).toContainText("No GitHub token is saved");
+    await expect(status).toContainText("GitHub is not connected");
     await expect(status).toContainText("Settings > Connectors");
     await expect(
       wizard.getByRole("region", { name: "Confirm the new GitHub repository" }),
@@ -107,6 +111,7 @@ test.describe("project wizard: private GitHub repository", () => {
       page,
     }) => {
       const wizard = await openWizardOnGithubStep(page, `&ghfault=${fault}`);
+      await wizard.getByRole("button", { name: "Next" }).click();
       await wizard.getByRole("button", { name: "Create project" }).click();
       await wizard.getByRole("button", { name: "Create repository & project" }).click();
       const status = wizard.getByRole("status");

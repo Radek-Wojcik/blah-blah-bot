@@ -6,13 +6,15 @@
 //! on open.
 
 mod cycles;
+mod external_refs;
 mod jobs;
 mod migrations;
 mod outbox;
 mod publications;
 mod voices;
 
-pub use cycles::{LlmChoice, LlmKind, ProjectPrefs, ReportSettings, SyncOutcome};
+pub use cycles::{LlmChoice, LlmKind, ProjectPrefs, ReportSettings, SyncOutcome, TaskCompletion};
+pub use external_refs::{ExternalRef, RefTarget};
 pub use jobs::{JobRow, StageRow, StageStatus};
 pub use outbox::{
     retry_delay_ms, Failure, NewOp, OpState, OutboxKind, OutboxOp, OutboxTarget, BACKOFF_BASE_MS,
@@ -20,8 +22,9 @@ pub use outbox::{
 };
 pub use publications::{repo_key, Publication, RepoConfirmation};
 pub use voices::{
-    blob_to_embedding, cycle_participant_key, embedding_to_blob, ClipRow, Participant,
-    ParticipantInfo, SampleRow, VoiceDecision, VoiceRow,
+    blob_to_embedding, cycle_participant_key, embedding_to_blob, voice_confirmed_at_threshold,
+    voices_confirmed_at_threshold, ClipRow, Participant, ParticipantInfo, SampleRow, VoiceDecision,
+    VoiceRow,
 };
 
 use std::path::Path;
@@ -130,6 +133,19 @@ pub struct MeetingSummary {
     pub meeting: Meeting,
     pub track_count: u32,
     pub screenshot_count: u32,
+    pub skip_tasks: bool,
+}
+
+/// Batch-loaded meeting row with all SQLite fields needed by the meeting list
+/// (avoids N+1 queries and omits large blobs like voice embeddings and outbox payloads).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnrichedMeetingRow {
+    pub summary: MeetingSummary,
+    pub cycle_id: Option<String>,
+    pub report_url: Option<String>,
+    pub needs_reprocess: bool,
+    pub is_latest_in_project: bool,
+    pub has_unconfirmed_speakers: bool,
 }
 
 /// A meeting with everything attached to it.
@@ -159,6 +175,8 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // busy_timeout first so the WAL switch (which locks the database) also waits.
+        conn.pragma_update(None, "busy_timeout", 5_000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         migrations::migrate(&conn)?;
         Ok(Self { conn })
@@ -200,12 +218,131 @@ impl Store {
         Ok(())
     }
 
+    /// User-initiated meeting rename: marks the title as hand-edited so speaker sync
+    /// never overwrites it.
     pub fn rename_meeting(&self, id: &str, title: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE meetings SET title = ?2 WHERE id = ?1",
+            "UPDATE meetings SET title = ?2, title_edited = 1, title_auto = 0 WHERE id = ?1",
             params![id, title],
         )?;
         Ok(())
+    }
+
+    /// Automatic title update (e.g. speaker name substitution): only applies when the title
+    /// was not hand-edited by the user, and marks `title_auto = 1` so subsequent renames
+    /// continue updating the substituted names.
+    pub fn rename_meeting_auto(&self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET title = ?2, title_auto = 1 WHERE id = ?1 AND title_edited = 0",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Marks whether a meeting's title was authored or edited by the user.
+    pub fn set_meeting_title_edited(&self, id: &str, edited: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET title_edited = ?2, title_auto = CASE WHEN ?2 = 1 THEN 0 ELSE title_auto END WHERE id = ?1",
+            params![id, i32::from(edited)],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `(title_edited, title_auto)` flags for a meeting.
+    pub fn meeting_title_flags(&self, id: &str) -> Result<(bool, bool)> {
+        let row: Option<(i32, i32)> = self
+            .conn
+            .query_row(
+                "SELECT title_edited, title_auto FROM meetings WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map_or((false, false), |(e, a)| (e != 0, a != 0)))
+    }
+
+    /// Marks whether an already-processed meeting has new continued audio that needs reprocessing.
+    pub fn set_meeting_needs_reprocess(&self, id: &str, needs: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE meetings SET needs_reprocess = ?2 WHERE id = ?1",
+            params![id, i32::from(needs)],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a meeting has new continued audio waiting to be reprocessed.
+    pub fn meeting_needs_reprocess(&self, id: &str) -> Result<bool> {
+        let row: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT needs_reprocess FROM meetings WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some_and(|v| v != 0))
+    }
+
+    /// Persist the per-recording "Don't create tasks" flag. Returns `false` when the meeting
+    /// does not exist.
+    pub fn set_meeting_skip_tasks(&self, id: &str, skip_tasks: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE meetings SET skip_tasks = ?2 WHERE id = ?1",
+            params![id, i32::from(skip_tasks)],
+        )? > 0)
+    }
+
+    /// Whether task creation and task publishing are skipped for this meeting.
+    pub fn meeting_skip_tasks(&self, id: &str) -> Result<bool> {
+        let row: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT skip_tasks FROM meetings WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.is_some_and(|v| v != 0))
+    }
+
+    /// Record a continuation start offset on a meeting's timeline.
+    pub fn add_continuation(
+        &self,
+        meeting_id: &str,
+        offset_ms: f64,
+        started_unix_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meeting_continuations (meeting_id, offset_ms, started_unix_ms)
+             VALUES (?1, ?2, ?3)",
+            params![meeting_id, offset_ms, started_unix_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Continuation start offsets of a meeting, in chronological order (ms).
+    pub fn list_continuations(&self, meeting_id: &str) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offset_ms FROM meeting_continuations
+             WHERE meeting_id = ?1 ORDER BY offset_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![meeting_id], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Id of the newest meeting belonging to `cycle_id` (by `started_unix_ms DESC, id DESC`).
+    pub fn latest_meeting_in_cycle(&self, cycle_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM meetings
+                 WHERE cycle_id = ?1
+                 ORDER BY started_unix_ms DESC, id DESC
+                 LIMIT 1",
+                params![cycle_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Insert or update a track.
@@ -275,20 +412,147 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.title, m.started_unix_ms, m.duration_ms, m.state, m.dir,
                     (SELECT COUNT(*) FROM tracks t WHERE t.meeting_id = m.id),
-                    (SELECT COUNT(*) FROM screenshots s WHERE s.meeting_id = m.id)
+                    (SELECT COUNT(*) FROM screenshots s WHERE s.meeting_id = m.id),
+                    m.skip_tasks
              FROM meetings m ORDER BY m.started_unix_ms DESC, m.id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             let meeting = meeting_row(r)?;
-            Ok((meeting, r.get::<_, u32>(6)?, r.get::<_, u32>(7)?))
+            let skip_tasks = r.get::<_, i64>(8)? != 0;
+            Ok((
+                meeting,
+                r.get::<_, u32>(6)?,
+                r.get::<_, u32>(7)?,
+                skip_tasks,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (meeting, track_count, screenshot_count) = r?;
+            let (meeting, track_count, screenshot_count, skip_tasks) = r?;
             out.push(MeetingSummary {
                 meeting: meeting?,
                 track_count,
                 screenshot_count,
+                skip_tasks,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Batch-loads meetings with track/screenshot counts, publication metadata, cycle ownership,
+    /// `needs_reprocess`, `is_latest_in_project`, and unconfirmed-speaker flags in O(1) queries
+    /// (without loading voice embedding BLOBs or outbox payloads).
+    pub fn list_meetings_enriched(
+        &self,
+        speaker_threshold: f32,
+    ) -> Result<Vec<EnrichedMeetingRow>> {
+        use std::collections::{HashMap, HashSet};
+
+        // 1. Identify meetings with at least one unconfirmed unmerged voice (scalar columns only).
+        let mut unconfirmed_meetings: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT meeting_id, confirmed, score
+                 FROM meeting_voices
+                 WHERE merged_into IS NULL AND confirmed IN (0, 2)",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (meeting_id, confirmed_code, score) = r?;
+                let confirmed = if confirmed_code == 2 {
+                    score.is_some_and(|s| (s as f32) >= speaker_threshold)
+                } else {
+                    false
+                };
+                if !confirmed {
+                    unconfirmed_meetings.insert(meeting_id);
+                }
+            }
+        }
+
+        // 2. Single query for meetings + counts + report/publication metadata, newest first.
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.title, m.started_unix_ms, m.duration_ms, m.state, m.dir,
+                    (SELECT COUNT(*) FROM tracks t WHERE t.meeting_id = m.id),
+                    (SELECT COUNT(*) FROM screenshots s WHERE s.meeting_id = m.id),
+                    m.skip_tasks,
+                    m.needs_reprocess,
+                    m.cycle_id,
+                    p.cycle_id,
+                    p.report_url
+             FROM meetings m
+             LEFT JOIN publications p ON p.meeting_id = m.id
+             ORDER BY m.started_unix_ms DESC, m.id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let meeting = meeting_row(r)?;
+            Ok((
+                meeting,
+                r.get::<_, u32>(6)?,
+                r.get::<_, u32>(7)?,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, i64>(9)? != 0,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+            ))
+        })?;
+
+        // Track the newest meeting per `meetings.cycle_id` (rows are already ordered newest first).
+        let mut latest_by_cycle: HashMap<String, String> = HashMap::new();
+        let mut raw = Vec::new();
+        for r in rows {
+            let (
+                meeting,
+                track_count,
+                screenshot_count,
+                skip_tasks,
+                needs_reprocess,
+                meeting_cycle_id,
+                pub_cycle_id,
+                report_url,
+            ) = r?;
+            let meeting = meeting?;
+            if let Some(ref cid) = meeting_cycle_id {
+                latest_by_cycle
+                    .entry(cid.clone())
+                    .or_insert_with(|| meeting.id.clone());
+            }
+            let effective_cycle_id = meeting_cycle_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| pub_cycle_id.filter(|s| !s.trim().is_empty()));
+            raw.push((
+                MeetingSummary {
+                    meeting,
+                    track_count,
+                    screenshot_count,
+                    skip_tasks,
+                },
+                effective_cycle_id,
+                report_url,
+                needs_reprocess,
+            ));
+        }
+
+        let mut out = Vec::with_capacity(raw.len());
+        for (summary, cycle_id, report_url, needs_reprocess) in raw {
+            let is_latest_in_project = cycle_id.as_deref().is_some_and(|cid| {
+                latest_by_cycle.get(cid).map(String::as_str) == Some(summary.meeting.id.as_str())
+            });
+            let has_unconfirmed_speakers = unconfirmed_meetings.contains(&summary.meeting.id);
+            out.push(EnrichedMeetingRow {
+                summary,
+                cycle_id,
+                report_url,
+                needs_reprocess,
+                is_latest_in_project,
+                has_unconfirmed_speakers,
             });
         }
         Ok(out)
@@ -629,5 +893,47 @@ mod tests {
         let rec = s.list_meetings_in_state(MeetingState::Recoverable).unwrap();
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].id, "crashed");
+    }
+
+    #[test]
+    fn rename_meeting_marks_edited_and_blocks_rename_meeting_auto() {
+        let s = Store::open_in_memory().unwrap();
+        s.create_meeting(&meeting("m", 1)).unwrap();
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (false, false));
+
+        // Auto rename updates an unedited title and sets title_auto = true.
+        s.rename_meeting_auto("m", "Ola and Jan sync").unwrap();
+        assert_eq!(
+            s.get_meeting("m").unwrap().unwrap().meeting.title,
+            "Ola and Jan sync"
+        );
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (false, true));
+
+        // User rename marks title_edited = true, clears title_auto, and blocks future auto renames.
+        s.rename_meeting("m", "Custom Roadmap").unwrap();
+        assert_eq!(
+            s.get_meeting("m").unwrap().unwrap().meeting.title,
+            "Custom Roadmap"
+        );
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (true, false));
+
+        s.rename_meeting_auto("m", "Should Not Overwrite").unwrap();
+        assert_eq!(
+            s.get_meeting("m").unwrap().unwrap().meeting.title,
+            "Custom Roadmap"
+        );
+        assert_eq!(s.meeting_title_flags("m").unwrap(), (true, false));
+    }
+
+    #[test]
+    fn meeting_skip_tasks_persists_and_toggles() {
+        let s = Store::open_in_memory().unwrap();
+        s.create_meeting(&meeting("m", 1)).unwrap();
+        assert!(!s.meeting_skip_tasks("m").unwrap());
+        assert!(s.set_meeting_skip_tasks("m", true).unwrap());
+        assert!(s.meeting_skip_tasks("m").unwrap());
+        assert!(s.set_meeting_skip_tasks("m", false).unwrap());
+        assert!(!s.meeting_skip_tasks("m").unwrap());
+        assert!(!s.set_meeting_skip_tasks("missing", true).unwrap());
     }
 }

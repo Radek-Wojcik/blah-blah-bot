@@ -14,7 +14,7 @@ Per call the detector moves through `Idle -> Candidate -> Prompted -> Cooldown`.
 
 - **Candidate:** a known conferencing application (Discord, Discord PTB, `ms-teams`, `teams`, Zoom, Slack; the list is a setting) has an active microphone (capture) session. The state is dropped as soon as the microphone is released.
 - **Prompted:** the condition has held for the sustain time of the sensitivity and the playback condition of the sensitivity is met. One prompt is raised for the call; only one prompt is on screen at a time.
-- **Cooldown:** the user answered, or the application is being recorded. No second prompt for the same call. The call is over when the microphone has been unused for the end-of-call time; a back-to-back call after a gap shorter than that is the same call. After "Not now" the call stays quiet to its end, and with low sensitivity for 30 minutes more.
+- **Cooldown:** the user answered, or the application is being recorded. No second prompt for the same call. The call is over when the microphone has been unused for the end-of-call time; a back-to-back call after a gap shorter than that is the same call. After "Not now" the call stays quiet to its end: the end is a microphone gap of 5 seconds (or a new capture process), so a new call joined shortly after prompts again. The former extra 30-minute rest of low sensitivity was removed (a new call is a new question).
 - A prompt that nobody answers is withdrawn when the call ends. A prompt is withdrawn also when the application starts being recorded or the user opts out in the settings.
 - Per-application opt-out ("Never for Discord") is a list in the settings; the list of known applications can be edited. Browsers (and `msedgewebview2` itself) are excluded from the audio-session rule even when the user adds one to the list.
 - Google Meet: the extension reports `meet{joined}` for a tab on a call URL that is audible and `left` when it leaves. The same engine counts the time since `joined` (the "Meet audible" time below) and ends the call at `left`.
@@ -30,7 +30,7 @@ All numbers live in `recorder::detect::Presets` and the choice in `settings.dete
 | Playback condition of the application | session active and sound lately | session exists | none |
 | Meet tab audible before the prompt | 30 s | 10 s | 3 s |
 | Call over after the microphone was unused | 120 s | 60 s | 30 s |
-| After "Not now" | rest of the call and 30 min | rest of the call | rest of the call |
+| After "Not now" | rest of the call | rest of the call | rest of the call |
 | Poll interval | 2 s | 1 s | 1 s |
 
 Targets: no prompt from idle applications; exactly one prompt per call; delay of at most the sustain time plus 2 s; CPU of the detector at most 0.1 %.
@@ -64,7 +64,7 @@ A polling thread (`crates/app/src/detection.rs`) feeds the detector once per pol
 ## Consequences
 
 - No audio is opened to detect a call; the detector reads session lists only.
-- A call in an application that keeps its microphone closed while muted is not detected. A short microphone test in a watched application (longer than the sustain time) raises a prompt; "Not now" or "Never" answers it.
+- A call in an application that keeps its microphone closed while muted is not detected. A short microphone test in a watched application (longer than the sustain time) raises a prompt; "Not now" or "Never" answers it. Applications that close the microphone on mute (as above) prompt again after "Not now" when the user stays muted longer than the 5 s end debounce.
 - A call in a browser is found only through the Meet report; Teams in a browser, Zoom in a browser and similar are not detected.
 - Changing the default or one number needs a measurement on real calls; the scorer makes that a replay of recorded traces.
 

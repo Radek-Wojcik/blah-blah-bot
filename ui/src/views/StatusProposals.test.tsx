@@ -59,6 +59,7 @@ const tasks: CycleTasks = {
       assignee: "jan-demo",
       url: "https://github.com/demo-org/nomad-cycles/issues/12",
       meeting: "m4",
+      archived: false,
     },
   ],
   done: [],
@@ -95,9 +96,28 @@ const button = (name: string): HTMLButtonElement =>
   host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
 
 describe("status proposals", () => {
+  it("keeps the card short: who reported it, the link and the two decisions", async () => {
+    await mount([proposal()]).done;
+    expect(host.querySelector(".proposal-line")?.textContent).toContain("alex: reported as done");
+    expect(host.querySelector("blockquote")).toBeNull();
+    expect(host.textContent).not.toContain("Alex said the drawings are finished.");
+    expect(host.textContent).not.toContain("match 97%");
+    expect(button("Approve #12")).not.toBeNull();
+    expect(button("Reject #12")).not.toBeNull();
+  });
+
+  it("says a reopening and a change added by hand in the one line", async () => {
+    await mount([proposal({ status: "open" }), proposal({ id: "s2", target: "#10", source: null })])
+      .done;
+    const lines = [...host.querySelectorAll(".proposal-line")].map((l) => l.textContent);
+    expect(lines[0]).toContain("alex: reported as not done");
+    expect(lines[1]).toContain("Added by hand");
+  });
+
   it("shows the evidence quote, the issue link and what approving does", async () => {
     await mount([proposal()]).done;
-    expect(host.querySelector("blockquote")?.textContent).toBe(
+    await click(button("Details of #12"));
+    expect(document.body.querySelector("blockquote")?.textContent).toBe(
       "The antenna mount drawings are finished and uploaded.",
     );
     const link = host.querySelector<HTMLAnchorElement>("a.proposal-target")!;
@@ -105,8 +125,8 @@ describe("status proposals", () => {
     expect(link.href).toBe("https://github.com/demo-org/nomad-cycles/issues/12");
     expect(link.rel).toContain("noreferrer");
     expect(host.textContent).toContain("Finish the antenna mount drawings");
-    expect(host.textContent).toContain("Closes issue #12 on GitHub and adds a comment");
-    expect(host.textContent).toContain("alex · 00:04:10 · match 97%");
+    expect(document.body.textContent).toContain("Closes issue #12 on GitHub and adds a comment");
+    expect(document.body.textContent).toContain("00:04:10 · match 97%");
     expect(host.textContent).toContain("Waiting for your decision");
     expect(host.textContent).toContain("0 of 1 approved, 1 waiting for your decision");
   });

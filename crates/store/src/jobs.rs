@@ -64,6 +64,12 @@ pub struct JobRow {
     /// Optional future timestamp (Unix ms) before which the job should not start automatically.
     #[serde(default)]
     pub scheduled_unix_ms: Option<i64>,
+    /// Whether the user manually hid this finished or failed job from the queue list.
+    #[serde(default)]
+    pub dismissed: bool,
+    /// Whether the user paused this job (excluded from the active queue until resumed).
+    #[serde(default)]
+    pub paused: bool,
     pub stages: Vec<StageRow>,
 }
 
@@ -109,7 +115,7 @@ impl Store {
         let head = self
             .conn
             .query_row(
-                "SELECT created_unix_ms, updated_unix_ms, options, scheduled_unix_ms
+                "SELECT created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed, paused
                  FROM jobs WHERE meeting_id = ?1",
                 params![meeting_id],
                 |r| {
@@ -118,11 +124,15 @@ impl Store {
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)? != 0,
                     ))
                 },
             )
             .optional()?;
-        let Some((created_unix_ms, updated_unix_ms, options, scheduled_unix_ms)) = head else {
+        let Some((created_unix_ms, updated_unix_ms, options, scheduled_unix_ms, dismissed, paused)) =
+            head
+        else {
             return Ok(None);
         };
         let mut stmt = self.conn.prepare(
@@ -159,6 +169,8 @@ impl Store {
             updated_unix_ms,
             options,
             scheduled_unix_ms,
+            dismissed,
+            paused,
             stages,
         }))
     }
@@ -220,6 +232,17 @@ impl Store {
         Ok(())
     }
 
+    /// Give back the attempt that `Running` counted. A stage interrupted on purpose (not by a
+    /// crash) must not use up the crash budget of `recover`.
+    pub fn release_attempt(&self, meeting_id: &str, stage: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE job_stages SET attempts = MAX(attempts - 1, 0)
+             WHERE meeting_id = ?1 AND stage = ?2",
+            params![meeting_id, stage],
+        )?;
+        Ok(())
+    }
+
     /// Mark a stage `done` without running it, with the reason as a note.
     pub fn mark_stage_skipped(
         &self,
@@ -275,11 +298,60 @@ impl Store {
         )? > 0)
     }
 
+    /// Mark or unmark a job as manually dismissed from the queue list.
+    /// Returns `false` when the meeting has no job.
+    pub fn set_job_dismissed(&self, meeting_id: &str, dismissed: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET dismissed = ?2 WHERE meeting_id = ?1",
+            params![meeting_id, i64::from(dismissed)],
+        )? > 0)
+    }
+
+    /// Pause or unpause a job. A paused job stays in the store with its finished stages intact
+    /// but is skipped by the queue driver until resumed.
+    /// Returns `false` when the meeting has no job.
+    pub fn set_job_paused(&self, meeting_id: &str, paused: bool, now_ms: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET paused = ?2, updated_unix_ms = ?3 WHERE meeting_id = ?1",
+            params![meeting_id, i64::from(paused), now_ms],
+        )? > 0)
+    }
+
     pub fn delete_job(&self, meeting_id: &str) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM jobs WHERE meeting_id = ?1",
             params![meeting_id],
         )? > 0)
+    }
+
+    /// Delete finished or failed job rows whose completion timestamp is strictly older than
+    /// `cutoff_unix_ms`. Active (running or queued/pending) jobs are never deleted.
+    /// Only rows in `jobs` (and cascading `job_stages`) are removed; meetings, recordings,
+    /// and drafts are untouched.
+    pub fn purge_expired_jobs(&self, cutoff_unix_ms: i64) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM jobs
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM job_stages js
+                 WHERE js.meeting_id = jobs.meeting_id AND js.status = 'running'
+             )
+             AND (
+                 EXISTS (
+                     SELECT 1 FROM job_stages js
+                     WHERE js.meeting_id = jobs.meeting_id AND js.status = 'failed'
+                 )
+                 OR NOT EXISTS (
+                     SELECT 1 FROM job_stages js
+                     WHERE js.meeting_id = jobs.meeting_id AND js.status = 'pending'
+                 )
+             )
+             AND COALESCE(
+                 (SELECT MAX(js.finished_unix_ms) FROM job_stages js WHERE js.meeting_id = jobs.meeting_id),
+                 jobs.updated_unix_ms
+             ) < ?1",
+            params![cutoff_unix_ms],
+        )?;
+        Ok(deleted)
     }
 }
 
@@ -333,6 +405,18 @@ mod tests {
     }
 
     #[test]
+    fn release_attempt_gives_back_one_attempt_and_stops_at_zero() {
+        let s = store_with_meeting();
+        s.create_job("m1", &["asr"], "{}", 10).unwrap();
+        s.set_stage_status("m1", "asr", StageStatus::Running, None, 20)
+            .unwrap();
+        s.release_attempt("m1", "asr").unwrap();
+        s.release_attempt("m1", "asr").unwrap();
+        let st = &s.get_job("m1").unwrap().unwrap().stages[0];
+        assert_eq!(st.attempts, 0);
+    }
+
+    #[test]
     fn a_skipped_stage_is_done_with_a_note_that_a_rerun_clears() {
         let s = store_with_meeting();
         s.create_job("m1", &["asr"], "{}", 10).unwrap();
@@ -379,5 +463,195 @@ mod tests {
         );
         assert!(s.set_job_schedule("m1", None).unwrap());
         assert_eq!(s.get_job("m1").unwrap().unwrap().scheduled_unix_ms, None);
+    }
+
+    #[test]
+    fn job_dismissed_flag_can_be_toggled() {
+        let s = store_with_meeting();
+        assert!(!s.set_job_dismissed("m1", true).unwrap());
+        s.create_job("m1", &["asr"], "{}", 10).unwrap();
+        assert!(!s.get_job("m1").unwrap().unwrap().dismissed);
+        assert!(s.set_job_dismissed("m1", true).unwrap());
+        assert!(s.get_job("m1").unwrap().unwrap().dismissed);
+        assert!(s.set_job_dismissed("m1", false).unwrap());
+        assert!(!s.get_job("m1").unwrap().unwrap().dismissed);
+    }
+
+    #[test]
+    fn job_paused_flag_can_be_toggled() {
+        let s = store_with_meeting();
+        assert!(!s.set_job_paused("m1", true, 15).unwrap());
+        s.create_job("m1", &["asr"], "{}", 10).unwrap();
+        assert!(!s.get_job("m1").unwrap().unwrap().paused);
+        assert!(s.set_job_paused("m1", true, 20).unwrap());
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(job.paused);
+        assert_eq!(job.updated_unix_ms, 20);
+        assert!(s.set_job_paused("m1", false, 30).unwrap());
+        let job = s.get_job("m1").unwrap().unwrap();
+        assert!(!job.paused);
+        assert_eq!(job.updated_unix_ms, 30);
+    }
+
+    #[test]
+    fn purge_expired_jobs_deletes_only_old_finished_and_failed_job_rows() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        const SEVEN_DAYS_MS: i64 = 7 * DAY_MS;
+
+        let s = Store::open_in_memory().unwrap();
+        let now_ms = 100 * DAY_MS;
+        let cutoff = now_ms - SEVEN_DAYS_MS;
+
+        for id in [
+            "old-done",
+            "old-done-dismissed",
+            "old-failed",
+            "recent-done",
+            "exact-boundary-done",
+            "recent-failed",
+            "old-queued",
+            "old-running",
+        ] {
+            s.create_meeting(&Meeting {
+                id: id.into(),
+                title: id.into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: id.into(),
+            })
+            .unwrap();
+            s.create_job(id, &["asr", "reduce"], "{}", 1).unwrap();
+        }
+
+        // Finished 8 days ago -> should be purged.
+        s.set_stage_status(
+            "old-done",
+            "asr",
+            StageStatus::Done,
+            None,
+            now_ms - 8 * DAY_MS,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "old-done",
+            "reduce",
+            StageStatus::Done,
+            None,
+            now_ms - 8 * DAY_MS,
+        )
+        .unwrap();
+
+        // Dismissed and finished 9 days ago -> should be purged.
+        s.set_stage_status(
+            "old-done-dismissed",
+            "asr",
+            StageStatus::Done,
+            None,
+            now_ms - 9 * DAY_MS,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "old-done-dismissed",
+            "reduce",
+            StageStatus::Done,
+            None,
+            now_ms - 9 * DAY_MS,
+        )
+        .unwrap();
+        s.set_job_dismissed("old-done-dismissed", true).unwrap();
+
+        // Failed 8 days ago -> should be purged.
+        s.set_stage_status(
+            "old-failed",
+            "asr",
+            StageStatus::Failed,
+            Some("err"),
+            now_ms - 8 * DAY_MS,
+        )
+        .unwrap();
+
+        // Finished 6 days ago -> kept.
+        s.set_stage_status(
+            "recent-done",
+            "asr",
+            StageStatus::Done,
+            None,
+            now_ms - 6 * DAY_MS,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "recent-done",
+            "reduce",
+            StageStatus::Done,
+            None,
+            now_ms - 6 * DAY_MS,
+        )
+        .unwrap();
+
+        // Finished at exact 7-day boundary -> kept (only strictly older than 7 days are purged).
+        s.set_stage_status(
+            "exact-boundary-done",
+            "asr",
+            StageStatus::Done,
+            None,
+            cutoff,
+        )
+        .unwrap();
+        s.set_stage_status(
+            "exact-boundary-done",
+            "reduce",
+            StageStatus::Done,
+            None,
+            cutoff,
+        )
+        .unwrap();
+
+        // Failed 3 days ago -> kept.
+        s.set_stage_status(
+            "recent-failed",
+            "asr",
+            StageStatus::Failed,
+            Some("err"),
+            now_ms - 3 * DAY_MS,
+        )
+        .unwrap();
+
+        // Queued (pending) created 10 days ago -> kept.
+        // Running started 10 days ago -> kept.
+        s.set_stage_status(
+            "old-running",
+            "asr",
+            StageStatus::Running,
+            None,
+            now_ms - 10 * DAY_MS,
+        )
+        .unwrap();
+
+        let deleted = s.purge_expired_jobs(cutoff).unwrap();
+        assert_eq!(deleted, 3);
+
+        // Purged jobs are gone, but their meetings remain intact.
+        for id in ["old-done", "old-done-dismissed", "old-failed"] {
+            assert!(
+                s.get_job(id).unwrap().is_none(),
+                "{id} job should be purged"
+            );
+            assert!(
+                s.get_meeting(id).unwrap().is_some(),
+                "{id} meeting must not be deleted"
+            );
+        }
+
+        // Kept jobs are still present.
+        for id in [
+            "recent-done",
+            "exact-boundary-done",
+            "recent-failed",
+            "old-queued",
+            "old-running",
+        ] {
+            assert!(s.get_job(id).unwrap().is_some(), "{id} job should be kept");
+        }
     }
 }

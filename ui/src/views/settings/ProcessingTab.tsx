@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useBackend } from "../../backend-context";
+import { AudioRetentionHelp } from "../../components/AudioRetentionHelp";
 import { BrowseButton } from "../../components/BrowseButton";
 import { HelpPopover } from "../../components/HelpPopover";
+import { RangeNumberField } from "../../components/RangeNumberField";
 import { errorMessage } from "../../hooks";
-import type { ProcessingSettings, RetentionMode } from "../../ipc/types";
+import type { ProcessingSettings } from "../../ipc/types";
 import { validateVoiceSettings } from "../../speakers";
 import type { EditableTabProps } from "../Settings";
 
-function validateProcessingPolicy(s: ProcessingSettings): string | null {
+function validateProcessingPolicy(s: ProcessingSettings, speakerThreshold?: number): string | null {
   if (
     !Number.isInteger(s.gpuMaxUtilPercent) ||
     s.gpuMaxUtilPercent < 1 ||
@@ -18,13 +20,15 @@ function validateProcessingPolicy(s: ProcessingSettings): string | null {
   if (!Number.isInteger(s.gpuIdleSeconds) || s.gpuIdleSeconds < 0) {
     return "GPU idle wait time must be 0 seconds or more.";
   }
-  if (
-    s.audioRetention.mode === "keepDays" &&
-    (!Number.isInteger(s.audioRetention.days) || s.audioRetention.days < 1)
-  ) {
-    return "Keep audio days must be a whole number, at least 1.";
-  }
-  return validateVoiceSettings(s);
+  return validateVoiceSettings(s, speakerThreshold);
+}
+
+/**
+ * Whether the settings keep the audio after processing. A `keepDays` value saved by an older
+ * version counts as keeping it, which is what the backend does with it.
+ */
+function keepsAudio(s: ProcessingSettings): boolean {
+  return s.audioRetention.mode !== "delete";
 }
 
 function isProcessingDirty(
@@ -34,8 +38,7 @@ function isProcessingDirty(
   if (!saved || !draft) return false;
   return (
     saved.processAfterRecording !== draft.processAfterRecording ||
-    saved.audioRetention.mode !== draft.audioRetention.mode ||
-    saved.audioRetention.days !== draft.audioRetention.days ||
+    keepsAudio(saved) !== keepsAudio(draft) ||
     saved.gpuIdleSeconds !== draft.gpuIdleSeconds ||
     saved.gpuMaxUtilPercent !== draft.gpuMaxUtilPercent ||
     saved.voiceAccept !== draft.voiceAccept ||
@@ -47,24 +50,30 @@ function isProcessingDirty(
   );
 }
 
+export interface ProcessingTabProps extends EditableTabProps {
+  onRunSetup?: () => void;
+}
+
 /**
  * Processing & hardware policy tab: GPU guard thresholds, audio retention,
  * voice matching thresholds, and Python worker environment paths.
  */
-export function ProcessingTab({ onDirtyChange, registerHandle }: EditableTabProps) {
+export function ProcessingTab({ onDirtyChange, registerHandle, onRunSetup }: ProcessingTabProps) {
   const backend = useBackend();
   const [saved, setSaved] = useState<ProcessingSettings | null>(null);
   const [draft, setDraft] = useState<ProcessingSettings | null>(null);
+  const [speakerThreshold, setSpeakerThreshold] = useState<number | undefined>(undefined);
   const [message, setMessage] = useState<{ text: string; kind: "status" | "error" } | null>(null);
+  const idleSecInputId = useId();
 
   useEffect(() => {
     let cancelled = false;
-    void backend
-      .getProcessingSettings()
-      .then((s) => {
+    void Promise.all([backend.getProcessingSettings(), backend.getSettings()])
+      .then(([s, prefs]) => {
         if (cancelled) return;
         setSaved(structuredClone(s));
         setDraft(structuredClone(s));
+        setSpeakerThreshold(prefs.speakerRecognitionThreshold);
       })
       .catch((err) => {
         if (!cancelled) setMessage({ text: errorMessage(err), kind: "error" });
@@ -84,18 +93,28 @@ export function ProcessingTab({ onDirtyChange, registerHandle }: EditableTabProp
 
   const save = useCallback(async (): Promise<boolean> => {
     if (!draft) return false;
-    const problem = validateProcessingPolicy(draft);
+    const problem = validateProcessingPolicy(draft, speakerThreshold);
     if (problem) {
       setMessage({ text: problem, kind: "error" });
       return false;
     }
     setMessage(null);
     try {
-      const latest = await backend.getProcessingSettings();
+      const [latest, latestPrefs] = await Promise.all([
+        backend.getProcessingSettings(),
+        backend.getSettings(),
+      ]);
+      const activeThreshold = latestPrefs.speakerRecognitionThreshold;
+      setSpeakerThreshold(activeThreshold);
+      const freshProblem = validateProcessingPolicy(draft, activeThreshold);
+      if (freshProblem) {
+        setMessage({ text: freshProblem, kind: "error" });
+        return false;
+      }
       const merged: ProcessingSettings = {
         ...latest,
         processAfterRecording: draft.processAfterRecording,
-        audioRetention: draft.audioRetention,
+        audioRetention: { mode: keepsAudio(draft) ? "keep" : "delete" },
         gpuIdleSeconds: draft.gpuIdleSeconds,
         gpuMaxUtilPercent: draft.gpuMaxUtilPercent,
         voiceAccept: draft.voiceAccept,
@@ -114,7 +133,7 @@ export function ProcessingTab({ onDirtyChange, registerHandle }: EditableTabProp
       setMessage({ text: errorMessage(err), kind: "error" });
       return false;
     }
-  }, [backend, draft]);
+  }, [backend, draft, speakerThreshold]);
 
   const discard = useCallback(() => {
     if (saved) setDraft(structuredClone(saved));
@@ -129,23 +148,23 @@ export function ProcessingTab({ onDirtyChange, registerHandle }: EditableTabProp
   if (!draft) return null;
   const set = (patch: Partial<ProcessingSettings>) => setDraft({ ...draft, ...patch });
   const num = (v: string) => (v === "" ? 0 : Number(v));
-  const problem = validateProcessingPolicy(draft);
+  const problem = validateProcessingPolicy(draft, speakerThreshold);
 
   return (
-    <div className="settings-pane">
+    <form
+      className="settings-pane"
+      aria-label="Processing policy"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+    >
       <div className="panel quiet">
         <div className="panel-body">
-          <h3 className="sub-head" style={{ marginTop: 0 }}>
-            Processing &amp; Hardware Policy
-          </h3>
-          <form
-            className="form"
-            aria-label="Processing policy"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void save();
-            }}
-          >
+          <div className="settings-card-head">
+            <h3 className="sub-head">Processing &amp; Hardware Policy</h3>
+          </div>
+          <div className="form">
             <label>
               After a recording stops
               <select
@@ -162,236 +181,215 @@ export function ProcessingTab({ onDirtyChange, registerHandle }: EditableTabProp
                 <option value="later">Do nothing, I will process manually</option>
               </select>
             </label>
-
-            <fieldset className="llm-group">
-              <legend>
-                <span className="field-label-row">
-                  GPU guard thresholds
-                  <HelpPopover
-                    title="GPU Guard (Gaming & Heavy Apps)"
-                    recommended="Max GPU utilization: 25–40%, Wait for idle: 10–30 s"
-                  >
-                    <p>
-                      Pauses background transcription and AI extraction whenever another app (like a
-                      game or video editor) is using the GPU so your frame rate never drops.
-                    </p>
-                    <p>
-                      If you game while recording, keep utilization around <strong>25–40%</strong>{" "}
-                      and idle wait at <strong>10–30 s</strong>. Built-in VRAM safety budgets (3 GB
-                      transcription, 3.5 GB diarization, 9.5 GB LLM/vision) also prevent
-                      out-of-memory crashes automatically.
-                    </p>
-                  </HelpPopover>
-                </span>
-              </legend>
-              <div className="settings-grid-2col">
-                <label>
-                  Max GPU utilization (%)
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={draft.gpuMaxUtilPercent}
-                    onChange={(e) => set({ gpuMaxUtilPercent: num(e.target.value) })}
-                  />
-                </label>
-                <label>
-                  Wait for idle (seconds)
-                  <input
-                    type="number"
-                    min={0}
-                    value={draft.gpuIdleSeconds}
-                    onChange={(e) => set({ gpuIdleSeconds: num(e.target.value) })}
-                  />
-                </label>
-              </div>
-              <small>
-                Built-in VRAM guard reserves ~3,000 MB (ASR), ~3,500 MB (diarization), and ~9,500 MB
-                (LLM/vision) free memory before starting a stage. You can override this temporarily
-                per job in the Queue.
-              </small>
-            </fieldset>
-
-            <fieldset className="llm-group">
-              <legend>
-                <span className="field-label-row">
-                  Audio retention policy
-                  <HelpPopover
-                    title="Audio Retention"
-                    recommended="Keep for 14–30 days if disk space is limited"
-                  >
-                    <p>
-                      Controls what happens to raw meeting audio files after processing finishes.
-                      Keeping audio allows you to re-run speaker recognition or re-transcribe later;
-                      deleting frees disk space immediately.
-                    </p>
-                  </HelpPopover>
-                </span>
-              </legend>
-              <label>
-                Audio files after processing
-                <select
-                  value={draft.audioRetention.mode}
-                  onChange={(e) =>
-                    set({
-                      audioRetention: {
-                        ...draft.audioRetention,
-                        mode: e.target.value as RetentionMode,
-                      },
-                    })
-                  }
-                >
-                  <option value="keep">Keep</option>
-                  <option value="delete">Delete after processing</option>
-                  <option value="keepDays">Keep for N days</option>
-                </select>
-                {draft.audioRetention.mode !== "keep" && (
-                  <small>
-                    Once audio is deleted, corrections can only be made by editing the transcript.
-                  </small>
-                )}
-              </label>
-              {draft.audioRetention.mode === "keepDays" && (
-                <label>
-                  Keep audio for (days)
-                  <input
-                    type="number"
-                    min={1}
-                    value={draft.audioRetention.days}
-                    onChange={(e) =>
-                      set({
-                        audioRetention: { ...draft.audioRetention, days: num(e.target.value) },
-                      })
-                    }
-                  />
-                </label>
-              )}
-            </fieldset>
-
-            <fieldset className="llm-group">
-              <legend>
-                <span className="field-label-row">
-                  Voice recognition thresholds
-                  <HelpPopover
-                    title="Voice Recognition Thresholds"
-                    recommended="Accept: 0.75, Suggest: 0.60, Margin: 0.10"
-                  >
-                    <p>
-                      Scores range from 0 to 1. Voices scoring at or above the automatic threshold
-                      are pre-named for your confirmation; weaker matches are offered as
-                      suggestions.
-                    </p>
-                  </HelpPopover>
-                </span>
-              </legend>
-              <div className="settings-grid-2col">
-                <label>
-                  Name automatically from score
-                  <input
-                    type="number"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={draft.voiceAccept}
-                    onChange={(e) => set({ voiceAccept: num(e.target.value) })}
-                  />
-                </label>
-                <label>
-                  Suggest a name from score
-                  <input
-                    type="number"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={draft.voiceSuggest}
-                    onChange={(e) => set({ voiceSuggest: num(e.target.value) })}
-                  />
-                </label>
-                <label>
-                  Margin over second best match
-                  <input
-                    type="number"
-                    min={0}
-                    step={0.01}
-                    value={draft.voiceMargin}
-                    onChange={(e) => set({ voiceMargin: num(e.target.value) })}
-                  />
-                </label>
-                <label>
-                  Keep unconfirmed sample clips (days)
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    value={draft.clipMaxDays}
-                    onChange={(e) => set({ clipMaxDays: num(e.target.value) })}
-                  />
-                </label>
-              </div>
-            </fieldset>
-
-            <fieldset className="llm-group">
-              <legend>
-                <span className="field-label-row">
-                  Worker Python environment
-                  <HelpPopover title="Worker Environment">
-                    <p>
-                      The background transcription and diarization worker uses <code>uv</code> to
-                      manage an isolated Python environment inside the Worker folder. It bootstraps
-                      automatically when a job runs.
-                    </p>
-                  </HelpPopover>
-                </span>
-              </legend>
-              <div className="settings-grid-2col">
-                <label>
-                  uv executable
-                  <input value={draft.uvPath} onChange={(e) => set({ uvPath: e.target.value })} />
-                </label>
-                <label>
-                  Worker folder
-                  <span className="path-row">
-                    <input
-                      aria-label="Worker folder"
-                      value={draft.workerDir}
-                      onChange={(e) => set({ workerDir: e.target.value })}
-                    />
-                    <BrowseButton
-                      target={{ folder: true }}
-                      label="Browse for the worker folder"
-                      title="Choose the worker folder"
-                      onPicked={(path) => set({ workerDir: path })}
-                    />
-                  </span>
-                </label>
-              </div>
-            </fieldset>
-
-            {problem && (
-              <p className="error" role="alert">
-                {problem}
-              </p>
-            )}
-            {message && (
-              <p
-                className={message.kind === "error" ? "error" : "secret-result"}
-                role={message.kind === "error" ? "alert" : "status"}
-              >
-                {message.text}
-              </p>
-            )}
-            <div className="actions">
-              <button
-                type="submit"
-                className="btn btn-record"
-                disabled={problem !== null || !dirty}
-              >
-                Save processing policy
-              </button>
-            </div>
-          </form>
+          </div>
         </div>
       </div>
-    </div>
+
+      <div className="panel quiet">
+        <div className="panel-body">
+          <div className="settings-card-head">
+            <div className="field-label-row">
+              <h3 className="sub-head">GPU guard thresholds</h3>
+              <HelpPopover
+                title="GPU Guard (Gaming & Heavy Apps)"
+                recommended="Max GPU utilization: 25–40%, Wait for idle: 10–30 s"
+              >
+                <p>
+                  Pauses background transcription and AI extraction whenever another app (like a
+                  game or video editor) is using the GPU so your frame rate never drops.
+                </p>
+                <p>
+                  If you game while recording, keep utilization around <strong>25–40%</strong> and
+                  idle wait at <strong>10–30 s</strong>. Built-in VRAM safety budgets (3 GB
+                  transcription, 3.5 GB diarization, 9.5 GB LLM/vision) also prevent out-of-memory
+                  crashes automatically.
+                </p>
+              </HelpPopover>
+            </div>
+          </div>
+          <div className="form">
+            <div className="settings-grid-2col">
+              <label>
+                Max GPU utilization (%)
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={draft.gpuMaxUtilPercent}
+                  onChange={(e) => set({ gpuMaxUtilPercent: num(e.target.value) })}
+                />
+              </label>
+              <RangeNumberField
+                id={idleSecInputId}
+                label="Wait for idle (seconds)"
+                unit="s"
+                min={0}
+                sliderMax={60}
+                step={1}
+                value={String(draft.gpuIdleSeconds)}
+                onChange={(next) => set({ gpuIdleSeconds: num(next) })}
+              />
+            </div>
+            <small>
+              Built-in VRAM guard reserves ~3,000 MB (ASR), ~3,500 MB (diarization), and ~9,500 MB
+              (LLM/vision) free memory before starting a stage. You can override this temporarily
+              per job in the Queue.
+            </small>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel quiet">
+        <div className="panel-body">
+          <div className="settings-card-head">
+            <div className="field-label-row">
+              <h3 className="sub-head">Audio after processing</h3>
+              <AudioRetentionHelp />
+            </div>
+          </div>
+          <div className="form">
+            <label className="check">
+              <input
+                type="checkbox"
+                aria-label="Keep audio after processing"
+                checked={keepsAudio(draft)}
+                onChange={(e) =>
+                  set({ audioRetention: { mode: e.target.checked ? "keep" : "delete" } })
+                }
+              />
+              Keep audio after processing
+            </label>
+            <small>
+              {keepsAudio(draft)
+                ? "The audio stays on this computer until you delete the meeting. A 10 hour meeting takes several GB."
+                : "The audio is deleted once the meeting is processed and its report is ready. The transcript, the report, key screenshots and voice sample clips are kept. A project can override this in its settings."}
+            </small>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel quiet">
+        <div className="panel-body">
+          <div className="settings-card-head">
+            <div className="field-label-row">
+              <h3 className="sub-head">Voice recognition thresholds</h3>
+              <HelpPopover
+                title="Voice Recognition Thresholds"
+                recommended="Suggest: 0.60, Margin: 0.10"
+              >
+                <p>
+                  Scores range from 0 to 1. Voices scoring at or above the automatic threshold are
+                  pre-named for your confirmation; weaker matches are offered as suggestions.
+                </p>
+              </HelpPopover>
+            </div>
+          </div>
+          <div className="form">
+            <p className="person-meta" style={{ margin: 0 }}>
+              Auto-confirm threshold is configured in{" "}
+              <strong>Preferences → Speaker recognition</strong>.
+            </p>
+            <div className="settings-grid-2col">
+              <label>
+                Suggest a name from score
+                <input
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={draft.voiceSuggest}
+                  onChange={(e) => set({ voiceSuggest: num(e.target.value) })}
+                />
+              </label>
+              <label>
+                Margin over second best match
+                <input
+                  type="number"
+                  min={0}
+                  step={0.01}
+                  value={draft.voiceMargin}
+                  onChange={(e) => set({ voiceMargin: num(e.target.value) })}
+                />
+              </label>
+              <label>
+                Keep unconfirmed sample clips (days)
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={draft.clipMaxDays}
+                  onChange={(e) => set({ clipMaxDays: num(e.target.value) })}
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel quiet">
+        <div className="panel-body">
+          <div className="settings-card-head">
+            <div className="field-label-row">
+              <h3 className="sub-head">Worker Python environment</h3>
+              <HelpPopover title="Worker Environment">
+                <p>
+                  The background transcription and diarization worker uses <code>uv</code> to manage
+                  an isolated Python environment inside the Worker folder. It bootstraps
+                  automatically when a job runs.
+                </p>
+              </HelpPopover>
+            </div>
+          </div>
+          <div className="form">
+            <div className="settings-grid-2col">
+              <label>
+                uv executable
+                <input value={draft.uvPath} onChange={(e) => set({ uvPath: e.target.value })} />
+              </label>
+              <label>
+                Worker folder
+                <span className="path-row">
+                  <input
+                    aria-label="Worker folder"
+                    value={draft.workerDir}
+                    onChange={(e) => set({ workerDir: e.target.value })}
+                  />
+                  <BrowseButton
+                    target={{ folder: true }}
+                    label="Browse for the worker folder"
+                    title="Choose the worker folder"
+                    onPicked={(path) => set({ workerDir: path })}
+                  />
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="settings-save-bar">
+        {problem && (
+          <p className="error" role="alert">
+            {problem}
+          </p>
+        )}
+        {message && (
+          <p
+            className={message.kind === "error" ? "error" : "secret-result"}
+            role={message.kind === "error" ? "alert" : "status"}
+          >
+            {message.text}
+          </p>
+        )}
+        {onRunSetup && (
+          <button type="button" className="btn btn-ghost" onClick={onRunSetup}>
+            Run setup again
+          </button>
+        )}
+        <button type="submit" className="btn btn-record" disabled={problem !== null || !dirty}>
+          Save processing policy
+        </button>
+      </div>
+    </form>
   );
 }

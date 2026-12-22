@@ -12,9 +12,11 @@ export function createTauriBackend(): Backend {
     getMeeting: (id) => invoke("get_meeting", { id }),
     deleteMeeting: (id) => invoke("delete_meeting", { id }),
     recoverMeeting: (id) => invoke("recover_meeting", { id }),
+    setMeetingSkipTasks: (id, skipTasks) => invoke("set_meeting_skip_tasks", { id, skipTasks }),
     listSources: () => invoke("list_sources"),
     recordingState: () => invoke("recording_state"),
     startRecording: (req) => invoke("start_recording", { req }),
+    continueRecording: (req) => invoke("continue_recording", { req }),
     stopRecording: () => invoke("stop_recording"),
     addSource: (sourceId) => invoke("add_source", { sourceId }),
     removeSource: (sourceId) => invoke("remove_source", { sourceId }),
@@ -29,6 +31,9 @@ export function createTauriBackend(): Backend {
     queueState: () => invoke("queue_state"),
     retryJob: (id) => invoke("retry_job", { id }),
     cancelJob: (id) => invoke("cancel_job", { id }),
+    pauseJob: (id) => invoke("pause_job", { id }),
+    resumeJob: (id) => invoke("resume_job", { id }),
+    dismissJob: (id) => invoke("dismiss_job", { id }),
     getTranscript: (id) => invoke("get_transcript", { id }),
     editSegment: (id, segmentId, edit) => invoke("edit_segment", { id, segmentId, edit }),
     meetingImage: async (id, file) => {
@@ -50,14 +55,27 @@ export function createTauriBackend(): Backend {
     renameParticipant: (participantId, name) =>
       invoke("rename_participant", { participantId, name }),
     deleteParticipant: (participantId) => invoke("delete_participant", { participantId }),
-    resetProfile: (participantId) => invoke("reset_profile", { participantId }),
     deleteVoiceData: () => invoke("delete_voice_data"),
+    setVoiceSamplesPerPerson: (value) => invoke("set_voice_samples_per_person", { value }),
+    previewVoiceTrim: (maxSamples) => invoke("preview_voice_trim", { maxSamples }),
+    trimVoiceSamples: (maxSamples) => invoke("trim_voice_samples", { maxSamples }),
     getProcessingSettings: () => invoke("get_processing_settings"),
     saveProcessingSettings: (settings) => invoke("save_processing_settings", { settings }),
     setHfToken: (token) => invoke("set_hf_token", { token }),
     clearHfToken: () => invoke("clear_hf_token"),
     modelStatus: () => invoke("model_status"),
     downloadModels: (keys) => invoke("download_models", { keys }),
+    setupStatus: () => invoke("setup_status"),
+    detectLlamaServer: () => invoke("detect_llama_server"),
+    findGgufModels: (dir) => invoke("find_gguf_models", { dir: dir ?? null }),
+    cancelModelScan: () => invoke("cancel_model_scan"),
+    checkSetupPath: (kind, path) => invoke("check_setup_path", { kind, path }),
+    prepareWorkerEnv: () => invoke("prepare_worker_env"),
+    downloadLlamaServer: () => invoke("download_llama_server"),
+    downloadLanguageModel: () => invoke("download_language_model"),
+    cancelSetupTask: () => invoke("cancel_setup_task"),
+    setFirstRunDone: (done) => invoke("set_first_run_done", { done: done ?? true }),
+    dismissLegacyVenvNotice: () => invoke("dismiss_legacy_venv_notice"),
     setCloudKey: (key) => invoke("set_cloud_key", { key }),
     clearCloudKey: () => invoke("clear_cloud_key"),
     cloudKeyPresent: () => invoke("cloud_key_present"),
@@ -67,10 +85,14 @@ export function createTauriBackend(): Backend {
     cloudPreview: (meetingId) => invoke("cloud_preview", { meetingId }),
     confirmCloud: (meetingId) => invoke("confirm_cloud", { meetingId }),
     listCycles: () => invoke("list_cycles"),
+    setProjectOrder: (order) => invoke("set_project_order", { order }),
     listCycleRepos: () => invoke("list_cycle_repos"),
     getCycle: (cycleId) => invoke("get_cycle", { cycleId }),
     createCycle: (id, name, repoId) => invoke("create_cycle", { id, name, repoId }),
     saveCycle: (cycle) => invoke("save_cycle", { cycle }),
+    resetProjectMemory: (cycleId) => invoke("reset_project_memory", { cycleId }),
+    deleteProject: (cycleId, deleteMeetings, deleteFolder) =>
+      invoke("delete_project", { cycleId, deleteMeetings, deleteFolder }),
     listTemplates: (cycleId) => invoke("list_templates", { cycleId }),
     getTemplate: (cycleId, name) => invoke("get_template", { cycleId, name }),
     saveTemplate: (cycleId, template) => invoke("save_template", { cycleId, template }),
@@ -79,6 +101,9 @@ export function createTauriBackend(): Backend {
     pullCycleRepo: (repoId) => invoke("pull_cycle_repo", { repoId }),
     reportDefaults: (cycleId) => invoke("report_defaults", { cycleId }),
     getBriefing: (cycleId, refresh) => invoke("get_briefing", { cycleId, refresh }),
+    setTaskDone: (cycleId, taskKey, done) => invoke("set_task_done", { cycleId, taskKey, done }),
+    setTopicAddressed: (cycleId, topicId, addressed) =>
+      invoke("set_topic_addressed", { cycleId, topicId, addressed }),
     openBriefing: (cycleId) => invoke("open_briefing", { cycleId }),
     getDraft: (meetingId) => invoke("get_draft", { meetingId }),
     updateDraftItem: (meetingId, itemId, patch) =>
@@ -94,6 +119,9 @@ export function createTauriBackend(): Backend {
     acceptNewDraft: (meetingId) => invoke("accept_new_draft", { meetingId }),
     discardNewDraft: (meetingId) => invoke("discard_new_draft", { meetingId }),
     renderReport: (meetingId, variant) => invoke("render_report", { meetingId, variant }),
+    saveReportMarkdown: (meetingId, markdown) =>
+      invoke("save_report_markdown", { meetingId, markdown }),
+    resetReportMarkdown: (meetingId) => invoke("reset_report_markdown", { meetingId }),
     setStatusDecision: (meetingId, proposalId, decision, comment) =>
       invoke("set_status_decision", { meetingId, proposalId, decision, comment }),
     addStatusProposal: (meetingId, target, status, comment) =>
@@ -101,13 +129,33 @@ export function createTauriBackend(): Backend {
     publishingSecrets: () => invoke("publishing_secrets"),
     setGithubToken: (token, api) => invoke("set_github_token", { token, api }),
     clearGithubToken: (api) => invoke("clear_github_token", { api }),
+    githubConnectStatus: () => invoke("github_connect_status"),
+    githubDeviceStart: () => invoke("github_device_start"),
+    githubDevicePoll: () => invoke("github_device_poll"),
+    githubDeviceCancel: () => invoke("github_device_cancel"),
     testGithubAccess: (cycleId) => invoke("test_github_access", { cycleId }),
     setGithubRepo: (repoId, githubRepo, githubApi) =>
       invoke("set_github_repo", { repoId, githubRepo, githubApi }),
+    createProjectGithubRepo: (cycleId, github) =>
+      invoke("create_project_github_repo", { cycleId, github }),
+    previewGithubRepoChange: (repoId, githubRepo, githubApi, creating) =>
+      invoke("preview_github_repo_change", { repoId, githubRepo, githubApi, creating }),
     setTargetSecret: (reference, value) => invoke("set_target_secret", { reference, value }),
     clearTargetSecret: (reference) => invoke("clear_target_secret", { reference }),
     testDiscordWebhook: (reference) => invoke("test_discord_webhook", { reference }),
     setTargetRule: (cycleId, target, mode) => invoke("set_target_rule", { cycleId, target, mode }),
+    setGlobalPublishRule: (target, mode) => invoke("set_global_publish_rule", { target, mode }),
+    effectivePublishRules: (cycleId) => invoke("effective_publish_rules", { cycleId }),
+    testNotionAccess: (cycleId) => invoke("test_notion_access", { cycleId }),
+    notionSchema: (cycleId) => invoke("notion_schema", { cycleId }),
+    setNotionMapping: (cycleId, dataSource, properties) =>
+      invoke("set_notion_mapping", { cycleId, dataSource, properties }),
+    testDiscordBot: (cycleId) => invoke("test_discord_bot", { cycleId }),
+    searchDiscordMembers: (cycleId, query) => invoke("search_discord_members", { cycleId, query }),
+    listDiscordRoles: (cycleId) => invoke("list_discord_roles", { cycleId }),
+    setParticipantDiscord: (cycleId, participantId, discord) =>
+      invoke("set_participant_discord", { cycleId, participantId, discord }),
+    reexportNotion: (meetingId) => invoke("reexport_notion", { meetingId }),
     publishPlan: (meetingId, targets) => invoke("publish_plan", { meetingId, targets }),
     publishMeeting: (meetingId, targets) => invoke("publish_meeting", { meetingId, targets }),
     confirmPublicRepo: (cycleId) => invoke("confirm_public_repo", { cycleId }),
@@ -119,6 +167,8 @@ export function createTauriBackend(): Backend {
     addCorrection: (meetingId, text, item, issue, date) =>
       invoke("add_correction", { meetingId, text, item, issue, date }),
     publishCorrections: (meetingId, ids) => invoke("publish_corrections", { meetingId, ids }),
+    publishMeetingUpdate: (meetingId) => invoke("publish_meeting_update", { meetingId }),
+    publishReportUpdate: (meetingId) => invoke("publish_report_update", { meetingId }),
     deleteCorrection: (meetingId, id) => invoke("delete_correction", { meetingId, id }),
     saveLastSources: (keys) => invoke("save_last_sources", { keys }),
     setQueueGpuOverride: (overrideCfg) => invoke("set_queue_gpu_override", { overrideCfg }),
@@ -132,10 +182,16 @@ export function createTauriBackend(): Backend {
     wizardCreateProjectWithGithub: (req, github) =>
       invoke("wizard_create_project_with_github", { req, github }),
     importMeeting: (req) => invoke("import_meeting", { req }),
+    cancelImportMeeting: () => invoke("cancel_import_meeting"),
     exportMeetingMarkdown: (meetingId, destPath) =>
       invoke("export_meeting_markdown", { meetingId, destPath: destPath ?? null }),
     saveMeetingNoteAs: (meetingId, destPath) =>
       invoke("save_meeting_note_as", { meetingId, destPath }),
+    saveTranscriptAs: (meetingId, destPath) =>
+      invoke("save_transcript_as", { meetingId, destPath }),
+    saveNeutralSummaryAs: (meetingId, destPath) =>
+      invoke("save_neutral_summary_as", { meetingId, destPath }),
+    saveExportFile: (destPath, bytes) => invoke("save_export_file", { destPath, bytes }),
     // The dialog plugin is called directly: the page never reads or writes the files itself, it
     // only receives the chosen path.
     pickFile: async (req) =>
@@ -167,12 +223,22 @@ export function createTauriBackend(): Backend {
       ),
     autoDetectModels: () => invoke("auto_detect_models"),
     listAllVoiceProfiles: () => invoke("list_all_voice_profiles"),
+    setOwnerVoiceProfile: (participantId) => invoke("set_owner_voice_profile", { participantId }),
     voiceProfileSampleClip: (participantId) =>
       invoke("voice_profile_sample_clip", { participantId }),
     enrollVoiceProfile: (name, cycleId, audioPath) =>
       invoke("enroll_voice_profile", { name, cycleId, audioPath }),
+    addProfileToProject: (participantId, cycleId) =>
+      invoke("add_profile_to_project", { participantId, cycleId }),
+    removeProfileFromProject: (participantId, cycleId) =>
+      invoke("remove_profile_from_project", { participantId, cycleId }),
+    undoVoiceDecision: (id, voiceId, unlinkCycleId = null) =>
+      invoke("undo_voice_decision", { id, voiceId, unlinkCycleId }),
     getSettings: () => invoke("get_settings"),
     saveSettings: (settings) => invoke("save_settings", { settings }),
+    suspendHotkeys: () => invoke("suspend_hotkeys"),
+    resumeHotkeys: () => invoke("resume_hotkeys"),
+    hotkeyStatus: () => invoke("hotkey_status"),
     bridgeStatus: () => invoke("bridge_status"),
     startPairing: () => invoke("start_pairing"),
     cancelPairing: () => invoke("cancel_pairing"),
@@ -181,11 +247,16 @@ export function createTauriBackend(): Backend {
     saveDetectionSettings: (settings) => invoke("save_detection_settings", { settings }),
     detectionPrompt: () => invoke("detection_prompt"),
     answerDetection: (key, answer) => invoke("answer_detection", { key, answer }),
+    openExternalUrl: (url) => invoke("open_external_url", { url }),
     onRecordingState: (cb) => listen("recording-state", (e) => cb(e.payload as never)),
     onRecordingLevels: (cb) => listen("recording-levels", (e) => cb(e.payload as never)),
     onMeetingsChanged: (cb) => listen("meetings-changed", () => cb()),
     onQueueChanged: (cb) => listen("queue-changed", (e) => cb(e.payload as never)),
+    onAutoProcessFailed: (cb) => listen("auto-process-failed", (e) => cb(e.payload as never)),
     onModelsProgress: (cb) => listen("models-progress", (e) => cb(e.payload as never)),
+    onSetupProgress: (cb) => listen("setup-progress", (e) => cb(e.payload as never)),
+    onModelScanProgress: (cb) => listen("model-scan-progress", (e) => cb(e.payload as never)),
+    onImportProgress: (cb) => listen("import-progress", (e) => cb(e.payload as never)),
     onModelsChanged: (cb) => listen("models-changed", () => cb()),
     onDraftChanged: (cb) => listen("draft-changed", (e) => cb(e.payload as string)),
     onCyclesChanged: (cb) => listen("cycles-changed", () => cb()),

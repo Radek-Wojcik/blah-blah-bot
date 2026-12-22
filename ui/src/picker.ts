@@ -3,7 +3,7 @@
 
 import type { SourceInfo, SourceKind } from "./ipc/types";
 
-export type SectionId = "microphone" | "applications" | "browser";
+export type SectionId = "microphone" | "meeting_apps" | "applications" | "browser" | "system";
 
 export type SelectionChoice = Set<string>;
 
@@ -19,16 +19,20 @@ export type SourceRow = { type: "heading"; text: string } | { type: "source"; so
 
 const TITLES: Record<SectionId, string> = {
   microphone: "Microphone",
+  meeting_apps: "Meeting apps",
   applications: "Applications",
   browser: "Browser",
+  system: "System audio",
 };
 
-function sectionOf(kind: SourceKind): SectionId {
-  switch (kind) {
+function sectionOf(source: SourceInfo): SectionId {
+  switch (source.kind) {
     case "microphone":
       return "microphone";
+    case "system":
+      return "system";
     case "application":
-      return "applications";
+      return source.meetingApp ? "meeting_apps" : "applications";
     case "browser_tab":
     case "browser":
       return "browser";
@@ -36,15 +40,15 @@ function sectionOf(kind: SourceKind): SectionId {
 }
 
 /**
- * The picker sections in the order Microphone, Applications, Browser; empty ones are left out.
- * In the Browser section the tabs come first, grouped by tab group (a heading for each group,
- * loose tabs last), and the whole browser, the fallback, comes last.
+ * The picker sections in the order Microphone, Meeting apps, Applications, Browser, System audio;
+ * empty ones are left out. In the Browser section the tabs come first, grouped by tab group
+ * (a heading for each group, loose tabs last), and the whole browser, the fallback, comes last.
  */
 export function groupSources(sources: SourceInfo[]): SourceSection[] {
-  const ids: SectionId[] = ["microphone", "applications", "browser"];
+  const ids: SectionId[] = ["microphone", "meeting_apps", "applications", "browser", "system"];
   const out: SourceSection[] = [];
   for (const id of ids) {
-    const members = sources.filter((s) => sectionOf(s.kind) === id);
+    const members = sources.filter((s) => sectionOf(s) === id);
     if (members.length === 0) continue;
     out.push({
       id,
@@ -92,6 +96,8 @@ export function sourceStableKey(s: SourceInfo): string {
   switch (s.kind) {
     case "microphone":
       return "mic:default";
+    case "system":
+      return "system:default";
     case "browser":
       return "browser:chrome";
     case "browser_tab":
@@ -148,6 +154,8 @@ export function kindLabel(source: SourceInfo): string {
   switch (source.kind) {
     case "microphone":
       return "mic";
+    case "system":
+      return "system";
     case "browser_tab":
       return "tab";
     case "browser":

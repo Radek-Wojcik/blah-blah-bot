@@ -2,11 +2,16 @@
 
 mod briefing;
 mod browser;
+#[cfg(test)]
+#[path = "../bundle_guard.rs"]
+mod bundle_guard;
 mod commands;
 mod cycle_commands;
 mod cycles;
 mod detection;
+mod downloads;
 mod draft_commands;
+mod github_connect;
 mod hotkeys;
 mod ipc;
 mod issue_sync;
@@ -19,6 +24,7 @@ mod processing_commands;
 mod project_commands;
 mod project_github;
 mod publish_commands;
+mod publish_rules;
 mod publish_secrets;
 mod publishing;
 mod recording;
@@ -27,9 +33,12 @@ mod recording_dto;
 mod release_check;
 mod secrets;
 mod settings;
+mod setup;
+mod setup_commands;
 mod sources;
 mod speaker_commands;
 mod state;
+mod uv_progress;
 
 use std::time::{Duration, Instant};
 
@@ -157,6 +166,23 @@ pub fn run() {
             if !recovered.is_empty() {
                 tracing::warn!(count = recovered.len(), "found interrupted recordings");
             }
+            // An import that a crash left unfinished has no meeting; its folder is removed.
+            if let Ok(root) = state.recordings_root() {
+                let removed = state
+                    .with_store(|s| Ok(project_commands::sweep_abandoned_imports(s, &root)))
+                    .unwrap_or(0);
+                if removed > 0 {
+                    tracing::warn!(count = removed, "removed unfinished import folders");
+                }
+            }
+            // Every start makes sure the Inbox for one-off meetings exists. A failure only
+            // costs the default project: the app starts regardless.
+            let data_dir = state.data_dir().to_path_buf();
+            match state.update_settings(|s| cycles::ensure_inbox(s, &data_dir)) {
+                Ok(true) => tracing::info!("created the Inbox project"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e.message, "could not create the Inbox project"),
+            }
             let settings = state.settings()?;
             app.manage(state);
             handle.state::<AppState>().start_browser(handle.clone());
@@ -173,10 +199,13 @@ pub fn run() {
                         if let Err(e) = to_ui.emit(publishing::EVENT_OUTBOX, state) {
                             tracing::warn!(error = %e, "could not emit the outbox state");
                         }
+                        if let Err(e) = to_ui.emit(commands::EVENT_MEETINGS, ()) {
+                            tracing::warn!(error = %e, "could not emit the meetings change");
+                        }
                     },
                     move |_| {
                         if let Err(e) = to_cycles.emit(cycle_commands::EVENT_CYCLES, ()) {
-                            tracing::warn!(error = %e, "could not emit the cycles change");
+                            tracing::warn!(error = %e, "could not emit the projects change");
                         }
                     },
                 );
@@ -186,14 +215,11 @@ pub fn run() {
                 handle
                     .state::<AppState>()
                     .processing()
-                    .sweep_expired_audio(&root);
-                handle.state::<AppState>().processing().sweep_clips(&root);
+                    .sweep_clips(&root, settings.speaker_recognition_threshold);
             }
 
             // A taken hotkey must not stop the application from starting.
-            if let Err(e) = hotkeys::register(&handle, &settings) {
-                tracing::warn!(error = %e, "hotkeys not registered");
-            }
+            hotkeys::register_initial(&handle, &settings);
             build_tray(&handle)?;
             start_ticker(handle.clone());
             show_main(&handle);
@@ -216,16 +242,22 @@ pub fn run() {
             commands::get_meeting,
             commands::delete_meeting,
             commands::recover_meeting,
+            commands::set_meeting_skip_tasks,
             commands::list_sources,
             commands::recording_state,
             commands::start_recording,
+            commands::continue_recording,
             commands::stop_recording,
             commands::add_source,
             commands::remove_source,
             commands::take_screenshot,
             commands::get_settings,
             commands::save_settings,
+            commands::suspend_hotkeys,
+            commands::resume_hotkeys,
+            commands::hotkey_status,
             commands::save_last_sources,
+            commands::open_external_url,
             browser::bridge_status,
             browser::start_pairing,
             browser::cancel_pairing,
@@ -241,6 +273,9 @@ pub fn run() {
             processing_commands::schedule_job,
             processing_commands::retry_job,
             processing_commands::cancel_job,
+            processing_commands::pause_job,
+            processing_commands::resume_job,
+            processing_commands::dismiss_job,
             processing_commands::get_transcript,
             processing_commands::edit_segment,
             processing_commands::meeting_image,
@@ -250,14 +285,31 @@ pub fn run() {
             processing_commands::clear_hf_token,
             processing_commands::model_status,
             processing_commands::download_models,
+            setup_commands::setup_status,
+            setup_commands::detect_llama_server,
+            setup_commands::find_gguf_models,
+            setup_commands::cancel_model_scan,
+            setup_commands::check_setup_path,
+            setup_commands::prepare_worker_env,
+            setup_commands::cancel_setup_task,
+            setup_commands::download_llama_server,
+            setup_commands::download_language_model,
+            setup_commands::set_first_run_done,
+            setup_commands::dismiss_legacy_venv_notice,
             project_commands::get_project_prefs,
             project_commands::save_project_prefs,
             project_commands::wizard_create_project,
             project_github::github_repo_status,
             project_github::wizard_create_project_with_github,
+            project_github::create_project_github_repo,
+            project_github::preview_github_repo_change,
             project_commands::import_meeting,
+            project_commands::cancel_import_meeting,
             project_commands::export_meeting_markdown,
             project_commands::save_meeting_note_as,
+            project_commands::save_transcript_as,
+            project_commands::save_neutral_summary_as,
+            project_commands::save_export_file,
             project_commands::auto_detect_models,
             speaker_commands::get_meeting_voices,
             speaker_commands::assign_voice,
@@ -269,11 +321,17 @@ pub fn run() {
             speaker_commands::create_participant,
             speaker_commands::rename_participant,
             speaker_commands::delete_participant,
-            speaker_commands::reset_profile,
             speaker_commands::delete_voice_data,
+            speaker_commands::preview_voice_trim,
+            speaker_commands::trim_voice_samples,
+            commands::set_voice_samples_per_person,
             speaker_commands::list_all_voice_profiles,
+            speaker_commands::set_owner_voice_profile,
             speaker_commands::voice_profile_sample_clip,
             speaker_commands::enroll_voice_profile,
+            speaker_commands::add_profile_to_project,
+            speaker_commands::remove_profile_from_project,
+            speaker_commands::undo_voice_decision,
             processing_commands::set_cloud_key,
             processing_commands::clear_cloud_key,
             processing_commands::cloud_key_present,
@@ -283,10 +341,13 @@ pub fn run() {
             processing_commands::cloud_preview,
             processing_commands::confirm_cloud,
             cycle_commands::list_cycles,
+            cycle_commands::set_project_order,
             cycle_commands::list_cycle_repos,
             cycle_commands::get_cycle,
             cycle_commands::create_cycle,
             cycle_commands::save_cycle,
+            cycle_commands::reset_project_memory,
+            cycle_commands::delete_project,
             cycle_commands::list_templates,
             cycle_commands::get_template,
             cycle_commands::save_template,
@@ -296,15 +357,31 @@ pub fn run() {
             cycle_commands::report_defaults,
             briefing::get_briefing,
             briefing::open_briefing,
+            briefing::set_task_done,
+            briefing::set_topic_addressed,
             publish_commands::publishing_secrets,
             publish_commands::set_github_token,
             publish_commands::clear_github_token,
+            github_connect::github_connect_status,
+            github_connect::github_device_start,
+            github_connect::github_device_poll,
+            github_connect::github_device_cancel,
             publish_commands::test_github_access,
             publish_commands::set_github_repo,
             publish_commands::set_target_rule,
+            publish_commands::set_global_publish_rule,
+            publish_commands::effective_publish_rules,
             publish_commands::set_target_secret,
             publish_commands::clear_target_secret,
             publish_commands::test_discord_webhook,
+            publish_commands::test_notion_access,
+            publish_commands::notion_schema,
+            publish_commands::set_notion_mapping,
+            publish_commands::test_discord_bot,
+            publish_commands::search_discord_members,
+            publish_commands::list_discord_roles,
+            publish_commands::set_participant_discord,
+            publish_commands::reexport_notion,
             publish_commands::publish_plan,
             publish_commands::publish_meeting,
             publish_commands::confirm_public_repo,
@@ -315,6 +392,9 @@ pub fn run() {
             publish_commands::list_corrections,
             publish_commands::add_correction,
             publish_commands::publish_corrections,
+            publish_commands::publish_meeting_update,
+            publish_commands::publish_report_update,
+            draft_commands::reset_report_markdown,
             publish_commands::delete_correction,
             draft_commands::get_draft,
             draft_commands::update_draft_item,
@@ -328,6 +408,7 @@ pub fn run() {
             draft_commands::set_status_decision,
             draft_commands::add_status_proposal,
             draft_commands::render_report,
+            draft_commands::save_report_markdown,
             overlay::overlay_image,
             overlay::overlay_ready,
             overlay::overlay_finish,

@@ -28,14 +28,14 @@
 //!
 //! A meeting present in both places is used once (the builder skips repeated meeting ids).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use cycle_store::time::format_utc_date;
 use cycle_store::{
-    build_context, ContextRequest, Cycle, IssueLink, LanguageSetting, OpenIssue, ReportMode,
-    Template, Topic,
+    build_context, draft_topics, meeting_ids_in, ContextRequest, Cycle, DetailLevel, Draft,
+    IssueLink, LanguageSetting, OpenIssue, ReportMode, TaskCompletionRecord, Template, Topic,
 };
 use store::Store;
 
@@ -160,7 +160,7 @@ pub fn cycle_id_of(store: &Store, meeting_id: &str) -> Result<Option<String>, Ru
 pub fn load_cycle(source: &dyn CycleSource, cycle_id: &str) -> Result<CycleData, RunError> {
     source.load(cycle_id)?.ok_or_else(|| {
         RunError::new(format!(
-            "the cycle {cycle_id} is not available: its repository is not registered"
+            "the project {cycle_id} is not available: its repository is not registered"
         ))
     })
 }
@@ -195,29 +195,87 @@ pub fn prepare_context_with(
         .as_deref()
         .map(|l| parse::<LanguageSetting>(l, "output language"))
         .transpose()?;
+    let detail_level = settings
+        .detail_level
+        .as_deref()
+        .map(|d| parse::<DetailLevel>(d, "detail level"))
+        .transpose()?;
 
     let meeting_dir = env.meeting_root.join(&details.meeting.dir);
     let work = meeting_dir.join("work");
     let previous = work.join(PREVIOUS_DIR);
-    let local_drafts =
-        stage_local_drafts(store, cycle_id, env.meeting_root, meeting_id, &previous)?;
-    let mut previous_dirs = data.previous_dirs.clone();
-    previous_dirs.push(previous);
+    // The Inbox keeps meetings apart: nothing from earlier recordings (items, style, memory).
+    let inbox = data.cycle.is_inbox();
+    let mut cycle = data.cycle.clone();
+    if inbox {
+        cycle.enforce_inbox_rules();
+    }
+    let (local_drafts, previous_dirs) = if inbox {
+        match fs::remove_dir_all(&previous) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
+        }
+        (0, Vec::new())
+    } else {
+        let copied = stage_local_drafts(store, cycle_id, env.meeting_root, meeting_id, &previous)?;
+        let mut dirs = data.previous_dirs.clone();
+        dirs.push(previous.clone());
+        (copied, dirs)
+    };
+
+    // Include open topics raised in unpublished earlier drafts alongside `topics.yaml`,
+    // so the next meeting's model can match and close them too.
+    let mut all_topics = if inbox {
+        Vec::new()
+    } else {
+        data.topics.clone()
+    };
+    if local_drafts > 0 {
+        let mut repo_ids: HashSet<String> = HashSet::new();
+        for dir in &data.previous_dirs {
+            repo_ids.extend(meeting_ids_in(dir));
+        }
+        let staged_drafts = read_staged_drafts(&previous);
+        all_topics.extend(draft_topics(&staged_drafts, &repo_ids, &all_topics));
+    }
+
+    // Local completion rows (tasks marked done and topics marked addressed) must not be
+    // carried into the next meeting's open context.
+    let task_completions: Vec<TaskCompletionRecord> = store
+        .list_task_completion_rows(cycle_id)
+        .map_err(err)?
+        .into_iter()
+        .map(|c| TaskCompletionRecord {
+            task_key: c.task_key,
+            done: c.done,
+            updated_unix_ms: c.updated_unix_ms,
+        })
+        .collect();
 
     let date = local_date(details.meeting.started_unix_ms, env.utc_offset_minutes);
-    let mut req = ContextRequest::new(&data.cycle, &date);
+    let mut req = ContextRequest::new(&cycle, &date);
     req.templates = &data.templates;
-    req.topics = &data.topics;
+    req.topics = &all_topics;
     req.issues = &data.issues;
     req.closed_issue_ids = &data.closed_issue_ids;
     req.issue_links = &data.issue_links;
+    req.task_completions = &task_completions;
     req.mode = mode;
     req.meeting_type = settings.meeting_type.as_deref();
     req.template = settings.report_template.as_deref();
     // The meeting's own choice wins over the cycle's default.
     req.output_language = output_language;
+    req.detail_level = detail_level;
     req.previous_dirs = &previous_dirs;
+    req.local_previous_dir = (!inbox).then_some(previous.as_path());
     req.exclude_meeting_id = Some(meeting_id);
+    let owner_cycle_id = resolve_owner_cycle_participant_id(store, cycle_id, &data.cycle)?;
+    req.owner_participant_id = owner_cycle_id.as_deref();
+    // The hidden project memory (local only; a missing or corrupt file starts fresh).
+    let memory = (!inbox)
+        .then(|| cycle_store::memory::load_or_seed(env.meeting_root, cycle_id, &data.cycle.name));
+    req.project_memory = memory.as_ref();
     let context = build_context(&req).map_err(|e| RunError::new(format!("context: {e}")))?;
 
     write_atomic(
@@ -237,11 +295,79 @@ fn parse<T: serde::de::DeserializeOwned>(value: &str, what: &str) -> Result<T, R
         .map_err(|_| RunError::new(format!("unknown {what} {value:?}")))
 }
 
+pub fn resolve_owner_cycle_participant_id(
+    store: &Store,
+    cycle_id: &str,
+    cycle: &Cycle,
+) -> Result<Option<String>, RunError> {
+    let Some(owner) = store.owner_participant().map_err(err)? else {
+        return Ok(None);
+    };
+    let in_cycle = store.participants_for_cycle(cycle_id).map_err(err)?;
+    let membership = in_cycle.iter().find(|p| p.id == owner.id);
+    Ok(owner_slug_in_cycle(
+        &owner.id,
+        &owner.name,
+        membership.map(|m| m.cycle_participant_id.as_deref()),
+        &cycle.participants,
+    ))
+}
+
+/// Lower-cases and strips Polish diacritics so "Łukasz" and "lukasz" compare equal.
+fn fold_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'ą' => 'a',
+            'ć' => 'c',
+            'ę' => 'e',
+            'ł' => 'l',
+            'ń' => 'n',
+            'ó' => 'o',
+            'ś' => 's',
+            'ź' | 'ż' => 'z',
+            other => other,
+        })
+        .collect()
+}
+
+/// The id of the cycle participant that is the app owner. `membership` is `None` when the
+/// owner is not a member of the project at all (then nobody is returned); otherwise it holds
+/// the cycle participant id the owner is linked to, if any. Without a usable link the owner is
+/// matched by id or by the diacritic-folded name, and only when exactly one cycle participant
+/// matches: an ambiguous name yields no owner rather than a guess.
+fn owner_slug_in_cycle(
+    owner_id: &str,
+    owner_name: &str,
+    membership: Option<Option<&str>>,
+    participants: &[cycle_store::Participant],
+) -> Option<String> {
+    let linked = membership?;
+    if let Some(slug) = linked {
+        if participants.iter().any(|p| p.id == slug) {
+            return Some(slug.to_string());
+        }
+    }
+    let wanted = fold_name(owner_name);
+    let mut found = participants
+        .iter()
+        .filter(|p| p.id == owner_id || (!wanted.is_empty() && fold_name(&p.name) == wanted));
+    let first = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some(first.id.clone())
+}
+
 /// Copies the finished drafts of the cycle's other meetings from this application's
 /// meetings folder into `target`, one `<meeting id>/meeting.json` each, which is the shape
 /// [`cycle_store::build_context`] reads. `target` is emptied first. Meetings without a
 /// `work/draft.json` are left out; a meeting's `work/corrections.json` goes along as
-/// `corrections.json`. Returns the number of drafts copied.
+/// `corrections.json`, and its hand-edited report with the generated base as
+/// `report.edited.md` and `report.generated.md`. Returns the number of drafts copied.
 pub fn stage_local_drafts(
     store: &Store,
     cycle_id: &str,
@@ -268,7 +394,22 @@ pub fn stage_local_drafts(
         }
         let folder = target.join(&meeting.id);
         fs::create_dir_all(&folder).map_err(err)?;
-        fs::copy(&draft, folder.join("meeting.json")).map_err(err)?;
+        if store.meeting_skip_tasks(&meeting.id).map_err(err)? {
+            // "Don't create tasks": the next meeting's context must not list its tasks.
+            // The draft on disk stays untouched; only the staged copy is filtered.
+            let text = fs::read_to_string(&draft).map_err(err)?;
+            let staged = match cycle_store::Draft::from_json_str(&text) {
+                Ok(mut d) => {
+                    crate::draft::filter_tasks_from_draft(&mut d);
+                    serde_json::to_string_pretty(&d.to_value()).map_err(err)?
+                }
+                // A draft that does not parse is copied as is, like before.
+                Err(_) => text,
+            };
+            fs::write(folder.join("meeting.json"), staged).map_err(err)?;
+        } else {
+            fs::copy(&draft, folder.join("meeting.json")).map_err(err)?;
+        }
         // The corrections written after the meeting was published (published or not yet).
         let corrections = meeting_root
             .join(&meeting.dir)
@@ -281,9 +422,36 @@ pub fn stage_local_drafts(
             )
             .map_err(err)?;
         }
+        // The report the user edited by hand, with the generated one it was edited from: the
+        // next meeting reads the changed lines as corrections.
+        for name in [
+            cycle_store::REPORT_EDITED_FILE,
+            cycle_store::REPORT_GENERATED_FILE,
+        ] {
+            let file = meeting_root.join(&meeting.dir).join("work").join(name);
+            if file.is_file() {
+                fs::copy(&file, folder.join(name)).map_err(err)?;
+            }
+        }
         copied += 1;
     }
     Ok(copied)
+}
+
+fn read_staged_drafts(staged_dir: &Path) -> Vec<Draft> {
+    let Ok(entries) = fs::read_dir(staged_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.path().join("meeting.json");
+        if let Ok(text) = fs::read_to_string(&file) {
+            if let Ok(draft) = Draft::from_json_str(&text) {
+                out.push(draft);
+            }
+        }
+    }
+    out
 }
 
 /// Writes `work/transcript.named.json`: the worker's `transcript.json` with every speaker
@@ -295,6 +463,17 @@ pub fn write_named_transcript(
     meeting_id: &str,
     meeting_dir: &Path,
 ) -> Result<bool, RunError> {
+    let voices = store.list_meeting_voices(meeting_id).map_err(err)?;
+    let participants = store.list_participants().map_err(err)?;
+    write_named_transcript_from(meeting_dir, &voices, &participants)
+}
+
+/// Pure-I/O variant of [`write_named_transcript`] that does not hold the database lock.
+pub fn write_named_transcript_from(
+    meeting_dir: &Path,
+    voices: &[store::VoiceRow],
+    participants: &[store::ParticipantInfo],
+) -> Result<bool, RunError> {
     let raw_path = meeting_dir.join("work").join("transcript.json");
     let bytes = match fs::read(&raw_path) {
         Ok(b) => b,
@@ -302,14 +481,12 @@ pub fn write_named_transcript(
         Err(e) => return Err(err(e)),
     };
     let mut raw: RawTranscript = serde_json::from_slice(&bytes).map_err(err)?;
-    let voices = store.list_meeting_voices(meeting_id).map_err(err)?;
-    let participants = store.list_participants().map_err(err)?;
-    let names = speaker_names(&voices, &participants);
+    let names = speaker_names(voices, participants);
 
     // Reuse the label rules of the transcript view (names, merged voices) and copy the
     // resulting labels back: only `label` changes, never an id.
     let mut view = compose(&raw, &Edits::default());
-    apply_names(&mut view, &voices, &names);
+    apply_names(&mut view, voices, &names);
     let labels: HashMap<&str, &str> = view
         .speakers
         .iter()
@@ -434,6 +611,7 @@ mod tests {
                     cycle_id: Some("TEAM".into()),
                     report_mode: Some("auto".into()),
                     output_language: Some("pl".into()),
+                    detail_level: Some("detailed".into()),
                     ..ReportSettings::default()
                 },
             )
@@ -444,10 +622,41 @@ mod tests {
         assert!(cycle_store::schema::validate(Schema::Context, &ctx).is_empty());
         assert_eq!(ctx["cycle"], "TEAM");
         assert_eq!(ctx["mode"], "auto");
-        // The meeting's choice wins over the cycle's `auto`.
+        // The meeting's choice wins over the cycle's `auto` and `standard`.
         assert_eq!(ctx["output_language"], "pl");
+        assert_eq!(ctx["detail_level"], "detailed");
         assert_eq!(ctx["participants"][0]["id"], "alex");
         assert_eq!(ctx["meeting_date"], "2026-11-13");
+    }
+
+    #[test]
+    fn the_hidden_project_memory_reaches_the_context_and_a_corrupt_file_starts_fresh() {
+        let lab = lab();
+        lab.meeting("m1", NOON, Some("TEAM"));
+        // No memory file: the project starts from its name.
+        prepare_context(&lab.store, &source(), &lab.env(), "m1").unwrap();
+        let ctx = read(&lab.work("m1").join(CONTEXT_FILE));
+        assert!(cycle_store::schema::validate(Schema::Context, &ctx).is_empty());
+        assert_eq!(ctx["project_memory"]["goal"], "Project: Team.");
+        assert_eq!(ctx["detail_level"], "standard");
+
+        let memory = cycle_store::ProjectMemory {
+            goal: "Build a rover".into(),
+            roles: vec!["Alex: lead".into()],
+            ..Default::default()
+        };
+        cycle_store::memory::save(lab.root.path(), "TEAM", &memory).unwrap();
+        prepare_context(&lab.store, &source(), &lab.env(), "m1").unwrap();
+        let ctx = read(&lab.work("m1").join(CONTEXT_FILE));
+        assert_eq!(ctx["project_memory"]["goal"], "Build a rover");
+        assert_eq!(ctx["project_memory"]["roles"][0], "Alex: lead");
+
+        // A corrupt file never fails the preparation.
+        let path = cycle_store::memory::memory_path(lab.root.path(), "TEAM").unwrap();
+        fs::write(path, "{ not json").unwrap();
+        prepare_context(&lab.store, &source(), &lab.env(), "m1").unwrap();
+        let ctx = read(&lab.work("m1").join(CONTEXT_FILE));
+        assert_eq!(ctx["project_memory"]["goal"], "Project: Team.");
     }
 
     #[test]
@@ -549,6 +758,49 @@ mod tests {
     }
 
     #[test]
+    fn the_inbox_carries_nothing_from_earlier_meetings() {
+        let lab = lab();
+        let inbox_source = |id: &str| -> Result<Option<CycleData>, RunError> {
+            Ok((id == cycle_store::INBOX_ID).then(|| {
+                let mut data = cycle_data(vec![]);
+                data.cycle = Cycle::new(cycle_store::INBOX_ID, cycle_store::INBOX_NAME);
+                // A stale style must not reach the model either.
+                data.cycle.report.style = Some(cycle_store::ProjectStyle::default());
+                data
+            }))
+        };
+        lab.meeting("old", NOON - 7 * 86_400_000, Some("inbox"));
+        lab.meeting("now", NOON, Some("inbox"));
+        let mut earlier = Draft::from_json_str(DRAFT).unwrap();
+        earlier.date = "2026-11-06".into();
+        earlier.meeting_id = "old".into();
+        fs::write(
+            lab.work("old").join("draft.json"),
+            serde_json::to_vec(&earlier.to_value()).unwrap(),
+        )
+        .unwrap();
+        let memory = cycle_store::ProjectMemory {
+            goal: "Remembered goal".into(),
+            ..Default::default()
+        };
+        cycle_store::memory::save(lab.root.path(), "inbox", &memory).unwrap();
+
+        let out = prepare_context(&lab.store, &inbox_source, &lab.env(), "now").unwrap();
+        match out {
+            ContextOutcome::Written { local_drafts, .. } => assert_eq!(local_drafts, 0),
+            other => panic!("{other:?}"),
+        }
+        assert!(!lab.work("now").join(PREVIOUS_DIR).exists());
+        let ctx = read(&lab.work("now").join(CONTEXT_FILE));
+        assert!(cycle_store::schema::validate(Schema::Context, &ctx).is_empty());
+        assert!(ctx["previous_items"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()));
+        assert!(ctx.get("project_memory").is_none());
+        assert!(ctx.get("project_style").is_none());
+    }
+
+    #[test]
     fn staging_replaces_an_earlier_copy() {
         let lab = lab();
         lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
@@ -561,6 +813,106 @@ mod tests {
         assert_eq!(n, 1);
         assert!(!target.join("stale").exists());
         assert!(target.join("old/meeting.json").is_file());
+    }
+
+    #[test]
+    fn staging_filters_tasks_of_a_skip_tasks_meeting_but_not_the_file_on_disk() {
+        let lab = lab();
+        lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
+        lab.meeting("now", NOON, Some("TEAM"));
+        fs::write(lab.work("old").join("draft.json"), DRAFT).unwrap();
+        let target = lab.work("now").join(PREVIOUS_DIR);
+        let count_tasks = |p: &Path| {
+            let d = Draft::from_json_str(&fs::read_to_string(p).unwrap()).unwrap();
+            d.items
+                .iter()
+                .filter(|i| i.item_type == cycle_store::ItemType::Task)
+                .count()
+        };
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        let with_tasks = count_tasks(&target.join("old/meeting.json"));
+        assert!(with_tasks > 0, "the fixture has tasks");
+
+        lab.store.set_meeting_skip_tasks("old", true).unwrap();
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        assert_eq!(count_tasks(&target.join("old/meeting.json")), 0);
+        assert_eq!(count_tasks(&lab.work("old").join("draft.json")), with_tasks);
+    }
+
+    #[test]
+    fn stage_local_drafts_copies_the_edited_report_and_its_base() {
+        let lab = lab();
+        lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
+        lab.meeting("now", NOON, Some("TEAM"));
+        fs::write(lab.work("old").join("draft.json"), DRAFT).unwrap();
+        let target = lab.work("now").join(PREVIOUS_DIR);
+
+        // Without a hand-edited report nothing extra is staged.
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        assert!(!target
+            .join("old")
+            .join(cycle_store::REPORT_EDITED_FILE)
+            .exists());
+
+        fs::write(
+            lab.work("old").join(cycle_store::REPORT_EDITED_FILE),
+            "# Mine\n",
+        )
+        .unwrap();
+        fs::write(
+            lab.work("old").join(cycle_store::REPORT_GENERATED_FILE),
+            "# Generated\n",
+        )
+        .unwrap();
+        stage_local_drafts(&lab.store, "TEAM", lab.root.path(), "now", &target).unwrap();
+        let staged = |name: &str| fs::read_to_string(target.join("old").join(name)).unwrap();
+        assert_eq!(staged(cycle_store::REPORT_EDITED_FILE), "# Mine\n");
+        assert_eq!(staged(cycle_store::REPORT_GENERATED_FILE), "# Generated\n");
+    }
+
+    #[test]
+    fn done_before_rec2_is_not_in_rec2_context_before_or_after_reprocess() {
+        let lab = lab();
+        lab.meeting("old", NOON - 86_400_000, Some("TEAM"));
+        lab.meeting("now", NOON, Some("TEAM"));
+        let mut earlier = Draft::from_json_str(DRAFT).unwrap();
+        earlier.date = "2026-11-06".into();
+        earlier.meeting_id = "old".into();
+        fs::write(
+            lab.work("old").join("draft.json"),
+            serde_json::to_vec(&earlier.to_value()).unwrap(),
+        )
+        .unwrap();
+        // The first task of the earlier meeting is done.
+        lab.store
+            .set_task_done("TEAM", "draft:old/i001", true, None, 5)
+            .unwrap();
+        let texts = || -> Vec<String> {
+            prepare_context(&lab.store, &source(), &lab.env(), "now").unwrap();
+            read(&lab.work("now").join(CONTEXT_FILE))["previous_items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|i| i["text"].as_str().unwrap().into())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(texts(), ["Add a second arm"]);
+
+        // The meeting is drafted again: its own ticks move, and the done task of the earlier
+        // meeting stays out of the context.
+        lab.store
+            .set_task_done("TEAM", "draft:now/i001", true, None, 6)
+            .unwrap();
+        lab.store
+            .remap_task_completions(
+                "TEAM",
+                "draft:now/",
+                &[("draft:now/i001".into(), "draft:now/i002".into())],
+            )
+            .unwrap();
+        assert_eq!(texts(), ["Add a second arm"]);
     }
 
     #[test]
@@ -636,6 +988,7 @@ mod tests {
                     matched_participant: None,
                     assigned_participant: None,
                     confirmed: false,
+                    auto_confirmed: false,
                     merged_into: None,
                 }],
             )
@@ -687,6 +1040,7 @@ mod tests {
                     matched_participant: None,
                     assigned_participant: None,
                     confirmed: false,
+                    auto_confirmed: false,
                     merged_into: None,
                 }],
             )
@@ -786,5 +1140,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn cp(id: &str, name: &str) -> CycleParticipant {
+        CycleParticipant {
+            id: id.into(),
+            name: name.into(),
+            github: None,
+            discord: None,
+        }
+    }
+
+    #[test]
+    fn fold_name_strips_polish_diacritics_and_case() {
+        assert_eq!(fold_name("  Łukasz   ŻÓŁĆ "), "lukasz zolc");
+        assert_eq!(fold_name("Zażółć gęślą jaźń"), "zazolc gesla jazn");
+    }
+
+    #[test]
+    fn owner_slug_matches_name_without_diacritics() {
+        let people = [cp("lukasz", "Łukasz Nowak"), cp("jan", "Jan Kowalski")];
+        let slug = owner_slug_in_cycle("p1", "lukasz nowak", Some(None), &people);
+        assert_eq!(slug.as_deref(), Some("lukasz"));
+    }
+
+    #[test]
+    fn owner_slug_prefers_a_valid_link() {
+        let people = [cp("a", "Jan Kowalski"), cp("b", "Piotr Nowak")];
+        let slug = owner_slug_in_cycle("p1", "Jan Kowalski", Some(Some("b")), &people);
+        assert_eq!(slug.as_deref(), Some("b"));
+        // A link to an id that is not in the cycle falls back to the name.
+        let slug = owner_slug_in_cycle("p1", "Jan Kowalski", Some(Some("gone")), &people);
+        assert_eq!(slug.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn owner_slug_requires_membership() {
+        let people = [cp("a", "Jan Kowalski")];
+        assert_eq!(
+            owner_slug_in_cycle("p1", "Jan Kowalski", None, &people),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_slug_is_not_guessed_when_the_name_is_ambiguous() {
+        let people = [cp("a", "Jan Kowalski"), cp("b", "JAN KOWALSKI")];
+        assert_eq!(
+            owner_slug_in_cycle("p1", "jan kowalski", Some(None), &people),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_slug_does_not_match_a_different_person() {
+        let people = [cp("a", "Karolina Nowak")];
+        assert_eq!(
+            owner_slug_in_cycle("p1", "Karol Nowak", Some(None), &people),
+            None
+        );
     }
 }

@@ -52,6 +52,11 @@
           }
         }
       }
+    },
+    "continuations": {
+      "type": "array",
+      "description": "Session-clock offsets (ms) where continuation recordings started",
+      "items": { "type": "integer", "minimum": 0 }
     }
   }
 }

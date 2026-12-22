@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../../backend-context";
+import { ExternalLink } from "../ExternalLink";
 import { HelpPopover } from "../../components/HelpPopover";
 import { errorMessage, useCycles } from "../../hooks";
 import type { CycleListItem, ProcessingSettings, PublishingSecrets } from "../../ipc/types";
 import { validateLlmSettings } from "../../llm";
-import { tokenProblem } from "../../publish";
+import { botTokenProblem, notionTokenProblem, safeHttpsUrl, tokenProblem } from "../../publish";
+import {
+  cloudKeyPage,
+  GITHUB_PERMISSIONS,
+  GITHUB_TOKEN_PAGE,
+  HF_TOKEN_PAGE,
+} from "../../tokenPages";
+import { DiscordInviteBox } from "../DiscordInviteBox";
 import type { EditableTabProps } from "../Settings";
+import { GithubConnect } from "./GithubConnect";
+
+const DISCORD_TOKEN_PAGE = safeHttpsUrl("https://discord.com/developers/applications");
+const NOTION_TOKEN_PAGE = safeHttpsUrl("https://www.notion.so/profile/integrations");
 
 interface CheckResult {
   ok: boolean;
@@ -32,9 +44,13 @@ function SecretCard(props: {
   onTest?: () => Promise<CheckResult>;
   testLabel?: string;
   testDisabledReason?: string;
+  /** The provider page that issues this credential: absent = no button, null = not known yet. */
+  tokenPage?: string | null;
   onDraft?: (label: string, draft: SecretDraft | null) => void;
 }) {
   const { label, isSet } = props;
+  // The provider's name only: the field itself is labelled with the full `label`.
+  const service = label.replace(/ (Token|API Key).*$/, "");
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ text: string; kind: "status" | "error" } | null>(null);
@@ -124,6 +140,26 @@ function SecretCard(props: {
         </p>
       )}
       <div className="actions">
+        {props.tokenPage !== undefined &&
+          (props.tokenPage ? (
+            <ExternalLink
+              className="btn btn-ghost"
+              href={props.tokenPage}
+              aria-label={`Open token page for ${service}`}
+            >
+              Open token page
+            </ExternalLink>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled
+              aria-label={`Open token page for ${service}: not known for this provider`}
+              title="The token page of this provider is not known: open it from the provider's website"
+            >
+              Open token page
+            </button>
+          ))}
         {props.onTest && (
           <button
             type="button"
@@ -164,12 +200,16 @@ function SecretCard(props: {
 /**
  * Connectors settings tab: external account tokens and API keys stored in Windows Credential
  * Manager (GitHub Token, Hugging Face Token, External / Cloud LLM API keys).
- * Discord webhooks and Notion targets are intentionally per-project inside Project Settings.
+ * Discord webhooks and the per-project Notion/Discord targets are configured in Project Settings;
+ * the Discord bot and Notion integration tokens are stored here.
  */
 export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<EditableTabProps> = {}) {
   const backend = useBackend();
   const { cycles, repos } = useCycles();
   const [secrets, setSecrets] = useState<PublishingSecrets | null>(null);
+  // Bumped when the github.com token is stored or cleared in its field (see GithubConnect);
+  // a GitHub Enterprise token does not touch the github.com sign-in.
+  const [githubEpoch, setGithubEpoch] = useState(0);
   const [processing, setProcessing] = useState<ProcessingSettings | null>(null);
   const [extUrl, setExtUrl] = useState("");
   const [extModel, setExtModel] = useState("");
@@ -210,6 +250,9 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
       off?.();
     };
   }, [backend, load]);
+
+  const projectNameOf = (cycleId: string): string =>
+    cycles?.find((c) => c.id === cycleId)?.name ?? "this project";
 
   const cycleForHost = (api: string): CycleListItem | undefined => {
     const validCycles = (cycles ?? []).filter((c) => c.valid);
@@ -325,7 +368,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
             </h3>
             <HelpPopover
               title="GitHub Token & Windows Credential Manager"
-              recommended="Fine-grained personal access token with Contents and Issues read/write"
+              recommended="Connect your account, or a fine-grained token with Administration, Contents and Issues read/write"
             >
               <p>
                 Tokens are written directly to the <strong>Windows Credential Manager</strong> and
@@ -333,9 +376,30 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               </p>
               <p>
                 Required permissions: <strong>Contents (Read &amp; Write)</strong> to push meeting
-                reports and <strong>Issues (Read &amp; Write)</strong> to create and update tasks.
+                reports, <strong>Issues (Read &amp; Write)</strong> to create and update tasks and
+                <strong> Administration (Read &amp; Write)</strong> to create a private repository
+                from the new project wizard.
+              </p>
+              <p>
+                "Connect account" signs in with GitHub in your browser and needs no token. The token
+                field is the fallback.
               </p>
             </HelpPopover>
+          </div>
+          <GithubConnect
+            tokenSet={
+              secrets?.github.some((h) => h.api === "https://api.github.com" && h.tokenSet) ?? false
+            }
+            tokenEpoch={githubEpoch}
+            onChanged={load}
+          />
+          <div className="person-meta github-permissions" data-testid="github-permissions">
+            <p>Or paste a fine-grained token. It needs these repository permissions:</p>
+            <ul>
+              {GITHUB_PERMISSIONS.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
           </div>
           {secrets ? (
             <div className="secret-list">
@@ -351,16 +415,23 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                     placeholder="github_pat_…"
                     help="Used to push reports and manage issues for linked repositories."
                     validate={tokenProblem}
+                    tokenPage={h.api === "https://api.github.com" ? GITHUB_TOKEN_PAGE : undefined}
                     onDraft={onDraft}
                     onStore={(tok) =>
                       backend
                         .setGithubToken(tok, h.api === "https://api.github.com" ? undefined : h.api)
-                        .then(load)
+                        .then(() => {
+                          if (h.api === "https://api.github.com") setGithubEpoch((n) => n + 1);
+                          return load();
+                        })
                     }
                     onClear={() =>
                       backend
                         .clearGithubToken(h.api === "https://api.github.com" ? undefined : h.api)
-                        .then(load)
+                        .then(() => {
+                          if (h.api === "https://api.github.com") setGithubEpoch((n) => n + 1);
+                          return load();
+                        })
                     }
                     onTest={testCycle ? () => backend.testGithubAccess(testCycle.id) : undefined}
                     testLabel="Test access"
@@ -405,6 +476,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               placeholder="hf_…"
               help="Used only during model downloads for gated diarization weights."
               validate={tokenProblem}
+              tokenPage={HF_TOKEN_PAGE}
               onDraft={onDraft}
               onStore={(tok) => backend.setHfToken(tok).then(load)}
               onClear={() => backend.clearHfToken().then(load)}
@@ -443,7 +515,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
           )}
           {processing?.llm && (
             <div className="settings-grid-2col">
-              <div className="llm-group">
+              <div className="settings-subcard">
                 <p className="token-state" style={{ marginTop: 0 }}>
                   External LLM Server
                 </p>
@@ -492,7 +564,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                 />
               </div>
 
-              <div className="llm-group">
+              <div className="settings-subcard">
                 <p className="token-state" style={{ marginTop: 0 }}>
                   Cloud LLM API (per-meeting only)
                 </p>
@@ -533,6 +605,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                   storedText="API key stored"
                   emptyText="No API key stored"
                   isSet={processing.llm.cloudKeySet}
+                  tokenPage={cloudKeyPage(processing.llm.cloud.baseUrl)}
                   placeholder="API key"
                   help="Stored in Windows Credential Manager for per-meeting cloud extraction."
                   onDraft={onDraft}
@@ -547,13 +620,162 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
 
       <div className="panel quiet">
         <div className="panel-body">
+          <div
+            className="field-label-row"
+            style={{ marginBottom: 8, justifyContent: "space-between" }}
+          >
+            <div className="field-label-row">
+              <h3 className="sub-head" style={{ margin: 0 }}>
+                Discord Bot Token
+              </h3>
+              <HelpPopover
+                title="Discord Bot Token"
+                recommended="Switch a project's Discord target to Bot mode in Project Settings, then store the token here"
+              >
+                <p>
+                  Bot tokens are stored in <strong>Windows Credential Manager</strong> under a{" "}
+                  <code>cred:discord-bot/…</code> reference and never written to project files or
+                  shown again.
+                </p>
+                <p>Zero privileged intents are required.</p>
+              </HelpPopover>
+            </div>
+            {DISCORD_TOKEN_PAGE && (
+              <ExternalLink
+                className="btn btn-small btn-ghost"
+                href={DISCORD_TOKEN_PAGE}
+                aria-label="Open Discord token page"
+              >
+                Open token page
+              </ExternalLink>
+            )}
+          </div>
+          {secrets ? (
+            <div className="secret-list">
+              {(() => {
+                const bots = secrets.targets.filter((t) => t.kind === "discord-bot");
+                return bots.length === 0 ? (
+                  <p className="empty">
+                    No project uses a Discord bot. Switch a project&apos;s Discord target to Bot
+                    mode in Project Settings, then store its bot token here.
+                  </p>
+                ) : (
+                  bots.map((t) => (
+                    <SecretCard
+                      key={t.reference}
+                      label={`Bot token for ${t.reference}`}
+                      storedText={t.masked ? `Bot token stored: ${t.masked}` : "Bot token stored"}
+                      emptyText={`No bot token stored (used by project ${projectNameOf(t.cycleId)})`}
+                      isSet={t.set}
+                      placeholder="MTIzNDU2Nzg5MDEyMzQ1Njc4…"
+                      help={`Used by project ${projectNameOf(t.cycleId)}. Checked before it is stored; the token itself is never shown again.`}
+                      validate={botTokenProblem}
+                      onDraft={onDraft}
+                      onStore={(value) => backend.setTargetSecret(t.reference, value).then(load)}
+                      onClear={() => backend.clearTargetSecret(t.reference).then(load)}
+                      onTest={async () => {
+                        const r = await backend.testDiscordBot(t.cycleId);
+                        const detail =
+                          r.missing.length > 0 && !r.message.includes(r.missing[0])
+                            ? ` Missing permissions: ${r.missing.join(", ")}.`
+                            : "";
+                        return { ok: r.ok, message: `${r.message}${detail}` };
+                      }}
+                      testLabel="Test bot"
+                    />
+                  ))
+                );
+              })()}
+              <DiscordInviteBox />
+            </div>
+          ) : (
+            <p className="person-meta">Loading Discord bot targets…</p>
+          )}
+        </div>
+      </div>
+
+      <div className="panel quiet">
+        <div className="panel-body">
+          <div
+            className="field-label-row"
+            style={{ marginBottom: 8, justifyContent: "space-between" }}
+          >
+            <div className="field-label-row">
+              <h3 className="sub-head" style={{ margin: 0 }}>
+                Notion Integration Token
+              </h3>
+              <HelpPopover
+                title="Notion Integration Token"
+                recommended="Internal integration token shared with your Notion tasks database"
+              >
+                <p>
+                  Notion tokens are stored in <strong>Windows Credential Manager</strong> under a{" "}
+                  <code>cred:notion/…</code> reference and never written to project files or shown
+                  again.
+                </p>
+                <p>
+                  Share your Notion database with the integration (<code>… &gt; Connections</code>)
+                  before inspecting or exporting tasks.
+                </p>
+              </HelpPopover>
+            </div>
+            {NOTION_TOKEN_PAGE && (
+              <ExternalLink
+                className="btn btn-small btn-ghost"
+                href={NOTION_TOKEN_PAGE}
+                aria-label="Open Notion token page"
+              >
+                Open token page
+              </ExternalLink>
+            )}
+          </div>
+          {secrets ? (
+            (() => {
+              const notions = secrets.targets.filter((t) => t.kind === "notion");
+              return notions.length === 0 ? (
+                <p className="empty">
+                  No project exports tasks to Notion. Add a Notion target in Project Settings, then
+                  store its integration token here.
+                </p>
+              ) : (
+                <div className="secret-list">
+                  {notions.map((t) => (
+                    <SecretCard
+                      key={t.reference}
+                      label={`Notion token for ${t.reference}`}
+                      storedText={t.masked ? `Token stored: ${t.masked}` : "Token stored"}
+                      emptyText={`No Notion token stored (used by project ${projectNameOf(t.cycleId)})`}
+                      isSet={t.set}
+                      placeholder="ntn_…"
+                      help={`Used by project ${projectNameOf(t.cycleId)}. Share the Notion database with this integration (... > Connections).`}
+                      validate={notionTokenProblem}
+                      onDraft={onDraft}
+                      onStore={(value) => backend.setTargetSecret(t.reference, value).then(load)}
+                      onClear={() => backend.clearTargetSecret(t.reference).then(load)}
+                      onTest={async () => {
+                        const r = await backend.testNotionAccess(t.cycleId);
+                        return { ok: r.ok, message: r.message };
+                      }}
+                      testLabel="Test access"
+                    />
+                  ))}
+                </div>
+              );
+            })()
+          ) : (
+            <p className="person-meta">Loading Notion targets…</p>
+          )}
+        </div>
+      </div>
+
+      <div className="panel quiet">
+        <div className="panel-body">
           <h3 className="sub-head" style={{ marginTop: 0 }}>
-            Discord &amp; Notion targets
+            Discord webhooks
           </h3>
           <p className="notice" style={{ margin: 0 }}>
-            There is no global Discord webhook here. Discord webhooks and Notion database targets
-            are configured per project inside <strong>Project Settings</strong> on the Projects
-            page.
+            There is no global Discord webhook here. Discord webhooks are configured per project
+            inside <strong>Project Settings</strong> on the Projects page.
           </p>
         </div>
       </div>

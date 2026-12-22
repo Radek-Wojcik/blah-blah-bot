@@ -1,5 +1,6 @@
 import type { Backend } from "./ipc/backend";
 import { createMockBackend } from "./ipc/mock";
+import { parseSetupScenario } from "./ipc/mock-setup";
 import { createTauriBackend } from "./ipc/tauri";
 
 /**
@@ -16,6 +17,8 @@ export function selectBackend(search: string = window.location.search): Backend 
   const jobms = params.get("jobms");
   // `overlayfault=blank|black|broken` makes the screenshot overlay receive a bad capture.
   const fault = params.get("overlayfault");
+  // `setup=fresh|ready|no-vision|no-llama|download-fails` starts in a state of the first-run setup.
+  const setup = parseSetupScenario(params.get("setup"));
   // `pairms=N` makes a simulated extension enter the pairing code after N milliseconds.
   const pairms = params.get("pairms");
   // `detectms=N` makes the mock detect a Discord call N milliseconds after start.
@@ -27,10 +30,13 @@ export function selectBackend(search: string = window.location.search): Backend 
   const ghfault = params.get("ghfault");
   return createMockBackend({
     recording: params.get("state") === "recording",
+    silentApp: params.get("silent") === "1",
+    audioWarning: params.get("audiowarning") === "1",
     // `newdraft=1` starts with a newer draft next to the edited one of the demo meeting.
     newDraft: params.get("newdraft") === "1",
     // `net=offline` starts with the network off: publishing waits until it is back.
     offline: params.get("net") === "offline",
+    ...(setup === undefined ? {} : { setup }),
     ...(rate === null ? {} : { clockRate: Number(rate) }),
     ...(jobms === null ? {} : { jobStepMs: Number(jobms) }),
     ...(pairms === null ? {} : { bridgePairMs: Number(pairms) }),

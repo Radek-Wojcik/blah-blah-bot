@@ -140,7 +140,7 @@ describe("token setup (Connectors tab)", () => {
   });
 });
 
-describe("when to publish (Preferences tab)", () => {
+describe("when to publish (When to publish tab)", () => {
   function group(label: string): HTMLElement {
     const g = host.querySelector<HTMLElement>(`[role="radiogroup"][aria-label="${label}"]`);
     if (!g) throw new Error(`no switch ${label}`);
@@ -152,11 +152,28 @@ describe("when to publish (Preferences tab)", () => {
       .map((r) => r.textContent);
   const radio = (g: HTMLElement, name: string) =>
     [...g.querySelectorAll<HTMLElement>('[role="radio"]')].find((r) => r.textContent === name)!;
+  async function expandProjects() {
+    const toggle = host.querySelector<HTMLButtonElement>("button.collapsible-toggle")!;
+    expect(toggle.closest("h4")).not.toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.hasAttribute("aria-controls")).toBe(false);
+    await click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const controlledId = toggle.getAttribute("aria-controls");
+    expect(controlledId).toBeTruthy();
+    expect(document.getElementById(controlledId!)).not.toBeNull();
+  }
 
-  it("shows the rule of each target of each usable project as a switch and says what no rule changes", async () => {
-    await mount(createMockBackend({ clockRate: 0 }), "preferences");
+  it("keeps per-project publishing list collapsed by default and shows switches after expanding", async () => {
+    await mount(createMockBackend({ clockRate: 0 }), "publishing");
     expect(host.textContent).toContain("When to publish");
     expect(host.textContent).toContain("never written back automatically");
+    expect(
+      host.querySelector(
+        '[role="radiogroup"][aria-label="GitHub, project Nomad rover publishing rule"]',
+      ),
+    ).toBeNull();
+    await expandProjects();
     const github = group("GitHub, project Nomad rover publishing rule");
     expect([...github.querySelectorAll('[role="radio"]')].map((r) => r.textContent)).toEqual([
       "Off",
@@ -170,7 +187,8 @@ describe("when to publish (Preferences tab)", () => {
   it("saves a change at once through the rule command and warns under Automatic", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     const set = vi.spyOn(backend, "setTargetRule");
-    await mount(backend, "preferences");
+    await mount(backend, "publishing");
+    await expandProjects();
     const github = () => group("GitHub, project Nomad rover publishing rule");
     const warning = () => host.querySelector(".target-rule-warn")?.textContent ?? null;
     // Every rule is explained, whichever is chosen; the warning only comes with Automatic.
@@ -189,7 +207,8 @@ describe("when to publish (Preferences tab)", () => {
 
   it("moves with the arrow keys like a radio group", async () => {
     const backend = createMockBackend({ clockRate: 0 });
-    await mount(backend, "preferences");
+    await mount(backend, "publishing");
+    await expandProjects();
     const github = () => group("GitHub, project Nomad rover publishing rule");
     await act(async () => {
       radio(github(), "On approval").dispatchEvent(
@@ -210,10 +229,59 @@ describe("when to publish (Preferences tab)", () => {
     expect(checked(github())).toEqual(["Off"]);
   });
 
+  it("explains that the rules are global defaults and shows the global rules as switches", async () => {
+    await mount(createMockBackend({ clockRate: 0 }), "publishing");
+    expect(host.textContent).toContain("This is the default for every project");
+    expect(host.textContent).toContain("Use global setting");
+    const global = group("GitHub, all projects publishing rule");
+    expect(checked(global)).toEqual(["On approval"]);
+    expect(checked(group("Notion, all projects publishing rule"))).toEqual(["On approval"]);
+  });
+
+  it("a global change is saved at once and moves every project that follows it", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const set = vi.spyOn(backend, "setGlobalPublishRule");
+    await mount(backend, "publishing");
+    await expandProjects();
+    await click(radio(group("GitHub, all projects publishing rule"), "Automatic"));
+    expect(set).toHaveBeenCalledWith("github", "auto");
+    expect((await backend.getSettings()).publishRules?.github).toBe("auto");
+    // Nomad follows the global GitHub rule: its switch shows the new rule, marked as global.
+    const project = group("GitHub, project Nomad rover publishing rule");
+    expect(checked(project)).toEqual(["Automatic"]);
+    expect(host.textContent).toContain("Use global setting (currently: Automatic)");
+    // Its Discord rule is its own, so the global Discord rule does not move it.
+    await click(radio(group("Discord, all projects publishing rule"), "Off"));
+    expect(checked(group("Discord, project Nomad rover publishing rule"))).toEqual(["On approval"]);
+  });
+
+  it("a project overrides the global rule and can go back to it", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const set = vi.spyOn(backend, "setTargetRule");
+    await mount(backend, "publishing");
+    await expandProjects();
+    const box = (name: string) =>
+      host.querySelector<HTMLInputElement>(`input[aria-label="${name}: use global setting"]`)!;
+    const github = () => group("GitHub, project Nomad rover publishing rule");
+    expect(box("GitHub, project Nomad rover").checked).toBe(true);
+    await click(radio(github(), "Off"));
+    expect(set).toHaveBeenLastCalledWith("NOMAD", "github", "off");
+    expect(box("GitHub, project Nomad rover").checked).toBe(false);
+    expect(host.textContent).toContain("set for this project only");
+    // Discord of this project has its own rule from the start.
+    expect(box("Discord, project Nomad rover").checked).toBe(false);
+    await click(box("GitHub, project Nomad rover"));
+    expect(set).toHaveBeenLastCalledWith("NOMAD", "github", null);
+    expect(box("GitHub, project Nomad rover").checked).toBe(true);
+    expect(checked(github())).toEqual(["On approval"]);
+    expect((await backend.getCycle("NOMAD")).cycle.targets.github?.publish).toBeUndefined();
+  });
+
   it("offers no Discord switch for a project without a Discord target", async () => {
     const backend = createMockBackend({ clockRate: 0 });
     await backend.createCycle("PLAIN", "Plain project");
-    await mount(backend, "preferences");
+    await mount(backend, "publishing");
+    await expandProjects();
     expect(
       host.querySelector('[aria-label="Discord, project Plain project publishing rule"]'),
     ).toBeNull();

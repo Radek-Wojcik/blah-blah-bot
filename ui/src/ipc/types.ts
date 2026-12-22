@@ -16,8 +16,24 @@ export interface MeetingSummary {
   shortTitle?: string | null;
   /** Published report URL when the meeting has been published. */
   reportUrl?: string | null;
+  /** The draft is read-only (published, or operations are queued in the outbox). */
+  publishLocked?: boolean;
+  /** True when the project publishes in Automatic mode and some speakers are not confirmed. */
+  speakersConfirmationNeeded?: boolean;
+  /** Proposed status changes of the draft that were neither approved nor rejected. */
+  undecidedStatusChanges?: number;
   /** Project/cycle ID associated with this meeting, or null when standalone. */
   cycleId?: string | null;
+  /** Post-recording warning when an application track yielded almost no speech. */
+  audioWarning?: string | null;
+  /** True when an already-processed meeting received a continuation recording and needs reprocessing. */
+  needsReprocess?: boolean;
+  /** True when this meeting is the newest meeting in its project (eligible for continuation). */
+  isLatestInProject?: boolean;
+  /** True when `work/draft.json` exists for this meeting. */
+  hasDraft?: boolean;
+  /** True when "Don't create tasks" is enabled for this recording. */
+  skipTasks?: boolean;
 }
 
 export interface TrackInfo {
@@ -40,11 +56,11 @@ export interface MeetingDetails {
 
 export type MeetingDetail = MeetingDetails;
 
-export type SourceKind = "microphone" | "application" | "browser_tab" | "browser";
+export type SourceKind = "microphone" | "application" | "browser_tab" | "browser" | "system";
 
 /**
  * A source that can be recorded: a microphone, an application with an audio session, a browser
- * tab the extension has captured, or the whole browser.
+ * tab the extension has captured, the whole browser, or system audio loopback.
  */
 export interface SourceInfo {
   id: string;
@@ -52,6 +68,8 @@ export interface SourceInfo {
   label: string;
   /** True while the application is producing sound. */
   active: boolean;
+  /** True for recognized meeting applications and browsers. */
+  meetingApp?: boolean;
   /** Why the source is on offer, for the whole browser (the fallback for single tabs). */
   hint?: string;
   /** The browser tab group of a tab, for example `Group 1`. */
@@ -71,6 +89,8 @@ export interface ActiveSource {
   offsetMs: number;
   /** Peak level of the last interval, 0 to 1. */
   level: number;
+  /** True when an application source has been silent for too long while another source has signal. */
+  silentWarning?: boolean;
   /** Human-readable reason when the status is `ended` or `error`. */
   detail?: string;
 }
@@ -83,19 +103,33 @@ export interface RecordingState {
   elapsedMs: number;
   sources: ActiveSource[];
   screenshotCount: number;
+  continuing?: boolean;
+  cycleId?: string | null;
+  projectName?: string | null;
 }
 
-/** Live 12-bar audio energy levels emitted while recording. */
+/** Live 12-bar audio energy levels emitted while recording (dB-normalized 0..1). */
 export interface RecordingLevels {
   peak: number;
   rms: number;
   bars: number[];
+  /** Latched peak-hold marker level (0..1). */
+  peakHold?: number;
 }
+
+/** Why a configured global hotkey is not active (taken by another application, or invalid). */
+export interface HotkeyStatus {
+  recordError: string | null;
+  screenshotError: string | null;
+}
+
+export type MouseButtonsMode = "normal" | "swapped" | "off";
 
 export interface Settings {
   recordingsDir: string;
   recordHotkey: string;
   screenshotHotkey: string;
+  mouseButtons?: MouseButtonsMode;
   localSaveEnabled?: boolean;
   localSaveDir?: string;
   lastSourceKeys?: string[];
@@ -110,6 +144,14 @@ export interface Settings {
   bridge?: BridgeSettings;
   /** Meeting detection. Read-only for the settings screen: it changes through `saveDetectionSettings`. */
   detection?: DetectionSettings;
+  /** The global "When to publish" rules. Read-only here: they change through `setGlobalPublishRule`. */
+  publishRules?: GlobalPublishRules;
+  /** Cosine similarity threshold (0.50..=1.00) for auto-approving speaker recognition matches. */
+  speakerRecognitionThreshold?: number;
+  /** Maximum voice samples kept per person (3..=5, default 5). */
+  voiceSamplesPerPerson?: number;
+  /** Custom display order of projects (cycle ids) in the Projects tab. */
+  projectOrder?: string[];
 }
 
 export type GeneralSettings = Settings;
@@ -222,6 +264,8 @@ export interface BridgeStatus {
 }
 
 export type IpcErrorCode =
+  /** The Inbox project refuses the change (deleting it, publishing integrations). */
+  | "inbox"
   | "already_recording"
   | "not_recording"
   | "source_not_found"
@@ -230,7 +274,13 @@ export type IpcErrorCode =
   | "not_ready"
   | "already_queued"
   | "job_running"
+  | "processing_active"
+  | "no_recording"
+  | "not_latest"
+  | "already_published"
+  | "needs_recovery"
   | "invalid"
+  | "cancelled"
   | "not_found"
   | "duplicate"
   | "io"
@@ -238,11 +288,16 @@ export type IpcErrorCode =
   | "busy"
   | "invalid_state"
   | "secrets"
+  /** GitHub sign-in (device flow): no client id in this build. */
+  | "not_configured"
+  /** GitHub refused or could not be reached during the sign-in. */
+  | "github"
   /** The desktop capture of the screenshot overlay is black or fully transparent. */
   | "blank_capture"
   // Stage 4: cycles, report modes, language-model backends and drafts.
   /** A recording needs a valid cycle and report mode (also for a bad template or type). */
   | "report_mode_required"
+  | "speakers_unconfirmed"
   | "cycle_invalid"
   | "git_unavailable"
   | "git_failed"
@@ -257,15 +312,26 @@ export type IpcErrorCode =
   // Stage 5: publishing.
   /** The draft is read-only: operations for the meeting are in the outbox. */
   | "published"
+  /** An outbox operation of the meeting is currently running (sending). */
+  | "publishing_now"
+  /** An update group is already running for this meeting. */
+  | "update_in_progress"
+  /** The initial publication of this meeting is still running or queued. */
+  | "publication_in_progress"
   /** The repository is public (or its visibility is unknown) and the user has not confirmed it. */
   | "public_repo_unconfirmed"
-  | "discord_webhook_missing"
   | "nothing_to_publish"
   /** A newer draft waits for a decision. */
   | "new_draft_pending"
   /** The value is not a Discord webhook; the message never repeats it. */
   | "invalid_webhook"
-  /** The cycle has no such target (a Discord target needs a webhook reference). */
+  /** The value does not have the shape of a Discord bot token; the message never repeats it. */
+  | "invalid_bot_token"
+  /** The value does not have the shape of a Notion integration token; never repeated. */
+  | "invalid_notion_token"
+  | "discord_bot_token_missing"
+  | "notion_token_missing"
+  /** The cycle has no such target (a Discord target needs a webhook or a bot, Notion a token). */
   | "no_target"
   /** A correction needs a published (locked) meeting. */
   | "not_published"
@@ -275,7 +341,10 @@ export type IpcErrorCode =
   | "correction_queued"
   // Stage 6: the browser extension bridge.
   /** Pairing needs the bridge to be enabled and listening. */
-  | "bridge_off";
+  | "bridge_off"
+  // Stage 8: a piece of the setup is missing (the codes of `SetupErrorCode`).
+  | SetupErrorCode
+  | "setup_incomplete";
 
 export interface IpcError {
   code: IpcErrorCode;
@@ -292,6 +361,15 @@ export interface StartRecordingRequest {
   report?: ReportChoice;
   /** For the widget: when `report` is absent use the last one (still checked by the backend). */
   useLastReport?: boolean;
+  /** When true, tasks are not created or processed for this recording. */
+  skipTasks?: boolean;
+}
+
+export interface ContinueRecordingRequest {
+  meetingId: string;
+  sourceIds: string[];
+  /** Must be true to safely abort an actively processing job for this meeting. */
+  abortProcessing?: boolean;
 }
 
 /** A selection as fractions (0 to 1) of the frozen screenshot shown in the overlay. */
@@ -310,12 +388,12 @@ export type StageName =
   | "merge"
   | "speaker_id"
   | "clips"
-  | "audio_cleanup"
   | "vision"
   | "extract"
-  | "reduce";
+  | "reduce"
+  | "audio_cleanup";
 export type StageStatus = "pending" | "running" | "done" | "failed";
-export type JobState = "queued" | "waiting" | "running" | "failed" | "done";
+export type JobState = "queued" | "waiting" | "running" | "paused" | "failed" | "done";
 
 export interface StageView {
   stage: StageName;
@@ -332,17 +410,23 @@ export interface StageView {
 export interface JobView {
   meetingId: string;
   title: string;
+  /** Display name of the meeting's project, when the meeting belongs to one. */
+  projectName?: string | null;
   state: JobState;
   /** Overall progress, 0 to 1. */
   progress: number;
   /** Human-readable reason while the state is `waiting`. */
   waitingReason: string | null;
+  /** 1-based position in the serial queue for active unscheduled jobs (1 = head). */
+  queuePosition?: number | null;
   /** In execution order. */
   stages: StageView[];
   /** Optional future timestamp (Unix ms) when this job is scheduled to run. */
   scheduledUnixMs?: number | null;
   /** Estimated remaining seconds for the active job. */
   etaSeconds?: number | null;
+  /** Completion timestamp (Unix ms) when the job is `done`. */
+  finishedUnixMs?: number | null;
 }
 
 export interface QueueGpuOverride {
@@ -402,6 +486,8 @@ export interface TranscriptData {
   speakers: TranscriptSpeaker[];
   segments: TranscriptSegment[];
   screenshots: ScreenshotDescription[];
+  /** Session-clock offsets (ms) where continuation recordings started. */
+  continuations?: number[];
 }
 
 /** `text: null` restores the recognized text. */
@@ -411,11 +497,21 @@ export interface SegmentEdit {
 }
 
 export type ProcessAfterRecording = "ask" | "now" | "later";
+
+export interface AutoProcessFailedEvent {
+  meetingId: string;
+  code: string;
+  message: string;
+}
+/**
+ * What happens to the source audio after a meeting was processed. `keepDays` is only read from
+ * settings that an older version saved; the backend treats it as `keep` and it is never written.
+ */
 export type RetentionMode = "keep" | "delete" | "keepDays";
 
 export interface ProcessingSettings {
   processAfterRecording: ProcessAfterRecording;
-  audioRetention: { mode: RetentionMode; days: number };
+  audioRetention: { mode: RetentionMode };
   gpuIdleSeconds: number;
   gpuMaxUtilPercent: number;
   uvPath: string;
@@ -434,18 +530,27 @@ export interface ProcessingSettings {
   clipMaxDays: number;
   /** Language-model backend settings (always present from the backend). */
   llm?: LlmSettings;
+  /** Describe screenshots with the vision model. Off: that stage is skipped. */
+  describeScreenshots: boolean;
+  /** The user chose to go without reports, so no language model is needed. */
+  skipReports: boolean;
+  /** The first-run setup was completed. A settings save never changes it: use `setFirstRunDone`. */
+  firstRunDone: boolean;
   /** Path to a local vision GGUF model for screenshot descriptions. */
   visionModelPath?: string;
   /** Skip vision model analysis and keep captured screenshots on disk only. */
   skipScreenshotAnalysis?: boolean;
 }
 
-export type ModelKey = "whisper-turbo" | "whisper-large-v3" | "diarization" | "vision";
+export type ModelKey = "whisper-turbo" | "diarization" | "vision";
+
+export type ModelCacheStatus = "ready" | "older" | "missing";
 
 export interface ModelStatus {
   key: ModelKey;
   label: string;
   cached: boolean;
+  status?: ModelCacheStatus;
   gated: boolean;
   sizeMb: number | null;
 }
@@ -454,6 +559,102 @@ export interface ModelsProgress {
   key: string;
   fraction: number;
   message: string;
+}
+
+// ---------- Setup readiness (first run) ----------
+
+export type SetupItemState = "ok" | "missing" | "invalid" | "skipped" | "working";
+
+/**
+ * Codes of the items, and of the `IpcError` that `processMeeting` rejects with while a piece of
+ * the setup is missing (the message then holds the problem and the fix).
+ */
+export type SetupErrorCode =
+  | "setup_worker_env"
+  /** On an `ok` environment item: it works, but should be updated. */
+  | "setup_env_outdated"
+  | "setup_model_missing"
+  | "setup_hf_token"
+  | "setup_llama_server"
+  | "setup_llm_model"
+  | "setup_vision";
+
+/**
+ * Keys: `workerEnv`, `model:whisper-turbo`, `model:diarization`, `hfToken`, `llamaServer`,
+ * `llmModel`, `vision`.
+ */
+export interface SetupItem {
+  key: string;
+  state: SetupItemState;
+  /** A stable code of a problem; `ok` and `skipped` items have none. */
+  code?: SetupErrorCode;
+  message: string;
+  fixHint?: string;
+}
+
+export interface SetupStatus {
+  /** Every item is `ok` or `skipped`. */
+  ready: boolean;
+  firstRunDone: boolean;
+  items: SetupItem[];
+  /** `llama-server` programs found on this machine, the configured one first. */
+  llamaCandidates: string[];
+  /** One-time notice when a legacy Roaming `worker-venv` folder still exists on disk. */
+  legacyVenvNotice?: string;
+}
+
+export interface GgufFile {
+  path: string;
+  /** Bytes. */
+  size: number;
+  /** `vision` and `mmproj` belong to screenshot analysis, not the text-only language model picker. */
+  kind: "llm" | "vision" | "mmproj";
+}
+
+/** Event `model-scan-progress` emitted while scanning local drives or a chosen folder for models. */
+export interface ModelScanProgress {
+  currentDir: string;
+  foundCount: number;
+  scannedCount: number;
+  /** Set when the scan stopped early due to a time, entry, or result limit. */
+  limitReached?: string | null;
+}
+
+export type SetupPathKind = "uv" | "llamaServer" | "llmModel" | "workerDir" | "modelsDir";
+
+export interface SetupPathCheck {
+  ok: boolean;
+  /** `path_empty`, `path_not_absolute`, `path_network`, `path_not_found`, `path_not_file`, `path_not_dir` or `path_wrong_kind`. */
+  code: string | null;
+  message: string | null;
+}
+
+export type SetupTask = "uv-sync" | "llama-server" | "language-model" | "speech-models";
+
+export type SetupPhase = "started" | "progress" | "verifying" | "done" | "failed" | "cancelled";
+
+/** Stage of the environment set-up reported by the `uv-sync` task. */
+export type SetupStage =
+  "python" | "planning" | "downloading" | "installing" | "verifying" | "retrying";
+
+/**
+ * Event `setup-progress` emitted while a first-run setup task runs. The structured fields are set
+ * by the `uv-sync` task; other tasks and older events leave them out or `null`.
+ */
+export interface SetupProgress {
+  task: SetupTask;
+  phase: SetupPhase;
+  downloadedBytes: number | null;
+  totalBytes: number | null;
+  elapsedSecs: number;
+  message: string;
+  stage?: SetupStage | null;
+  /** Real completion 0..100, `null` while it is not known. */
+  percent?: number | null;
+  itemsDone?: number | null;
+  itemsTotal?: number | null;
+  /** Item currently in focus, for example a large package. */
+  detail?: string | null;
 }
 
 // ---------- Stage 3: speakers and voice profiles ----------
@@ -478,8 +679,13 @@ export interface VoiceView {
   decision: VoiceDecision;
   /** Cosine similarity of the match, 0 to 1. */
   score?: number | null;
+  /** The person the matcher found, even after the user named the voice after somebody else. */
+  matchedParticipantId?: string | null;
   suggestedParticipantId?: string | null;
+  suggestedParticipantName?: string | null;
+  suggestedFromProjects?: string[];
   assignedParticipantId?: string | null;
+  assignedParticipantName?: string | null;
   /** True once the user decided (or accepted the automatic match). */
   confirmed: boolean;
   /** The voice this one was declared to be the same person as. */
@@ -502,6 +708,7 @@ export interface ParticipantView {
 
 export interface VoicesData {
   meetingId: string;
+  cycleId?: string | null;
   voices: VoiceView[];
   participants: ParticipantView[];
   allConfirmed: boolean;
@@ -510,8 +717,29 @@ export interface VoicesData {
 // ---------- Stage 4: cycles, report modes, language-model backends, drafts ----------
 
 export type ReportMode = "fixed" | "template" | "auto" | "by-type";
+
+/** How much detail the reports of a project have. */
+export type DetailLevel = "short" | "standard" | "detailed";
 export type LanguageSetting = "auto" | "pl" | "en";
 export type PublishMode = "auto" | "on-approval" | "off";
+
+/** The global "When to publish" rules: what each target does in a project without its own rule. */
+export type GlobalPublishRules = Record<"github" | "discord" | "notion", PublishMode>;
+
+/** Where the rule in force comes from: the project's own `publish`, or the global setting. */
+export type RuleSource = "project" | "global";
+
+/** The rule in force for one target of a saved project (resolved by the backend). */
+export interface EffectivePublishRule {
+  target: "github" | "discord" | "notion";
+  /** The project's own rule; null when it uses the global setting. */
+  project: PublishMode | null;
+  /** The global rule for this target. */
+  global: PublishMode;
+  /** The rule in force. */
+  mode: PublishMode;
+  source: RuleSource;
+}
 export type RepoKind = "local" | "clone";
 export type LlmKind = "managed" | "external" | "cloud";
 
@@ -543,6 +771,8 @@ export interface CycleRepoView extends CycleRepoSetting {
   /** The last attempt to update the clone failed, so what is shown may be stale. */
   offline: boolean;
   lastError: string | null;
+  /** A side effect of the last change that did not work out (the change itself is saved). */
+  warning?: string | null;
 }
 
 export type PullOutcome = "updated" | "upToDate" | "noRemote" | "failed";
@@ -586,22 +816,88 @@ export interface CycleListItem {
   offline: boolean;
 }
 
+/** The Discord user or role a participant is mentioned as: exactly one of the two. */
+export interface DiscordRef {
+  userId?: string;
+  roleId?: string;
+}
+
 export interface CycleParticipant {
   id: string;
   name: string;
   github?: string;
-  discord?: { userId?: string; roleId?: string };
+  discord?: DiscordRef;
+}
+
+/** `targets.discord.bot`: a bot that posts and opens a thread per meeting. */
+export interface DiscordBotTarget {
+  /** A `cred:` reference to the bot token, never the token. */
+  token: string;
+  /** The server id (digits, kept as text). */
+  guild: string;
+  /** The text or announcement channel id (digits, kept as text). */
+  channel: string;
+  /** One thread per meeting under the summary. Default true. */
+  thread: boolean;
+  /** Edit the summary when a correction is published. Default true. */
+  editOnCorrection: boolean;
+}
+
+/** The names of the Notion properties the task fields go to. */
+export interface NotionProperties {
+  /** Type `title`. Default "Name". */
+  title: string;
+  /** Type `rich_text`, holds the idempotency key. Default "BBB key". */
+  key: string;
+  assignee?: string;
+  due?: string;
+  status?: string;
+  /** The status a new page gets; required when `status` is set. */
+  statusValue?: string;
+  meeting?: string;
+  cycle?: string;
 }
 
 export interface CycleTargets {
   /** `issues` (default true): create issues for tasks and write back status changes. */
-  github?: { path: string; publish: PublishMode; issues?: boolean } | null;
-  /** `webhook` is a `cred:` reference, never a URL. */
-  discord?: { webhook: string; publish: PublishMode; template?: string } | null;
-  notion?: { database: string; publish: PublishMode } | null;
+  github?: { path: string; publish?: PublishMode; issues?: boolean } | null;
+  /** Exactly one of `webhook` and `bot`. `webhook` is a `cred:` reference, never a URL. */
+  discord?: {
+    webhook?: string;
+    bot?: DiscordBotTarget;
+    /** Absent: the project uses the global rule of the preferences. */
+    publish?: PublishMode;
+    template?: string;
+  } | null;
+  notion?: {
+    /** A `cred:` reference to the integration token, never the token. */
+    token: string;
+    /** The database id (32 hex digits, dashes allowed). Not a secret. */
+    database: string;
+    /** Needed when the database has more than one data source. */
+    dataSource?: string;
+    /** Absent: the project uses the global rule of the preferences. */
+    publish?: PublishMode;
+    properties: NotionProperties;
+  } | null;
 }
 
 /** `cycle.yaml` as the editor sees it. */
+export interface StyleSectionDto {
+  id: string;
+  title: string;
+  description?: string | null;
+  manual?: boolean;
+  renderEmpty?: boolean;
+}
+
+export interface ProjectStyleDto {
+  /** Optional like in the file schema; an older or hand-edited file may leave it out or null. */
+  sections?: StyleSectionDto[] | null;
+  itemStyle?: string | null;
+  learnedFrom?: string[] | null;
+}
+
 export interface CycleDto {
   id: string;
   name: string;
@@ -614,6 +910,14 @@ export interface CycleDto {
     instruction: string;
     /** Meeting type to template name. */
     byType: Record<string, string>;
+    /** Whether Auto mode applies the learned project style (default true). */
+    followStyle?: boolean;
+    /** Learned report structure of the project, or null/undefined when empty or reset. */
+    style?: ProjectStyleDto | null;
+    /** Set by "Reset style" so that saving clears the stored style (it is otherwise kept). */
+    resetStyle?: boolean;
+    /** Report detail level (default "standard" when absent). */
+    detailLevel?: DetailLevel;
   };
   targets: CycleTargets;
 }
@@ -683,6 +987,7 @@ export interface ReportChoice {
   /** For `by-type` mode; must be one of the cycle's meeting types. */
   meetingType?: string | null;
   outputLanguage?: LanguageSetting | null;
+  detailLevel?: DetailLevel | null;
 }
 
 export interface ReportDefaults {
@@ -691,6 +996,7 @@ export interface ReportDefaults {
   defaultTemplate: string;
   defaultMeetingType: string | null;
   outputLanguage: LanguageSetting;
+  detailLevel?: DetailLevel;
   templates: TemplateSummary[];
   meetingTypes: { name: string; template: string }[];
   /** The last choice, when it was made for this cycle. */
@@ -772,8 +1078,14 @@ export interface DraftItem {
   id: string;
   type: ItemType;
   text: string;
-  /** A participant id of the cycle. */
+  /** Primary participant id of the cycle (backward compatible). */
   assignee: string | null;
+  /** All assigned participant ids when multiple people are assigned. */
+  assignees?: string[];
+  /** When true, the item is assigned to everyone in the project. */
+  assignEveryone?: boolean;
+  /** Spoken name of a named person not in the cycle's participants. */
+  assigneeName: string | null;
   /** `YYYY-MM-DD`. */
   due: string | null;
   certainty: { assignee: CertaintyLevel; due: CertaintyLevel };
@@ -841,14 +1153,20 @@ export interface DraftView {
   transcriptPresent: boolean;
   /** Set when the template could not be used and the built-in layout was rendered instead. */
   reportWarning: string | null;
-  /** The draft is read-only: the meeting is published or operations for it are queued. */
+  /** `reportMarkdown` is the text edited by hand: it no longer follows the items until reset. */
+  reportEdited: boolean;
+  /** The draft is read-only right now because an outbox operation of the meeting is running. */
   locked: boolean;
+  /** The meeting has been published (or is currently being published). */
+  published?: boolean;
 }
 
 /** Absent fields stay as they are; `null` clears `assignee` and `due`. */
 export interface DraftItemPatch {
   text?: string;
   assignee?: string | null;
+  assignees?: string[];
+  assignEveryone?: boolean;
   due?: string | null;
 }
 
@@ -856,16 +1174,21 @@ export interface NewDraftItem {
   type: ItemType;
   text: string;
   assignee?: string | null;
+  assignees?: string[];
+  assignEveryone?: boolean;
   due?: string | null;
   section?: string | null;
 }
 
 /** `markdown`: GitHub (task checkboxes). `chat`: Discord and Notion (plain bullets). */
-export type RenderVariant = "markdown" | "chat";
+export type RenderVariant = "markdown" | "chat" | "neutral";
 
 // ---------- Stage 6: the briefing ----------
 
-/** A task of the briefing. `source` tells whether it is an issue or a task of a meeting report. */
+/**
+ * A task of the briefing. `source` tells whether it is an issue, a task of a published meeting
+ * report or a task of a draft that is not published yet (id `draft:<meeting id>/<item id>`).
+ */
 export interface BriefingTask {
   id: string;
   text: string;
@@ -873,12 +1196,21 @@ export interface BriefingTask {
   due: string | null;
   /** The due date is before `today` of the briefing. */
   overdue: boolean;
-  source: "issue" | "meeting";
+  source: "issue" | "meeting" | "draft";
   /** The issue number, of an issue or of the one a meeting task points to. */
   issue: number | null;
   url: string | null;
   /** The folder of the meeting a task was raised in. */
   meeting: string | null;
+  /** Date (`YYYY-MM-DD`) of the meeting whose approved status proposal closed this task. */
+  closedByMeeting?: string | null;
+  /** Other keys a local tick of this task may be stored under; absent when there are none. */
+  keys?: string[];
+  /**
+   * Done before the newest processed meeting of the project. Still done (the state is kept), but
+   * not listed as recently done; absent when false.
+   */
+  archived?: boolean;
 }
 
 export type BriefingGroupKind = "participant" | "other" | "unassigned";
@@ -931,14 +1263,20 @@ export interface GithubHost {
   tokenSet: boolean;
 }
 
-/** A secret a cycle file refers to as `cred:name` (a Discord webhook). */
+/**
+ * A secret a cycle file refers to as `cred:name`: a Discord webhook (`discord`), a Discord bot
+ * token (`discord-bot`) or a Notion integration token (`notion`).
+ */
 export interface TargetSecret {
   reference: string;
   /** The cycle that uses it. */
   cycleId: string;
-  kind: "discord";
+  kind: "discord" | "discord-bot" | "notion";
   set: boolean;
-  /** The host and the ends of the webhook id, never the address. */
+  /**
+   * A form that is safe to show, never the secret: the host and the ends of the webhook id,
+   * `bot <first four characters>...` for a bot token, `ntn_...<last four>` for a Notion token.
+   */
   masked: string | null;
 }
 
@@ -946,6 +1284,29 @@ export interface PublishingSecrets {
   github: GithubHost[];
   targets: TargetSecret[];
 }
+
+/** Whether "Connect account" (the GitHub device flow) is available in this build. */
+export interface GithubConnectStatus {
+  configured: boolean;
+}
+
+/** What to show while the person approves in the browser. The device code stays in the backend. */
+export interface GithubDeviceStart {
+  userCode: string;
+  verificationUri: string;
+  /** Seconds between polls. */
+  interval: number;
+  /** Seconds until the code stops working. */
+  expiresIn: number;
+}
+
+/** One poll of the connection in progress. No token is ever part of it. */
+export type GithubDevicePoll =
+  | { state: "pending" }
+  | { state: "slowDown"; interval: number }
+  | { state: "denied" }
+  | { state: "expired" }
+  | { state: "connected"; login: string | null };
 
 /** An expected failure is a result with a message, not an error. */
 export interface GithubAccess {
@@ -966,14 +1327,20 @@ export interface WebhookCheck {
   name: string | null;
 }
 
-export type PublishTargetName = "github" | "discord";
+export type PublishTargetName = "github" | "discord" | "notion";
 
 export interface PublishTargetView {
   target: PublishTargetName;
-  /** The rule of the cycle; null when the cycle has no such target. */
+  /** The rule in force for the cycle; null when the cycle has no such target. */
   mode: PublishMode | null;
+  /** Where `mode` comes from: the project's own rule or the global setting. */
+  source: RuleSource;
+  /** The global rule for this target (what `mode` is while the project follows it). */
+  global: PublishMode;
   /** An explicit publication may use it. */
   available: boolean;
+  /** Whether the target has the required configuration (remote/repo, webhook/channel, database). */
+  configured?: boolean;
 }
 
 export interface PlannedIssue {
@@ -981,6 +1348,14 @@ export interface PlannedIssue {
   title: string;
   assignee: string | null;
   due: string | null;
+}
+
+/** One task that exporting to Notion creates a page for, or updates when it is already there. */
+export interface PlannedNotionPage {
+  itemId: string;
+  title: string;
+  /** The page of an earlier export, when there is one. */
+  existingUrl: string | null;
 }
 
 export interface PlannedStatus {
@@ -1041,15 +1416,23 @@ export interface PlanSummary {
    */
   topics?: TopicsPlan | null;
   discord: boolean;
+  /** How the message is sent; null when Discord is not part of the plan. */
+  discordMode: "webhook" | "bot" | null;
+  /** Bot mode: the rest of the message goes into a thread under the summary. */
+  discordThread: boolean;
+  /** The tasks exported to Notion, one page each. */
+  notion: PlannedNotionPage[];
   /** Status changes that were not approved: they are not written back. */
   proposalsPending: number;
 }
 
 export type PlanBlockCode =
   | "public_repo_unconfirmed"
-  | "discord_webhook_missing"
+  | "discord_bot_token_missing"
+  | "notion_token_missing"
   | "nothing_to_publish"
-  | "not_in_repository";
+  | "not_in_repository"
+  | "speakers_unconfirmed";
 
 export interface PlanBlock {
   code: PlanBlockCode;
@@ -1069,14 +1452,16 @@ export interface RepoPublishInfo {
   confirmed: boolean;
 }
 
-export type OpTarget = "github" | "issues" | "discord";
+export type OpTarget = "github" | "issues" | "discord" | "notion";
 export type OpKind =
   | "commit_meeting"
   | "create_issue"
   | "set_issue_state"
   | "post_discord"
   | "commit_correction"
-  | "comment_correction";
+  | "comment_correction"
+  | "export_notion"
+  | "edit_discord";
 export type OpState = "queued" | "running" | "done" | "failed" | "cancelled";
 
 /** One operation of the outbox. `result` is what the operation reported, as JSON. */
@@ -1139,10 +1524,33 @@ export interface OpResult {
   file?: string;
   /** A correction: the path of the file in the repository. */
   path?: string;
+  /** A meeting update: what happened to `meeting.json` of the meeting folder. */
+  meeting_json?: "updated" | "unchanged" | "kept_foreign" | "missing";
   /** A correction comment: false when an earlier attempt had posted it. */
   commented?: boolean;
-  /** A correction comment that was left out, and why. */
+  /** A correction comment or a Discord edit that was left out, and why. */
   skipped?: string;
+  /** A Notion export: the page, and what happened to it (one of the three is true). */
+  page_id?: string;
+  created?: boolean;
+  updated?: boolean;
+  /** The page was trashed by a person: it is left alone and not made again. */
+  removed?: boolean;
+  /** More than one page had the task's key: the oldest was used and none was deleted. */
+  duplicates?: number;
+  /** A Discord post: where it went. In bot mode `message_ids` has every message sent. */
+  channel_id?: string;
+  message_ids?: string[];
+  /** Bot mode: the thread opened under the summary, when the cycle asks for one. */
+  thread_id?: string | null;
+  /** A Discord edit: the summary was edited, and the reply was posted in the thread. */
+  edited?: boolean;
+  replied?: boolean;
+  /** A Discord update: total messages posted and destination. */
+  messages?: number;
+  dest?: string;
+  deleted?: boolean;
+  summary_chunks?: number;
 }
 
 export interface OutboxState {
@@ -1152,19 +1560,72 @@ export interface OutboxState {
   nowUnixMs: number;
 }
 
+/** Differences between the baseline ("what is out there") and the current draft/report. */
+export interface UpdateDiff {
+  reportChanged: boolean;
+  tasksChanged: string[];
+  tasksAdded: string[];
+  tasksRemoved: string[];
+  otherChanged: boolean;
+  /** Operations of an earlier update that never went out and are carried into the next update. */
+  pendingOps: boolean;
+}
+
+/** One human-readable target summary line for the update preview. */
+export interface UpdateTargetLine {
+  target: OpTarget;
+  line: string;
+}
+
+/** Preview of what `publishMeetingUpdate` would send for an already published meeting. */
+export interface UpdatePreview {
+  unsentChanges: boolean;
+  diff: UpdateDiff;
+  title: string;
+  /** Display targets receiving operations (`github`, `discord`, `notion`). */
+  targets: PublishTargetName[];
+  lines: UpdateTargetLine[];
+  blocks: PlanBlock[];
+  notes: string[];
+  /** Non-null when an update cannot start right now. */
+  busyCode: "update_in_progress" | "publication_in_progress" | "publishing_now" | null;
+  busyMessage: string | null;
+}
+
+/** Preview of the Discord message(s) a publish would send. */
+export interface DiscordPreview {
+  mode: "webhook" | "bot";
+  /** Masked webhook address or `#<channel_id>`. */
+  destination: string;
+  /** The whole message text, messages joined by a blank line. */
+  text: string;
+  /** The messages exactly as a publish would send them. */
+  messages: string[];
+  /** Bot mode: issue links and files go into a thread under the summary. */
+  thread: boolean;
+  /** The report address is not known yet and will be added after publishing. */
+  reportLinkPending: boolean;
+}
+
 export interface PublishPlan {
   meetingId: string;
   cycleId: string;
   targets: PublishTargetView[];
+  /** Enabled targets (mode other than off) that cannot publish yet (not connected/configured). */
+  notConnected?: PublishTargetName[];
+  /** Preview of the Discord message when Discord is configured and enabled. */
+  discordPreview?: DiscordPreview | null;
   summary: PlanSummary;
   blocks: PlanBlock[];
   notes: string[];
   repo: RepoPublishInfo;
-  /** The draft is read-only because operations exist for it. */
+  /** The meeting has been published (or is currently being published). */
   locked: boolean;
   /** A newer draft waits for a decision: publish after choosing one. */
   newDraftPending: boolean;
   ops: OutboxOp[];
+  /** Preview of unsent edits for an already published meeting (`null` before publication). */
+  update?: UpdatePreview | null;
 }
 
 export interface PublishResult {
@@ -1187,6 +1648,8 @@ export interface CycleTask {
   url: string | null;
   /** The meeting the issue was made in, when it was made from an item. */
   meeting: string | null;
+  /** Closed before the newest processed recording (the rule of the briefing); false when open. */
+  archived: boolean;
 }
 
 export interface CycleTasks {
@@ -1230,6 +1693,8 @@ export interface Correction {
   state: CorrectionState;
   file: CorrectionStep | null;
   comment: CorrectionStep | null;
+  /** Bot mode: the edit of the Discord summary (and the reply in its thread). */
+  discordEdit?: CorrectionStep | null;
   /** The name of the file in the meeting folder once published. */
   fileName: string | null;
   url: string | null;
@@ -1249,6 +1714,29 @@ export interface Corrections {
   corrections: Correction[];
 }
 
+/** What publishing unsent edits of a published meeting across all published targets did. */
+export interface MeetingUpdateResult {
+  /** Operations queued by this call (0 when already up to date). */
+  queued: number;
+  /** Nothing changed compared with the newest live update or the original publication. */
+  upToDate: boolean;
+  /** Targets that received update operations (`github`, `discord`, `notion`). */
+  targets: PublishTargetName[];
+  /** Title of this update group. */
+  title: string;
+  notes: string[];
+  plan: PublishPlan;
+}
+
+/** What publishing the edited report of a published meeting did. */
+export interface ReportUpdateResult {
+  /** Operations queued by this call (0 when the repository holds this report already). */
+  queued: number;
+  /** The repository already holds this report (the published one, or the newest update). */
+  upToDate: boolean;
+  notes: string[];
+}
+
 export interface PublishedCorrections {
   corrections: Corrections;
   /** Operations queued by this call. */
@@ -1266,6 +1754,11 @@ export interface ProjectPrefs {
   localSaveDir: string;
   llmKindOverride?: string | null;
   llmModelOverride?: string | null;
+  /**
+   * What happens to the audio of this project's meetings after processing. Absent or null
+   * follows the global "Keep audio after processing" setting.
+   */
+  audioRetention?: "keep" | "delete" | null;
 }
 
 export interface WizardCreateProjectInput {
@@ -1309,6 +1802,16 @@ export interface GithubRepoOutcome {
   /** `owner/name` when created. */
   repo: string | null;
   url: string | null;
+  /** False when the repository exists but could not be linked to the project (absent: linked). */
+  linked?: boolean;
+}
+
+/** What changing a project's repository would throw away, for the confirm step. */
+export interface GithubRepoChangePreview {
+  /** The change replaces or removes a linked repository, so the issue state is cleared. */
+  clears: boolean;
+  /** Local ticks of GitHub issues (`#N`) that will be forgotten. */
+  forgottenTicks: number;
 }
 
 export interface WizardCreateResult {
@@ -1326,11 +1829,40 @@ export interface ImportMeetingInput {
   processNow: boolean;
 }
 
+export interface ImportProgress {
+  fraction: number;
+  message: string;
+  etaSeconds: number | null;
+}
+
+export interface DetectedVisionModel {
+  modelPath: string;
+  mmprojPath?: string | null;
+}
+
 export interface DetectedModels {
   llamaServerPath: string | null;
   llmModels: string[];
   visionModels: string[];
+  visionPairs?: DetectedVisionModel[];
   defaultLocalSaveDir: string;
+}
+
+/** One person affected by "Trim now" in Settings > Voice profiles. */
+export interface VoiceTrimPerson {
+  id: string;
+  name: string;
+  /** Automatic voice samples removed (or about to be). */
+  samples: number;
+  /** Clip recordings removed with them. */
+  clips: number;
+}
+
+/** What "Trim now" removes (a preview) or removed. Manually enrolled samples are never included. */
+export interface VoiceTrimReport {
+  samples: number;
+  clips: number;
+  people: VoiceTrimPerson[];
 }
 
 export interface GlobalVoiceProfile {
@@ -1341,4 +1873,78 @@ export interface GlobalVoiceProfile {
   sampleCount: number;
   updatedUnixMs: number;
   hasSampleClip: boolean;
+  isOwner?: boolean;
+}
+
+// ----- Stage 7: Notion and the Discord bot ------------------------------------------------------
+
+/** The Notion property types the field mapping knows. */
+export type NotionPropertyType =
+  | "title"
+  | "rich_text"
+  | "select"
+  | "multi_select"
+  | "date"
+  | "status"
+  | "url"
+  | "number"
+  | "checkbox"
+  | "people";
+
+/** An expected failure is a result with a message, not an error. */
+export interface NotionAccess {
+  ok: boolean;
+  message: string;
+  /** The name of the integration. */
+  botName: string | null;
+  databaseTitle: string | null;
+  dataSources: { id: string; name: string }[];
+  tokenSet: boolean;
+}
+
+/** One problem of the field mapping; `field` is a key of `NotionProperties`. */
+export interface NotionMappingProblem {
+  field: keyof NotionProperties;
+  message: string;
+}
+
+export interface NotionSchema {
+  /** The data source the properties belong to. */
+  dataSourceId: string;
+  properties: { name: string; type: NotionPropertyType }[];
+  /** The mapping the properties suggest. */
+  proposed: NotionProperties;
+  /** The mapping the cycle has now. */
+  current: NotionProperties;
+  /** What is wrong with `current`: a missing property or one of a type the field cannot use. */
+  problems: NotionMappingProblem[];
+}
+
+export type DiscordChannelKind = "text" | "announcement" | "forum";
+
+/** An expected failure is a result with a message, not an error. */
+export interface DiscordBotCheck {
+  ok: boolean;
+  message: string;
+  botName: string | null;
+  guildName: string | null;
+  channelName: string | null;
+  channelKind: DiscordChannelKind | null;
+  /** Names of the permissions the bot lacks in the channel (`CREATE_PUBLIC_THREADS`, ...). */
+  missing: string[];
+  tokenSet: boolean;
+}
+
+export interface DiscordMember {
+  userId: string;
+  username: string;
+  globalName: string | null;
+  nick: string | null;
+  bot: boolean;
+}
+
+export interface DiscordRole {
+  roleId: string;
+  name: string;
+  mentionable: boolean;
 }

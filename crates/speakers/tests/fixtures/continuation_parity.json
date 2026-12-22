@@ -1,0 +1,25 @@
+{
+  "comment": "Shared by the Rust matcher test and worker/tests/test_continuation_speakers.py; both must produce expected_aliases.",
+  "threshold": 0.70,
+  "margin": 0.10,
+  "tracks": [
+    {"name": "t1", "part": 0, "voices": [
+      {"label": "S0", "embedding": [1.0, 0.0, 0.0], "speech_ms": 8000},
+      {"label": "S1", "embedding": [0.0, 1.0, 0.0], "speech_ms": 6000}
+    ]},
+    {"name": "t2", "part": 1, "voices": [
+      {"label": "S0", "embedding": [0.98, 0.2, 0.0], "speech_ms": 5000}
+    ]},
+    {"name": "t3", "part": 1, "voices": [
+      {"label": "S0", "embedding": [0.0, 0.69, 0.7238], "speech_ms": 4000},
+      {"label": "S1", "embedding": [0.70, 0.70, 0.0], "speech_ms": 4000}
+    ]},
+    {"name": "t4", "part": 2, "voices": [
+      {"label": "S0", "embedding": [0.0, 0.69, 0.7238], "speech_ms": 3000}
+    ]}
+  ],
+  "expected_aliases": {
+    "t2:S0": "t1:S0",
+    "t4:S0": "t3:S0"
+  }
+}

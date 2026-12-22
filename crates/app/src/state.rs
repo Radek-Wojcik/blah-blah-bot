@@ -59,21 +59,29 @@ impl AppState {
     pub fn open(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
         // `BBB_DATA_DIR` puts all application data in one folder: used by the end-to-end
         // tests so they never touch the real library.
-        let (data_dir, config_dir, default_recordings) = match std::env::var_os("BBB_DATA_DIR") {
-            Some(dir) => {
-                let dir = PathBuf::from(dir);
-                (dir.join("data"), dir.join("config"), dir.join("recordings"))
-            }
-            None => (
-                app.path().app_data_dir()?,
-                app.path().app_config_dir()?,
-                app.path()
-                    .document_dir()?
-                    .join("BlahBlahBot")
-                    .join("recordings"),
-            ),
-        };
+        let (data_dir, local_data_dir, config_dir, default_recordings) =
+            match std::env::var_os("BBB_DATA_DIR") {
+                Some(dir) => {
+                    let dir = PathBuf::from(dir);
+                    (
+                        dir.join("data"),
+                        dir.join("local"),
+                        dir.join("config"),
+                        dir.join("recordings"),
+                    )
+                }
+                None => (
+                    app.path().app_data_dir()?,
+                    app.path().app_local_data_dir()?,
+                    app.path().app_config_dir()?,
+                    app.path()
+                        .document_dir()?
+                        .join("BlahBlahBot")
+                        .join("recordings"),
+                ),
+            };
         std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&local_data_dir)?;
         let settings_path = config_dir.join("settings.json");
         let store = Arc::new(Mutex::new(store::Store::open(
             &data_dir.join("blah-blah-bot.db"),
@@ -97,11 +105,13 @@ impl AppState {
         let settings = Arc::new(Mutex::new(loaded));
         let root_app = app.clone();
         let repos_settings = settings.clone();
+        let proc_threshold_settings = settings.clone();
         let briefing_settings = settings.clone();
         let processing = Processing::new(
             app.clone(),
             store.clone(),
             &data_dir,
+            &local_data_dir,
             &config_dir,
             move || {
                 root_app
@@ -115,26 +125,48 @@ impl AppState {
                     .map(|s| s.cycle_repos.clone())
                     .unwrap_or_default()
             },
+            move || {
+                proc_threshold_settings
+                    .lock()
+                    .map(|s| s.speaker_recognition_threshold)
+                    .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD)
+            },
         );
         let env_settings = settings.clone();
+        let env_rules = settings.clone();
+        let env_threshold = settings.clone();
         let env_app = app.clone();
         let publishing = Publishing::new(
             store.clone(),
-            Arc::new(AppEnv::new(
-                move || {
-                    env_settings
+            Arc::new(
+                AppEnv::new(
+                    move || {
+                        env_settings
+                            .lock()
+                            .map(|s| s.cycle_repos.clone())
+                            .unwrap_or_default()
+                    },
+                    move || {
+                        env_app
+                            .state::<AppState>()
+                            .recordings_root()
+                            .unwrap_or_default()
+                    },
+                    Arc::new(crate::secrets::Credentials),
+                )
+                .with_global_rules(move || {
+                    env_rules
                         .lock()
-                        .map(|s| s.cycle_repos.clone())
+                        .map(|s| s.publish_rules)
                         .unwrap_or_default()
-                },
-                move || {
-                    env_app
-                        .state::<AppState>()
-                        .recordings_root()
-                        .unwrap_or_default()
-                },
-                Arc::new(crate::secrets::Credentials),
-            )),
+                })
+                .with_speaker_threshold(move || {
+                    env_threshold
+                        .lock()
+                        .map(|s| s.speaker_recognition_threshold)
+                        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD)
+                }),
+            ),
         );
         Ok(Self {
             recorder: Recorder::new(store.clone(), backend, demo),
@@ -257,13 +289,28 @@ impl AppState {
         new.bridge
             .validate()
             .map_err(|m| IpcError::new("invalid", m))?;
+        new.validate_speaker_recognition_threshold()
+            .map_err(|m| IpcError::new("invalid", m))?;
+        new.validate_voice_samples_per_person()
+            .map_err(|m| IpcError::new("invalid", m))?;
         let bridge = self.update_settings(|s| {
+            new.check_new_locations(s)
+                .map_err(|p| IpcError::new("invalid", p.message))?;
             *s = new.keeping_managed_from(s);
             Ok(s.bridge.clone())
         })?;
         // Outside the settings lock: the bridge may report back into the settings.
         self.browser.apply(&bridge);
         Ok(())
+    }
+
+    /// Change only the per-person voice sample limit, leaving every other setting as it is.
+    pub fn set_voice_samples_per_person(&self, value: u32) -> IpcResult<()> {
+        self.update_settings(|s| {
+            s.voice_samples_per_person = value;
+            s.validate_voice_samples_per_person()
+                .map_err(|m| IpcError::new("invalid", m))
+        })
     }
 
     /// Change the settings under the lock and save them. Nothing is stored when `f` fails.

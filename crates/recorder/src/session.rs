@@ -41,13 +41,22 @@ pub enum SessionError {
     Recorder(#[from] RecorderError),
 }
 
+/// Minimum normalized dBFS peak counted as active audio signal (`10 / 60`, about `-50 dBFS` on
+/// the `-60..=0 dBFS -> 0.0..=1.0` scale returned by [`CaptureContext::take_peak`]).
+pub const SIGNAL_THRESHOLD: f32 = 10.0 / 60.0;
+/// Default duration of silence on an app source (while another source has signal) before
+/// raising a live silence warning, in milliseconds.
+pub const SILENCE_WARN_MS: f64 = 35_000.0;
+
 /// What can be recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SourceSpec {
     /// The default microphone.
     Microphone,
-    /// One application (with its child processes).
-    Application { pid: u32 },
+    /// All system playback audio (excluding own process), or a specific playback device.
+    System(Option<String>),
+    /// One application (with its child processes, plus any disjoint root PIDs).
+    Application { pid: u32, extra_pids: Vec<u32> },
     /// A generated sine tone, for tests and demos.
     Tone { hz: u32 },
     /// A browser tab streamed by the extension; `stream` is the stream id it chose.
@@ -55,16 +64,30 @@ pub enum SourceSpec {
 }
 
 impl SourceSpec {
-    /// Parse an id as used by the UI: `mic:default`, `app:<pid>`, `tone:<hz>` or
-    /// `tab:<stream id>`.
+    /// Parse an id as used by the UI: `mic:default`, `system:default` (or `system:<device>`),
+    /// `app:<pid>[,<pid>...]`, `tone:<hz>` or `tab:<stream id>`.
     pub fn parse(id: &str) -> Result<Self> {
         let bad = || RecorderError::InvalidArgument(format!("unknown source id `{id}`"));
         let (kind, rest) = id.split_once(':').ok_or_else(bad)?;
         match kind {
             "mic" => Ok(Self::Microphone),
-            "app" => Ok(Self::Application {
-                pid: rest.parse().map_err(|_| bad())?,
-            }),
+            "system" if !rest.trim().is_empty() => {
+                if rest == "default" {
+                    Ok(Self::System(None))
+                } else {
+                    Ok(Self::System(Some(rest.to_string())))
+                }
+            }
+            "app" => {
+                let mut parts = rest.split(',');
+                let first = parts.next().ok_or_else(bad)?;
+                let pid = first.parse().map_err(|_| bad())?;
+                let mut extra_pids = Vec::new();
+                for p in parts {
+                    extra_pids.push(p.parse().map_err(|_| bad())?);
+                }
+                Ok(Self::Application { pid, extra_pids })
+            }
             "tone" => Ok(Self::Tone {
                 hz: rest.parse().map_err(|_| bad())?,
             }),
@@ -79,7 +102,20 @@ impl SourceSpec {
     pub fn id(&self) -> String {
         match self {
             Self::Microphone => "mic:default".into(),
-            Self::Application { pid } => format!("app:{pid}"),
+            Self::System(None) => "system:default".into(),
+            Self::System(Some(dev)) => format!("system:{dev}"),
+            Self::Application { pid, extra_pids } => {
+                if extra_pids.is_empty() {
+                    format!("app:{pid}")
+                } else {
+                    let mut out = format!("app:{pid}");
+                    for ep in extra_pids {
+                        out.push(',');
+                        out.push_str(&ep.to_string());
+                    }
+                    out
+                }
+            }
             Self::Tone { hz } => format!("tone:{hz}"),
             Self::BrowserTab { stream } => format!("tab:{stream}"),
         }
@@ -88,7 +124,8 @@ impl SourceSpec {
     fn base_track_name(&self) -> String {
         match self {
             Self::Microphone => "mic".into(),
-            Self::Application { pid } => format!("pid-{pid}"),
+            Self::System(_) => "system".into(),
+            Self::Application { pid, .. } => format!("pid-{pid}"),
             Self::Tone { hz } => format!("tone-{hz}"),
             Self::BrowserTab { .. } => "tab".into(),
         }
@@ -97,6 +134,7 @@ impl SourceSpec {
     fn kind(&self) -> &'static str {
         match self {
             Self::Microphone => "mic",
+            Self::System(_) => "system-loopback",
             Self::Application { .. } => "process-loopback",
             Self::Tone { .. } => "tone",
             Self::BrowserTab { .. } => crate::push::TAB_SOURCE_KIND,
@@ -132,7 +170,8 @@ impl CaptureBackend for WasapiBackend {
     fn run(&self, spec: SourceSpec, track: String, ctx: Arc<CaptureContext>, state: SharedState) {
         let source = match spec {
             SourceSpec::Microphone => Source::Mic(None),
-            SourceSpec::Application { pid } => Source::Process { pid, tree: true },
+            SourceSpec::System(device) => Source::System(device),
+            SourceSpec::Application { pid, .. } => Source::Process { pid, tree: true },
             SourceSpec::Tone { .. } | SourceSpec::BrowserTab { .. } => {
                 fail(&state, "this source needs another capture backend");
                 return;
@@ -319,6 +358,14 @@ fn run_tab_track(
     Ok(())
 }
 
+struct ExtraTrack {
+    track: String,
+    ctx: Arc<CaptureContext>,
+    state: SharedState,
+    handle: Option<JoinHandle<()>>,
+    error_logged: bool,
+}
+
 struct ActiveSource {
     spec: SourceSpec,
     label: String,
@@ -326,40 +373,118 @@ struct ActiveSource {
     ctx: Arc<CaptureContext>,
     state: SharedState,
     handle: Option<JoinHandle<()>>,
+    extra: Vec<ExtraTrack>,
     machine: SourceMachine,
+    removing: bool,
     level: f32,
     levels: AudioLevels,
+    last_signal_ms: Option<f64>,
+}
+
+/// Capture threads detached from a removed source so callers can join them without holding a
+/// session mutex.
+#[must_use = "dropping this without calling join() leaves the detached capture threads unjoined"]
+pub struct RemovingSource {
+    threads: Vec<(String, SharedState, JoinHandle<()>, bool)>,
+}
+
+impl RemovingSource {
+    /// Wait for every capture thread of the removed source to finish and record any panic.
+    pub fn join(self) {
+        for (track, state, handle, is_extra) in self.threads {
+            if handle.join().is_err() {
+                let msg = if is_extra {
+                    tracing::error!(track = %track, "extra capture thread panicked");
+                    "extra capture thread panicked"
+                } else {
+                    tracing::error!(track = %track, "capture thread panicked");
+                    "capture thread panicked"
+                };
+                if let Ok(mut s) = state.lock() {
+                    s.status = TrackStatus::Failed;
+                    s.error = Some(msg.into());
+                }
+            }
+        }
+    }
+}
+
+fn effective_track_status(
+    state: &SharedState,
+    handle: Option<&JoinHandle<()>>,
+) -> (TrackStatus, Option<String>) {
+    let (status, error) = match state.lock() {
+        Ok(s) => (s.status, s.error.clone()),
+        Err(_) => (
+            TrackStatus::Failed,
+            Some("track state lock poisoned".into()),
+        ),
+    };
+    if matches!(status, TrackStatus::Starting | TrackStatus::Running)
+        && handle.is_some_and(JoinHandle::is_finished)
+    {
+        return (TrackStatus::Failed, error);
+    }
+    (status, error)
 }
 
 impl ActiveSource {
     fn observe(&mut self) {
-        let status = match self.state.lock() {
-            Ok(s) => s.status,
-            Err(_) => TrackStatus::Failed,
-        };
-        self.machine.observe(match status {
-            TrackStatus::Starting => CaptureStatus::Starting,
-            TrackStatus::Running => CaptureStatus::Running,
-            TrackStatus::Stopped => CaptureStatus::Stopped,
-            TrackStatus::Failed => CaptureStatus::Failed,
-        });
-        // A thread that is gone without having reported a final status counts as failed.
-        if self.machine.is_active() && self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
-            self.machine.observe(CaptureStatus::Failed);
-        }
-    }
+        let (primary_status, _) = effective_track_status(&self.state, self.handle.as_ref());
+        let mut any_running = primary_status == TrackStatus::Running;
+        let mut any_starting = primary_status == TrackStatus::Starting;
+        let mut any_stopped = primary_status == TrackStatus::Stopped;
 
-    fn stop_and_join(&mut self) {
-        self.ctx.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            if h.join().is_err() {
-                tracing::error!(track = %self.track, "capture thread panicked");
-                if let Ok(mut s) = self.state.lock() {
-                    s.status = TrackStatus::Failed;
-                    s.error = Some("capture thread panicked".into());
+        for ex in &mut self.extra {
+            let (st, err) = effective_track_status(&ex.state, ex.handle.as_ref());
+            match st {
+                TrackStatus::Running => any_running = true,
+                TrackStatus::Starting => any_starting = true,
+                TrackStatus::Stopped => any_stopped = true,
+                TrackStatus::Failed => {
+                    if !ex.error_logged {
+                        ex.error_logged = true;
+                        tracing::warn!(
+                            track = %ex.track,
+                            error = %err.as_deref().unwrap_or("capture failed"),
+                            "extra process-tree track failed"
+                        );
+                    }
                 }
             }
         }
+
+        let combined = if any_running {
+            CaptureStatus::Running
+        } else if any_starting {
+            CaptureStatus::Starting
+        } else if any_stopped {
+            CaptureStatus::Stopped
+        } else {
+            CaptureStatus::Failed
+        };
+        self.machine.observe(combined);
+    }
+
+    fn detach_handles(&mut self) -> RemovingSource {
+        self.ctx.stop.store(true, Ordering::Relaxed);
+        for ex in &mut self.extra {
+            ex.ctx.stop.store(true, Ordering::Relaxed);
+        }
+        let mut threads = Vec::with_capacity(1 + self.extra.len());
+        if let Some(h) = self.handle.take() {
+            threads.push((self.track.clone(), self.state.clone(), h, false));
+        }
+        for ex in &mut self.extra {
+            if let Some(h) = ex.handle.take() {
+                threads.push((ex.track.clone(), ex.state.clone(), h, true));
+            }
+        }
+        RemovingSource { threads }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.detach_handles().join();
         self.observe();
     }
 }
@@ -377,6 +502,9 @@ pub struct SourceSnapshot {
     pub level: f32,
     /// Real-time 12-bar audio envelope of this source (`0.0..=1.0`).
     pub levels: AudioLevels,
+    /// True when this application source has been silent for too long while another active
+    /// source has signal (and System audio is not already active).
+    pub silent_warning: bool,
     /// Explanation for an ended or failed source.
     pub detail: Option<String>,
 }
@@ -418,11 +546,15 @@ pub struct Session {
     dir: PathBuf,
     journal: Arc<Mutex<Journal>>,
     clock_start_hns: u64,
+    base_offset_ms: f64,
     seg_samples: u64,
     started_unix_ms: u64,
     sources: Vec<ActiveSource>,
     used_names: HashSet<String>,
     next_screenshot: u32,
+    silence_warn_ms: f64,
+    /// `(started_unix_ms, offset_ms)` of a continuation whose marker is not journaled yet.
+    pending_continuation: Option<(u64, f64)>,
 }
 
 impl Session {
@@ -447,12 +579,65 @@ impl Session {
             dir: dir.to_path_buf(),
             journal: Arc::new(Mutex::new(journal)),
             clock_start_hns: qpc_now_hns(),
+            base_offset_ms: 0.0,
             seg_samples,
             started_unix_ms,
             sources: Vec::new(),
             used_names: HashSet::new(),
             next_screenshot: 1,
+            silence_warn_ms: SILENCE_WARN_MS,
+            pending_continuation: None,
         })
+    }
+
+    /// Continue recording into an existing meeting folder `dir` starting at `base_offset_ms` on
+    /// the meeting timeline. Existing track names are reserved so new tracks never overwrite
+    /// earlier segments, and `next_screenshot` starts after earlier screenshots.
+    pub fn resume(
+        dir: &Path,
+        segment_seconds: u32,
+        backend: Arc<dyn CaptureBackend>,
+        base_offset_ms: f64,
+        existing_track_names: impl IntoIterator<Item = String>,
+        next_screenshot: u32,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let base_offset_ms = base_offset_ms.max(0.0);
+        let journal_path = dir.join(JOURNAL_FILE_NAME);
+        let had_journal =
+            journal_path.is_file() && std::fs::metadata(&journal_path).is_ok_and(|m| m.len() > 0);
+        let mut journal = Journal::create(&journal_path)?;
+        let seg_samples = segment_samples(segment_seconds, SAMPLE_RATE);
+        let started_unix_ms = unix_ms();
+        if !had_journal {
+            journal.append(&Entry::SessionStart {
+                started_unix_ms,
+                sample_rate: SAMPLE_RATE,
+                segment_samples: seg_samples,
+                format: "pcm_s16le_mono_16k".into(),
+            })?;
+        }
+        // The marker is journaled once the first source runs, so a start that fails leaves no
+        // phantom continuation behind.
+        Ok(Self {
+            backend,
+            dir: dir.to_path_buf(),
+            journal: Arc::new(Mutex::new(journal)),
+            clock_start_hns: qpc_now_hns(),
+            base_offset_ms,
+            seg_samples,
+            started_unix_ms,
+            sources: Vec::new(),
+            used_names: existing_track_names.into_iter().collect(),
+            next_screenshot: next_screenshot.max(1),
+            silence_warn_ms: SILENCE_WARN_MS,
+            pending_continuation: Some((started_unix_ms, base_offset_ms)),
+        })
+    }
+
+    /// Override the silence warning threshold (used in tests).
+    pub fn set_silence_warn_ms(&mut self, ms: f64) {
+        self.silence_warn_ms = ms;
     }
 
     pub fn dir(&self) -> &Path {
@@ -465,7 +650,8 @@ impl Session {
 
     /// Milliseconds on the session clock.
     pub fn now_ms(&self) -> f64 {
-        crate::timeline::hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
+        self.base_offset_ms
+            + crate::timeline::hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
     }
 
     fn unique_track_name(&mut self, spec: &SourceSpec) -> String {
@@ -495,8 +681,9 @@ impl Session {
             return Err(SessionError::SourceAlreadyAdded(spec.id()));
         }
         let track = self.unique_track_name(&spec);
-        let ctx = Arc::new(CaptureContext::new(
+        let ctx = Arc::new(CaptureContext::new_with_offset(
             self.clock_start_hns,
+            self.base_offset_ms,
             self.journal.clone(),
             self.dir.clone(),
             self.seg_samples,
@@ -512,6 +699,80 @@ impl Session {
                 .spawn(move || backend.run(spec, track, ctx, state))
                 .map_err(RecorderError::from)?
         };
+        let mut extra: Vec<ExtraTrack> = Vec::new();
+        if let SourceSpec::Application { ref extra_pids, .. } = spec {
+            for &ep in extra_pids {
+                let ep_spec = SourceSpec::Application {
+                    pid: ep,
+                    extra_pids: vec![],
+                };
+                let ep_track = self.unique_track_name(&ep_spec);
+                let ep_ctx = Arc::new(CaptureContext::new_with_offset(
+                    self.clock_start_hns,
+                    self.base_offset_ms,
+                    self.journal.clone(),
+                    self.dir.clone(),
+                    self.seg_samples,
+                    true,
+                ));
+                let ep_state: SharedState = Arc::new(Mutex::new(TrackState::default()));
+                let ep_backend = self.backend.clone();
+                let ep_handle = {
+                    let (t, c, st) = (ep_track.clone(), ep_ctx.clone(), ep_state.clone());
+                    match std::thread::Builder::new()
+                        .name(format!("capture-{t}"))
+                        .spawn(move || ep_backend.run(ep_spec, t, c, st))
+                    {
+                        Ok(h) => h,
+                        Err(e) => {
+                            ctx.stop.store(true, Ordering::Relaxed);
+                            for prev in &mut extra {
+                                prev.ctx.stop.store(true, Ordering::Relaxed);
+                            }
+                            let _ = handle.join();
+                            for prev in &mut extra {
+                                if let Some(h) = prev.handle.take() {
+                                    let _ = h.join();
+                                }
+                            }
+                            return Err(RecorderError::from(e).into());
+                        }
+                    }
+                };
+                extra.push(ExtraTrack {
+                    track: ep_track,
+                    ctx: ep_ctx,
+                    state: ep_state,
+                    handle: Some(ep_handle),
+                    error_logged: false,
+                });
+            }
+        }
+        if let Some((started_unix_ms, offset_ms)) = self.pending_continuation.take() {
+            let appended = self
+                .journal
+                .lock()
+                .map_err(|_| RecorderError::LockPoisoned("journal"))
+                .and_then(|mut j| {
+                    j.append(&Entry::ContinuationStart {
+                        started_unix_ms,
+                        offset_ms,
+                    })
+                });
+            if let Err(e) = appended {
+                ctx.stop.store(true, Ordering::Relaxed);
+                for prev in &mut extra {
+                    prev.ctx.stop.store(true, Ordering::Relaxed);
+                }
+                let _ = handle.join();
+                for prev in &mut extra {
+                    if let Some(h) = prev.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+                return Err(e.into());
+            }
+        }
         self.sources.push(ActiveSource {
             spec,
             label: label.to_string(),
@@ -519,27 +780,44 @@ impl Session {
             ctx,
             state,
             handle: Some(handle),
+            extra,
             machine: SourceMachine::new(),
+            removing: false,
             level: 0.0,
             levels: AudioLevels::default(),
+            last_signal_ms: None,
         });
         Ok(track)
     }
 
-    /// Stop recording one source; the others continue.
-    pub fn remove_source(&mut self, id: &str) -> std::result::Result<(), SessionError> {
+    /// Request removal of one source and detach its capture threads so the caller can join
+    /// them without holding a lock on the session. Call [`RemovingSource::join`] and then
+    /// [`Session::refresh`] to observe the final state.
+    pub fn begin_remove_source(
+        &mut self,
+        id: &str,
+    ) -> std::result::Result<RemovingSource, SessionError> {
         self.refresh();
         let src = self
             .sources
             .iter_mut()
-            .find(|s| s.spec.id() == id && s.machine.is_active())
+            .find(|s| s.spec.id() == id && s.machine.is_active() && !s.removing)
             .ok_or_else(|| SessionError::SourceNotFound(id.to_string()))?;
         src.machine.request_remove()?;
-        src.stop_and_join();
+        src.removing = true;
+        Ok(src.detach_handles())
+    }
+
+    /// Stop recording one source; the others continue.
+    pub fn remove_source(&mut self, id: &str) -> std::result::Result<(), SessionError> {
+        let removing = self.begin_remove_source(id)?;
+        removing.join();
+        self.refresh();
         Ok(())
     }
 
-    fn refresh(&mut self) {
+    /// Re-read capture thread states into each source's state machine.
+    pub fn refresh(&mut self) {
         for s in &mut self.sources {
             s.observe();
         }
@@ -578,57 +856,80 @@ impl Session {
 
     /// Current combined 12-bar audio envelope across all active sources (`0.0..=1.0`).
     pub fn levels(&self) -> AudioLevels {
-        self.sources
-            .iter()
-            .filter(|s| s.machine.is_active())
-            .fold(AudioLevels::default(), |acc, s| acc.merge(s.ctx.levels()))
+        self.sources.iter().filter(|s| s.machine.is_active()).fold(
+            AudioLevels::default(),
+            |acc, s| {
+                let mut src_levels = s.ctx.levels();
+                for ex in &s.extra {
+                    src_levels = src_levels.merge(ex.ctx.levels());
+                }
+                acc.merge(src_levels)
+            },
+        )
     }
 
     /// Current state of every source. Reading resets the level meters.
     pub fn snapshot(&mut self) -> SessionSnapshot {
         self.refresh();
         let elapsed_ms = self.now_ms();
-        let mut combined = AudioLevels::default();
-        let sources = self
+        let warn_after_ms = self.silence_warn_ms;
+        let has_system_active = self
             .sources
-            .iter_mut()
-            .map(|s| {
-                let peak = s.ctx.take_peak();
-                // Fall off smoothly instead of jumping to zero between packets.
-                s.level = if peak >= s.level { peak } else { s.level * 0.7 };
-                let raw_levels = s.ctx.take_levels();
-                let mut next_bars = [0.0; LEVEL_BARS];
-                for (i, b) in next_bars.iter_mut().enumerate() {
-                    let prev = s.levels.bars[i];
-                    let cur = raw_levels.bars[i];
-                    *b = if cur >= prev { cur } else { prev * 0.7 };
+            .iter()
+            .any(|s| matches!(s.spec, SourceSpec::System(_)) && s.machine.is_active());
+
+        // First pass: sample each source's level and record the latest signal timestamp.
+        let mut raw_snapshots = Vec::with_capacity(self.sources.len());
+        let mut combined = AudioLevels::default();
+        for s in &mut self.sources {
+            let mut peak = s.ctx.take_peak();
+            let mut levels = s.ctx.levels();
+            for ex in &s.extra {
+                peak = peak.max(ex.ctx.take_peak());
+                levels = levels.merge(ex.ctx.levels());
+            }
+            // Fall off smoothly instead of jumping to zero between packets.
+            s.level = if peak >= s.level { peak } else { s.level * 0.7 };
+            s.levels = levels;
+            let (primary_offset, primary_status, error) = s
+                .state
+                .lock()
+                .map(|st| (st.offset_ms, st.status, st.error.clone()))
+                .unwrap_or((0.0, TrackStatus::Failed, None));
+            let mut offset_ms = if primary_status != TrackStatus::Failed {
+                Some(primary_offset)
+            } else {
+                None
+            };
+            for ex in &s.extra {
+                if let Ok(st) = ex.state.lock() {
+                    if st.status != TrackStatus::Failed {
+                        offset_ms = Some(offset_ms.map_or(st.offset_ms, |o| o.min(st.offset_ms)));
+                    }
                 }
-                s.levels = AudioLevels {
-                    peak: if raw_levels.peak >= s.levels.peak {
-                        raw_levels.peak
-                    } else {
-                        s.levels.peak * 0.7
-                    },
-                    rms: if raw_levels.rms >= s.levels.rms {
-                        raw_levels.rms
-                    } else {
-                        s.levels.rms * 0.7
-                    },
-                    bars: next_bars,
-                };
-                let (offset_ms, error) = s
-                    .state
-                    .lock()
-                    .map(|st| (st.offset_ms, st.error.clone()))
-                    .unwrap_or((0.0, None));
-                let phase = s.machine.phase();
-                let active = s.machine.is_active();
-                let src_levels = if active {
-                    combined = combined.merge(s.levels);
-                    s.levels
-                } else {
-                    AudioLevels::default()
-                };
+            }
+            let offset_ms = offset_ms.unwrap_or(primary_offset);
+            let phase = s.machine.phase();
+            let active = s.machine.is_active();
+            if active && (peak >= SIGNAL_THRESHOLD || s.levels.peak >= SIGNAL_THRESHOLD) {
+                s.last_signal_ms = Some(elapsed_ms);
+            }
+            let src_levels = if active {
+                combined = combined.merge(s.levels);
+                s.levels
+            } else {
+                AudioLevels::default()
+            };
+            let has_recent_signal = active
+                && s.last_signal_ms
+                    .is_some_and(|t| (elapsed_ms - t) < warn_after_ms);
+            let is_app = matches!(
+                s.spec,
+                SourceSpec::Application { .. } | SourceSpec::BrowserTab { .. }
+            );
+            let silent_for_ms = elapsed_ms - s.last_signal_ms.unwrap_or(offset_ms);
+            let is_recording = phase == SourcePhase::Recording;
+            raw_snapshots.push((
                 SourceSnapshot {
                     id: s.spec.id(),
                     label: s.label.clone(),
@@ -637,10 +938,27 @@ impl Session {
                     offset_ms,
                     level: if active { s.level } else { 0.0 },
                     levels: src_levels,
+                    silent_warning: false,
                     detail: end_detail(phase, error),
-                }
-            })
-            .collect();
+                },
+                is_app && is_recording && !has_system_active && silent_for_ms >= warn_after_ms,
+                has_recent_signal,
+            ));
+        }
+
+        // Second pass: raise `silent_warning` on a silent app source only when at least one
+        // other active source has recent signal.
+        let mut sources = Vec::with_capacity(raw_snapshots.len());
+        for i in 0..raw_snapshots.len() {
+            let other_has_signal = raw_snapshots
+                .iter()
+                .enumerate()
+                .any(|(j, (_, _, sig))| j != i && *sig);
+            let mut snap = raw_snapshots[i].0.clone();
+            snap.silent_warning = raw_snapshots[i].1 && other_has_signal;
+            sources.push(snap);
+        }
+
         SessionSnapshot {
             elapsed_ms,
             sources,
@@ -672,6 +990,216 @@ impl Drop for Session {
         // No `session_end` is written, so the recording stays recoverable.
         for s in &self.sources {
             s.ctx.stop.store(true, Ordering::Relaxed);
+            for ex in &s.extra {
+                ex.ctx.stop.store(true, Ordering::Relaxed);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recovery::recover;
+    use std::thread::sleep;
+
+    #[test]
+    fn remove_source_mid_recording_preserves_other_track_and_offsets() {
+        let dir = test_tmp::TestDir::new("session-remove-offset");
+        let mut session = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        session
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(250));
+
+        let before_add_ms = session.now_ms();
+        session
+            .add_source(SourceSpec::Tone { hz: 880 }, "Tone B")
+            .unwrap();
+        sleep(Duration::from_millis(250));
+
+        let before_remove_ms = session.now_ms();
+        session.remove_source("tone:440").unwrap();
+        let snap = session.snapshot();
+        let snap_a = snap.sources.iter().find(|s| s.id == "tone:440").unwrap();
+        let snap_b = snap.sources.iter().find(|s| s.id == "tone:880").unwrap();
+        assert_eq!(snap_a.phase, "ended");
+        assert_eq!(snap_a.detail.as_deref(), Some("Removed"));
+        assert_eq!(snap_b.phase, "recording");
+        assert!(
+            snap_b.offset_ms >= before_add_ms && snap_b.offset_ms - before_add_ms < 100.0,
+            "expected tone:880 offset near {before_add_ms}, got {}",
+            snap_b.offset_ms
+        );
+
+        sleep(Duration::from_millis(300));
+        let duration_ms = session.stop().unwrap();
+
+        let recovered = recover(dir.path()).unwrap();
+        assert!(recovered.clean);
+        assert_eq!(recovered.tracks.len(), 2);
+
+        let track_a = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440")
+            .unwrap();
+        let track_b = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-880")
+            .unwrap();
+
+        assert!(track_a.ended && track_b.ended);
+        assert!(track_a.problems.is_empty() && track_b.problems.is_empty());
+        assert!(
+            track_a.offset_ms < 100.0,
+            "initial track should start near 0ms, got {}",
+            track_a.offset_ms
+        );
+        assert!(
+            track_b.offset_ms >= before_add_ms && track_b.offset_ms - before_add_ms < 100.0,
+            "mid-recording track offset {} vs add time {before_add_ms}",
+            track_b.offset_ms
+        );
+        assert!(
+            track_a.end_offset_ms < before_remove_ms + 150.0
+                && track_a.end_offset_ms < track_b.end_offset_ms - 150.0,
+            "removed track should end early: a_end={}, b_end={}, remove_at={before_remove_ms}",
+            track_a.end_offset_ms,
+            track_b.end_offset_ms
+        );
+        assert!(
+            track_b.end_offset_ms > duration_ms - 150.0,
+            "remaining track should record until stop: b_end={}, duration={duration_ms}",
+            track_b.end_offset_ms
+        );
+    }
+
+    #[test]
+    fn begin_remove_source_detaches_thread_and_rejects_duplicate_remove() {
+        let dir = test_tmp::TestDir::new("session-detach-remove");
+        let mut session = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        session
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(120));
+
+        let removing = session.begin_remove_source("tone:440").unwrap();
+        assert!(matches!(
+            session.begin_remove_source("tone:440"),
+            Err(SessionError::SourceNotFound(_))
+        ));
+
+        removing.join();
+        session.refresh();
+        let snap = session.snapshot();
+        let snap_a = snap.sources.iter().find(|s| s.id == "tone:440").unwrap();
+        assert_eq!(snap_a.phase, "ended");
+        assert_eq!(snap_a.detail.as_deref(), Some("Removed"));
+
+        session.stop().unwrap();
+    }
+
+    #[test]
+    fn a_resumed_session_without_a_started_source_leaves_no_continuation_marker() {
+        let dir = test_tmp::TestDir::new("session-resume-no-marker");
+        let mut first = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        first
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(100));
+        let first_ms = first.stop().unwrap();
+
+        let second = Session::resume(
+            dir.path(),
+            1,
+            Arc::new(ToneBackend),
+            first_ms,
+            vec!["tone-440".to_string()],
+            1,
+        )
+        .unwrap();
+        second.stop().unwrap();
+        assert!(recover(dir.path()).unwrap().continuations.is_empty());
+    }
+
+    #[test]
+    fn resume_appends_tracks_screenshots_and_continuation_marker_with_offset() {
+        let dir = test_tmp::TestDir::new("session-resume-continuation");
+        let mut first = Session::start(dir.path(), 1, Arc::new(ToneBackend)).unwrap();
+        first
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        sleep(Duration::from_millis(200));
+        let (shot1, shot1_ms) = first.next_screenshot().unwrap();
+        sleep(Duration::from_millis(100));
+        let first_duration_ms = first.stop().unwrap();
+        assert!(first_duration_ms >= 200.0);
+
+        let after_first = recover(dir.path()).unwrap();
+        assert!(after_first.clean);
+        assert_eq!(after_first.tracks.len(), 1);
+        assert_eq!(after_first.tracks[0].name, "tone-440");
+        assert!(after_first.continuations.is_empty());
+
+        let existing_names: Vec<String> =
+            after_first.tracks.iter().map(|t| t.name.clone()).collect();
+        let next_shot = (after_first.screenshots.len() as u32) + 1;
+        let mut second = Session::resume(
+            dir.path(),
+            1,
+            Arc::new(ToneBackend),
+            first_duration_ms,
+            existing_names,
+            next_shot,
+        )
+        .unwrap();
+        second
+            .add_source(SourceSpec::Tone { hz: 440 }, "Tone A")
+            .unwrap();
+        second
+            .add_source(SourceSpec::Tone { hz: 880 }, "Tone B")
+            .unwrap();
+        sleep(Duration::from_millis(200));
+        let (shot2, shot2_ms) = second.next_screenshot().unwrap();
+        sleep(Duration::from_millis(100));
+        let total_duration_ms = second.stop().unwrap();
+
+        assert!(total_duration_ms > first_duration_ms + 150.0);
+        assert_ne!(shot1, shot2);
+        assert!(shot2_ms >= first_duration_ms);
+        assert!(shot1_ms < first_duration_ms);
+
+        let recovered = recover(dir.path()).unwrap();
+        assert!(recovered.clean);
+        assert_eq!(recovered.continuations.len(), 1);
+        assert!((recovered.continuations[0] - first_duration_ms).abs() < 1.0);
+        assert_eq!(recovered.tracks.len(), 3);
+        let t1 = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440")
+            .unwrap();
+        let t2 = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-440-2")
+            .unwrap();
+        let t3 = recovered
+            .tracks
+            .iter()
+            .find(|t| t.name == "tone-880")
+            .unwrap();
+        assert!(t1.offset_ms < 100.0);
+        assert!(t2.offset_ms >= first_duration_ms);
+        assert!(t3.offset_ms >= first_duration_ms);
+        assert!(t1.total_samples > 0);
+        assert!(t2.total_samples > 0);
+        assert!(t3.total_samples > 0);
+        assert_eq!(recovered.screenshots.len(), 2);
+        assert_eq!(recovered.screenshots[0].0, shot1);
+        assert_eq!(recovered.screenshots[1].0, shot2);
+        assert!(recovered.screenshots[1].1 >= first_duration_ms);
     }
 }

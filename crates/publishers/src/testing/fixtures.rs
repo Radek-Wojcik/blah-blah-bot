@@ -14,6 +14,9 @@ pub fn item(id: &str, item_type: ItemType, text: &str) -> Item {
         item_type,
         text: text.into(),
         assignee: None,
+        assignees: Vec::new(),
+        assign_everyone: false,
+        assignee_name: None,
         due: None,
         certainty: Certainty {
             assignee: CertaintyLevel::Unknown,
@@ -79,6 +82,8 @@ pub fn draft(meeting_id: &str, items: Vec<Item>, proposals: Vec<StatusProposal>)
         meeting_type: None,
         sections: vec![],
         summary: "We agreed on the mount.".into(),
+        short_title: None,
+        short_title_edited: false,
         items,
         status_proposals: proposals,
         warnings: vec![],
@@ -108,12 +113,13 @@ pub fn cycle(github: Option<PublishMode>, discord: Option<(&str, PublishMode)>) 
         },
     ];
     c.targets.github = github.map(|publish| GithubTarget {
-        publish,
+        publish: Some(publish),
         ..GithubTarget::default()
     });
     c.targets.discord = discord.map(|(webhook, publish)| DiscordTarget {
-        webhook: webhook.into(),
-        publish,
+        webhook: Some(webhook.into()),
+        bot: None,
+        publish: Some(publish),
         template: None,
     });
     c

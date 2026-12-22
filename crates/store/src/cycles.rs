@@ -18,6 +18,8 @@ use crate::{Meeting, Result, Store, StoreError};
 const REPORT_MODES: [&str; 4] = ["fixed", "template", "auto", "by-type"];
 /// Output languages, as in `schemas/cycle.schema.json`.
 const OUTPUT_LANGUAGES: [&str; 3] = ["auto", "pl", "en"];
+/// Report detail levels, as in `schemas/cycle.schema.json`.
+const DETAIL_LEVELS: [&str; 3] = ["short", "standard", "detailed"];
 
 /// Where the language model of the extraction stages runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +65,9 @@ pub struct ReportSettings {
     pub meeting_type: Option<String>,
     /// `auto`, `pl` or `en`.
     pub output_language: Option<String>,
+    /// `short`, `standard` or `detailed`.
+    #[serde(default)]
+    pub detail_level: Option<String>,
 }
 
 impl ReportSettings {
@@ -77,6 +82,11 @@ impl ReportSettings {
                 return Err(StoreError::Invalid(format!(
                     "unknown output language {l:?}"
                 )));
+            }
+        }
+        if let Some(d) = &self.detail_level {
+            if !DETAIL_LEVELS.contains(&d.as_str()) {
+                return Err(StoreError::Invalid(format!("unknown detail level {d:?}")));
             }
         }
         Ok(())
@@ -106,6 +116,16 @@ pub struct SyncOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Local completion state of a project task (`task_completions` table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCompletion {
+    pub cycle_id: String,
+    pub task_key: String,
+    pub done: bool,
+    pub closed_by_meeting: Option<String>,
+    pub updated_unix_ms: i64,
+}
+
 /// Per-project local preferences stored in the local database (never committed to Git).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectPrefs {
@@ -114,6 +134,9 @@ pub struct ProjectPrefs {
     pub local_save_dir: String,
     pub llm_kind_override: Option<String>,
     pub llm_model_override: Option<String>,
+    /// What happens to the audio of this project's meetings after processing: `keep` or
+    /// `delete`. `None` follows the global setting.
+    pub audio_retention: Option<String>,
 }
 
 fn unix_ms() -> i64 {
@@ -132,7 +155,7 @@ impl Store {
         s.validate()?;
         Ok(self.conn.execute(
             "UPDATE meetings SET cycle_id = ?2, report_mode = ?3, report_template = ?4,
-                    meeting_type = ?5, output_language = ?6
+                    meeting_type = ?5, output_language = ?6, detail_level = ?7
              WHERE id = ?1",
             params![
                 meeting_id,
@@ -140,7 +163,8 @@ impl Store {
                 s.report_mode,
                 s.report_template,
                 s.meeting_type,
-                s.output_language
+                s.output_language,
+                s.detail_level
             ],
         )? > 0)
     }
@@ -151,7 +175,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT cycle_id, report_mode, report_template, meeting_type, output_language
+                "SELECT cycle_id, report_mode, report_template, meeting_type, output_language, detail_level
                  FROM meetings WHERE id = ?1",
                 params![meeting_id],
                 |r| {
@@ -161,29 +185,54 @@ impl Store {
                         report_template: r.get(2)?,
                         meeting_type: r.get(3)?,
                         output_language: r.get(4)?,
+                        detail_level: r.get(5)?,
                     })
                 },
             )
             .optional()?)
     }
 
-    /// Meetings of a cycle, newest first.
+    /// Meetings of a cycle, newest first, in one query (no tracks or segments).
     pub fn list_meetings_by_cycle(&self, cycle_id: &str) -> Result<Vec<Meeting>> {
-        let ids: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id FROM meetings WHERE cycle_id = ?1
-                 ORDER BY started_unix_ms DESC, id DESC",
-            )?;
-            let rows = stmt.query_map(params![cycle_id], |r| r.get(0))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, started_unix_ms, duration_ms, state, dir FROM meetings
+             WHERE cycle_id = ?1
+             ORDER BY started_unix_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![cycle_id], crate::meeting_row)?;
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(d) = self.get_meeting(&id)? {
-                out.push(d.meeting);
-            }
+        for row in rows {
+            out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Latest continuation start timestamp (`meeting_continuations.started_unix_ms`) of a
+    /// meeting, or `None` when the meeting was never continued.
+    pub fn latest_continuation_start_ms(&self, meeting_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT MAX(started_unix_ms) FROM meeting_continuations WHERE meeting_id = ?1",
+                params![meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// The continuation start before the latest one (the newest continuation that was already
+    /// processed while the latest one still waits to be), or `None` when there is no such one.
+    pub fn previous_continuation_start_ms(&self, meeting_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT started_unix_ms FROM meeting_continuations WHERE meeting_id = ?1
+                 ORDER BY started_unix_ms DESC LIMIT 1 OFFSET 1",
+                params![meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     // ----- language-model backend of a meeting -----
@@ -287,7 +336,8 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT local_save_enabled, local_save_dir, llm_kind_override, llm_model_override
+                "SELECT local_save_enabled, local_save_dir, llm_kind_override, llm_model_override,
+                        audio_retention
                  FROM project_prefs WHERE cycle_id = ?1",
                 params![cycle_id],
                 |r| {
@@ -297,6 +347,7 @@ impl Store {
                         local_save_dir: r.get(1)?,
                         llm_kind_override: r.get(2)?,
                         llm_model_override: r.get(3)?,
+                        audio_retention: r.get(4)?,
                     })
                 },
             )
@@ -310,26 +361,36 @@ impl Store {
     /// Save local preferences for a project/cycle.
     pub fn set_project_prefs(&self, prefs: &ProjectPrefs) -> Result<()> {
         if prefs.cycle_id.trim().is_empty() {
-            return Err(StoreError::Invalid("cycle_id cannot be empty".into()));
+            return Err(StoreError::Invalid("project id cannot be empty".into()));
         }
         if let Some(kind) = &prefs.llm_kind_override {
             LlmKind::parse(kind)?;
         }
+        if let Some(value) = &prefs.audio_retention {
+            if !matches!(value.as_str(), "keep" | "delete") {
+                return Err(StoreError::Invalid(format!(
+                    "audio_retention must be \"keep\" or \"delete\", not {value:?}"
+                )));
+            }
+        }
         self.conn.execute(
             "INSERT INTO project_prefs
-               (cycle_id, local_save_enabled, local_save_dir, llm_kind_override, llm_model_override)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+               (cycle_id, local_save_enabled, local_save_dir, llm_kind_override, llm_model_override,
+                audio_retention)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(cycle_id) DO UPDATE SET
                local_save_enabled = excluded.local_save_enabled,
                local_save_dir = excluded.local_save_dir,
                llm_kind_override = excluded.llm_kind_override,
-               llm_model_override = excluded.llm_model_override",
+               llm_model_override = excluded.llm_model_override,
+               audio_retention = excluded.audio_retention",
             params![
                 prefs.cycle_id,
                 i64::from(prefs.local_save_enabled),
                 prefs.local_save_dir,
                 prefs.llm_kind_override,
                 prefs.llm_model_override,
+                prefs.audio_retention,
             ],
         )?;
         Ok(())
@@ -372,97 +433,376 @@ impl Store {
         }
         let now = unix_ms();
         let tx = self.conn.unchecked_transaction()?;
-        // Rebinding changes a primary key that voice rows refer to: check at commit.
-        tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
         let mut outcome = SyncOutcome::default();
-        let incoming_keys: std::collections::HashSet<String> = participants
-            .iter()
-            .map(|(id, _)| cycle_participant_key(cycle_id, id.as_ref()))
-            .collect();
-        // Existing rows first, so a swap of two names cannot trip the unique index: rows
-        // that change name get a placeholder, then the final name.
-        let mut pending: Vec<(String, String, String)> = Vec::new();
+
+        // Load existing links for this cycle from `project_people`.
+        let mut by_slug: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        let mut existing_rows: Vec<(String, Option<String>, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT pp.participant_id, pp.cycle_participant_id, p.name
+                 FROM project_people pp
+                 JOIN participants p ON p.id = pp.participant_id
+                 WHERE pp.cycle_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![cycle_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, slug, name) = row?;
+                if let Some(s) = &slug {
+                    by_slug.insert(s.clone(), (pid.clone(), name.clone()));
+                }
+                existing_rows.push((pid, slug, name));
+            }
+        }
+
+        let incoming_slugs: std::collections::HashSet<&str> =
+            participants.iter().map(|(id, _)| id.as_ref()).collect();
+
         for (id, name) in participants {
             let (id, name) = (id.as_ref(), name.as_ref());
-            let key = cycle_participant_key(cycle_id, id);
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT name FROM participants WHERE id = ?1 AND cycle_id = ?2",
-                    params![key, cycle_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match current {
-                Some(current) if current == name => {}
-                Some(_) => {
+            if let Some((pid, current_name)) = by_slug.get(id) {
+                if current_name != name {
                     tx.execute(
                         "UPDATE participants SET name = ?2 WHERE id = ?1",
-                        params![key, format!("\u{1}renaming:{key}")],
+                        params![pid, name],
                     )?;
-                    pending.push((key.clone(), name.to_string(), id.to_string()));
                     outcome.renamed.push(id.to_string());
                 }
-                None => {
-                    pending.push((key.clone(), name.to_string(), id.to_string()));
-                    outcome.created.push(id.to_string());
-                }
+                continue;
             }
-        }
-        for (key, name, id) in pending {
-            let updated = tx.execute(
-                "UPDATE participants SET name = ?2 WHERE id = ?1 AND cycle_id = ?3",
-                params![key, name, cycle_id],
+
+            // Rebind: an existing participant in THIS cycle with the same name (ignoring case)
+            // whose `cycle_participant_id` is no longer in the incoming list.
+            let rebound_pid = existing_rows
+                .iter()
+                .find(|(_, slug, existing_name)| {
+                    existing_name.to_lowercase() == name.to_lowercase()
+                        && slug.as_deref().is_none_or(|s| !incoming_slugs.contains(s))
+                })
+                .map(|(pid, _, existing_name)| (pid.clone(), existing_name.clone()));
+
+            if let Some((pid, existing_name)) = rebound_pid {
+                tx.execute(
+                    "UPDATE project_people SET cycle_participant_id = ?3
+                     WHERE cycle_id = ?1 AND participant_id = ?2",
+                    params![cycle_id, pid, id],
+                )?;
+                if existing_name != name {
+                    tx.execute(
+                        "UPDATE participants SET name = ?2 WHERE id = ?1",
+                        params![pid, name],
+                    )?;
+                }
+                outcome.rebound.push(id.to_string());
+                continue;
+            }
+
+            // New participant in this cycle (never auto-merged across cycles or global).
+            let base_key = cycle_participant_key(cycle_id, id);
+            let mut key = base_key.clone();
+            let mut n = 2u32;
+            while tx
+                .query_row(
+                    "SELECT 1 FROM participants WHERE id = ?1",
+                    params![key],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+            {
+                key = format!("{base_key}-{n}");
+                n += 1;
+            }
+            tx.execute(
+                "INSERT INTO participants (id, name, created_unix_ms, cycle_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![key, name, now, cycle_id],
             )?;
-            if updated == 0 {
-                // A stored participant of this cycle with this name whose id is gone from
-                // the list is the same person under a new id.
-                let holder: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM participants WHERE cycle_id = ?1 AND name = ?2",
-                        params![cycle_id, name],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(old) = holder.filter(|old| !incoming_keys.contains(old)) {
-                    tx.execute(
-                        "UPDATE participants SET id = ?2, name = ?3 WHERE id = ?1",
-                        params![old, key, name],
-                    )?;
-                    tx.execute(
-                        "UPDATE voice_samples SET participant_id = ?2 WHERE participant_id = ?1",
-                        params![old, key],
-                    )?;
-                    for column in ["matched_participant", "assigned_participant"] {
-                        tx.execute(
-                            &format!("UPDATE meeting_voices SET {column} = ?2 WHERE {column} = ?1"),
-                            params![old, key],
-                        )?;
-                    }
-                    outcome.created.retain(|c| *c != id);
-                    outcome.rebound.push(id);
-                    continue;
-                }
-                let inserted = tx.execute(
-                    "INSERT INTO participants (id, name, created_unix_ms, cycle_id)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![key, name, now, cycle_id],
-                );
-                match inserted {
-                    Ok(_) => {}
-                    Err(rusqlite::Error::SqliteFailure(f, _))
-                        if f.code == rusqlite::ErrorCode::ConstraintViolation =>
-                    {
-                        outcome.created.retain(|c| *c != id);
-                        outcome.warnings.push(format!(
-                            "the participant {name:?} could not be stored: the name is already used by another participant of the cycle"
-                        ));
-                    }
-                    Err(other) => return Err(other.into()),
-                }
-            }
+            tx.execute(
+                "INSERT INTO project_people (cycle_id, participant_id, cycle_participant_id, created_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cycle_id, key, id, now],
+            )?;
+            outcome.created.push(id.to_string());
         }
+
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// Removes all database records belonging to a project (`cycle_id`). When `delete_meetings`
+    /// is true, meetings of the project are deleted (cascading to tracks, segments, jobs and
+    /// publications); otherwise they are kept as standalone meetings (`cycle_id = NULL`).
+    pub fn delete_cycle_data(&self, cycle_id: &str, delete_meetings: bool) -> Result<()> {
+        if cycle_id.trim().is_empty() {
+            return Err(StoreError::Invalid("project id cannot be empty".into()));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        // The Notion pages and Discord posts of the project's meetings were tied to the
+        // project's own integration settings, which go with it; this must run before the
+        // meetings are detached or deleted. Ids only, nothing in a service is touched.
+        tx.execute(
+            "DELETE FROM external_refs WHERE meeting_id IN (
+                 SELECT id FROM meetings WHERE cycle_id = ?1
+                 UNION SELECT meeting_id FROM publications WHERE cycle_id = ?1
+             )",
+            params![cycle_id],
+        )?;
+        if delete_meetings {
+            tx.execute(
+                "DELETE FROM meetings WHERE cycle_id = ?1",
+                params![cycle_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE meetings SET cycle_id = NULL WHERE cycle_id = ?1",
+                params![cycle_id],
+            )?;
+        }
+        // `publications.cycle_id` is NOT NULL: an empty id means "no project" (readers treat
+        // it as absent), so no publication (also an orphan) points at the deleted project.
+        tx.execute(
+            "UPDATE publications SET cycle_id = '' WHERE cycle_id = ?1",
+            params![cycle_id],
+        )?;
+        tx.execute(
+            "DELETE FROM project_people WHERE cycle_id = ?1",
+            params![cycle_id],
+        )?;
+        tx.execute(
+            "UPDATE participants
+             SET cycle_id = (
+                 SELECT cycle_id FROM project_people
+                 WHERE participant_id = participants.id
+                 ORDER BY created_unix_ms, cycle_id
+                 LIMIT 1
+             )
+             WHERE cycle_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM project_people pp WHERE pp.participant_id = participants.id
+               )",
+            params![cycle_id],
+        )?;
+        tx.execute(
+            "DELETE FROM participants
+             WHERE cycle_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM project_people pp WHERE pp.participant_id = participants.id
+               )",
+            params![cycle_id],
+        )?;
+        tx.execute(
+            "DELETE FROM project_prefs WHERE cycle_id = ?1",
+            params![cycle_id],
+        )?;
+        tx.execute(
+            "DELETE FROM task_completions WHERE cycle_id = ?1",
+            params![cycle_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks a project task done (`done = true`) or open (`done = false`). An open task keeps a
+    /// row with `done = 0`, so that its time is known: a task that is known by two keys (its
+    /// draft key and the id it has after publishing) is decided by the newest row of the two.
+    /// [`Store::list_task_completions`] lists the done rows only.
+    pub fn set_task_done(
+        &self,
+        cycle_id: &str,
+        task_key: &str,
+        done: bool,
+        closed_by_meeting: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<()> {
+        if cycle_id.trim().is_empty() || task_key.trim().is_empty() {
+            return Err(StoreError::Invalid(
+                "project id and task key cannot be empty".into(),
+            ));
+        }
+        let closed_by_meeting = if done { closed_by_meeting } else { None };
+        self.conn.execute(
+            "INSERT INTO task_completions
+                (cycle_id, task_key, done, closed_by_meeting, updated_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(cycle_id, task_key) DO UPDATE SET
+                done = excluded.done,
+                closed_by_meeting = excluded.closed_by_meeting,
+                updated_unix_ms = excluded.updated_unix_ms",
+            params![
+                cycle_id,
+                task_key,
+                i64::from(done),
+                closed_by_meeting,
+                updated_unix_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes the completion row for a single `task_key` in `cycle_id` (ticked or unticked).
+    /// Used when a draft item is deleted so a new item that reuses its id starts open.
+    pub fn delete_task_completion(&self, cycle_id: &str, task_key: &str) -> Result<usize> {
+        if task_key.is_empty() {
+            return Err(StoreError::Invalid("the task key cannot be empty".into()));
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM task_completions WHERE cycle_id = ?1 AND task_key = ?2",
+            params![cycle_id, task_key],
+        )?)
+    }
+
+    /// Deletes the completion rows of `cycle_id` whose key starts with `prefix` (ticked or
+    /// unticked). Used when the task ids behind `draft:<meeting id>/` stop being the same tasks.
+    pub fn delete_task_completions_with_prefix(
+        &self,
+        cycle_id: &str,
+        prefix: &str,
+    ) -> Result<usize> {
+        if prefix.is_empty() {
+            return Err(StoreError::Invalid("the key prefix cannot be empty".into()));
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, length(?2)) = ?2",
+            params![cycle_id, prefix],
+        )?)
+    }
+
+    /// Re-keys the completion rows of `cycle_id` under `prefix` in one transaction: every row
+    /// whose key is the first of a `map` pair moves to the second one, keeping `done`,
+    /// `closed_by_meeting` and `updated_unix_ms`; the other rows under `prefix` are deleted (the
+    /// tasks behind them are gone). Rows outside `prefix` or of other projects are untouched.
+    /// Used when a meeting is drafted again and its item ids are numbered anew. Returns how many
+    /// rows were moved. Pairs whose old key has no row are ignored; the map is read before any
+    /// row is changed, so ids that swap places are handled.
+    pub fn remap_task_completions(
+        &self,
+        cycle_id: &str,
+        prefix: &str,
+        map: &[(String, String)],
+    ) -> Result<usize> {
+        if prefix.is_empty() {
+            return Err(StoreError::Invalid("the key prefix cannot be empty".into()));
+        }
+        let mut targets: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (old, new) in map {
+            if !old.starts_with(prefix) || !new.starts_with(prefix) || new.trim().is_empty() {
+                return Err(StoreError::Invalid(
+                    "a task key to move is outside the key prefix".into(),
+                ));
+            }
+            if !targets.insert(new.as_str()) {
+                return Err(StoreError::Invalid(
+                    "two task keys cannot move to the same key".into(),
+                ));
+            }
+        }
+        // The read and the delete use one predicate, in one write transaction.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let rows: Vec<TaskCompletion> = {
+            let mut stmt = tx.prepare(
+                "SELECT cycle_id, task_key, done, closed_by_meeting, updated_unix_ms
+                 FROM task_completions
+                 WHERE cycle_id = ?1 AND substr(task_key, 1, length(?2)) = ?2",
+            )?;
+            let rows = stmt.query_map(params![cycle_id, prefix], |r| {
+                Ok(TaskCompletion {
+                    cycle_id: r.get(0)?,
+                    task_key: r.get(1)?,
+                    done: r.get::<_, i64>(2)? != 0,
+                    closed_by_meeting: r.get(3)?,
+                    updated_unix_ms: r.get(4)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute(
+            "DELETE FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, length(?2)) = ?2",
+            params![cycle_id, prefix],
+        )?;
+        let mut moved = 0;
+        for (old, new) in map {
+            let Some(row) = rows.iter().find(|c| &c.task_key == old) else {
+                continue;
+            };
+            moved += tx.execute(
+                "INSERT INTO task_completions
+                    (cycle_id, task_key, done, closed_by_meeting, updated_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    cycle_id,
+                    new,
+                    i64::from(row.done),
+                    row.closed_by_meeting,
+                    row.updated_unix_ms
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    /// Removes the local completions of GitHub issues (keys `#<number>`) of one project and
+    /// returns how many rows went. Other keys (`<folder>/<item>`, `draft:...`) stay. Used when
+    /// the project is moved to another repository, where `#12` would be a different issue.
+    pub fn delete_issue_task_completions(&self, cycle_id: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, 1) = '#'",
+            params![cycle_id],
+        )?)
+    }
+
+    /// How many completions of GitHub issues (keys `#<number>`) of one project there are: what
+    /// [`Store::delete_issue_task_completions`] would remove.
+    pub fn count_issue_task_completions(&self, cycle_id: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM task_completions
+             WHERE cycle_id = ?1 AND substr(task_key, 1, 1) = '#'",
+            params![cycle_id],
+            |row| row.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// Returns every task marked done in `cycle_id`.
+    pub fn list_task_completions(&self, cycle_id: &str) -> Result<Vec<TaskCompletion>> {
+        Ok(self
+            .list_task_completion_rows(cycle_id)?
+            .into_iter()
+            .filter(|c| c.done)
+            .collect())
+    }
+
+    /// Returns every completion row of `cycle_id`, the open ones (`done == false`) too.
+    pub fn list_task_completion_rows(&self, cycle_id: &str) -> Result<Vec<TaskCompletion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cycle_id, task_key, done, closed_by_meeting, updated_unix_ms
+             FROM task_completions
+             WHERE cycle_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![cycle_id], |r| {
+            Ok(TaskCompletion {
+                cycle_id: r.get(0)?,
+                task_key: r.get(1)?,
+                done: r.get::<_, i64>(2)? != 0,
+                closed_by_meeting: r.get(3)?,
+                updated_unix_ms: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 
@@ -496,7 +836,22 @@ mod tests {
             report_template: Some("weekly".into()),
             meeting_type: Some("technical".into()),
             output_language: Some("pl".into()),
+            detail_level: Some("detailed".into()),
         }
+    }
+
+    #[test]
+    fn continuation_start_queries_give_latest_and_previous() {
+        let s = store();
+        assert_eq!(s.latest_continuation_start_ms("m1").unwrap(), None);
+        assert_eq!(s.previous_continuation_start_ms("m1").unwrap(), None);
+        s.add_continuation("m1", 1000.0, 5_000).unwrap();
+        assert_eq!(s.latest_continuation_start_ms("m1").unwrap(), Some(5_000));
+        assert_eq!(s.previous_continuation_start_ms("m1").unwrap(), None);
+        s.add_continuation("m1", 2000.0, 9_000).unwrap();
+        assert_eq!(s.latest_continuation_start_ms("m1").unwrap(), Some(9_000));
+        assert_eq!(s.previous_continuation_start_ms("m1").unwrap(), Some(5_000));
+        assert_eq!(s.previous_continuation_start_ms("m2").unwrap(), None);
     }
 
     #[test]
@@ -530,6 +885,12 @@ mod tests {
         ));
         let mut bad = settings("NOMAD");
         bad.output_language = Some("de".into());
+        assert!(matches!(
+            s.set_report_settings("m1", &bad),
+            Err(StoreError::Invalid(_))
+        ));
+        let mut bad = settings("NOMAD");
+        bad.detail_level = Some("verbose".into());
         assert!(matches!(
             s.set_report_settings("m1", &bad),
             Err(StoreError::Invalid(_))
@@ -634,7 +995,7 @@ mod tests {
         assert_eq!(out.created, ["alex", "jan"]);
         let list = s.participants_for_cycle("NOMAD").unwrap();
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].cycle_participant_id(), Some("alex"));
+        assert_eq!(list[0].cycle_participant_id.as_deref(), Some("alex"));
         assert_eq!(list[0].cycle_id.as_deref(), Some("NOMAD"));
 
         // Rename keeps the row (and so the voice profile); the same list is a no-op.
@@ -676,7 +1037,12 @@ mod tests {
             .participants_for_cycle("C")
             .unwrap()
             .into_iter()
-            .map(|p| (p.cycle_participant_id().unwrap().to_string(), p.name))
+            .map(|p| {
+                (
+                    p.cycle_participant_id.as_deref().unwrap().to_string(),
+                    p.name,
+                )
+            })
             .collect();
         assert!(names.contains(&("a".into(), "Jan".into())));
         assert!(names.contains(&("b".into(), "Ola".into())));
@@ -710,7 +1076,8 @@ mod tests {
             1,
         )
         .unwrap();
-        // The id of Ewa changes upstream; the name stays. This used to fail for good.
+        // The id of Ewa changes upstream; the name stays. `project_people.cycle_participant_id`
+        // rebinds to `"ewa"` while the stable `participants.id` and voice profile stay intact.
         let out = s
             .sync_cycle_participants("C", &pairs(&[("a", "Ola"), ("ewa", "Ewa")]))
             .unwrap();
@@ -719,10 +1086,9 @@ mod tests {
         let list = s.participants_for_cycle("C").unwrap();
         assert_eq!(list.len(), 2);
         let ewa = list.iter().find(|p| p.name == "Ewa").unwrap();
-        assert_eq!(ewa.id, cycle_participant_key("C", "ewa"));
-        assert_eq!(ewa.cycle_participant_id(), Some("ewa"));
+        assert_eq!(ewa.id, old_key);
+        assert_eq!(ewa.cycle_participant_id.as_deref(), Some("ewa"));
         assert_eq!(ewa.sample_count, 1);
-        assert!(list.iter().all(|p| p.id != old_key));
         // The same list again changes nothing.
         assert_eq!(
             s.sync_cycle_participants("C", &pairs(&[("a", "Ola"), ("ewa", "Ewa")]))
@@ -754,10 +1120,13 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        let new_key = cycle_participant_key("C", "new");
-        assert_eq!((matched, assigned), (Some(new_key.clone()), Some(new_key)));
-        // The stored name follows the list.
-        assert_eq!(s.participants_for_cycle("C").unwrap()[0].name, "ewa");
+        // Because `participants.id` stays stable across `cycle_participant_id` rebinding,
+        // existing `meeting_voices` assignments remain valid without rewriting foreign keys.
+        assert_eq!((matched, assigned), (Some(old_key.clone()), Some(old_key)));
+        // The stored name and cycle_participant_id follow the list.
+        let ewa = &s.participants_for_cycle("C").unwrap()[0];
+        assert_eq!(ewa.name, "ewa");
+        assert_eq!(ewa.cycle_participant_id.as_deref(), Some("new"));
     }
 
     #[test]
@@ -769,14 +1138,15 @@ mod tests {
         s.sync_cycle_participants("B", &pairs(&[("ola", "Ola")]))
             .unwrap();
         s.create_participant("legacy-ola", "Ola", 1).unwrap();
-        assert!(s.create_participant("legacy-2", "OLA", 1).is_err());
+        // Global people can share a name without auto-merging.
+        s.create_participant("legacy-2", "OLA", 2).unwrap();
 
         let in_a = s.participants_for_cycle("A").unwrap();
         let in_b = s.participants_for_cycle("B").unwrap();
         assert_eq!((in_a.len(), in_b.len()), (1, 1));
         assert_ne!(in_a[0].id, in_b[0].id);
-        assert_eq!(s.list_participants_for(None).unwrap().len(), 1);
-        assert_eq!(s.list_participants().unwrap().len(), 3);
+        assert_eq!(s.list_participants_for(None).unwrap().len(), 2);
+        assert_eq!(s.list_participants().unwrap().len(), 4);
 
         let a = s.find_participant_by_name_in(Some("A"), "ola").unwrap();
         assert_eq!(a.unwrap().id, in_a[0].id);
@@ -884,14 +1254,14 @@ mod tests {
         assert_eq!(s.list_clips("m1").unwrap().len(), 1);
         assert_eq!(s.profiles_for(None).unwrap().len(), 1);
 
-        // The new constraints are live: foreign keys are back on, the name is unique per
-        // cycle, and a cycle participant may reuse a legacy name.
+        // Foreign keys are back on, and a cycle participant or another global participant may
+        // reuse a name without auto-merging.
         let fk: i64 = s
             .conn
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
-        assert!(s.create_participant("p3", "OLA", 1).is_err());
+        s.create_participant("p3", "OLA", 1).unwrap();
         s.create_participant_in(Some("NOMAD"), "NOMAD:ola", "Ola", 1)
             .unwrap();
         s.delete_participant("p1").unwrap();
@@ -935,6 +1305,7 @@ mod tests {
                 local_save_dir: String::new(),
                 llm_kind_override: None,
                 llm_model_override: None,
+                audio_retention: None,
             }
         );
 
@@ -944,6 +1315,7 @@ mod tests {
             local_save_dir: "C:/Meetings/NOMAD".into(),
             llm_kind_override: Some("external".into()),
             llm_model_override: Some("gemma-4".into()),
+            audio_retention: Some("keep".into()),
         };
         s.set_project_prefs(&updated).unwrap();
         assert_eq!(s.get_project_prefs("NOMAD").unwrap(), updated);
@@ -954,8 +1326,365 @@ mod tests {
             local_save_dir: String::new(),
             llm_kind_override: None,
             llm_model_override: None,
+            audio_retention: None,
         };
         s.set_project_prefs(&cleared).unwrap();
         assert_eq!(s.get_project_prefs("NOMAD").unwrap(), cleared);
+
+        // Only `keep` and `delete` are valid overrides.
+        let bad = ProjectPrefs {
+            audio_retention: Some("forever".into()),
+            ..cleared.clone()
+        };
+        assert!(matches!(
+            s.set_project_prefs(&bad),
+            Err(StoreError::Invalid(_))
+        ));
+        let deleting = ProjectPrefs {
+            audio_retention: Some("delete".into()),
+            ..cleared
+        };
+        s.set_project_prefs(&deleting).unwrap();
+        assert_eq!(s.get_project_prefs("NOMAD").unwrap(), deleting);
+    }
+
+    #[test]
+    fn delete_cycle_data_keeps_meetings_standalone_or_deletes_them() {
+        let s = store();
+        s.set_report_settings("m1", &settings("NOMAD")).unwrap();
+        s.set_report_settings("m2", &settings("OTHER")).unwrap();
+        s.sync_cycle_participants("NOMAD", &[("ola", "Ola")])
+            .unwrap();
+        s.set_project_prefs(&ProjectPrefs {
+            cycle_id: "NOMAD".into(),
+            local_save_enabled: true,
+            local_save_dir: "D:/Notes".into(),
+            llm_kind_override: None,
+            llm_model_override: None,
+            audio_retention: None,
+        })
+        .unwrap();
+
+        // Keep meetings as standalone.
+        s.delete_cycle_data("NOMAD", false).unwrap();
+        assert_eq!(s.list_meetings_by_cycle("NOMAD").unwrap().len(), 0);
+        assert!(s.get_meeting("m1").unwrap().is_some());
+        assert_eq!(s.get_report_settings("m1").unwrap().unwrap().cycle_id, None);
+        assert!(s.participants_for_cycle("NOMAD").unwrap().is_empty());
+        assert!(!s.get_project_prefs("NOMAD").unwrap().local_save_enabled);
+        assert_eq!(s.list_meetings_by_cycle("OTHER").unwrap().len(), 1);
+
+        // Delete meetings when requested.
+        s.delete_cycle_data("OTHER", true).unwrap();
+        assert!(s.get_meeting("m2").unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_cycle_data_removes_external_refs_of_the_project_only() {
+        let s = store();
+        s.set_report_settings("m1", &settings("NOMAD")).unwrap();
+        s.set_report_settings("m2", &settings("OTHER")).unwrap();
+        let publication = |meeting: &str, cycle: &str| crate::Publication {
+            meeting_id: meeting.into(),
+            cycle_id: cycle.into(),
+            folder: None,
+            repo_key: None,
+            commit_sha: None,
+            report_url: None,
+            snapshot_dir: "snap".into(),
+            published_unix_ms: None,
+        };
+        // m3 has no project of its own; only its publication names NOMAD (an orphan).
+        s.put_publication(&publication("m1", "NOMAD")).unwrap();
+        s.put_publication(&publication("m2", "OTHER")).unwrap();
+        s.put_publication(&publication("m3", "NOMAD")).unwrap();
+        for meeting in ["m1", "m2", "m3"] {
+            for (target, key) in [
+                (crate::RefTarget::Notion, "task:i1"),
+                (crate::RefTarget::Discord, "post"),
+            ] {
+                s.put_external_ref(&crate::ExternalRef {
+                    meeting_id: meeting.into(),
+                    target,
+                    ref_key: key.into(),
+                    external_id: "page".into(),
+                    url: None,
+                    extra: "{}".into(),
+                    updated_unix_ms: 1,
+                })
+                .unwrap();
+            }
+        }
+        // Meetings kept as standalone: their references to the project's services are gone.
+        s.delete_cycle_data("NOMAD", false).unwrap();
+        assert!(s.get_meeting("m1").unwrap().is_some());
+        assert!(s.list_external_refs("m1").unwrap().is_empty());
+        assert!(s.list_external_refs("m3").unwrap().is_empty());
+        assert_eq!(s.list_external_refs("m2").unwrap().len(), 2);
+        assert_eq!(s.get_publication("m1").unwrap().unwrap().cycle_id, "");
+        assert_eq!(s.get_publication("m3").unwrap().unwrap().cycle_id, "");
+        assert_eq!(s.get_publication("m2").unwrap().unwrap().cycle_id, "OTHER");
+        assert!(s.list_publications("NOMAD").unwrap().is_empty());
+        assert_eq!(s.list_publications("OTHER").unwrap().len(), 1);
+        s.delete_cycle_data("OTHER", true).unwrap();
+        assert!(s.list_external_refs("m2").unwrap().is_empty());
+        assert!(s.get_publication("m2").unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_cycle_data_with_same_named_people_and_publication() {
+        let s = store();
+        s.set_report_settings("m1", &settings("NOMAD")).unwrap();
+        s.sync_cycle_participants("NOMAD", &[("ola", "Ola")])
+            .unwrap();
+        s.sync_cycle_participants("OTHER", &[("ola", "Ola")])
+            .unwrap();
+        s.put_publication(&crate::Publication {
+            meeting_id: "m1".into(),
+            cycle_id: "NOMAD".into(),
+            folder: None,
+            repo_key: None,
+            commit_sha: None,
+            report_url: Some("https://example.test/r".into()),
+            snapshot_dir: "snap".into(),
+            published_unix_ms: Some(1),
+        })
+        .unwrap();
+        s.set_task_done("NOMAD", "#1", true, None, 1).unwrap();
+
+        s.delete_cycle_data("NOMAD", false).unwrap();
+
+        assert!(s.participants_for_cycle("NOMAD").unwrap().is_empty());
+        assert_eq!(s.participants_for_cycle("OTHER").unwrap().len(), 1);
+        assert!(s.list_task_completions("NOMAD").unwrap().is_empty());
+        let publication = s.get_publication("m1").unwrap().unwrap();
+        assert_eq!(publication.cycle_id, "");
+        assert!(s.list_publications("NOMAD").unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_cycle_data_clears_orphan_publications_even_when_deleting_meetings() {
+        let s = store();
+        // The meeting never had the project set; only its publication names it.
+        s.put_publication(&crate::Publication {
+            meeting_id: "m2".into(),
+            cycle_id: "NOMAD".into(),
+            folder: None,
+            repo_key: None,
+            commit_sha: None,
+            report_url: None,
+            snapshot_dir: "snap".into(),
+            published_unix_ms: None,
+        })
+        .unwrap();
+        s.delete_cycle_data("NOMAD", true).unwrap();
+        assert_eq!(s.get_publication("m2").unwrap().unwrap().cycle_id, "");
+    }
+
+    #[test]
+    fn set_task_done_and_list_task_completions_round_trip() {
+        let s = store();
+        s.set_task_done("NOMAD", "2026-11-10/t1", true, None, 100)
+            .unwrap();
+        s.set_task_done("NOMAD", "#12", true, Some("2026-11-12"), 200)
+            .unwrap();
+        let list = s.list_task_completions("NOMAD").unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|c| c.task_key == "2026-11-10/t1" && c.done));
+        assert!(list
+            .iter()
+            .any(|c| c.task_key == "#12" && c.closed_by_meeting.as_deref() == Some("2026-11-12")));
+
+        // Unticking leaves the task out of the done list but keeps a dated row, so a task
+        // known by two keys can be decided by the newest one.
+        s.set_task_done("NOMAD", "2026-11-10/t1", false, None, 300)
+            .unwrap();
+        let after = s.list_task_completions("NOMAD").unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].task_key, "#12");
+        let rows = s.list_task_completion_rows("NOMAD").unwrap();
+        let open = rows.iter().find(|c| c.task_key == "2026-11-10/t1").unwrap();
+        assert!(!open.done);
+        assert_eq!(open.updated_unix_ms, 300);
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn the_ticks_of_a_replaced_draft_are_deleted_by_key_prefix() {
+        let s = store();
+        for (cycle, key, done) in [
+            ("NOMAD", "draft:m1/i1", true),
+            ("NOMAD", "draft:m1/i2", false),
+            ("NOMAD", "draft:m10/i1", true),
+            ("NOMAD", "draft:m1_/i1", true),
+            ("NOMAD", "#12", true),
+            ("OTHER", "draft:m1/i1", true),
+        ] {
+            s.set_task_done(cycle, key, done, None, 1).unwrap();
+        }
+        assert_eq!(
+            s.delete_task_completions_with_prefix("NOMAD", "draft:m1/")
+                .unwrap(),
+            2
+        );
+        let mut keys: Vec<String> = s
+            .list_task_completion_rows("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["#12", "draft:m10/i1", "draft:m1_/i1"]);
+        assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
+        assert!(s.delete_task_completions_with_prefix("NOMAD", "").is_err());
+    }
+
+    #[test]
+    fn remap_task_completions_moves_rows_atomically_and_keeps_times() {
+        let s = store();
+        s.set_task_done("NOMAD", "draft:m1/i001", true, Some("2026-11-12"), 111)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m1/i002", true, None, 222)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m1/i003", false, None, 333)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m1/i004", true, None, 444)
+            .unwrap();
+        s.set_task_done("NOMAD", "draft:m10/i001", true, None, 555)
+            .unwrap();
+        s.set_task_done("NOMAD", "#12", true, None, 666).unwrap();
+        s.set_task_done("OTHER", "draft:m1/i001", true, None, 777)
+            .unwrap();
+
+        // i001 and i002 swap places; i003 moves; i004 is not mapped and goes.
+        let map = [
+            ("draft:m1/i001".to_string(), "draft:m1/i002".to_string()),
+            ("draft:m1/i002".to_string(), "draft:m1/i001".to_string()),
+            ("draft:m1/i003".to_string(), "draft:m1/i009".to_string()),
+        ];
+        assert_eq!(
+            s.remap_task_completions("NOMAD", "draft:m1/", &map)
+                .unwrap(),
+            3
+        );
+        let rows = s.list_task_completion_rows("NOMAD").unwrap();
+        let get = |k: &str| rows.iter().find(|c| c.task_key == k);
+        let swapped = get("draft:m1/i002").unwrap();
+        assert!(swapped.done);
+        assert_eq!(swapped.updated_unix_ms, 111);
+        assert_eq!(swapped.closed_by_meeting.as_deref(), Some("2026-11-12"));
+        assert_eq!(get("draft:m1/i001").unwrap().updated_unix_ms, 222);
+        let moved = get("draft:m1/i009").unwrap();
+        assert!(!moved.done);
+        assert_eq!(moved.updated_unix_ms, 333);
+        assert!(get("draft:m1/i003").is_none());
+        assert!(get("draft:m1/i004").is_none());
+        assert!(get("draft:m10/i001").is_some());
+        assert!(get("#12").is_some());
+        assert_eq!(rows.len(), 5);
+        assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
+        assert!(s.remap_task_completions("NOMAD", "", &map).is_err());
+
+        // An empty map drops every remaining row under the prefix.
+        assert_eq!(
+            s.remap_task_completions("NOMAD", "draft:m1/", &[]).unwrap(),
+            0
+        );
+        assert_eq!(s.list_task_completion_rows("NOMAD").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remap_task_completions_rejects_keys_outside_the_prefix_and_duplicate_targets() {
+        let s = store();
+        s.set_task_done("NOMAD", "draft:m1/i001", true, None, 1)
+            .unwrap();
+        s.set_task_done("NOMAD", "#12", true, None, 2).unwrap();
+        let p = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert!(s
+            .remap_task_completions("NOMAD", "draft:m1/", &[p("draft:m1/i001", "#12")])
+            .is_err());
+        assert!(s
+            .remap_task_completions("NOMAD", "draft:m1/", &[p("#12", "draft:m1/i009")])
+            .is_err());
+        assert!(s
+            .remap_task_completions(
+                "NOMAD",
+                "draft:m1/",
+                &[
+                    p("draft:m1/i001", "draft:m1/i005"),
+                    p("draft:m1/i002", "draft:m1/i005")
+                ]
+            )
+            .is_err());
+        // Nothing changed.
+        assert_eq!(s.list_task_completion_rows("NOMAD").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deleting_a_single_task_completion_matches_exact_key_only() {
+        let s = store();
+        for (cycle, key) in [
+            ("NOMAD", "draft:m1/u001"),
+            ("NOMAD", "draft:m1/u0010"),
+            ("OTHER", "draft:m1/u001"),
+        ] {
+            s.set_task_done(cycle, key, true, None, 1).unwrap();
+        }
+        assert_eq!(
+            s.delete_task_completion("NOMAD", "draft:m1/u001").unwrap(),
+            1
+        );
+        let nomad: Vec<String> = s
+            .list_task_completion_rows("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        assert_eq!(nomad, ["draft:m1/u0010"]);
+        assert_eq!(s.list_task_completion_rows("OTHER").unwrap().len(), 1);
+        assert!(s.delete_task_completion("NOMAD", "").is_err());
+    }
+
+    #[test]
+    fn delete_issue_task_completions_removes_only_issue_keys_of_one_project() {
+        let s = store();
+        for (cycle, key) in [
+            ("NOMAD", "#12"),
+            ("NOMAD", "#7"),
+            ("NOMAD", "2026-11-10/t1"),
+            ("NOMAD", "draft:m1/i1"),
+            ("OTHER", "#12"),
+        ] {
+            s.set_task_done(cycle, key, true, None, 1).unwrap();
+        }
+        assert_eq!(s.count_issue_task_completions("NOMAD").unwrap(), 2);
+        assert_eq!(s.delete_issue_task_completions("NOMAD").unwrap(), 2);
+        let mut left: Vec<String> = s
+            .list_task_completions("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_key)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["2026-11-10/t1", "draft:m1/i1"]);
+        assert_eq!(s.list_task_completions("OTHER").unwrap().len(), 1);
+        assert_eq!(s.delete_issue_task_completions("NOMAD").unwrap(), 0);
+    }
+
+    #[test]
+    fn syncing_rebinds_polish_diacritic_case_variants() {
+        let s = store();
+        s.sync_cycle_participants("C", &pairs(&[("old", "Łukasz")]))
+            .unwrap();
+        let old_key = s.participants_for_cycle("C").unwrap()[0].id.clone();
+        let out = s
+            .sync_cycle_participants("C", &pairs(&[("lukasz", "łukasz")]))
+            .unwrap();
+        assert_eq!(out.rebound, ["lukasz"]);
+        assert!(out.created.is_empty());
+        let list = s.participants_for_cycle("C").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, old_key);
+        assert_eq!(list[0].cycle_participant_id.as_deref(), Some("lukasz"));
     }
 }

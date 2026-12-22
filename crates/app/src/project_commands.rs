@@ -1,22 +1,22 @@
 //! IPC commands for project preferences, the guided project wizard, manual audio/video
 //! meeting import, local Markdown export, and automatic local model detection.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cycle_store::schema::is_identifier;
-use cycle_store::{
-    Cycle, DiscordTarget, GithubTarget, LanguageSetting, PublishMode, Repo, ReportMode,
-};
+use cycle_store::{Cycle, DiscordTarget, GithubTarget, LanguageSetting, Repo, ReportMode};
 use queue::worker::{
     IngestMode, IngestRequest, IngestResponse, IngestScreenshot, IngestSegment, IngestTrack,
-    JobOptions,
+    JobOptions, WorkerEvent,
 };
 use serde::{Deserialize, Serialize};
 use store::{Meeting, MeetingState, ProjectPrefs, ReportSettings, Store};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands;
 use crate::cycle_commands::EVENT_CYCLES;
@@ -41,6 +41,9 @@ pub struct ProjectPrefsDto {
     pub llm_kind_override: Option<String>,
     #[serde(default)]
     pub llm_model_override: Option<String>,
+    /// `keep` or `delete`; absent follows the global "keep audio after processing" setting.
+    #[serde(default)]
+    pub audio_retention: Option<String>,
 }
 
 impl From<ProjectPrefs> for ProjectPrefsDto {
@@ -51,6 +54,7 @@ impl From<ProjectPrefs> for ProjectPrefsDto {
             local_save_dir: p.local_save_dir,
             llm_kind_override: p.llm_kind_override,
             llm_model_override: p.llm_model_override,
+            audio_retention: p.audio_retention,
         }
     }
 }
@@ -67,6 +71,10 @@ impl From<ProjectPrefsDto> for ProjectPrefs {
                 .filter(|s| !s.is_empty()),
             llm_model_override: d
                 .llm_model_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            audio_retention: d
+                .audio_retention
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
         }
@@ -114,10 +122,20 @@ pub struct ImportMeetingDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DetectedVisionModelDto {
+    pub model_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DetectedModelsDto {
     pub llama_server_path: Option<String>,
     pub llm_models: Vec<String>,
     pub vision_models: Vec<String>,
+    #[serde(default)]
+    pub vision_pairs: Vec<DetectedVisionModelDto>,
     pub default_local_save_dir: String,
 }
 
@@ -182,7 +200,7 @@ fn apply_wizard_cycle_overrides(cycle: &mut Cycle, req: &WizardCreateProjectDto)
         if cycle.targets.github.is_none() {
             cycle.targets.github = Some(GithubTarget {
                 path: cycle_store::DEFAULT_MEETINGS_PATH.to_string(),
-                publish: PublishMode::OnApproval,
+                publish: None,
                 issues: true,
             });
         }
@@ -194,8 +212,9 @@ fn apply_wizard_cycle_overrides(cycle: &mut Cycle, req: &WizardCreateProjectDto)
         .filter(|s| !s.is_empty())
     {
         cycle.targets.discord = Some(DiscordTarget {
-            webhook: normalize_webhook_ref(wh),
-            publish: PublishMode::OnApproval,
+            webhook: Some(normalize_webhook_ref(wh)),
+            bot: None,
+            publish: None,
             template: None,
         });
     }
@@ -295,8 +314,29 @@ where
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data_dir.join("projects").join(id));
             fs::create_dir_all(&repo_dir)?;
-            Repo::init_local(&repo_dir)?;
-            register_or_update_repo(settings, id, &repo_dir, None, RepoKind::Local, github_repo)
+            let repo = Repo::init_local(&repo_dir)?;
+            let remote = if let Some(parsed) = github_repo
+                .as_deref()
+                .and_then(publishers::github::RepoRef::parse)
+            {
+                let url = format!(
+                    "{}/{}.git",
+                    publishers::addr::web_base(publishers::github::DEFAULT_API),
+                    parsed.full_name()
+                );
+                repo.set_remote("origin", &url)?;
+                Some(url)
+            } else {
+                None
+            };
+            register_or_update_repo(
+                settings,
+                id,
+                &repo_dir,
+                remote,
+                RepoKind::Local,
+                github_repo,
+            )
         }
         "existing" => {
             let remote = req
@@ -367,7 +407,9 @@ where
     };
 
     apply_wizard_cycle_overrides(&mut cycle, &req)?;
-    repo.save_cycle(&cycle)?;
+    let saved = repo.save_cycle(&cycle);
+    cycles::invalidate_cycle_names_cache();
+    saved?;
 
     let _ = cycles::sync_cycle(&settings.cycle_repos, sync, id);
 
@@ -392,6 +434,7 @@ where
             }),
         llm_kind_override: None,
         llm_model_override: None,
+        audio_retention: None,
     };
     store.set_project_prefs(&prefs)?;
 
@@ -417,7 +460,7 @@ where
 pub fn get_project_prefs_in(store: &Store, cycle_id: &str) -> IpcResult<ProjectPrefsDto> {
     let cid = cycle_id.trim();
     if cid.is_empty() {
-        return Err(IpcError::new("invalid", "cycle_id cannot be empty"));
+        return Err(IpcError::new("invalid", "project id cannot be empty"));
     }
     Ok(store.get_project_prefs(cid)?.into())
 }
@@ -425,7 +468,7 @@ pub fn get_project_prefs_in(store: &Store, cycle_id: &str) -> IpcResult<ProjectP
 pub fn save_project_prefs_in(store: &Store, prefs: ProjectPrefsDto) -> IpcResult<ProjectPrefsDto> {
     let cid = prefs.cycle_id.trim().to_string();
     if cid.is_empty() {
-        return Err(IpcError::new("invalid", "cycle_id cannot be empty"));
+        return Err(IpcError::new("invalid", "project id cannot be empty"));
     }
     let domain: ProjectPrefs = prefs.into();
     store.set_project_prefs(&domain).map_err(|e| match e {
@@ -482,12 +525,11 @@ pub fn write_demo_wav(path: &Path, hz: f64, duration_secs: usize) -> std::io::Re
     fs::write(path, out)
 }
 
-fn synthetic_ingest(
-    store: &Store,
+fn synthetic_ingest_response(
     meeting_id: &str,
     meeting_dir: &Path,
     mode: IngestMode,
-) -> IpcResult<()> {
+) -> IpcResult<IngestResponse> {
     let seg_rel = "imported/seg-00000.wav";
     write_demo_wav(&meeting_dir.join(seg_rel), 440.0, 2)?;
     let mut screenshots = Vec::new();
@@ -504,7 +546,7 @@ fn synthetic_ingest(
             offset_ms: 500.0,
         });
     }
-    let resp = IngestResponse {
+    Ok(IngestResponse {
         meeting_id: meeting_id.to_string(),
         duration_ms: 2_000,
         tracks: vec![IngestTrack {
@@ -522,9 +564,17 @@ fn synthetic_ingest(
             samples: 32_000,
         }],
         screenshots,
-    };
-    queue::worker::record_ingest(store, meeting_id, &resp)?;
-    Ok(())
+    })
+}
+
+fn is_gguf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+fn is_vision_model_name(name_lower: &str) -> bool {
+    crate::setup::is_vision_model_name(name_lower)
 }
 
 fn scan_models_in_dir(
@@ -545,11 +595,7 @@ fn scan_models_in_dir(
             scan_models_in_dir(&path, depth + 1, llm_out, vision_out);
             continue;
         }
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if !is_gguf {
+        if !is_gguf_path(&path) {
             continue;
         }
         let name_lower = path
@@ -561,16 +607,200 @@ fn scan_models_in_dir(
             continue;
         }
         let full = path.to_string_lossy().into_owned();
-        if name_lower.contains("-vl")
-            || name_lower.contains("_vl")
-            || name_lower.contains("vision")
-            || name_lower.contains("llava")
-            || name_lower.contains("pixtral")
-            || name_lower.contains("minicpm-v")
-        {
+        if is_vision_model_name(&name_lower) {
             vision_out.insert(full);
         } else {
             llm_out.insert(full);
+        }
+    }
+}
+
+fn hf_cache_root_from(
+    hf_hub_cache: Option<std::ffi::OsString>,
+    hf_home: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let non_empty = |v: std::ffi::OsString| {
+        let trimmed = v.to_string_lossy().trim().to_string();
+        (!trimmed.is_empty()).then(|| std::ffi::OsString::from(trimmed))
+    };
+    if let Some(hub) = hf_hub_cache.and_then(non_empty) {
+        return Some(PathBuf::from(hub));
+    }
+    if let Some(home) = hf_home.and_then(non_empty) {
+        return Some(PathBuf::from(home).join("hub"));
+    }
+    user_profile.and_then(non_empty).map(|u| {
+        PathBuf::from(u)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub")
+    })
+}
+
+fn hf_cache_root() -> Option<PathBuf> {
+    hf_cache_root_from(
+        std::env::var_os("HF_HUB_CACHE"),
+        std::env::var_os("HF_HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn scan_hf_snapshot_dir(
+    dir: &Path,
+    cache_canon: &Path,
+    depth: u32,
+    llm_out: &mut BTreeSet<String>,
+    vision_out: &mut BTreeSet<String>,
+    vision_pairs_out: &mut BTreeMap<String, Option<String>>,
+) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    let mut mmproj_files = BTreeSet::new();
+    let mut gguf_files = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = meta.file_type();
+        let name_lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if file_type.is_symlink() {
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !target.starts_with(cache_canon) || !target.is_file() {
+                continue;
+            }
+            if is_gguf_path(&path) {
+                let full = path.to_string_lossy().into_owned();
+                if name_lower.contains("mmproj") {
+                    mmproj_files.insert(full);
+                } else {
+                    gguf_files.push((full, name_lower));
+                }
+            }
+            continue;
+        }
+
+        if file_type.is_dir() {
+            if name_lower == "blobs" || name_lower == "refs" {
+                continue;
+            }
+            subdirs.push(path);
+            continue;
+        }
+
+        if file_type.is_file() && is_gguf_path(&path) {
+            let full = path.to_string_lossy().into_owned();
+            if name_lower.contains("mmproj") {
+                mmproj_files.insert(full);
+            } else {
+                gguf_files.push((full, name_lower));
+            }
+        }
+    }
+
+    let paired_mmproj = mmproj_files.iter().next().cloned();
+    for (full, name_lower) in gguf_files {
+        if let Some(proj) = &paired_mmproj {
+            vision_out.insert(full.clone());
+            vision_pairs_out.insert(full, Some(proj.clone()));
+        } else if is_vision_model_name(&name_lower) {
+            vision_out.insert(full.clone());
+            vision_pairs_out.entry(full).or_insert(None);
+        } else {
+            llm_out.insert(full);
+        }
+    }
+
+    for sub in subdirs {
+        scan_hf_snapshot_dir(
+            &sub,
+            cache_canon,
+            depth + 1,
+            llm_out,
+            vision_out,
+            vision_pairs_out,
+        );
+    }
+}
+
+fn scan_hf_cache(
+    cache_root: &Path,
+    llm_out: &mut BTreeSet<String>,
+    vision_out: &mut BTreeSet<String>,
+    vision_pairs_out: &mut BTreeMap<String, Option<String>>,
+) {
+    let Ok(cache_canon) = fs::canonicalize(cache_root) else {
+        return;
+    };
+    if !cache_canon.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let repo_dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&repo_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let name = repo_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !name.starts_with("models--") {
+            continue;
+        }
+        let snapshots_dir = repo_dir.join("snapshots");
+        let Ok(snap_meta) = fs::symlink_metadata(&snapshots_dir) else {
+            continue;
+        };
+        if snap_meta.file_type().is_symlink() || !snap_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(snaps) = fs::read_dir(&snapshots_dir) else {
+            continue;
+        };
+        for snap in snaps.flatten() {
+            let snap_path = snap.path();
+            let Ok(rev_meta) = fs::symlink_metadata(&snap_path) else {
+                continue;
+            };
+            if rev_meta.file_type().is_symlink() || !rev_meta.file_type().is_dir() {
+                continue;
+            }
+            let rev_name = snap_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if rev_name == "blobs" || rev_name == "refs" {
+                continue;
+            }
+            scan_hf_snapshot_dir(
+                &snap_path,
+                &cache_canon,
+                3,
+                llm_out,
+                vision_out,
+                vision_pairs_out,
+            );
         }
     }
 }
@@ -629,13 +859,59 @@ fn find_llama_server(configured: &str, data_dir: &Path) -> Option<String> {
     None
 }
 
-pub fn auto_detect_models_with(
+/// Collapse entries that point at the same file (for example a models folder that is also in the
+/// HF cache) and make sure a vision model never shows up in the LLM list.
+fn dedupe_detected(
+    llm: &mut BTreeSet<String>,
+    vision: &mut BTreeSet<String>,
+    pairs: &mut BTreeMap<String, Option<String>>,
+) {
+    let canon = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+
+    // Vision: keep one entry per real file, preferring one that has an mmproj pair.
+    let mut vision_by_canon: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for v in std::mem::take(vision) {
+        let key = canon(&v);
+        match vision_by_canon.get(&key) {
+            Some(kept) => {
+                let kept_has = pairs.get(kept).is_some_and(|m| m.is_some());
+                let this_has = pairs.get(&v).is_some_and(|m| m.is_some());
+                if this_has && !kept_has {
+                    pairs.remove(kept);
+                    vision_by_canon.insert(key, v);
+                } else {
+                    pairs.remove(&v);
+                }
+            }
+            None => {
+                vision_by_canon.insert(key, v);
+            }
+        }
+    }
+    let vision_canon: BTreeSet<PathBuf> = vision_by_canon.keys().cloned().collect();
+    *vision = vision_by_canon.into_values().collect();
+
+    // LLM: drop anything that is a vision model, and collapse duplicates.
+    let mut seen = BTreeSet::new();
+    *llm = std::mem::take(llm)
+        .into_iter()
+        .filter(|m| {
+            let key = canon(m);
+            !vision_canon.contains(&key) && seen.insert(key)
+        })
+        .collect();
+}
+
+pub fn auto_detect_models_in(
     proc_settings: &processing::ProcessingSettings,
     data_dir: &Path,
+    search_dirs: &[PathBuf],
+    hf_cache_dir: Option<&Path>,
 ) -> DetectedModelsDto {
     let llama_server_path = find_llama_server(&proc_settings.llama_server_path, data_dir);
     let mut llm_models = BTreeSet::new();
     let mut vision_models = BTreeSet::new();
+    let mut vision_pairs_map = BTreeMap::new();
 
     if !proc_settings.llm.managed.model_path.trim().is_empty() {
         let p = Path::new(proc_settings.llm.managed.model_path.trim());
@@ -646,11 +922,56 @@ pub fn auto_detect_models_with(
     if !proc_settings.vision_model_path.trim().is_empty() {
         let p = Path::new(proc_settings.vision_model_path.trim());
         if p.is_file() {
-            vision_models.insert(p.to_string_lossy().into_owned());
+            let full = p.to_string_lossy().into_owned();
+            vision_models.insert(full.clone());
+            vision_pairs_map.entry(full).or_insert(None);
         }
     }
 
-    let mut search_dirs = Vec::new();
+    for dir in search_dirs {
+        scan_models_in_dir(dir, 0, &mut llm_models, &mut vision_models);
+    }
+    for v in &vision_models {
+        vision_pairs_map.entry(v.clone()).or_insert(None);
+    }
+    if let Some(cache_root) = hf_cache_dir {
+        scan_hf_cache(
+            cache_root,
+            &mut llm_models,
+            &mut vision_models,
+            &mut vision_pairs_map,
+        );
+    }
+
+    dedupe_detected(&mut llm_models, &mut vision_models, &mut vision_pairs_map);
+
+    let vision_pairs = vision_pairs_map
+        .into_iter()
+        .map(|(model_path, mmproj_path)| DetectedVisionModelDto {
+            model_path,
+            mmproj_path,
+        })
+        .collect();
+
+    DetectedModelsDto {
+        llama_server_path,
+        llm_models: llm_models.into_iter().collect(),
+        vision_models: vision_models.into_iter().collect(),
+        vision_pairs,
+        default_local_save_dir: local_export::default_local_save_dir(data_dir)
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// The usual model folders of auto-detection. `app_dirs` are the folders the application itself
+/// puts models into (downloads and the local `models` folder).
+fn auto_detect_search_dirs(
+    proc_settings: &processing::ProcessingSettings,
+    data_dir: &Path,
+    app_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut search_dirs = app_dirs.to_vec();
     if !proc_settings.models_dir.trim().is_empty() {
         search_dirs.push(PathBuf::from(proc_settings.models_dir.trim()));
     }
@@ -664,20 +985,20 @@ pub fn auto_detect_models_with(
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let base = PathBuf::from(home);
         search_dirs.push(base.join("models"));
+        search_dirs.push(base.join(".lmstudio").join("models"));
         search_dirs.push(base.join(".cache").join("lm-studio").join("models"));
     }
-    for dir in search_dirs {
-        scan_models_in_dir(&dir, 0, &mut llm_models, &mut vision_models);
-    }
+    search_dirs
+}
 
-    DetectedModelsDto {
-        llama_server_path,
-        llm_models: llm_models.into_iter().collect(),
-        vision_models: vision_models.into_iter().collect(),
-        default_local_save_dir: local_export::default_local_save_dir(data_dir)
-            .to_string_lossy()
-            .into_owned(),
-    }
+pub fn auto_detect_models_with(
+    proc_settings: &processing::ProcessingSettings,
+    data_dir: &Path,
+    app_dirs: &[PathBuf],
+) -> DetectedModelsDto {
+    let search_dirs = auto_detect_search_dirs(proc_settings, data_dir, app_dirs);
+    let hf_root = hf_cache_root();
+    auto_detect_models_in(proc_settings, data_dir, &search_dirs, hf_root.as_deref())
 }
 
 // ----- Tauri commands ----------------------------------------------------------------------
@@ -705,8 +1026,9 @@ pub fn wizard_create_project(
     req: WizardCreateProjectDto,
 ) -> IpcResult<CycleDto> {
     let data_dir = state.data_dir().to_path_buf();
-    let dto = state.update_settings(|settings| {
-        state.with_store_ipc(|store| {
+    // Lock order of the application: store, then settings.
+    let dto = state.with_store_ipc(|store| {
+        state.update_settings(|settings| {
             wizard_create_project_in(settings, store, store, &data_dir, req)
         })
     })?;
@@ -714,15 +1036,134 @@ pub fn wizard_create_project(
     Ok(dto)
 }
 
+pub const EVENT_IMPORT_PROGRESS: &str = "import-progress";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgressDto {
+    pub fraction: f64,
+    pub message: String,
+    pub eta_seconds: Option<u64>,
+}
+
+/// Shortest gap between two progress events sent to the UI (the first and the last always go).
+const IMPORT_PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Name of the file that marks the folder of an import that has not finished.
+const IMPORT_MARKER: &str = ".importing";
+
+/// Lets progress events through at most once per interval, so a multi-hour file cannot flood
+/// the UI with tens of thousands of events. The first event and the completed one always pass.
+struct ProgressThrottle {
+    last: Option<Instant>,
+    interval: Duration,
+}
+
+impl ProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            last: None,
+            interval,
+        }
+    }
+
+    fn should_emit(&mut self, now: Instant, fraction: f64) -> bool {
+        let due = match self.last {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.interval,
+        };
+        if due || fraction >= 1.0 {
+            self.last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Remaining seconds, from the time spent and the progress made since the first worker event
+/// (`from_fraction`), so the environment setup before it does not count.
+fn compute_import_eta_seconds(elapsed_secs: f64, fraction: f64, from_fraction: f64) -> Option<u64> {
+    let total = 1.0 - from_fraction;
+    let done = fraction - from_fraction;
+    if !fraction.is_finite()
+        || !from_fraction.is_finite()
+        || total <= 0.0
+        || done / total <= 0.02
+        || fraction >= 1.0
+        || elapsed_secs < 0.25
+    {
+        return None;
+    }
+    let remaining = (elapsed_secs / done) * (1.0 - fraction);
+    if remaining.is_finite() && remaining >= 0.0 {
+        Some(remaining.round() as u64)
+    } else {
+        None
+    }
+}
+
+/// Removes a folder, trying again with a growing pause: on Windows a process that was just
+/// stopped can hold its files for a moment.
+fn remove_dir_with_retry(path: &Path, attempts: u32, base_delay: Duration) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= attempts {
+                    return Err(e);
+                }
+                std::thread::sleep(base_delay * (1 << (attempt - 1).min(5)));
+            }
+        }
+    }
+}
+
+/// At start: removes the folders of imports that a crash or a kill left unfinished (they have
+/// no meeting row; a marker whose meeting exists is just deleted). Returns the folders removed.
+pub fn sweep_abandoned_imports(store: &Store, root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.join(IMPORT_MARKER).is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if store.get_meeting(&name).ok().flatten().is_some() {
+            let _ = fs::remove_file(dir.join(IMPORT_MARKER));
+            continue;
+        }
+        match remove_dir_with_retry(&dir, 3, Duration::from_millis(100)) {
+            Ok(()) => removed += 1,
+            Err(e) => tracing::warn!(error = %e, "could not remove an unfinished import folder"),
+        }
+    }
+    removed
+}
+
 #[tauri::command]
-pub fn import_meeting(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    req: ImportMeetingDto,
-) -> IpcResult<MeetingDetails> {
+pub fn cancel_import_meeting(state: State<'_, AppState>) -> bool {
+    state.processing().cancel_import()
+}
+
+#[tauri::command]
+pub async fn import_meeting(app: AppHandle, req: ImportMeetingDto) -> IpcResult<MeetingDetails> {
+    tauri::async_runtime::spawn_blocking(move || import_meeting_blocking(&app, req))
+        .await
+        .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+fn import_meeting_blocking(app: &AppHandle, req: ImportMeetingDto) -> IpcResult<MeetingDetails> {
+    let state = app.state::<AppState>();
     let cycle_id = req.cycle_id.trim().to_string();
     if cycle_id.is_empty() {
-        return Err(IpcError::new("invalid", "cycleId cannot be empty"));
+        return Err(IpcError::new("invalid", "project id cannot be empty"));
     }
     let file_path = req.file_path.trim().to_string();
     if file_path.is_empty() {
@@ -740,10 +1181,47 @@ pub fn import_meeting(
         req.report_mode.trim().to_string()
     };
 
+    // Register the cancel flag first: the readiness check below can take seconds (it may set up
+    // the worker environment), and a Cancel pressed meanwhile must not be lost.
+    let (cancel, _cancel_guard) = state.processing().begin_import();
+    let throttle = RefCell::new(ProgressThrottle::new(IMPORT_PROGRESS_INTERVAL));
+    // ETA is measured from the first worker event: environment setup is not part of it.
+    let eta_origin: RefCell<Option<(Instant, f64)>> = RefCell::new(None);
+    let emit_progress = |fraction: f64, message: &str, force: bool| {
+        let clamped = fraction.clamp(0.0, 1.0);
+        let now = Instant::now();
+        if !force && !throttle.borrow_mut().should_emit(now, clamped) {
+            return;
+        }
+        let eta_seconds = eta_origin.borrow().and_then(|(at, from)| {
+            compute_import_eta_seconds(now.duration_since(at).as_secs_f64(), clamped, from)
+        });
+        let _ = app.emit(
+            EVENT_IMPORT_PROGRESS,
+            ImportProgressDto {
+                fraction: clamped,
+                message: message.to_string(),
+                eta_seconds,
+            },
+        );
+    };
+    emit_progress(0.0, "Preparing import…", true);
+
+    let demo = state.is_demo() || std::env::var_os("BBB_DEMO").is_some();
+    if !demo {
+        crate::setup_commands::ensure_import_ready(state.processing())?;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(IpcError::new("cancelled", "Import cancelled."));
+    }
+
     let root = state.recordings_root()?;
     let id = state.with_store(|s| Ok(next_imported_meeting_id(s)))?;
     let meeting_dir_path = root.join(&id);
     fs::create_dir_all(&meeting_dir_path)?;
+    // While the import runs there is no meeting row: the half-built meeting cannot be listed,
+    // processed or deleted. The marker lets the next start remove the folder after a crash.
+    fs::write(meeting_dir_path.join(IMPORT_MARKER), b"")?;
 
     let stem_title = Path::new(&file_path)
         .file_stem()
@@ -770,9 +1248,67 @@ pub fn import_meeting(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        detail_level: None,
     };
 
-    state.with_store(|s| {
+    let cleanup_failed_import = || {
+        let _ = state.with_store(|s| s.delete_meeting(&id));
+        if let Err(e) = remove_dir_with_retry(&meeting_dir_path, 6, Duration::from_millis(100)) {
+            tracing::warn!(error = %e, "could not remove the folder of a cancelled or failed import");
+        }
+    };
+
+    let resp = if demo {
+        emit_progress(0.5, "Importing demo recording…", false);
+        match synthetic_ingest_response(&id, &meeting_dir_path, mode) {
+            Ok(resp) => resp,
+            Err(e) => {
+                cleanup_failed_import();
+                return Err(e);
+            }
+        }
+    } else {
+        let cfg = state.processing().worker_config();
+        let ingest_req = IngestRequest {
+            meeting_id: id.clone(),
+            input_path: PathBuf::from(&file_path),
+            meeting_dir: meeting_dir_path.clone(),
+            mode,
+        };
+        // Heavy media decoding runs completely outside the store lock so the UI and other IPC
+        // commands stay responsive throughout the import.
+        let ingest_res =
+            queue::runner::run_ingest_cancellable(&cfg, None, &ingest_req, &cancel, |ev| {
+                if let WorkerEvent::Progress {
+                    fraction, message, ..
+                } = ev
+                {
+                    if eta_origin.borrow().is_none() {
+                        *eta_origin.borrow_mut() = Some((Instant::now(), *fraction));
+                    }
+                    emit_progress(*fraction, message, false);
+                }
+            });
+        match ingest_res {
+            Ok(Some(resp)) => resp,
+            Ok(None) => {
+                cleanup_failed_import();
+                return Err(IpcError::new("cancelled", "Import cancelled."));
+            }
+            Err(e) => {
+                cleanup_failed_import();
+                return Err(IpcError::new("io", e.to_string()));
+            }
+        }
+    };
+
+    if cancel.load(Ordering::SeqCst) {
+        cleanup_failed_import();
+        return Err(IpcError::new("cancelled", "Import cancelled."));
+    }
+
+    // The meeting becomes visible only now, complete.
+    let recorded = state.with_store_ipc(|s| {
         s.create_meeting(&Meeting {
             id: id.clone(),
             title: stem_title,
@@ -782,29 +1318,17 @@ pub fn import_meeting(
             dir: id.clone(),
         })?;
         s.set_report_settings(&id, &report_settings)?;
+        queue::worker::record_ingest(s, &id, &resp)
+            .map_err(|err| IpcError::new("io", err.to_string()))?;
         Ok(())
-    })?;
-
-    let demo = state.is_demo() || std::env::var_os("BBB_DEMO").is_some();
-    if demo {
-        state.with_store_ipc(|s| synthetic_ingest(s, &id, &meeting_dir_path, mode))?;
-    } else {
-        let cfg = state.processing().worker_config();
-        let ingest_req = IngestRequest {
-            meeting_id: id.clone(),
-            input_path: PathBuf::from(&file_path),
-            meeting_dir: meeting_dir_path.clone(),
-            mode,
-        };
-        let ingest_res = state.with_store_ipc(|s| {
-            queue::runner::ingest_meeting(s, &cfg, None, &ingest_req, |_| {})
-                .map_err(|e| IpcError::new("io", e.to_string()))
-        });
-        if let Err(e) = ingest_res {
-            let _ = state.with_store(|s| s.delete_meeting(&id));
-            return Err(e);
-        }
+    });
+    if let Err(e) = recorded {
+        cleanup_failed_import();
+        return Err(e);
     }
+    let _ = fs::remove_file(meeting_dir_path.join(IMPORT_MARKER));
+
+    emit_progress(1.0, "Import complete", true);
 
     let mut job_opts = JobOptions::default();
     if let Some(lang) = report_settings.output_language.as_deref() {
@@ -831,7 +1355,7 @@ pub fn import_meeting(
         state.processing().enqueue_only(&id, job_opts)?;
     }
 
-    commands::emit_meetings_changed(&app);
+    commands::emit_meetings_changed(app);
     let jobs = state.processing().job_states();
     state.with_store_ipc(|s| {
         let details = s
@@ -870,22 +1394,74 @@ pub fn export_meeting_markdown(
 
 /// Write the report note of a meeting to a `.md` file chosen in the "Save as" dialog.
 #[tauri::command]
-pub fn save_meeting_note_as(
+pub async fn save_meeting_note_as(
     state: State<'_, AppState>,
     meeting_id: String,
     dest_path: String,
 ) -> IpcResult<String> {
     let dir = meeting_dir(&state, &meeting_id)?;
     let repos = state.cycle_repos();
-    state.with_store_ipc(|s| {
-        local_export::save_meeting_note_as(&repos, s, &meeting_id, &dir, &dest_path)
+    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_export::save_meeting_note_as_from_snapshot(&repos, &snap, &dir, &dest_path)
     })
+    .await
+    .map_err(|e| IpcError::new("io", format!("export task failed: {e}")))?
+}
+
+/// Write a meeting's full transcript to a `.md` file chosen in the "Save as" dialog.
+#[tauri::command]
+pub async fn save_transcript_as(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    dest_path: String,
+) -> IpcResult<String> {
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_export::save_transcript_as_from_snapshot(&snap, &dir, &dest_path)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("export task failed: {e}")))?
+}
+
+/// Write a neutral meeting summary (without speaker attributions) to a `.md` file chosen in
+/// the "Save as" dialog.
+#[tauri::command]
+pub async fn save_neutral_summary_as(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    dest_path: String,
+) -> IpcResult<String> {
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        local_export::save_neutral_summary_as_from_snapshot(&snap, &dir, &dest_path)
+    })
+    .await
+    .map_err(|e| IpcError::new("io", format!("export task failed: {e}")))?
+}
+
+/// Write an exported Excel (`.xlsx`) workbook to a file chosen in the "Save as" dialog.
+#[tauri::command]
+pub fn save_export_file(dest_path: String, bytes: Vec<u8>) -> IpcResult<String> {
+    local_export::save_export_file(&dest_path, &bytes)
 }
 
 #[tauri::command]
-pub fn auto_detect_models(state: State<'_, AppState>) -> IpcResult<DetectedModelsDto> {
-    let proc_settings = state.processing().settings()?;
-    Ok(auto_detect_models_with(&proc_settings, state.data_dir()))
+pub async fn auto_detect_models(state: State<'_, AppState>) -> IpcResult<DetectedModelsDto> {
+    let processing = state.processing();
+    let proc_settings = processing.settings()?;
+    let data_dir = state.data_dir().to_path_buf();
+    let app_dirs = [
+        processing.downloads_dir(),
+        processing.local_data_dir().join("models"),
+    ];
+    tauri::async_runtime::spawn_blocking(move || {
+        auto_detect_models_with(&proc_settings, &data_dir, &app_dirs)
+    })
+    .await
+    .map_err(|e| IpcError::new("scan_failed", format!("model detection failed: {e}")))
 }
 
 #[cfg(test)]
@@ -924,7 +1500,10 @@ mod tests {
         assert_eq!(dto.languages.output, LanguageSetting::En);
         assert_eq!(dto.report.default_mode, ReportMode::Auto);
         assert_eq!(
-            dto.targets.discord.as_ref().map(|d| d.webhook.as_str()),
+            dto.targets
+                .discord
+                .as_ref()
+                .and_then(|d| d.webhook.as_deref()),
             Some("cred:alpha-hook")
         );
         assert_eq!(settings.cycle_repos.len(), 1);
@@ -951,6 +1530,7 @@ mod tests {
                 local_save_dir: "D:/Notes".into(),
                 llm_kind_override: Some("external".into()),
                 llm_model_override: Some("gemma3".into()),
+                audio_retention: Some("keep".into()),
             },
         )
         .unwrap();
@@ -958,6 +1538,31 @@ mod tests {
         assert_eq!(saved.local_save_dir, "D:/Notes");
         assert_eq!(saved.llm_kind_override.as_deref(), Some("external"));
         assert_eq!(saved.llm_model_override.as_deref(), Some("gemma3"));
+        assert_eq!(saved.audio_retention.as_deref(), Some("keep"));
+        // A new project follows the global setting; a bad value is refused.
+        assert_eq!(prefs.audio_retention, None);
+        let bad = save_project_prefs_in(
+            &store,
+            ProjectPrefsDto {
+                cycle_id: "ALPHA".into(),
+                local_save_enabled: false,
+                local_save_dir: String::new(),
+                llm_kind_override: None,
+                llm_model_override: None,
+                audio_retention: Some("forever".into()),
+            },
+        );
+        assert!(bad.is_err());
+        // The frontend contract is camelCase and old payloads without the field still parse.
+        let old: ProjectPrefsDto = serde_json::from_str(
+            r#"{"cycleId":"ALPHA","localSaveEnabled":false,"localSaveDir":""}"#,
+        )
+        .unwrap();
+        assert_eq!(old.audio_retention, None);
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["audioRetention"],
+            "keep"
+        );
     }
 
     #[test]
@@ -1072,7 +1677,7 @@ mod tests {
             models_dir: models_dir.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let detected = auto_detect_models_with(&proc_settings, dir.path());
+        let detected = auto_detect_models_in(&proc_settings, dir.path(), &[models_dir], None);
         assert_eq!(
             detected.llama_server_path.as_deref(),
             Some(exe.to_string_lossy().as_ref())
@@ -1081,5 +1686,334 @@ mod tests {
         assert!(detected.llm_models[0].contains("gemma-3-12b-q4.gguf"));
         assert_eq!(detected.vision_models.len(), 1);
         assert!(detected.vision_models[0].contains("qwen3-vl-8b-q4.gguf"));
+    }
+
+    #[test]
+    fn auto_detect_searches_the_app_download_and_local_models_folders() {
+        let dir = test_tmp::TestDir::new("detect-app-dirs");
+        let downloads = dir.path().join("local").join("downloads");
+        let local_models = dir.path().join("local").join("models");
+        for (folder, name) in [(&downloads, "fetched.gguf"), (&local_models, "kept.gguf")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join(name), b"gguf").unwrap();
+        }
+        let app_dirs = [downloads.clone(), local_models.clone()];
+        let proc_settings = processing::ProcessingSettings::default();
+        let data_dir = dir.path().join("roaming");
+
+        let search = auto_detect_search_dirs(&proc_settings, &data_dir, &app_dirs);
+        assert!(search.contains(&downloads), "{search:?}");
+        assert!(search.contains(&local_models), "{search:?}");
+
+        let detected = auto_detect_models_in(&proc_settings, &data_dir, &app_dirs, None);
+        assert_eq!(detected.llm_models.len(), 2, "{:?}", detected.llm_models);
+    }
+
+    #[test]
+    fn auto_detect_searches_both_lm_studio_folders() {
+        let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+            return;
+        };
+        let search = auto_detect_search_dirs(
+            &processing::ProcessingSettings::default(),
+            Path::new("data"),
+            &[],
+        );
+        for folder in [".lmstudio", ".cache/lm-studio"] {
+            let expected = home.join(folder).join("models");
+            assert!(search.contains(&expected), "{search:?}");
+        }
+    }
+
+    #[test]
+    fn hf_cache_root_prefers_hub_cache_then_hf_home_then_userprofile() {
+        use std::ffi::OsString;
+        assert_eq!(
+            hf_cache_root_from(
+                Some(OsString::from("D:/hf-hub")),
+                Some(OsString::from("D:/hf-home")),
+                Some(OsString::from("C:/Users/demo")),
+            ),
+            Some(PathBuf::from("D:/hf-hub"))
+        );
+        assert_eq!(
+            hf_cache_root_from(
+                None,
+                Some(OsString::from("D:/hf-home")),
+                Some(OsString::from("C:/Users/demo")),
+            ),
+            Some(PathBuf::from("D:/hf-home").join("hub"))
+        );
+        assert_eq!(
+            hf_cache_root_from(None, None, Some(OsString::from("C:/Users/demo"))),
+            Some(
+                PathBuf::from("C:/Users/demo")
+                    .join(".cache")
+                    .join("huggingface")
+                    .join("hub")
+            )
+        );
+        assert_eq!(hf_cache_root_from(None, None, None), None);
+    }
+
+    #[test]
+    fn auto_detect_models_scans_hf_cache_snapshots_and_pairs_mmproj() {
+        let dir = test_tmp::TestDir::new("detect-hf-cache");
+        let hf_hub = dir.path().join("hf").join("hub");
+
+        // Vision model snapshot: plain name + mmproj in the same snapshot -> classified as vision.
+        let vision_snap = hf_hub
+            .join("models--Qwen--Qwen3-VL-8B-Instruct-GGUF")
+            .join("snapshots")
+            .join("f982a07559d4a2f6c8744d840bf6fccab30eea96");
+        fs::create_dir_all(&vision_snap).unwrap();
+        let vision_gguf = vision_snap.join("custom-multimodal-q4.gguf");
+        let mmproj_gguf = vision_snap.join("mmproj-Qwen3VL-8B-Instruct-F16.gguf");
+        fs::write(&vision_gguf, b"GGUF").unwrap();
+        fs::write(&mmproj_gguf, b"GGUF").unwrap();
+
+        // Blobs and refs inside the same repo must be skipped.
+        let blobs_dir = hf_hub
+            .join("models--Qwen--Qwen3-VL-8B-Instruct-GGUF")
+            .join("blobs");
+        let refs_dir = hf_hub
+            .join("models--Qwen--Qwen3-VL-8B-Instruct-GGUF")
+            .join("refs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::write(blobs_dir.join("ignored-blob.gguf"), b"GGUF").unwrap();
+        fs::write(refs_dir.join("main.gguf"), b"GGUF").unwrap();
+
+        // Empty snapshot must be ignored.
+        let empty_snap = hf_hub
+            .join("models--Org--Empty-Repo")
+            .join("snapshots")
+            .join("0000000000000000000000000000000000000000");
+        fs::create_dir_all(&empty_snap).unwrap();
+
+        // Regular LLM snapshot without mmproj -> classified as LLM.
+        let llm_snap = hf_hub
+            .join("models--Org--Gemma-GGUF")
+            .join("snapshots")
+            .join("1111111111111111111111111111111111111111");
+        fs::create_dir_all(&llm_snap).unwrap();
+        let llm_gguf = llm_snap.join("gemma-4-12b-q4.gguf");
+        fs::write(&llm_gguf, b"GGUF").unwrap();
+
+        let proc_settings = processing::ProcessingSettings::default();
+        let detected = auto_detect_models_in(&proc_settings, dir.path(), &[], Some(&hf_hub));
+
+        assert_eq!(detected.llm_models.len(), 1);
+        assert_eq!(PathBuf::from(&detected.llm_models[0]), llm_gguf);
+        assert_eq!(detected.vision_models.len(), 1);
+        assert_eq!(PathBuf::from(&detected.vision_models[0]), vision_gguf);
+        assert_eq!(detected.vision_pairs.len(), 1);
+        assert_eq!(
+            PathBuf::from(&detected.vision_pairs[0].model_path),
+            vision_gguf
+        );
+        assert_eq!(
+            detected.vision_pairs[0]
+                .mmproj_path
+                .as_deref()
+                .map(PathBuf::from),
+            Some(mmproj_gguf)
+        );
+    }
+
+    #[test]
+    fn hf_cache_root_trims_env_values() {
+        use std::ffi::OsString;
+        assert_eq!(
+            hf_cache_root_from(Some(OsString::from("  D:/hf-hub 	")), None, None),
+            Some(PathBuf::from("D:/hf-hub"))
+        );
+        assert_eq!(
+            hf_cache_root_from(None, Some(OsString::from(" D:/hf-home ")), None),
+            Some(PathBuf::from("D:/hf-home").join("hub"))
+        );
+    }
+
+    #[test]
+    fn vision_name_matching_covers_qwen_vl_variants() {
+        for n in [
+            "qwen3vl-8b-instruct-q4_k_m.gguf",
+            "qwen3-vl-8b-instruct-q4_k_m.gguf",
+            "qwen2.5vl-7b-q4.gguf",
+            "llava-1.5-7b.gguf",
+        ] {
+            assert!(is_vision_model_name(n), "{n}");
+        }
+        for n in ["gemma-4-12b-q4.gguf", "devlog-7b.gguf", "level-up-3b.gguf"] {
+            assert!(!is_vision_model_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn auto_detect_dedupes_models_dir_and_hf_cache() {
+        let dir = test_tmp::TestDir::new("detect-dedupe");
+        let hf_hub = dir.path().join("hub");
+        let snap = hf_hub
+            .join("models--Qwen--Qwen3-VL-8B-Instruct-GGUF")
+            .join("snapshots")
+            .join("abc");
+        fs::create_dir_all(&snap).unwrap();
+        let vision = snap.join("Qwen3VL-8B-Instruct-Q4_K_M.gguf");
+        fs::write(&vision, b"GGUF").unwrap();
+        fs::write(snap.join("mmproj-F16.gguf"), b"GGUF").unwrap();
+
+        // The same snapshot is also reachable as a plain models folder.
+        let proc_settings = processing::ProcessingSettings::default();
+        let detected = auto_detect_models_in(
+            &proc_settings,
+            dir.path(),
+            std::slice::from_ref(&hf_hub),
+            Some(&hf_hub),
+        );
+        assert!(detected.llm_models.is_empty(), "{:?}", detected.llm_models);
+        assert_eq!(detected.vision_models.len(), 1);
+        assert_eq!(detected.vision_pairs.len(), 1);
+        assert!(detected.vision_pairs[0].mmproj_path.is_some());
+    }
+
+    fn try_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let r = if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(target, link);
+        r.is_ok()
+    }
+
+    #[test]
+    fn scan_hf_cache_follows_inside_symlinks_and_rejects_escaping_ones() {
+        let dir = test_tmp::TestDir::new("detect-hf-symlink");
+        let hf_hub = dir.path().join("hub");
+        let repo = hf_hub.join("models--Org--Gemma-GGUF");
+        let blobs = repo.join("blobs");
+        let snap = repo.join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        let blob = blobs.join("deadbeef");
+        fs::write(&blob, b"GGUF").unwrap();
+        let outside = dir.path().join("outside.gguf");
+        fs::write(&outside, b"GGUF").unwrap();
+
+        let good = snap.join("gemma-good-q4.gguf");
+        if !try_symlink(&blob, &good) {
+            eprintln!("skipping: symlink creation is not permitted");
+            return;
+        }
+        assert!(try_symlink(&outside, &snap.join("gemma-escape-q4.gguf")));
+
+        // Symlinked snapshot directory pointing outside the cache.
+        let outside_snap = dir.path().join("outside-snap");
+        fs::create_dir_all(&outside_snap).unwrap();
+        fs::write(outside_snap.join("evil-q4.gguf"), b"GGUF").unwrap();
+        assert!(try_symlink(
+            &outside_snap,
+            &repo.join("snapshots").join("rev2")
+        ));
+
+        // Symlinked repo directory.
+        let outside_repo = dir.path().join("outside-repo");
+        fs::create_dir_all(outside_repo.join("snapshots").join("r")).unwrap();
+        fs::write(
+            outside_repo
+                .join("snapshots")
+                .join("r")
+                .join("evil2-q4.gguf"),
+            b"GGUF",
+        )
+        .unwrap();
+        assert!(try_symlink(
+            &outside_repo,
+            &hf_hub.join("models--Org--Linked")
+        ));
+
+        let mut llm = BTreeSet::new();
+        let mut vision = BTreeSet::new();
+        let mut pairs = BTreeMap::new();
+        scan_hf_cache(&hf_hub, &mut llm, &mut vision, &mut pairs);
+
+        assert_eq!(llm.len(), 1, "{llm:?}");
+        assert_eq!(PathBuf::from(llm.iter().next().unwrap()), good);
+        assert!(vision.is_empty());
+    }
+
+    #[test]
+    fn import_eta_computes_remaining_seconds_and_ignores_extremes() {
+        assert_eq!(compute_import_eta_seconds(10.0, 0.0, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(10.0, 0.01, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(0.1, 0.5, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(10.0, 0.5, 0.0), Some(10));
+        assert_eq!(compute_import_eta_seconds(20.0, 0.25, 0.0), Some(60));
+        assert_eq!(compute_import_eta_seconds(10.0, 1.0, 0.0), None);
+        assert_eq!(compute_import_eta_seconds(10.0, f64::NAN, 0.0), None);
+        // Progress counts from the first worker event: 0.05 -> 0.55 in 10 s leaves 9 s.
+        assert_eq!(compute_import_eta_seconds(10.0, 0.55, 0.05), Some(9));
+        assert_eq!(compute_import_eta_seconds(10.0, 0.05, 0.05), None);
+    }
+
+    #[test]
+    fn the_progress_throttle_passes_first_and_last_and_spaces_the_rest() {
+        let t0 = Instant::now();
+        let mut t = ProgressThrottle::new(Duration::from_millis(300));
+        assert!(t.should_emit(t0, 0.0));
+        let mut passed = 0;
+        for i in 1..=1000u64 {
+            // One event every 3 ms for 3 s.
+            if t.should_emit(t0 + Duration::from_millis(i * 3), 0.5) {
+                passed += 1;
+            }
+        }
+        assert!((9..=11).contains(&passed), "unexpected count: {passed}");
+        assert!(t.should_emit(t0 + Duration::from_millis(3001), 1.0));
+    }
+
+    #[test]
+    fn remove_dir_with_retry_removes_a_folder_and_accepts_a_missing_one() {
+        let dir = test_tmp::TestDir::new("import-remove-retry");
+        let victim = dir.path().join("half-built");
+        fs::create_dir_all(victim.join("work")).unwrap();
+        fs::write(victim.join("work").join("a.bin"), b"x").unwrap();
+        remove_dir_with_retry(&victim, 3, Duration::from_millis(1)).unwrap();
+        assert!(!victim.exists());
+        remove_dir_with_retry(&victim, 3, Duration::from_millis(1)).unwrap();
+    }
+
+    #[test]
+    fn startup_sweep_removes_unfinished_imports_and_keeps_everything_else() {
+        let dir = test_tmp::TestDir::new("import-sweep");
+        let store = Store::open_in_memory().unwrap();
+        // A crashed import: marker, no meeting row.
+        let ghost = dir.path().join("ghost");
+        fs::create_dir_all(&ghost).unwrap();
+        fs::write(ghost.join(IMPORT_MARKER), b"").unwrap();
+        // A finished import whose marker was left behind: the folder stays.
+        store
+            .create_meeting(&Meeting {
+                id: "done".into(),
+                title: "t".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: MeetingState::Stopped,
+                dir: "done".into(),
+            })
+            .unwrap();
+        let done = dir.path().join("done");
+        fs::create_dir_all(&done).unwrap();
+        fs::write(done.join(IMPORT_MARKER), b"").unwrap();
+        // An ordinary folder without a marker.
+        let plain = dir.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+
+        assert_eq!(sweep_abandoned_imports(&store, dir.path()), 1);
+        assert!(!ghost.exists());
+        assert!(done.is_dir() && !done.join(IMPORT_MARKER).exists());
+        assert!(plain.is_dir());
     }
 }

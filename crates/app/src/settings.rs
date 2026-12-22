@@ -5,6 +5,37 @@ use std::path::{Path, PathBuf};
 use recorder::detect::Sensitivity;
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_RECORD_HOTKEY: &str = "Ctrl+Alt+Shift+F9";
+pub const DEFAULT_SCREENSHOT_HOTKEY: &str = "Ctrl+Alt+Shift+F10";
+pub const DEFAULT_SPEAKER_RECOGNITION_THRESHOLD: f32 = 0.75;
+pub const MIN_SPEAKER_RECOGNITION_THRESHOLD: f32 = 0.50;
+pub const MAX_SPEAKER_RECOGNITION_THRESHOLD: f32 = 1.00;
+pub const DEFAULT_VOICE_SAMPLES_PER_PERSON: u32 = 5;
+pub const MIN_VOICE_SAMPLES_PER_PERSON: u32 = 3;
+pub const MAX_VOICE_SAMPLES_PER_PERSON: u32 = 5;
+
+/// How mouse side buttons (X1/X2, back/forward) behave in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButtonsMode {
+    #[default]
+    Normal,
+    Swapped,
+    Off,
+}
+
+fn default_false() -> bool {
+    false
+}
+
+fn default_speaker_recognition_threshold() -> f32 {
+    DEFAULT_SPEAKER_RECOGNITION_THRESHOLD
+}
+
+fn default_voice_samples_per_person() -> u32 {
+    DEFAULT_VOICE_SAMPLES_PER_PERSON
+}
+
 /// How a cycle repository came to be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +139,9 @@ impl BridgeSettings {
         }
         if self.port_fallbacks.len() > 32 {
             return Err("At most 32 fallback ports".into());
+        }
+        if self.allowed_extension_ids.is_empty() {
+            return Err("At least one extension id is required".into());
         }
         let id_ok = |id: &String| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b));
         if let Some(bad) = self.allowed_extension_ids.iter().find(|id| !id_ok(id)) {
@@ -235,6 +269,15 @@ pub struct Settings {
     pub recordings_dir: String,
     pub record_hotkey: String,
     pub screenshot_hotkey: String,
+    /// Behavior of mouse side buttons (back/forward) in the main UI.
+    #[serde(default)]
+    pub mouse_buttons: MouseButtonsMode,
+    /// Whether legacy `Ctrl+Alt+R` / `Ctrl+Alt+S` defaults have been migrated.
+    #[serde(default = "default_false")]
+    pub hotkeys_migrated: bool,
+    /// Whether the legacy `"Inbox"` display name of the default project has been migrated once.
+    #[serde(default = "default_false")]
+    pub inbox_name_migrated: bool,
     /// Automatically export Markdown reports and transcripts to a local directory.
     #[serde(default)]
     pub local_save_enabled: bool,
@@ -254,14 +297,32 @@ pub struct Settings {
     /// Meeting detection. Changed through the detection commands: a settings save from the
     /// settings screen keeps the stored value.
     pub detection: DetectionSettings,
+    /// The global "When to publish" rules: what each target does in every project that has no
+    /// rule of its own. Changed through `set_global_publish_rule`: a settings save from the
+    /// settings screen keeps the stored value.
+    pub publish_rules: publishers::rules::GlobalPublishRules,
+    /// Cosine similarity threshold (0.50..=1.00) at or above which speaker recognition matches
+    /// are auto-approved without manual confirmation.
+    #[serde(default = "default_speaker_recognition_threshold")]
+    pub speaker_recognition_threshold: f32,
+    /// Maximum voice samples kept per person (3..=5, default 5).
+    #[serde(default = "default_voice_samples_per_person")]
+    pub voice_samples_per_person: u32,
+    /// Custom display order of projects (cycle ids) in the Projects tab.
+    /// Empty means the default alphabetical-by-id order.
+    #[serde(default)]
+    pub project_order: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             recordings_dir: String::new(),
-            record_hotkey: "Ctrl+Alt+R".into(),
-            screenshot_hotkey: "Ctrl+Alt+S".into(),
+            record_hotkey: DEFAULT_RECORD_HOTKEY.into(),
+            screenshot_hotkey: DEFAULT_SCREENSHOT_HOTKEY.into(),
+            mouse_buttons: MouseButtonsMode::default(),
+            hotkeys_migrated: true,
+            inbox_name_migrated: false,
             local_save_enabled: false,
             local_save_dir: String::new(),
             last_source_keys: Vec::new(),
@@ -269,18 +330,74 @@ impl Default for Settings {
             last_report: None,
             bridge: BridgeSettings::default(),
             detection: DetectionSettings::default(),
+            publish_rules: publishers::rules::GlobalPublishRules::default(),
+            speaker_recognition_threshold: DEFAULT_SPEAKER_RECOGNITION_THRESHOLD,
+            voice_samples_per_person: DEFAULT_VOICE_SAMPLES_PER_PERSON,
+            project_order: Vec::new(),
         }
     }
 }
 
 impl Settings {
+    /// Migrate legacy `Ctrl+Alt+R` / `Ctrl+Alt+S` defaults once, independently per key. A key is
+    /// left alone when the new default would equal the other key (no duplicates).
+    pub fn migrate_legacy_hotkeys(&mut self) -> bool {
+        if self.hotkeys_migrated {
+            return false;
+        }
+        let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        if same(&self.screenshot_hotkey, "Ctrl+Alt+S")
+            && !same(&self.record_hotkey, DEFAULT_SCREENSHOT_HOTKEY)
+        {
+            self.screenshot_hotkey = DEFAULT_SCREENSHOT_HOTKEY.into();
+        }
+        if same(&self.record_hotkey, "Ctrl+Alt+R")
+            && !same(&self.screenshot_hotkey, DEFAULT_RECORD_HOTKEY)
+        {
+            self.record_hotkey = DEFAULT_RECORD_HOTKEY.into();
+        }
+        self.hotkeys_migrated = true;
+        true
+    }
+
+    pub fn validate_speaker_recognition_threshold(&self) -> Result<(), String> {
+        let t = self.speaker_recognition_threshold;
+        if !t.is_finite()
+            || !(MIN_SPEAKER_RECOGNITION_THRESHOLD..=MAX_SPEAKER_RECOGNITION_THRESHOLD).contains(&t)
+        {
+            return Err("Speaker recognition threshold must be between 50% and 100%".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_voice_samples_per_person(&self) -> Result<(), String> {
+        if !(MIN_VOICE_SAMPLES_PER_PERSON..=MAX_VOICE_SAMPLES_PER_PERSON)
+            .contains(&self.voice_samples_per_person)
+        {
+            return Err(format!(
+                "Voice samples per person must be between {} and {}",
+                MIN_VOICE_SAMPLES_PER_PERSON, MAX_VOICE_SAMPLES_PER_PERSON
+            ));
+        }
+        Ok(())
+    }
+
     /// Load settings; a missing or unreadable file yields the defaults.
     pub fn load(path: &Path) -> Self {
         let mut settings: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if settings.validate_speaker_recognition_threshold().is_err() {
+            settings.speaker_recognition_threshold = DEFAULT_SPEAKER_RECOGNITION_THRESHOLD;
+        }
+        if settings.validate_voice_samples_per_person().is_err() {
+            settings.voice_samples_per_person = DEFAULT_VOICE_SAMPLES_PER_PERSON;
+        }
         settings.detection.migrate_legacy_meet();
+        if settings.migrate_legacy_hotkeys() {
+            let _ = settings.save(path);
+        }
         settings
     }
 
@@ -296,13 +413,19 @@ impl Settings {
     }
 
     /// These settings with the values only the application changes (the repository list,
-    /// the last report and the paired extensions) taken from `current`, so a settings screen
+    /// the last report, the paired extensions and the voice sample limit) taken from `current`, so a settings screen
     /// that does not know them cannot wipe them.
     pub fn keeping_managed_from(mut self, current: &Settings) -> Self {
         self.cycle_repos = current.cycle_repos.clone();
         self.last_report = current.last_report.clone();
         self.bridge.clients = current.bridge.clients.clone();
         self.detection = current.detection.clone();
+        self.publish_rules = current.publish_rules;
+        // Changed only by its own command, so a stale settings form cannot overwrite it.
+        self.voice_samples_per_person = current.voice_samples_per_person;
+        self.project_order = current.project_order.clone();
+        self.hotkeys_migrated = true;
+        self.inbox_name_migrated = current.inbox_name_migrated;
         if self.last_source_keys.is_empty() {
             self.last_source_keys = current.last_source_keys.clone();
         }
@@ -313,6 +436,17 @@ impl Settings {
     pub fn redacted(mut self) -> Self {
         self.bridge = self.bridge.redacted();
         self
+    }
+
+    /// Checks the folders this save newly sets: the recordings folder must be on a local drive.
+    /// A value that did not change is left alone, so a folder chosen by an older version does
+    /// not block unrelated changes.
+    pub fn check_new_locations(&self, current: &Settings) -> Result<(), crate::setup::PathProblem> {
+        let new = self.recordings_dir.trim();
+        if !new.is_empty() && new != current.recordings_dir.trim() {
+            crate::setup::check_local_folder("Recordings folder", new)?;
+        }
+        Ok(())
     }
 
     /// Effective recordings folder.
@@ -337,6 +471,23 @@ mod tests {
     }
 
     #[test]
+    fn a_network_recordings_folder_is_refused_unless_it_was_already_set() {
+        let mut current = Settings::default();
+        let mut new = current.clone();
+        new.recordings_dir = r"\\host\share\rec".into();
+        assert_eq!(
+            new.check_new_locations(&current).unwrap_err().code,
+            "path_network"
+        );
+        current.recordings_dir = new.recordings_dir.clone();
+        assert!(new.check_new_locations(&current).is_ok());
+        new.recordings_dir = r"D:\Rec".into();
+        assert!(new.check_new_locations(&current).is_ok());
+        new.recordings_dir = String::new();
+        assert!(new.check_new_locations(&current).is_ok());
+    }
+
+    #[test]
     fn missing_file_gives_defaults() {
         let (_dir, path) = temp("missing");
         assert_eq!(Settings::load(&path), Settings::default());
@@ -349,6 +500,9 @@ mod tests {
             recordings_dir: "D:\\Rec".into(),
             record_hotkey: "Ctrl+F9".into(),
             screenshot_hotkey: "Ctrl+F10".into(),
+            mouse_buttons: MouseButtonsMode::Swapped,
+            hotkeys_migrated: true,
+            inbox_name_migrated: true,
             local_save_enabled: true,
             local_save_dir: "D:\\Notes".into(),
             last_source_keys: vec!["mic:default".into()],
@@ -376,6 +530,13 @@ mod tests {
                 opted_out: vec!["zoom".into()],
                 ..DetectionSettings::default()
             },
+            publish_rules: publishers::rules::GlobalPublishRules {
+                github: cycle_store::PublishMode::Auto,
+                ..publishers::rules::GlobalPublishRules::default()
+            },
+            speaker_recognition_threshold: 0.80,
+            voice_samples_per_person: 4,
+            project_order: vec!["BETA".into(), "ALPHA".into()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -510,6 +671,11 @@ mod tests {
             ..BridgeSettings::default()
         };
         assert!(bad_id.validate().is_err());
+        let empty_ids = BridgeSettings {
+            allowed_extension_ids: Vec::new(),
+            ..BridgeSettings::default()
+        };
+        assert!(empty_ids.validate().is_err());
         let good_id = BridgeSettings {
             allowed_extension_ids: vec!["mddhpjgdobfbknicbomoojpbpkgfpima".into()],
             ..BridgeSettings::default()
@@ -568,6 +734,14 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_save_keeps_the_publish_rules() {
+        let mut current = Settings::default();
+        current.publish_rules.discord = cycle_store::PublishMode::Off;
+        let merged = Settings::default().keeping_managed_from(&current);
+        assert_eq!(merged.publish_rules, current.publish_rules);
+    }
+
+    #[test]
     fn opting_out_of_meet_toggles_meet_and_migrates_legacy_opt_out() {
         let mut d = DetectionSettings::default();
         d.opt_out("meet");
@@ -620,5 +794,157 @@ mod tests {
         assert!(!loaded.detection.meet);
         assert_eq!(loaded.detection.known_apps, ["zoom"]);
         assert_eq!(loaded.detection.opted_out, ["zoom"]);
+    }
+
+    #[test]
+    fn legacy_hotkeys_migrate_once_independently_and_persist() {
+        let (_dir, path) = temp("legacy-hotkeys");
+        std::fs::write(
+            &path,
+            r#"{"recordHotkey":"ctrl+alt+r","screenshotHotkey":"Ctrl+F10"}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.record_hotkey, DEFAULT_RECORD_HOTKEY);
+        assert_eq!(loaded.screenshot_hotkey, "Ctrl+F10");
+        assert!(loaded.hotkeys_migrated);
+
+        // Persisted file has hotkeysMigrated: true, so a subsequent manual change back to
+        // Ctrl+Alt+R is NOT overwritten.
+        let mut manual = Settings::load(&path);
+        manual.record_hotkey = "Ctrl+Alt+R".into();
+        manual.save(&path).unwrap();
+        let reloaded = Settings::load(&path);
+        assert_eq!(reloaded.record_hotkey, "Ctrl+Alt+R");
+        assert!(reloaded.hotkeys_migrated);
+    }
+
+    #[test]
+    fn legacy_migration_does_not_create_a_duplicate_with_the_other_key() {
+        let (_dir, path) = temp("legacy-dup");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"recordHotkey":"Ctrl+Alt+R","screenshotHotkey":"{DEFAULT_RECORD_HOTKEY}"}}"#
+            ),
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.record_hotkey, "Ctrl+Alt+R");
+        assert_eq!(loaded.screenshot_hotkey, DEFAULT_RECORD_HOTKEY);
+        assert!(loaded.hotkeys_migrated);
+
+        let (_dir2, path2) = temp("legacy-dup2");
+        std::fs::write(
+            &path2,
+            format!(
+                r#"{{"recordHotkey":"{DEFAULT_SCREENSHOT_HOTKEY}","screenshotHotkey":"Ctrl+Alt+S"}}"#
+            ),
+        )
+        .unwrap();
+        let loaded = Settings::load(&path2);
+        assert_eq!(loaded.screenshot_hotkey, "Ctrl+Alt+S");
+        assert_eq!(loaded.record_hotkey, DEFAULT_SCREENSHOT_HOTKEY);
+    }
+
+    #[test]
+    fn mouse_buttons_mode_defaults_to_normal_and_round_trips() {
+        assert_eq!(Settings::default().mouse_buttons, MouseButtonsMode::Normal);
+        let s: Settings = serde_json::from_str(r#"{"mouseButtons":"off"}"#).unwrap();
+        assert_eq!(s.mouse_buttons, MouseButtonsMode::Off);
+        let s2: Settings = serde_json::from_str(r#"{"mouseButtons":"swapped"}"#).unwrap();
+        assert_eq!(s2.mouse_buttons, MouseButtonsMode::Swapped);
+    }
+
+    #[test]
+    fn speaker_recognition_threshold_defaults_to_075_and_validates_range() {
+        assert_eq!(Settings::default().speaker_recognition_threshold, 0.75);
+        // Old settings file without the field defaults to 0.75.
+        let legacy: Settings = serde_json::from_str(r#"{"recordingsDir":"C:\\rec"}"#).unwrap();
+        assert_eq!(legacy.speaker_recognition_threshold, 0.75);
+        assert!(legacy.validate_speaker_recognition_threshold().is_ok());
+
+        for valid in [0.50_f32, 0.75, 1.00] {
+            let s = Settings {
+                speaker_recognition_threshold: valid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_speaker_recognition_threshold().is_ok(),
+                "{valid} should be valid"
+            );
+        }
+
+        for invalid in [0.49_f32, 1.01, f32::NAN, f32::INFINITY] {
+            let s = Settings {
+                speaker_recognition_threshold: invalid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_speaker_recognition_threshold().is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn voice_samples_per_person_defaults_to_5_and_validates_3_to_5() {
+        assert_eq!(Settings::default().voice_samples_per_person, 5);
+        let legacy: Settings = serde_json::from_str(r#"{"recordingsDir":"C:\\rec"}"#).unwrap();
+        assert_eq!(legacy.voice_samples_per_person, 5);
+        assert!(legacy.validate_voice_samples_per_person().is_ok());
+
+        for valid in [3u32, 4, 5] {
+            let s = Settings {
+                voice_samples_per_person: valid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_voice_samples_per_person().is_ok(),
+                "{valid} should be valid"
+            );
+        }
+
+        for invalid in [0u32, 1, 2, 6, 20] {
+            let s = Settings {
+                voice_samples_per_person: invalid,
+                ..Settings::default()
+            };
+            assert!(
+                s.validate_voice_samples_per_person().is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_settings_save_keeps_the_voice_sample_limit() {
+        let current = Settings {
+            voice_samples_per_person: 3,
+            ..Settings::default()
+        };
+        let stale_form = Settings {
+            voice_samples_per_person: 5,
+            ..Settings::default()
+        };
+        assert_eq!(
+            stale_form
+                .keeping_managed_from(&current)
+                .voice_samples_per_person,
+            3
+        );
+    }
+
+    #[test]
+    fn project_order_defaults_empty_and_survives_settings_saves() {
+        let legacy: Settings = serde_json::from_str("{}").expect("legacy settings deserialize");
+        assert!(legacy.project_order.is_empty());
+
+        let current = Settings {
+            project_order: vec!["BETA".into(), "ALPHA".into()],
+            ..Settings::default()
+        };
+        let merged = Settings::default().keeping_managed_from(&current);
+        assert_eq!(merged.project_order, vec!["BETA", "ALPHA"]);
     }
 }

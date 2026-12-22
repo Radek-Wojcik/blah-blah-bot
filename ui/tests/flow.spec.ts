@@ -16,9 +16,9 @@ test.describe("briefing to detected call to recording with a tab to processing",
       .click();
     await expect(page.getByRole("heading", { name: "Nomad rover", level: 2 })).toBeVisible();
     await expect(
-      page.getByRole("region", { name: "Action items and tasks" }).locator(".chip"),
-    ).toHaveText("7 open tasks, 2 overdue · 2 open topics");
-    await expect(page.getByRole("list", { name: "Top action items" })).toContainText(
+      page.getByRole("region", { name: "Tasks", exact: true }).locator(".chip"),
+    ).toHaveText("7 open tasks, 2 overdue");
+    await expect(page.getByRole("list", { name: "Open tasks" })).toContainText(
       "Order the battery pack",
     );
 
@@ -33,12 +33,10 @@ test.describe("briefing to detected call to recording with a tab to processing",
     await prompt.getByRole("button", { name: "Record" }).click();
     await expect(prompt).toHaveCount(0);
     await expect(page.getByText("Recording", { exact: true })).toBeVisible();
-    const sources = page.getByRole("list", { name: "Recorded sources" });
-    await expect(sources.getByRole("listitem")).toHaveCount(2);
-    await page
-      .getByLabel("Add source")
-      .selectOption({ label: "Tab: Budget sheet (sheets.example.org)" });
-    await expect(sources.getByRole("listitem")).toHaveCount(3);
+    const sources = page.locator("fieldset.picker");
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(2);
+    await page.getByLabel("Tab: Budget sheet (sheets.example.org)").check();
+    await expect(sources.locator('input[type="checkbox"]:checked')).toHaveCount(3);
     await expect(sources).toContainText("Tab: Budget sheet (sheets.example.org)");
     await expect(prompt).toHaveCount(0);
 

@@ -3,7 +3,8 @@
  * the rules and issue paths of `cycle.schema.json` and `cycle.rs`, templates, the report mode
  * gate and participants. No files and no Git.
  */
-import { githubPathProblem } from "../cycles";
+import { INBOX_CYCLE_NAME, githubPathProblem, isInboxCycle } from "../cycles";
+import { resolvePublishRule } from "../publish";
 import { DEFAULT_TEMPLATE_TEXT, PLACEHOLDERS, validateTemplateDto } from "./mock-render";
 import { IDENTIFIER, fail } from "./mock-util";
 import type {
@@ -15,8 +16,12 @@ import type {
   CycleParticipant,
   CycleRepoView,
   CycleTargets,
+  DetailLevel,
+  EffectivePublishRule,
+  GlobalPublishRules,
   LastReport,
   PublishMode,
+  PublishTargetName,
   PullResult,
   ReportChoice,
   ReportDefaults,
@@ -33,10 +38,13 @@ export const MOCK_TODAY = "2026-11-13";
 
 const MODES: ReportMode[] = ["fixed", "template", "auto", "by-type"];
 const LANGS = ["auto", "pl", "en"];
+const DETAIL_LEVELS: DetailLevel[] = ["short", "standard", "detailed"];
 const PUBLISH = ["auto", "on-approval", "off"];
 const GITHUB_LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const SNOWFLAKE = /^[0-9]{1,25}$/;
 const CREDENTIAL = /^cred:[A-Za-z0-9][A-Za-z0-9_./-]*$/;
+const NOTION_ID =
+  /^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$/;
 
 const BAD_ID = "must start with a letter or digit and contain only letters, digits, - and _";
 
@@ -44,7 +52,7 @@ const BAD_ID = "must start with a letter or digit and contain only letters, digi
 export function validateCycle(c: CycleDto, templates: string[]): CycleIssue[] {
   const issues: CycleIssue[] = [];
   const add = (path: string, message: string) => issues.push({ path, message });
-  if (!IDENTIFIER.test(c.id)) add("id", `the cycle id ${BAD_ID}`);
+  if (!IDENTIFIER.test(c.id)) add("id", `the project id ${BAD_ID}`);
   if (c.name.trim() === "") add("name", "the name must not be empty");
   if (!LANGS.includes(c.languages.asr)) add("languages.asr", "must be auto, pl or en");
   if (!LANGS.includes(c.languages.output)) add("languages.output", "must be auto, pl or en");
@@ -113,23 +121,53 @@ export function validateCycle(c: CycleDto, templates: string[]): CycleIssue[] {
   if (t.github) {
     const pathProblem = githubPathProblem(t.github.path);
     if (pathProblem) add("targets.github.path", pathProblem);
-    if (!PUBLISH.includes(t.github.publish)) add("targets.github.publish", "unknown publish rule");
+    if (t.github.publish !== undefined && !PUBLISH.includes(t.github.publish))
+      add("targets.github.publish", "unknown publish rule");
   }
   if (t.discord) {
-    if (!CREDENTIAL.test(t.discord.webhook))
+    if (t.discord.webhook !== undefined && !CREDENTIAL.test(t.discord.webhook))
       add(
         "targets.discord.webhook",
         "must be a reference such as cred:discord/nomad; a webhook address is never stored in the repository",
       );
-    if (!PUBLISH.includes(t.discord.publish))
+    const bot = t.discord.bot;
+    if (t.discord.webhook === undefined && bot === undefined)
+      add("targets.discord", "give exactly one of webhook and bot");
+    if (t.discord.webhook !== undefined && bot !== undefined)
+      add("targets.discord", "give exactly one of webhook and bot, not both");
+    if (bot !== undefined) {
+      if (!CREDENTIAL.test(bot.token))
+        add(
+          "targets.discord.bot.token",
+          "must be a reference such as cred:discord-bot/nomad; a bot token is never stored in the repository",
+        );
+      if (!SNOWFLAKE.test(bot.guild))
+        add("targets.discord.bot.guild", `"${bot.guild}" is not a Discord id (digits only)`);
+      if (!SNOWFLAKE.test(bot.channel))
+        add("targets.discord.bot.channel", `"${bot.channel}" is not a Discord id (digits only)`);
+    }
+    if (t.discord.publish !== undefined && !PUBLISH.includes(t.discord.publish))
       add("targets.discord.publish", "unknown publish rule");
     if (t.discord.template !== undefined && !IDENTIFIER.test(t.discord.template))
       add("targets.discord.template", `the template name ${BAD_ID}`);
   }
   if (t.notion) {
+    if (!CREDENTIAL.test(t.notion.token))
+      add(
+        "targets.notion.token",
+        "must be a reference such as cred:notion/nomad; a token is never stored in the repository",
+      );
     if (t.notion.database.trim() === "")
       add("targets.notion.database", "the database must not be empty");
-    if (!PUBLISH.includes(t.notion.publish)) add("targets.notion.publish", "unknown publish rule");
+    else if (!NOTION_ID.test(t.notion.database.trim()))
+      add("targets.notion.database", "is not a Notion database id (32 hexadecimal digits)");
+    if (t.notion.dataSource !== undefined && !NOTION_ID.test(t.notion.dataSource))
+      add("targets.notion.data_source", "is not a Notion data source id (32 hexadecimal digits)");
+    if (t.notion.publish !== undefined && !PUBLISH.includes(t.notion.publish))
+      add("targets.notion.publish", "unknown publish rule");
+    const props = t.notion.properties;
+    if (props.status && !props.statusValue)
+      add("targets.notion.properties.status_value", "give the status a new page gets");
   }
   return issues;
 }
@@ -146,7 +184,32 @@ function normalize(dto: CycleDto): CycleDto {
   c.report.byType = Object.fromEntries(
     Object.entries(c.report.byType).sort(([a], [b]) => a.localeCompare(b)),
   );
+  if (c.report.followStyle === undefined) c.report.followStyle = true;
+  if (c.report.detailLevel === undefined) c.report.detailLevel = "standard";
+  // Like the backend: an explicit reset clears the style whatever the form still carries.
+  const reset = c.report.resetStyle === true;
+  delete c.report.resetStyle;
+  if (
+    reset ||
+    c.report.style === null ||
+    (c.report.style !== undefined &&
+      (c.report.style.sections?.length ?? 0) === 0 &&
+      !c.report.style.itemStyle?.trim())
+  ) {
+    delete c.report.style;
+  }
   if (c.targets.discord && !c.targets.discord.template) delete c.targets.discord.template;
+  const notion = c.targets.notion;
+  if (notion) {
+    // Like `NotionPropertiesDto` into `NotionProperties`: an empty name is no name.
+    const props = notion.properties;
+    props.title = props.title.trim() === "" ? "Name" : props.title;
+    props.key = props.key.trim() === "" ? "BBB key" : props.key;
+    for (const field of ["assignee", "due", "status", "statusValue", "meeting", "cycle"] as const)
+      if (props[field] !== undefined && props[field]!.trim() === "") delete props[field];
+    if (notion.dataSource !== undefined && notion.dataSource.trim() === "")
+      delete notion.dataSource;
+  }
   return c;
 }
 
@@ -157,7 +220,13 @@ function emptyCycle(id: string, name: string): CycleDto {
     languages: { asr: "auto", output: "auto" },
     participants: [],
     glossary: [],
-    report: { defaultMode: "fixed", defaultTemplate: "default", instruction: "", byType: {} },
+    report: {
+      defaultMode: "fixed",
+      defaultTemplate: "default",
+      instruction: "",
+      byType: {},
+      followStyle: true,
+    },
     targets: {},
   };
 }
@@ -189,9 +258,12 @@ export function demoCycle(): CycleDto {
       defaultTemplate: "default",
       instruction: "Group tasks by person, keep it short.",
       byType: { budget: "budget-review", casual: "default", technical: "default" },
+      followStyle: true,
     },
     targets: {
-      github: { path: "meetings", publish: "on-approval" },
+      // GitHub follows the global rule; Discord keeps its own, as a project from before the global
+      // rules would.
+      github: { path: "meetings" },
       discord: { webhook: "cred:discord/nomad", publish: "on-approval" },
     },
   };
@@ -235,6 +307,7 @@ export type RecordingReport = {
   template: string | null;
   meetingType: string | null;
   outputLanguage: string | null;
+  detailLevel: DetailLevel | null;
 };
 
 export const DEFAULT_REPO_ID = "local";
@@ -271,6 +344,7 @@ export interface CycleStore {
   getCycle(id: string): CycleDetails;
   createCycle(id: string, name: string, repoId?: string): CycleDetails;
   saveCycle(dto: CycleDto): SaveCycleResult;
+  deleteCycle(id: string): void;
   listTemplates(cycleId: string): TemplateSummary[];
   getTemplate(cycleId: string, name: string): TemplateDto;
   saveTemplate(cycleId: string, t: TemplateDto): TemplateCheck;
@@ -298,11 +372,40 @@ export interface CycleStore {
   repoOf(cycleId: string): CycleRepoView;
   /**
    * Sets `targets.<target>.publish` and nothing else, as `set_target_rule` does: a cycle without
-   * a GitHub target gets one with the default folder; Discord needs a target with a webhook.
+   * a GitHub target gets one with the default folder; Discord and Notion need a target. `null`
+   * removes the key (the project uses the global rule again).
    */
-  setTargetRule(cycleId: string, target: string, mode: PublishMode): CycleTargets;
+  setTargetRule(cycleId: string, target: string, mode: PublishMode | null): CycleTargets;
+  /** The global "When to publish" rules of the preferences. */
+  globalPublishRules(): GlobalPublishRules;
+  setGlobalPublishRule(target: string, mode: PublishMode): GlobalPublishRules;
+  /** The rule in force for each target the cycle has, and where it comes from. */
+  effectiveRules(cycleId: string): EffectivePublishRule[];
   /** Links a repository to a GitHub repository (`owner/name`) and API address; empty clears. */
   setGithubRepo(repoId: string, githubRepo?: string, githubApi?: string): CycleRepoView;
+}
+
+/**
+ * The GitHub repository and API a registered repository publishes to (lower case), like the
+ * backend: `githubRepo`, else a github.com remote; null when it is not linked.
+ */
+export function githubIdentity(repo: {
+  githubRepo?: string | null;
+  githubApi?: string | null;
+  remote: string | null;
+}): string | null {
+  const api = repo.githubApi || "https://api.github.com";
+  const named = (repo.githubRepo ?? "").trim();
+  if (named) return `${named.toLowerCase()}@${api}`;
+  const m = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(repo.remote ?? "");
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() + `@${api}` : null;
+}
+
+/** Like the backend: the Inbox has no publishing targets and follows no learned style. */
+function enforceInboxRules(cycle: CycleDto): void {
+  cycle.targets = {};
+  cycle.report.followStyle = false;
+  cycle.report.style = null;
 }
 
 export function createCycleStore(): CycleStore {
@@ -366,11 +469,17 @@ export function createCycleStore(): CycleStore {
     topics: [],
   });
   let last: LastReport | null = { cycleId: "NOMAD", mode: "fixed" };
+  let globalRules: GlobalPublishRules = {
+    github: "on-approval",
+    discord: "on-approval",
+    notion: "on-approval",
+  };
 
   const repoOf = (id: string): RepoState =>
-    repos.find((r) => r.id === id) ?? fail("not_found", "this cycle repository is not registered");
+    repos.find((r) => r.id === id) ??
+    fail("not_found", "this project repository is not registered");
   const entryOf = (id: string): Entry =>
-    entries.get(id) ?? fail("not_found", `the cycle ${id} is not in any registered repository`);
+    entries.get(id) ?? fail("not_found", `the project ${id} is not in any registered repository`);
   const issuesOf = (e: Entry) => validateCycle(e.cycle, [...e.templates.keys()]);
 
   const summaries = (e: Entry): TemplateSummary[] =>
@@ -404,10 +513,10 @@ export function createCycleStore(): CycleStore {
   /** The cycle when it has no issues; else `cycle_invalid` (the gate turns that into its own code). */
   const validCycle = (id: string, code: "cycle_invalid" | "report_mode_required"): Entry => {
     const e = entries.get(id);
-    if (!e) fail("report_mode_required", `the cycle ${id} does not exist`);
+    if (!e) fail("report_mode_required", `the project ${id} does not exist`);
     const first = issuesOf(e)[0];
     if (first)
-      fail(code, `the cycle cannot be used until it is fixed: ${first.path}: ${first.message}`);
+      fail(code, `the project cannot be used until it is fixed: ${first.path}: ${first.message}`);
     return e;
   };
 
@@ -441,15 +550,17 @@ export function createCycleStore(): CycleStore {
       if (!IDENTIFIER.test(id))
         fail(
           "invalid",
-          "the cycle id may contain letters, digits, - and _ and must start with a letter or digit",
+          "the project id may contain letters, digits, - and _ and must start with a letter or digit",
         );
       if (name === "" || [...name].length > 120)
         fail("invalid", "enter a name of 1 to 120 characters");
-      if (entries.has(id)) fail("duplicate", `a cycle with the id ${id} already exists`);
+      if (entries.has(id)) fail("duplicate", `a project with the id ${id} already exists`);
       const target = repoId ? repoOf(repoId).id : DEFAULT_REPO_ID;
+      const cycle = emptyCycle(id, name);
+      if (isInboxCycle(id)) enforceInboxRules(cycle);
       const e: Entry = {
         repoId: target,
-        cycle: emptyCycle(id, name),
+        cycle,
         templates: templatesOf(DEFAULT_TEMPLATE),
         topics: [],
       };
@@ -459,10 +570,26 @@ export function createCycleStore(): CycleStore {
     saveCycle: (dto) => {
       const e = entryOf(dto.id);
       const cycle = normalize(dto);
+      if (isInboxCycle(cycle.id)) enforceInboxRules(cycle);
+      // Like the backend: a form without a style does not wipe the stored one.
+      if (dto.report.resetStyle !== true && !cycle.report.style && e.cycle.report.style)
+        cycle.report.style = structuredClone(e.cycle.report.style);
       const issues = validateCycle(cycle, [...e.templates.keys()]);
       if (issues.length > 0) return { saved: false, issues, warnings: [], details: null };
       e.cycle = cycle;
       return { saved: true, issues: [], warnings: [], details: details(e) };
+    },
+    deleteCycle: (id) => {
+      if (isInboxCycle(id))
+        fail("inbox", `the ${INBOX_CYCLE_NAME} project cannot be deleted; you can rename it`);
+      const e = entries.get(id);
+      if (!e) return;
+      entries.delete(id);
+      const stillUsed = [...entries.values()].some((other) => other.repoId === e.repoId);
+      if (!stillUsed) {
+        const idx = repos.findIndex((r) => r.id === e.repoId);
+        if (idx >= 0) repos.splice(idx, 1);
+      }
     },
     listTemplates: (cycleId) => summaries(entryOf(cycleId)),
     getTemplate: (cycleId, name) => {
@@ -534,7 +661,7 @@ export function createCycleStore(): CycleStore {
       if (!entries.has(cycleId)) {
         entries.set(cycleId, {
           repoId: id,
-          cycle: emptyCycle(cycleId, "Cloned cycle"),
+          cycle: emptyCycle(cycleId, "Cloned project"),
           templates: templatesOf(DEFAULT_TEMPLATE),
           topics: [],
         });
@@ -566,6 +693,7 @@ export function createCycleStore(): CycleStore {
         defaultTemplate: cycle.report.defaultTemplate,
         defaultMeetingType: types[0]?.[0] ?? null,
         outputLanguage: cycle.languages.output,
+        detailLevel: cycle.report.detailLevel ?? "standard",
         templates: summaries(e),
         meetingTypes: types.map(([name, template]) => ({ name, template })),
         last: last && last.cycleId === cycle.id ? { ...last } : null,
@@ -573,27 +701,30 @@ export function createCycleStore(): CycleStore {
     },
     validateReport: (choice) => {
       const cycleId = (choice.cycleId ?? "").trim();
-      if (cycleId === "") gate("choose a cycle before recording");
+      if (cycleId === "") gate("choose a project before recording");
       const mode = choice.mode as string | undefined;
       if (!mode) gate("choose a report mode");
       if (!MODES.includes(mode as ReportMode)) gate(`unknown report mode "${mode}"`);
       const lang = choice.outputLanguage ?? null;
       if (lang !== null && !LANGS.includes(lang)) gate(`unknown output language "${lang}"`);
+      const detailLevel = choice.detailLevel ?? null;
+      if (detailLevel !== null && !DETAIL_LEVELS.includes(detailLevel))
+        gate(`unknown detail level "${detailLevel}"`);
       const e = validCycle(cycleId, "report_mode_required");
       const cycle = e.cycle;
       let template = choice.template || null;
       if (template && !e.templates.has(template))
-        gate(`the cycle has no template named "${template}"`);
+        gate(`the project has no template named "${template}"`);
       let meetingType: string | null = null;
       if (mode === "template") {
         const name = template ?? cycle.report.defaultTemplate;
-        if (!e.templates.has(name)) gate(`the cycle has no template named "${name}"`);
+        if (!e.templates.has(name)) gate(`the project has no template named "${name}"`);
         template = name;
       } else if (mode === "by-type") {
         const kind = choice.meetingType || null;
         if (!kind) gate("choose the meeting type for the by-type report");
         if (!(kind! in cycle.report.byType))
-          gate(`the cycle does not define the meeting type "${kind}"`);
+          gate(`the project does not define the meeting type "${kind}"`);
         // The meeting type picks the template.
         template = null;
         meetingType = kind;
@@ -604,6 +735,7 @@ export function createCycleStore(): CycleStore {
         template,
         meetingType,
         outputLanguage: lang,
+        detailLevel,
       };
     },
     resolveChoice: (sent, useLast) => {
@@ -616,7 +748,7 @@ export function createCycleStore(): CycleStore {
           meetingType: last.meetingType,
         });
       }
-      return gate("choose a cycle and a report mode before recording");
+      return gate("choose a project and a report mode before recording");
     },
     lastReport: () => (last ? { ...last } : null),
     setLastReport: (l) => void (last = l ? { ...l } : null),
@@ -661,21 +793,73 @@ export function createCycleStore(): CycleStore {
     topics: (cycleId) => structuredClone(entryOf(cycleId).topics),
     setTargetRule: (cycleId, target, mode) => {
       const e = entryOf(cycleId);
-      if (!PUBLISH.includes(mode)) fail("invalid", `${String(mode)} is not a publish rule`);
+      if (mode !== null && !PUBLISH.includes(mode))
+        fail("invalid", `${String(mode)} is not a publish rule`);
+      // `null` removes the key: the project follows the global rule.
+      const own = mode ?? undefined;
       if (target === "github") {
-        e.cycle.targets.github = { path: "meetings", ...e.cycle.targets.github, publish: mode };
+        if (e.cycle.targets.github || own !== undefined) {
+          const github = { path: "meetings", ...e.cycle.targets.github, publish: own };
+          if (own === undefined) delete github.publish;
+          e.cycle.targets.github = github;
+        }
       } else if (target === "discord") {
         const discord = e.cycle.targets.discord;
         if (!discord)
           fail(
             "no_target",
-            "this cycle has no Discord target: add one in the cycle settings first",
+            "this project has no Discord target: add one in the project settings first",
           );
-        else discord.publish = mode;
+        else if (own === undefined) delete discord.publish;
+        else discord.publish = own;
+      } else if (target === "notion") {
+        const notion = e.cycle.targets.notion;
+        if (!notion)
+          fail(
+            "no_target",
+            "this project has no Notion target: add one in the project settings first",
+          );
+        else if (own === undefined) delete notion.publish;
+        else notion.publish = own;
       } else {
-        fail("invalid", `${target} is not a target with a publishing rule (github or discord)`);
+        fail(
+          "invalid",
+          `${target} is not a target with a publishing rule (github, discord or notion)`,
+        );
       }
       return structuredClone(e.cycle.targets);
+    },
+    globalPublishRules: () => ({ ...globalRules }),
+    setGlobalPublishRule: (target, mode) => {
+      if (target !== "github" && target !== "discord" && target !== "notion")
+        fail(
+          "invalid",
+          `${target} is not a target with a publishing rule (github, discord or notion)`,
+        );
+      if (!PUBLISH.includes(mode)) fail("invalid", `${String(mode)} is not a publish rule`);
+      globalRules = { ...globalRules, [target as PublishTargetName]: mode };
+      return { ...globalRules };
+    },
+    effectiveRules: (cycleId) => {
+      const t = entryOf(cycleId).cycle.targets;
+      const own: [PublishTargetName, { publish?: PublishMode } | null | undefined][] = [
+        ["github", t.github ?? {}],
+        ["discord", t.discord],
+        ["notion", t.notion],
+      ];
+      return own.flatMap(([target, v]) => {
+        if (!v) return [];
+        const eff = resolvePublishRule(v.publish ?? null, globalRules[target]);
+        return [
+          {
+            target,
+            project: v.publish ?? null,
+            global: globalRules[target],
+            mode: eff.mode,
+            source: eff.source,
+          },
+        ];
+      });
     },
     setTopics: (cycleId, topics) => void (entryOf(cycleId).topics = structuredClone(topics)),
     repoOf: (cycleId) => ({ ...repoOf(entryOf(cycleId).repoId) }),

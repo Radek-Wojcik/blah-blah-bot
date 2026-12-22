@@ -23,7 +23,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .. import dedup, draft, lang, llm_client, prompts, protocol, schema
+from .. import assignment, dedup, draft, lang, llm_client, project_memory, prompts, protocol, schema
 from ..manifest import Manifest
 from ..windows import format_clock, named_people
 from . import extract, read_json
@@ -171,6 +171,48 @@ def _warning(code: str, message: str, item: dict[str, Any] | None = None) -> dic
     }
 
 
+_GENERIC_ASSIGNEE_RE = re.compile(
+    r"^(?:[A-Za-z0-9_-]+:\s*)?(?:speaker|mówca|mowca|participant|uczestnik)(?:[\s_-]*\d+)?$",
+    re.IGNORECASE,
+)
+_GENERIC_ASSIGNEE_LABELS = frozenset({"you", "unknown", "ty", "ja", "none", "null", "n/a"})
+
+
+def _clean_assignee_token(token: str, participants: Sequence[dict[str, str]] = ()) -> str | None:
+    cleaned = " ".join(token.split())
+    if not cleaned:
+        return None
+    placeholder = assignment.speaker_placeholder(cleaned)
+    if placeholder is not None:
+        return placeholder
+    if cleaned.casefold() in _GENERIC_ASSIGNEE_LABELS or _GENERIC_ASSIGNEE_RE.fullmatch(cleaned):
+        return None
+    # Subgroup words ("chłopaki") are never an assignee; whole-group words were already mapped
+    # to `assign_everyone` by `normalize_item_assignees`. A participant keeps their name.
+    if assignment.collective_kind_for(cleaned, participants) == "drop":
+        return None
+    return cleaned
+
+
+def _clean_assignee_name(value: Any, participants: Sequence[dict[str, str]] = ()) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw_token in value.split(","):
+        cleaned = _clean_assignee_token(raw_token, participants)
+        if cleaned is not None and cleaned.casefold() not in seen:
+            seen.add(cleaned.casefold())
+            parts.append(cleaned)
+    return ", ".join(parts) if parts else None
+
+
+def _has_speaker_placeholder(value: str | None) -> bool:
+    if not value:
+        return False
+    return any(assignment.speaker_placeholder(tok) is not None for tok in value.split(","))
+
+
 def resolve_assignee(value: str | None, participants: list[dict[str, str]]) -> str | None:
     """A participant id; a model that wrote the name or another case still gets the id."""
     if value is None:
@@ -196,19 +238,60 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
     warnings: list[dict[str, Any]] = []
     links = {t["id"] for t in context["open_topics"]} | {i["id"] for i in context["open_issues"]}
     for it in items:
-        asked = it["assignee"]
-        it["assignee"] = resolve_assignee(asked, context["participants"])
-        if it["assignee"] is None:
-            it["certainty"]["assignee"] = "unknown"
-            if asked is not None:
-                warnings.append(
-                    _warning(
-                        "assignee_unknown",
-                        f"The assignee '{asked}' is not a participant of the cycle: "
-                        f"{it['text'][:80]}",
-                        it,
-                    )
+        # Handle multi-assignee, assign_everyone, and inflected/diminutive participant names.
+        hints = assignment.normalize_item_assignees(it, context["participants"])
+        if it.get("type", "task") == "task":
+            warnings.extend(hints)
+        if it.get("assign_everyone") or len(it.get("assignees") or []) > 1:
+            if it.get("assign_everyone"):
+                it["assignee_name"] = None
+            else:
+                it["assignee_name"] = _clean_assignee_name(
+                    it.get("assignee_name"), context["participants"]
                 )
+            if it["due"] is not None and not valid_due(it["due"], context["meeting_date"]):
+                it["due"] = None
+            if it["due"] is None:
+                it["certainty"]["due"] = "unknown"
+            if it["relates_to"] not in links:
+                it["relates_to"] = None
+            continue
+        asked = it["assignee"]
+        asked_name = _clean_assignee_name(it.get("assignee_name"), context["participants"])
+        it["assignee"] = resolve_assignee(asked, context["participants"])
+        if it["assignee"] is None and asked_name is not None:
+            it["assignee"] = resolve_assignee(asked_name, context["participants"])
+            if it["assignee"] is not None and it["certainty"]["assignee"] == "unknown":
+                it["certainty"]["assignee"] = "inferred"
+        if it["assignee"] is not None:
+            # Keep outsider name only when it is a different person than the matched participant.
+            if (
+                asked_name is not None
+                and resolve_assignee(asked_name, context["participants"]) is None
+            ):
+                it["assignee_name"] = asked_name
+                if _has_speaker_placeholder(asked_name):
+                    it["certainty"]["assignee"] = "unknown"
+            else:
+                it["assignee_name"] = None
+        else:
+            it["assignee_name"] = asked_name
+            if it["assignee_name"] is not None:
+                if _has_speaker_placeholder(it["assignee_name"]):
+                    it["certainty"]["assignee"] = "unknown"
+                elif it["certainty"]["assignee"] not in ("stated", "inferred"):
+                    it["certainty"]["assignee"] = "inferred"
+            else:
+                it["certainty"]["assignee"] = "unknown"
+                if asked is not None:
+                    warnings.append(
+                        _warning(
+                            "assignee_unknown",
+                            f"The assignee '{asked}' is not a participant of the cycle: "
+                            f"{it['text'][:80]}",
+                            it,
+                        )
+                    )
         if it["due"] is not None and not valid_due(it["due"], context["meeting_date"]):
             it["due"] = None
         if it["due"] is None:
@@ -218,9 +301,78 @@ def validate_items(items: list[dict[str, Any]], context: dict[str, Any]) -> list
     return warnings
 
 
-def number_items(items: list[dict[str, Any]]) -> None:
-    for n, it in enumerate(items, 1):
-        it["id"] = f"i{n:03d}"
+def _norm(text: Any) -> str:
+    return " ".join(str(text or "").casefold().split())
+
+
+def previous_draft_items(work: Path) -> list[dict[str, Any]]:
+    """Items of the draft written by an earlier run, or none when there is no readable one."""
+    path = work / draft.DRAFT
+    try:
+        items = read_json(path)["items"] if path.exists() else []
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+
+
+def number_items(items: list[dict[str, Any]], previous: Sequence[dict[str, Any]] = ()) -> None:
+    """Give every item an id. An item that was in the previous draft keeps its id (matched by
+    text, then by quote), because published issues are keyed on it; new items get ids above
+    the highest earlier one."""
+    taken: set[str] = set()
+    for key in (
+        lambda i: _norm(i.get("text")),
+        lambda i: _norm((i.get("source") or {}).get("quote")),
+    ):
+        by_key: dict[str, list[str]] = {}
+        for old in previous:
+            if old["id"] not in taken and key(old):
+                by_key.setdefault(key(old), []).append(old["id"])
+        for it in items:
+            if "id" in it:
+                continue
+            ids = by_key.get(key(it))
+            if ids:
+                it["id"] = ids.pop(0)
+                taken.add(it["id"])
+    highest = 0
+    for old in previous:
+        match = re.fullmatch(r"i(\d+)", old["id"])
+        if match:
+            highest = max(highest, int(match.group(1)))
+    for it in items:
+        if "id" not in it:
+            highest += 1
+            it["id"] = f"i{highest:03d}"
+
+
+def current_assignee_hints(
+    hints: list[dict[str, Any]], items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Window hints that still apply after deduplication: the task they point at survived
+    and still has no owner or only a doubtful one (a duplicate may have supplied a stated
+    owner); each hint appears once."""
+    by_span = {
+        (it["source"]["t_start_ms"], it["source"]["t_end_ms"]): it
+        for it in items
+        if it["type"] == "task"
+    }
+    kept: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for hint in hints:
+        span = (hint.get("t_start_ms"), hint.get("t_end_ms"))
+        it = by_span.get(span)
+        if it is None:
+            continue
+        owned = bool(it["assignee"] or it.get("assignees") or it.get("assign_everyone"))
+        if owned and it["certainty"]["assignee"] == "stated":
+            continue
+        ident = (span, hint["message"])
+        if ident in seen:
+            continue
+        seen.add(ident)
+        kept.append(hint)
+    return kept
 
 
 # Status proposals -----------------------------------------------------------------------
@@ -321,11 +473,12 @@ def summarize_once(
     language: str,
     final: bool,
     people: Sequence[str] = (),
+    context: dict[str, Any] | None = None,
 ) -> str:
     done = llm_client.complete_json(
         backend,
-        system=prompts.summary_system(language, final),
-        user=prompts.summary_user(parts, people),
+        system=prompts.summary_system(language, final, prompts.detail_of(context)),
+        user=prompts.summary_user(parts, people, (context or {}).get("project_memory")),
         schema=SUMMARY_SCHEMA,
         name="summary",
         max_tokens=SUMMARY_TOKENS,
@@ -339,9 +492,11 @@ def summarize(
     language: str,
     on_call: Callable[[], None] = lambda: None,
     people: Sequence[str] = (),
+    context: dict[str, Any] | None = None,
 ) -> str:
     """Window summaries to one meeting summary; many windows are reduced in groups first.
-    `people` are the names of the speakers that have one; the model is told to keep them."""
+    `people` are the names of the speakers that have one; the model is told to keep them.
+    `context` gives the detail level and the project memory (both optional)."""
     level = [s for s in summaries if s.strip()]
     if len(level) <= 1:
         return level[0] if level else ""
@@ -350,11 +505,15 @@ def summarize(
         next_level: list[str] = []
         for group in chunks(level, prompts.SUMMARY_GROUP):
             on_call()
-            next_level.append(summarize_once(backend, group, language, final=False, people=people))
+            next_level.append(
+                summarize_once(
+                    backend, group, language, final=False, people=people, context=context
+                )
+            )
             on_call()
         level = next_level
     on_call()
-    result = summarize_once(backend, level, language, final=True, people=people)
+    result = summarize_once(backend, level, language, final=True, people=people, context=context)
     on_call()
     return result
 
@@ -520,6 +679,62 @@ def _sample(items: list[dict[str, Any]], size: int) -> list[dict[str, Any]]:
     return [items[int(i * step)] for i in range(size)]
 
 
+def _apply_project_style_sections(
+    sections: list[dict[str, str]],
+    project_style: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Order `sections` to follow `project_style` and ensure every manual section in the style
+    is kept in the draft structure even when it has no items."""
+    if not project_style:
+        return sections
+    style_sections = project_style.get("sections") or []
+    if not style_sections:
+        return sections
+    by_id = {s["id"]: dict(s) for s in sections}
+    by_title = {
+        str(s.get("title") or "").strip().casefold(): s["id"]
+        for s in sections
+        if str(s.get("title") or "").strip()
+    }
+    ordered: list[dict[str, str]] = []
+    used: set[str] = set()
+    for st in style_sections:
+        sid = str(st.get("id") or "").strip()
+        if not sid:
+            continue
+        title = str(st.get("title") or "").strip() or sid
+        if sid not in by_id and st.get("manual"):
+            # The model may have proposed the same section under another slug.
+            sid = by_title.get(title.casefold(), sid)
+        if sid in used:
+            continue
+        if sid in by_id:
+            ordered.append(by_id[sid])
+            used.add(sid)
+        elif st.get("manual"):
+            ordered.append(
+                {
+                    "id": sid,
+                    "title": title,
+                    "description": str(st.get("description") or "").strip(),
+                }
+            )
+            used.add(sid)
+    for s in sections:
+        if s["id"] not in used:
+            ordered.append(dict(s))
+            used.add(s["id"])
+    return ordered
+
+
+def _style_of(context: dict[str, Any]) -> dict[str, Any] | None:
+    """The project style of the context, only in Auto mode (the structure of the other modes
+    comes from the template or the fixed layout)."""
+    if context.get("mode") != "auto":
+        return None
+    return context.get("project_style") or None
+
+
 def propose_sections(
     backend: llm_client.Backend,
     items: list[dict[str, Any]],
@@ -530,10 +745,16 @@ def propose_sections(
     sampled for the sections and then assigned in batches."""
     batch = prompts.SECTION_BATCH
     sample = items if len(items) <= batch else _sample(items, batch)
+    project_style = _style_of(context)
     done = llm_client.complete_json(
         backend,
-        system=prompts.sections_system(language),
-        user=prompts.sections_user(sample, context["instruction"]),
+        system=prompts.sections_system(language, prompts.detail_of(context)),
+        user=prompts.sections_user(
+            sample,
+            context["instruction"],
+            project_style=project_style,
+            memory=context.get("project_memory"),
+        ),
         schema=SECTIONS_SCHEMA,
         name="sections",
         max_tokens=SECTIONS_TOKENS,
@@ -542,6 +763,9 @@ def propose_sections(
     ids = {s["id"] for s in sections}
     if len(ids) != len(sections):
         raise llm_client.LlmError("the proposed sections have duplicate ids")
+    # Manual sections join the list first, so assignments to them are not dropped.
+    sections = _apply_project_style_sections(sections, project_style)
+    ids = {s["id"] for s in sections}
     if len(items) <= batch:
         _apply_assignments(items, done.data["assignments"], ids)
         return sections
@@ -579,8 +803,10 @@ def layout(
         return [dict(s) for s in context["sections"]], "template sections"
     for it in items:
         it["section"] = None
+    project_style = _style_of(context)
     if not items:
-        return [], "no items"
+        manual_only = _apply_project_style_sections([], project_style)
+        return manual_only, "no items"
     try:
         assert backend is not None
         sections = propose_sections(backend, items, context, language)
@@ -589,14 +815,17 @@ def layout(
         for it in items:
             it["section"] = None
         draft.assign_by_type(items)
-        return draft.type_sections(items, language), "sections by type (the model failed)"
+        fallback = _apply_project_style_sections(
+            draft.type_sections(items, language), project_style
+        )
+        return fallback, "sections by type (the model failed)"
 
 
 # Step -----------------------------------------------------------------------------------
 
 
 def draft_item(raw: dict[str, Any]) -> dict[str, Any]:
-    return {
+    item = {
         "id": raw["id"],
         "type": raw["type"],
         "text": raw["text"],
@@ -608,6 +837,13 @@ def draft_item(raw: dict[str, Any]) -> dict[str, Any]:
         "source": dict(raw["source"]),
         "edited": False,
     }
+    if raw.get("assignees") and len(raw["assignees"]) > 1:
+        item["assignees"] = list(raw["assignees"])
+    if raw.get("assign_everyone"):
+        item["assign_everyone"] = True
+    if raw.get("assignee_name") is not None:
+        item["assignee_name"] = raw["assignee_name"]
+    return item
 
 
 def unverified_warnings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -636,13 +872,17 @@ def build_draft(
     results = windows_doc["windows"]
     raw_items = [it for w in results for it in w["items"]]
     warnings = [wa for w in results for wa in w["warnings"] if wa["code"] == "window_skipped"]
+    hints = [wa for w in results for wa in w["warnings"] if wa["code"] == "assignee_unknown"]
     items = dedup.merge_duplicates(raw_items)
-    warnings += validate_items(items, context)
-    number_items(items)
+    validated = validate_items(items, context)
+    warnings += current_assignee_hints(hints, items) + validated
+    number_items(items, previous_draft_items(manifest.work_dir))
 
     on_call()
     try:
-        summary = summarize(backend, [w["summary"] for w in results], language, on_call, people)
+        summary = summarize(
+            backend, [w["summary"] for w in results], language, on_call, people, context
+        )
     except llm_client.LlmError as e:
         summary = fallback_summary([w["summary"] for w in results])
         warnings.append(
@@ -728,7 +968,18 @@ def run(manifest: Manifest) -> None:
     with backend_cm as backend:
         people = speaker_names(work) if backend is not None else []
         doc, note = build_draft(manifest, context, language, backend, windows_doc, on_call, people)
-    target = draft.write_draft(work, doc)
+        # The draft comes first. The memory proposal is a bonus: it uses a backend that is
+        # already open, belongs to draft.json only (a draft.new.json may be discarded) and
+        # never fails the step.
+        target = draft.write_draft(work, doc)
+        if backend is not None and "project_memory" in context and target.name == draft.DRAFT:
+            try:
+                on_call()
+                project_memory.write_proposal(
+                    work, project_memory.propose(backend, context, doc, language)
+                )
+            except Exception:  # noqa: BLE001 - the memory is a bonus and never fails the step
+                project_memory.discard(work)
     if target.name == draft.DRAFT_NEW:
         protocol.progress(STEP, 1.0, f"{draft.DRAFT} has edits; wrote {draft.DRAFT_NEW} instead")
     else:

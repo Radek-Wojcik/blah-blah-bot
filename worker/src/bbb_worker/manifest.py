@@ -34,6 +34,7 @@ class Manifest:
     tracks: tuple[Track, ...]
     screenshots: tuple[tuple[str, float], ...]
     options: dict[str, Any]
+    continuations: tuple[float, ...] = ()
 
     @property
     def work_dir(self) -> Path:
@@ -46,6 +47,11 @@ class Manifest:
 
 def load(path: Path, meeting_dir: Path) -> Manifest:
     doc = json.loads(path.read_text(encoding="utf-8"))
+    # Manifests written before the optional large-v3 model was removed still say so; the
+    # only ASR model now is turbo, so they stay loadable.
+    options = doc.get("options")
+    if isinstance(options, dict) and options.get("asr_model", "turbo") != "turbo":
+        options["asr_model"] = "turbo"
     schema.validate("job-manifest", doc)
     return Manifest(
         meeting_id=doc["meeting_id"],
@@ -56,6 +62,7 @@ def load(path: Path, meeting_dir: Path) -> Manifest:
         ),
         screenshots=tuple((s["file"], float(s["offset_ms"])) for s in doc["screenshots"]),
         options=doc["options"],
+        continuations=tuple(float(c) for c in doc.get("continuations", ())),
     )
 
 

@@ -4,7 +4,7 @@ members = ["crates/app", "crates/bridge", "crates/cycle-store", "crates/publishe
 exclude = ["benchmarks"]
 
 [workspace.package]
-version = "0.7.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -28,6 +28,7 @@ features = [
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_System_Com",
+  "Win32_UI_Shell",
 ]
 
 [workspace.lints.rust]

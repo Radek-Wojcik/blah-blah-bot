@@ -2,14 +2,18 @@ import type { PickFileRequest, PickFolderRequest, SaveFileRequest } from "./pick
 import type {
   AddRepoRequest,
   AnswerOutcome,
+  AutoProcessFailedEvent,
   Briefing,
   BridgeStatus,
   CloudPreview,
+  ContinueRecordingRequest,
   Corrections,
   CycleDetails,
   CycleDto,
   CycleListItem,
   CycleTargets,
+  EffectivePublishRule,
+  GlobalPublishRules,
   CycleTasks,
   CycleRepoView,
   DetectedModels,
@@ -18,23 +22,39 @@ import type {
   DetectionSettings,
   DraftItemPatch,
   DraftSection,
+  DiscordBotCheck,
+  DiscordMember,
+  DiscordRef,
+  DiscordRole,
   DraftView,
   GithubAccess,
+  GithubConnectStatus,
+  GithubDevicePoll,
+  GithubDeviceStart,
   GlobalVoiceProfile,
+  VoiceTrimReport,
   ImportMeetingInput,
+  ImportProgress,
   JobView,
   MeetingDetail,
   MeetingDetails,
   MeetingSummary,
+  MeetingUpdateResult,
+  ModelScanProgress,
   ModelStatus,
   ModelsProgress,
+  NotionAccess,
+  NotionProperties,
+  NotionSchema,
   ProcessOptions,
+  GgufFile,
   ProcessingSettings,
   ProjectPrefs,
   ProposedStatus,
   PublicRepoConfirmation,
   PublishMode,
   PublishedCorrections,
+  ReportUpdateResult,
   PublishPlan,
   PublishResult,
   PublishTargetName,
@@ -52,7 +72,12 @@ import type {
   ReportMode,
   SaveCycleResult,
   SegmentEdit,
+  HotkeyStatus,
   Settings,
+  SetupPathCheck,
+  SetupPathKind,
+  SetupProgress,
+  SetupStatus,
   SourceInfo,
   StartRecordingRequest,
   StatusDecision,
@@ -64,6 +89,8 @@ import type {
   ParticipantView,
   VoicesData,
   WebhookCheck,
+  GithubRepoChangePreview,
+  GithubRepoOutcome,
   GithubRepoRequest,
   GithubRepoStatus,
   WizardCreateProjectInput,
@@ -82,10 +109,13 @@ export interface Backend {
   getMeeting(id: string): Promise<MeetingDetails>;
   deleteMeeting(id: string): Promise<void>;
   recoverMeeting(id: string): Promise<void>;
+  /** Toggle the per-recording "Don't create tasks" flag. */
+  setMeetingSkipTasks(id: string, skipTasks: boolean): Promise<void>;
 
   listSources(): Promise<SourceInfo[]>;
   recordingState(): Promise<RecordingState>;
   startRecording(req: StartRecordingRequest): Promise<void>;
+  continueRecording(req: ContinueRecordingRequest): Promise<void>;
   stopRecording(): Promise<void>;
   addSource(sourceId: string): Promise<void>;
   removeSource(sourceId: string): Promise<void>;
@@ -102,6 +132,12 @@ export interface Backend {
 
   getSettings(): Promise<Settings>;
   saveSettings(settings: Settings): Promise<void>;
+  /** Unregister the global hotkeys while the user records a new shortcut. Idempotent. */
+  suspendHotkeys(): Promise<void>;
+  /** Register the saved hotkeys again after a capture; a no-op when not suspended. */
+  resumeHotkeys(): Promise<void>;
+  /** Which configured hotkeys are not active, with the reason. */
+  hotkeyStatus(): Promise<HotkeyStatus>;
 
   /** The bridge to the Chrome extension: server, pairing code, paired extensions, tab streams. */
   bridgeStatus(): Promise<BridgeStatus>;
@@ -133,8 +169,17 @@ export interface Backend {
   processMeeting(id: string, options?: ProcessOptions): Promise<void>;
   queueState(): Promise<QueueState>;
   retryJob(id: string): Promise<void>;
-  /** Removes a job that is not running. */
+  /** Stops (if running) and removes a job from the queue. */
   cancelJob(id: string): Promise<void>;
+  /**
+   * Cleanly pauses an active job and keeps completed stages. The queue screen offers it for
+   * running jobs only; finished or failed jobs are rejected with `invalid_state`.
+   */
+  pauseJob(id: string): Promise<JobView>;
+  /** Re-queues a paused job to continue from its first unfinished stage. */
+  resumeJob(id: string): Promise<JobView>;
+  /** Hides a finished or failed job from the queue list without deleting meeting data. */
+  dismissJob(id: string): Promise<void>;
   /** Rejects with the code `not_ready` while the meeting has no transcript. */
   getTranscript(id: string): Promise<TranscriptData>;
   editSegment(id: string, segmentId: number, edit: SegmentEdit): Promise<void>;
@@ -162,10 +207,17 @@ export interface Backend {
   createParticipant(name: string, cycleId?: string): Promise<ParticipantView>;
   renameParticipant(participantId: string, name: string): Promise<void>;
   deleteParticipant(participantId: string): Promise<void>;
-  /** Forget the voice of a participant but keep the name. */
-  resetProfile(participantId: string): Promise<void>;
   /** Delete every profile, stored voice embedding and sample clip. */
   deleteVoiceData(): Promise<void>;
+  /**
+   * Change only the "voice samples per person" limit (3 to 5). The general settings form never
+   * changes it, so a stale form cannot overwrite it.
+   */
+  setVoiceSamplesPerPerson(value: number): Promise<void>;
+  /** What "Trim now" would remove for this limit: nothing is changed. */
+  previewVoiceTrim(maxSamples: number): Promise<VoiceTrimReport>;
+  /** Explicit "Trim now": remove the weakest automatic samples above the limit and their clips. */
+  trimVoiceSamples(maxSamples: number): Promise<VoiceTrimReport>;
 
   getProcessingSettings(): Promise<ProcessingSettings>;
   saveProcessingSettings(settings: ProcessingSettings): Promise<void>;
@@ -174,6 +226,29 @@ export interface Backend {
   clearHfToken(): Promise<void>;
   modelStatus(): Promise<ModelStatus[]>;
   downloadModels(keys: string[]): Promise<void>;
+
+  /** What is set up and what is not, item by item. Never returns a token. */
+  setupStatus(): Promise<SetupStatus>;
+  /** `llama-server` programs found on this machine. Detection only. */
+  detectLlamaServer(): Promise<string[]>;
+  /** GGUF files in `dir`, or across fixed local drives and common model folders without it. */
+  findGgufModels(dir?: string): Promise<GgufFile[]>;
+  /** Cancels an active model-file scan. */
+  cancelModelScan(): Promise<void>;
+  /** Checks a path before it is saved; reads only. */
+  checkSetupPath(kind: SetupPathKind, path: string): Promise<SetupPathCheck>;
+  /** Starts creating the processing environment; follow `onSetupProgress`. */
+  prepareWorkerEnv(): Promise<void>;
+  /** Downloads the pinned llama-server release; follow `onSetupProgress`. */
+  downloadLlamaServer(): Promise<void>;
+  /** Downloads the default language model GGUF; follow `onSetupProgress`. */
+  downloadLanguageModel(): Promise<void>;
+  /** Stops the currently running setup task. */
+  cancelSetupTask(): Promise<void>;
+  /** Marks the first-run setup as completed (default) or to be shown again. */
+  setFirstRunDone(done?: boolean): Promise<void>;
+  /** Dismisses the one-time notice about a legacy Roaming `worker-venv` folder. */
+  dismissLegacyVenvNotice(): Promise<void>;
 
   /** API keys are write-only: `ProcessingSettings.llm.cloudKeySet` / `externalKeySet` tell they are stored. */
   setCloudKey(key: string): Promise<void>;
@@ -189,12 +264,21 @@ export interface Backend {
 
   /** Cycles of every registered repository, broken ones included (with their issues). */
   listCycles(): Promise<CycleListItem[]>;
+  /** Persist a custom display order for projects in the Projects tab. */
+  setProjectOrder(order: string[]): Promise<string[]>;
   listCycleRepos(): Promise<CycleRepoView[]>;
   getCycle(cycleId: string): Promise<CycleDetails>;
   /** Without `repoId` the cycle goes to the default local repository (created on first use). */
   createCycle(id: string, name: string, repoId?: string): Promise<CycleDetails>;
   /** An invalid cycle is not written: `saved` is false and `issues` says why. */
   saveCycle(cycle: CycleDto): Promise<SaveCycleResult>;
+  /**
+   * "Reset project memory": forgets what the app learned about the project. The memory itself is
+   * never sent to the UI. Resolves to whether there was anything to forget.
+   */
+  resetProjectMemory(cycleId: string): Promise<boolean>;
+  /** Deletes a project from the database and settings, optionally deleting meetings or recycling the folder. */
+  deleteProject(cycleId: string, deleteMeetings: boolean, deleteFolder: boolean): Promise<void>;
   listTemplates(cycleId: string): Promise<TemplateSummary[]>;
   getTemplate(cycleId: string, name: string): Promise<TemplateDto>;
   saveTemplate(cycleId: string, template: TemplateDto): Promise<TemplateCheck>;
@@ -210,6 +294,10 @@ export interface Backend {
    * pull the answer is the state of the last successful pull, with its date.
    */
   getBriefing(cycleId: string, refresh: boolean): Promise<Briefing>;
+  /** Marks a project task done or open in local storage (and closes GitHub issue via outbox if applicable). */
+  setTaskDone(cycleId: string, taskKey: string, done: boolean): Promise<void>;
+  /** Marks a "What to discuss next" topic as addressed or reopens it. */
+  setTopicAddressed(cycleId: string, topicId: string, addressed: boolean): Promise<void>;
   /** Show the main window on the briefing of a cycle (for the recorder window). */
   openBriefing(cycleId: string): Promise<void>;
 
@@ -239,6 +327,10 @@ export interface Backend {
   /** Keep the edited draft and throw the newer one away. */
   discardNewDraft(meetingId: string): Promise<DraftView>;
   renderReport(meetingId: string, variant: RenderVariant): Promise<string>;
+  /** Save user-edited rendered report Markdown and return the updated draft view. */
+  saveReportMarkdown(meetingId: string, markdown: string): Promise<DraftView>;
+  /** Drop the hand-edited report: the report is generated from the draft again. */
+  resetReportMarkdown(meetingId: string): Promise<DraftView>;
   /**
    * Decide a proposed status change. Nothing is written back before it is `approved`. `comment`
    * absent keeps the text, an empty one clears it. Rejects with `published` while the draft is
@@ -266,13 +358,42 @@ export interface Backend {
   /** Write-only. `api` absent means github.com. A token with spaces or line breaks is refused. */
   setGithubToken(token: string, api?: string): Promise<void>;
   clearGithubToken(api?: string): Promise<void>;
+  /** Whether a GitHub OAuth client id is configured, so "Connect account" can be offered. */
+  githubConnectStatus(): Promise<GithubConnectStatus>;
+  /** Starts the device flow (rejects with `not_configured` without a client id). */
+  githubDeviceStart(): Promise<GithubDeviceStart>;
+  /** One poll; on approval the token is stored in the credential store and only the login returns. */
+  githubDevicePoll(): Promise<GithubDevicePoll>;
+  /** Forgets a connection in progress. */
+  githubDeviceCancel(): Promise<void>;
   /** Checks the stored token against the GitHub repository of the cycle. A failure is a result, not an error. */
   testGithubAccess(cycleId: string): Promise<GithubAccess>;
   /** Links a registered repository to a GitHub repository (`owner/name`); empty values clear the link. */
   setGithubRepo(repoId: string, githubRepo?: string, githubApi?: string): Promise<CycleRepoView>;
   /**
-   * Write-only value of a `cred:` reference. A Discord webhook is validated first and rejects with
-   * `invalid_webhook`; the message never repeats the value.
+   * Creates a private GitHub repository for a project made in the app and links it as the
+   * remote. Nothing is sent unless `github.confirmed`. No token, a refusal or a lost connection
+   * is an outcome (`local_only`) and changes nothing. Rejects for a cloned project and while the
+   * project is busy. When the project was linked to another repository, its issue cache and the
+   * local ticks of its issues are cleared.
+   */
+  createProjectGithubRepo(cycleId: string, github: GithubRepoRequest): Promise<GithubRepoOutcome>;
+  /**
+   * What `setGithubRepo` (or, with `creating`, the creation of a new repository) would throw
+   * away: whether the issue state is cleared and how many local ticks are forgotten. Changes
+   * nothing.
+   */
+  previewGithubRepoChange(
+    repoId: string,
+    githubRepo?: string,
+    githubApi?: string,
+    creating?: boolean,
+  ): Promise<GithubRepoChangePreview>;
+  /**
+   * Write-only value of a `cred:` reference. The value is checked against what the cycles use the
+   * reference for and rejects with `invalid_webhook` (a Discord webhook), `invalid_bot_token` (a
+   * Discord bot token) or `invalid_notion_token` (a Notion integration token); the message never
+   * repeats the value.
    */
   setTargetSecret(reference: string, value: string): Promise<void>;
   clearTargetSecret(reference: string): Promise<void>;
@@ -283,20 +404,82 @@ export interface Backend {
    * Sets when a target of a cycle is published (`targets.<target>.publish` of `cycle.yaml`) and
    * nothing else; returns the cycle's targets as saved. `github` covers the report, the issues
    * and the write-back of approved status changes, `discord` needs a Discord target
-   * (`no_target`). No value writes a status change back without approval and an explicit
+   * (`no_target`), and so does `notion`. A `null` mode removes the project's own rule: it uses the
+   * global setting again. No value writes a status change back without approval and an explicit
    * publication, and the public-repository check applies to every value.
    */
   setTargetRule(
     cycleId: string,
     target: PublishTargetName,
-    mode: PublishMode,
+    mode: PublishMode | null,
   ): Promise<CycleTargets>;
+
+  /**
+   * Sets the global rule of one target: what it does in every project that has no rule of its
+   * own. Returns the global rules as saved.
+   */
+  setGlobalPublishRule(target: PublishTargetName, mode: PublishMode): Promise<GlobalPublishRules>;
+
+  /**
+   * The rule in force for each target of a project and where it comes from (the project's own
+   * rule or the global one), as the backend resolves it for publishing.
+   */
+  effectivePublishRules(cycleId: string): Promise<EffectivePublishRule[]>;
+
+  /**
+   * Asks Notion whether the stored token can reach the database of the cycle's Notion target.
+   * Nothing is written. An expected failure is a result with a message, not an error; a cycle
+   * without a Notion target rejects with `no_target`.
+   */
+  testNotionAccess(cycleId: string): Promise<NotionAccess>;
+  /**
+   * The properties of the Notion database, the mapping they suggest and what is wrong with the
+   * mapping the cycle has. Rejects with `no_target`, or `secrets` when no token is stored.
+   */
+  notionSchema(cycleId: string): Promise<NotionSchema>;
+  /**
+   * Writes the data source and the property names of the cycle's Notion target and nothing else
+   * (`null` leaves no data source set); returns the cycle's targets as saved. Rejects with
+   * `no_target`.
+   */
+  setNotionMapping(
+    cycleId: string,
+    dataSource: string | null,
+    properties: NotionProperties,
+  ): Promise<CycleTargets>;
+  /**
+   * Checks the bot token against the guild and channel of the cycle's Discord bot target and
+   * lists the permissions it lacks in the channel. Nothing is posted. An expected failure is a
+   * result with a message, not an error.
+   */
+  testDiscordBot(cycleId: string): Promise<DiscordBotCheck>;
+  /**
+   * Members of the server whose user name or nickname starts with `query` (2 characters at
+   * least, 10 results at most). Needs a bot target and a stored token.
+   */
+  searchDiscordMembers(cycleId: string, query: string): Promise<DiscordMember[]>;
+  /** The roles of the server (without @everyone), for a participant that is a role. */
+  listDiscordRoles(cycleId: string): Promise<DiscordRole[]>;
+  /**
+   * Writes `participants[].discord` of one participant and nothing else; `null` removes the
+   * mapping. Returns the cycle as saved.
+   */
+  setParticipantDiscord(
+    cycleId: string,
+    participantId: string,
+    discord: DiscordRef | null,
+  ): Promise<CycleDto>;
+  /**
+   * Exports the tasks of a published meeting to Notion again: the mapped values are updated, the
+   * status a person set in Notion is kept, and a page they trashed is not made again. Rejects with
+   * `not_published`, `nothing_to_publish` (the rule is Off) and the blocks of the plan.
+   */
+  reexportNotion(meetingId: string): Promise<PublishResult>;
   /** What publishing to `targets` (all of the cycle's when absent) would do. Changes nothing. */
   publishPlan(meetingId: string, targets?: string[]): Promise<PublishPlan>;
   /**
    * Queue the publication. Rejects with `public_repo_unconfirmed` until `confirmPublicRepo`, with
-   * `new_draft_pending` while a newer draft waits, with `discord_webhook_missing` and
-   * `nothing_to_publish`. From then on the draft is read-only.
+   * `new_draft_pending` while a newer draft waits, with `nothing_to_publish`. From then on the draft is read-only.
    */
   publishMeeting(meetingId: string, targets: string[]): Promise<PublishResult>;
   /** The user accepts publishing to the repository of the cycle although it is (or may be) public. */
@@ -330,6 +513,18 @@ export interface Backend {
    * `nothing_to_publish` (Off).
    */
   publishCorrections(meetingId: string, ids?: string[]): Promise<PublishedCorrections>;
+  /**
+   * Publish unsent edits of an already published meeting across every target where it was
+   * published (GitHub report + issues, Discord update, Notion tasks).
+   */
+  publishMeetingUpdate(meetingId: string): Promise<MeetingUpdateResult>;
+  /**
+   * Publish the edited report of a published meeting as a new file in its folder (the whole
+   * text, no correction note). Same rule and checks as the meeting: rejects with
+   * `public_repo_unconfirmed`, `not_in_repository`, `nothing_to_publish` (GitHub off, or the
+   * meeting reached only Discord) and `not_published`. The same report twice queues nothing.
+   */
+  publishReportUpdate(meetingId: string): Promise<ReportUpdateResult>;
   /** Deletes a correction that was never queued (`correction_queued` otherwise). */
   deleteCorrection(meetingId: string, id: string): Promise<Corrections>;
 
@@ -360,10 +555,18 @@ export interface Backend {
   ): Promise<WizardCreateResult>;
   /** Import an external audio or video recording into a project and enqueue processing. */
   importMeeting(req: ImportMeetingInput): Promise<MeetingDetail>;
+  /** Cancel an in-progress media import, if one is running. */
+  cancelImportMeeting(): Promise<boolean>;
   /** Export a standalone Markdown report note to disk and return the written path. */
   exportMeetingMarkdown(meetingId: string, destPath?: string | null): Promise<string>;
   /** Write the note of a meeting to a `.md` file chosen in the Save as dialog; returns the path. */
   saveMeetingNoteAs(meetingId: string, destPath: string): Promise<string>;
+  /** Write the full transcript of a meeting to a `.md` file chosen in the Save as dialog. */
+  saveTranscriptAs(meetingId: string, destPath: string): Promise<string>;
+  /** Write a neutral meeting summary (without speaker attribution) to a `.md` file. */
+  saveNeutralSummaryAs(meetingId: string, destPath: string): Promise<string>;
+  /** Write an exported `.xlsx` workbook to a file chosen in the Save as dialog; returns the path. */
+  saveExportFile(destPath: string, bytes: number[]): Promise<string>;
   /** Native open dialog for one file; the full path, or null when the user cancelled. */
   pickFile(req: PickFileRequest): Promise<string | null>;
   /** Native folder dialog; the full path, or null when the user cancelled. */
@@ -374,6 +577,8 @@ export interface Backend {
   autoDetectModels(): Promise<DetectedModels>;
   /** List all voice profiles across all projects with project memberships and sample clip state. */
   listAllVoiceProfiles(): Promise<GlobalVoiceProfile[]>;
+  /** Mark at most one voice profile as "This is me / owner" (or pass null to clear). */
+  setOwnerVoiceProfile(participantId: string | null): Promise<void>;
   /** Read a participant's preserved sample clip WAV bytes. */
   voiceProfileSampleClip(participantId: string): Promise<number[]>;
   /** Manually enroll a 15-30 s voice sample for a participant. */
@@ -382,12 +587,30 @@ export interface Backend {
     cycleId: string | null,
     audioPath: string,
   ): Promise<GlobalVoiceProfile>;
+  /** Link an existing voice profile to a project/cycle. */
+  addProfileToProject(participantId: string, cycleId: string): Promise<GlobalVoiceProfile>;
+  /** Unlink a voice profile from a project/cycle (keeps global profile & samples intact). */
+  removeProfileFromProject(participantId: string, cycleId: string): Promise<GlobalVoiceProfile>;
+  /** Undo a naming decision on a voice, optionally unlinking from `unlinkCycleId`. */
+  undoVoiceDecision(
+    meetingId: string,
+    voiceId: string,
+    unlinkCycleId?: string | null,
+  ): Promise<VoicesData>;
+
+  /** Open an http/https URL in the user's default browser. */
+  openExternalUrl(url: string): Promise<void>;
 
   onRecordingState(cb: (state: RecordingState) => void): Promise<Unsubscribe>;
   onRecordingLevels(cb: (levels: RecordingLevels) => void): Promise<Unsubscribe>;
   onMeetingsChanged(cb: () => void): Promise<Unsubscribe>;
   onQueueChanged(cb: (state: QueueState) => void): Promise<Unsubscribe>;
+  /** Payload: details when automatic post-recording processing could not start. */
+  onAutoProcessFailed(cb: (event: AutoProcessFailedEvent) => void): Promise<Unsubscribe>;
   onModelsProgress(cb: (progress: ModelsProgress) => void): Promise<Unsubscribe>;
+  onSetupProgress(cb: (progress: SetupProgress) => void): Promise<Unsubscribe>;
+  onModelScanProgress(cb: (progress: ModelScanProgress) => void): Promise<Unsubscribe>;
+  onImportProgress(cb: (progress: ImportProgress) => void): Promise<Unsubscribe>;
   onModelsChanged(cb: () => void): Promise<Unsubscribe>;
   /** Payload: the id of the meeting whose draft changed. */
   onDraftChanged(cb: (meetingId: string) => void): Promise<Unsubscribe>;

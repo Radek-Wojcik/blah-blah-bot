@@ -51,6 +51,7 @@ function item(
     type,
     text,
     assignee: null,
+    assigneeName: null,
     due: null,
     certainty: { assignee: "unknown", due: "unknown" },
     section,
@@ -305,7 +306,7 @@ export function demoDraft(meetingId: string, cycle = "NOMAD"): Draft {
       { code: "quote_unverified", message: "Two quotes were not found in the transcript." },
       {
         code: "assignee_unknown",
-        message: "One assignee was not a participant of the cycle and was cleared.",
+        message: "One assignee was not a participant of the project and was cleared.",
       },
     ],
   };
@@ -348,8 +349,30 @@ export function updateItem(draft: Draft, id: string, patch: DraftItemPatch): voi
     it.text = patch.text.trim();
     touched = true;
   }
-  if (patch.assignee !== undefined) {
+  if (patch.assignEveryone === true) {
+    it.assignEveryone = true;
+    it.assignee = null;
+    it.assignees = [];
+    it.assigneeName = null;
+    it.certainty.assignee = "stated";
+    touched = true;
+  } else if (patch.assignees !== undefined) {
+    const deduped = [...new Set(patch.assignees.map((s) => s.trim()).filter(Boolean))];
+    it.assignEveryone = false;
+    it.assignee = deduped[0] ?? null;
+    it.assignees = deduped;
+    it.assigneeName = null;
+    it.certainty.assignee = decided(it.assignee);
+    touched = true;
+  } else if (patch.assignee !== undefined) {
+    it.assignEveryone = false;
     it.assignee = patch.assignee;
+    it.assignees = patch.assignee ? [patch.assignee] : [];
+    it.assigneeName = null;
+    it.certainty.assignee = decided(it.assignee);
+    touched = true;
+  } else if (patch.assignEveryone === false) {
+    it.assignEveryone = false;
     it.certainty.assignee = decided(it.assignee);
     touched = true;
   }
@@ -382,22 +405,38 @@ export function deleteItem(draft: Draft, id: string): void {
   draft.items.splice(find(draft, id), 1);
 }
 
-export function addItem(draft: Draft, n: NewDraftItem): string {
+export function addItem(draft: Draft, n: NewDraftItem, reserved?: ReadonlySet<string>): string {
   if (n.text.trim() === "") fail("invalid", "the text of an item cannot be empty");
   if (n.due && !isIsoDate(n.due)) fail("invalid", `the due date "${n.due}" is not YYYY-MM-DD`);
   checkSection(draft, n.section);
   let k = 1;
-  while (draft.items.some((i) => i.id === `u${String(k).padStart(3, "0")}`)) k += 1;
-  const id = `u${String(k).padStart(3, "0")}`;
-  const assignee = n.assignee ?? null;
+  const idFor = (num: number) => `u${String(num).padStart(3, "0")}`;
+  while (draft.items.some((i) => i.id === idFor(k)) || reserved?.has(idFor(k))) k += 1;
+  const id = idFor(k);
+  const assignEveryone = Boolean(n.assignEveryone);
+  const rawList = [...(n.assignees ?? []), ...(n.assignee ? [n.assignee] : [])];
+  const assignees: string[] = [];
+  if (!assignEveryone) {
+    for (const raw of rawList) {
+      const trimmed = raw.trim();
+      if (trimmed && !assignees.includes(trimmed)) assignees.push(trimmed);
+    }
+  }
+  const assignee = assignEveryone ? null : (assignees[0] ?? null);
   const due = n.due ?? null;
   draft.items.push({
     id,
     type: n.type,
     text: n.text.trim(),
     assignee,
+    assignees: assignees.length > 0 ? assignees : undefined,
+    assignEveryone: assignEveryone || undefined,
+    assigneeName: null,
     due,
-    certainty: { assignee: decided(assignee), due: decided(due) },
+    certainty: {
+      assignee: assignEveryone || assignee !== null ? "stated" : "unknown",
+      due: decided(due),
+    },
     section: n.section ?? null,
     relatesTo: null,
     source: null,
@@ -524,7 +563,7 @@ export function addStatusProposal(
     if (/^[0-9]+$/.test(t) || !IDENTIFIER.test(t))
       fail("invalid", "the target is an issue number such as #12 or the id of a topic");
     if (!topics.includes(t))
-      fail("invalid", `${t} is not a topic of the cycle (issues are written #12)`);
+      fail("invalid", `${t} is not a topic of the project (issues are written #12)`);
   }
   const list = (draft.statusProposals ??= []);
   if (list.some((p) => p.target === t)) fail("invalid", `${t} has a status change already`);

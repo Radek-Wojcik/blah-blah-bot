@@ -5,6 +5,7 @@ import { addItem, demoDraft, moveItem, setSections, updateItem } from "./mock-dr
 import {
   DEFAULT_TEMPLATE_TEXT,
   itemLine,
+  renderNeutralSummary,
   renderReport,
   tokenize,
   validateTemplateDto,
@@ -285,6 +286,31 @@ describe("report rendering", () => {
     expect(line("i12")).toBe("- Record the next test with a high-speed camera.");
   });
 
+  it("shows an outside assignee name, ignores a blank one and prefers a participant id", () => {
+    const d = demoDraft("m5");
+    const task = { ...d.items.find((i) => i.id === "i04")!, assignee: null };
+    const line = (item: DraftItem) => itemLine(item, people, "chat");
+    expect(line({ ...task, assigneeName: " Marta Outside " })).toContain("(@Marta Outside?,");
+    expect(line({ ...task, assigneeName: "   " })).toContain("(@?,");
+    expect(line({ ...task, assignee: "jan", assigneeName: "Marta Outside" })).toContain(
+      "(@Jan Demo",
+    );
+  });
+
+  it("clears the outside assignee name when the assignee is set or cleared", async () => {
+    const b = backend();
+    const v = await b.getDraft("m5");
+    const withName = v.draft.items.find((i) => i.id === "i04")!;
+    withName.assigneeName = "Marta Outside";
+    const set = await b.updateDraftItem("m5", "i04", { assignee: "jan" });
+    expect(set.draft.items.find((i) => i.id === "i04")).toMatchObject({
+      assignee: "jan",
+      assigneeName: null,
+    });
+    const cleared = await b.updateDraftItem("m5", "i04", { assignee: null });
+    expect(cleared.draft.items.find((i) => i.id === "i04")!.assigneeName).toBeNull();
+  });
+
   it("renders the sections of the draft under the default template", async () => {
     const view = await backend().getDraft("m5");
     expect(view.reportMarkdown).toMatch(
@@ -316,6 +342,7 @@ describe("report rendering", () => {
       type,
       text,
       assignee: null,
+      assigneeName: null,
       due: null,
       certainty: { assignee: "unknown", due: "unknown" },
       section: null,
@@ -515,6 +542,30 @@ describe("draft operations", () => {
     );
   });
 
+  it("addDraftItem falls back to assignee when assignees is empty and merges both when provided", async () => {
+    const b = backend();
+    let v = await b.addDraftItem("m5", {
+      type: "task",
+      text: "Check telemetry",
+      assignee: "alex",
+      assignees: [],
+    });
+    expect(v.draft.items[v.draft.items.length - 1]).toMatchObject({
+      assignee: "alex",
+      assignees: ["alex"],
+    });
+    v = await b.addDraftItem("m5", {
+      type: "task",
+      text: "Joint review",
+      assignee: "alex",
+      assignees: ["maya"],
+    });
+    expect(v.draft.items[v.draft.items.length - 1]).toMatchObject({
+      assignee: "maya",
+      assignees: ["maya", "alex"],
+    });
+  });
+
   it("renames, adds, removes and reorders sections; a removed section orphans its items", async () => {
     const b = backend();
     const v0 = await view(b);
@@ -655,7 +706,7 @@ describe("cloud confirmation", () => {
     // The only draft of the cycle is the meeting's own: nothing from earlier meetings.
     expect(p.previousItemCount).toBe(0);
     expect(p.summaryText).toContain("no items");
-    expect(p.summaryText).toContain("earlier meetings of the cycle");
+    expect(p.summaryText).toContain("earlier meetings of the project");
     expect(p.summaryText).toContain("processed only locally");
     // A second meeting of the same cycle whose draft exists: m5's items now count for it.
     await b.startRecording({
@@ -810,8 +861,8 @@ describe("processing with a cycle", () => {
     const job = (await b.queueState()).jobs.find((j) => j.meetingId === "m1")!;
     expect(job.state).toBe("done");
     const extract = job.stages.find((s) => s.stage === "extract")!;
-    expect(extract).toMatchObject({ status: "done", note: "the meeting has no cycle" });
-    expect(job.stages.find((s) => s.stage === "reduce")?.note).toBe("the meeting has no cycle");
+    expect(extract).toMatchObject({ status: "done", note: "the meeting has no project" });
+    expect(job.stages.find((s) => s.stage === "reduce")?.note).toBe("the meeting has no project");
     expect(await codeOf(b.getDraft("m1"))).toBe("no_draft");
   });
 
@@ -1018,5 +1069,142 @@ describe("meeting detection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("supports global voice profile project links and undo", async () => {
+    const b = createMockBackend({ clockRate: 0 });
+    const g = await b.enrollVoiceProfile("Marta Global", null, "C:\\Audio\\marta.wav");
+    expect(g.projects).toEqual([]);
+
+    const linked = await b.addProfileToProject(g.id, "NOMAD");
+    expect(linked.projects).toEqual(["NOMAD"]);
+
+    const unlinked = await b.removeProfileFromProject(g.id, "NOMAD");
+    expect(unlinked.projects).toEqual([]);
+    expect(unlinked.sampleCount).toBe(1);
+
+    const before = await b.getMeetingVoices("m5");
+    const vId = before.voices[0].voiceId;
+    await b.assignVoice("m5", vId, g.id);
+    const undone = await b.undoVoiceDecision("m5", vId, "NOMAD");
+    const afterVoice = undone.voices.find((v) => v.voiceId === vId)!;
+    expect(afterVoice.confirmed).toBe(false);
+    expect(afterVoice.assignedParticipantId).toBeUndefined();
+  });
+
+  it("persists and validates speakerRecognitionThreshold in settings", async () => {
+    const b = createMockBackend({ clockRate: 0 });
+    const initial = await b.getSettings();
+    expect(initial.speakerRecognitionThreshold).toBe(0.75);
+
+    await b.saveSettings({ ...initial, speakerRecognitionThreshold: 0.85 });
+    expect((await b.getSettings()).speakerRecognitionThreshold).toBe(0.85);
+
+    await expect(
+      b.saveSettings({ ...initial, speakerRecognitionThreshold: 0.49 }),
+    ).rejects.toMatchObject({ code: "invalid" });
+    await expect(
+      b.saveSettings({ ...initial, speakerRecognitionThreshold: 1.01 }),
+    ).rejects.toMatchObject({ code: "invalid" });
+  });
+});
+
+describe("neutral summary of the mock", () => {
+  it("keeps a word that is also a name in prose, strips a speaker label, flattens lines", () => {
+    const d = demoDraft("m5");
+    d.language = "en";
+    d.summary = "In May we ship. May: said it works.";
+    const md = renderNeutralSummary(d, [{ id: "may", name: "May" }]);
+    expect(md).toContain("In May we ship.");
+    expect(md).toContain("The team: said it works.");
+  });
+
+  it("strips the Polish attributions without leaving an English word", () => {
+    const d = demoDraft("m5");
+    d.language = "pl";
+    d.summary = "Zespół zapytała czy termin jest realny";
+    const md = renderNeutralSummary(d, []);
+    expect(md).toContain("Zapytano, czy termin jest realny");
+    expect(md).toContain("## Podsumowanie");
+    expect(md).not.toContain("Summary");
+  });
+
+  it("writes Polish attributions impersonally without repeating the team", () => {
+    const d = demoDraft("m5");
+    d.language = "pl";
+    d.summary =
+      "Anna zaprezentowała wizualizację modułu, natomiast Tomek zaproponował integrację z czujnikiem. Kasia przedstawiła harmonogram, a Piotr zaplanował montaż stacji z Adam około 28 stycznia. Ola poinformowała, że zespół i zespół ustalili termin.";
+    const people = ["Adam", "Anna", "Tomek", "Kasia", "Piotr", "Ola", "Marek"].map((name) => ({
+      id: name,
+      name,
+    }));
+    expect(renderNeutralSummary(d, people)).toContain(
+      "Zaprezentowano wizualizację modułu, natomiast zaproponowano integrację z czujnikiem. Przedstawiono harmonogram, a zaplanowano montaż stacji około 28 stycznia. Poinformowano, że ustalono termin.",
+    );
+    d.summary = "Zadanie dla Adama czeka na Annę. Ustalono spotkanie z Markiem.";
+    expect(renderNeutralSummary(d, people)).toContain(
+      "Zadanie dla zespołu czeka na kogoś. Ustalono spotkanie z zespołem.",
+    );
+  });
+
+  it("does not corrupt doubtful sentences", () => {
+    const d = demoDraft("m5");
+    d.language = "pl";
+    const people = ["Adam", "Anna", "Tomek", "Kasia", "Marek", "Alicja", "Maja", "Jan"].map(
+      (name) => ({ id: name, name }),
+    );
+    const cases = [
+      ["Klient i Anna ustalili termin.", "Klient i zespół ustalili termin."],
+      ["Nasz zespół i Adam ustalili termin.", "Nasz zespół i ktoś ustalili termin."],
+      ["Dyrektor, Anna i Tomek omówili harmonogram.", "Dyrektor, zespół omówili harmonogram."],
+      ["Po spotkaniu, Anna przedstawiła plan.", "Po spotkaniu, przedstawiono plan."],
+      ["Spotkanie z Markiem i Tomek ma raport.", "Spotkanie z zespołem i ktoś ma raport."],
+      [
+        "Zadanie czeka na Annę i Tomek zmontował stojak.",
+        "Zadanie czeka na zespół i ktoś zmontował stojak.",
+      ],
+      [
+        "Kasia przygotowała stację z Adamem i Tomek w piątek zmontował stojak.",
+        "Przygotowano stację z zespołem i ktoś w piątek zmontował stojak.",
+      ],
+      [
+        "Zaplanowano serię rozmów z Markiem na wtorek.",
+        "Zaplanowano serię rozmów z zespołem na wtorek.",
+      ],
+      [
+        "Omówiono budżet i umówiono się z Markiem na piątek.",
+        "Omówiono budżet i umówiono się z zespołem na piątek.",
+      ],
+      [
+        "Przygotowano ofertę, a sprawa z Adamem do wyjaśnienia.",
+        "Przygotowano ofertę, a sprawa z zespołem do wyjaśnienia.",
+      ],
+      ["Anna zaplanowała montaż (z Adamem) w piątek.", "Zaplanowano montaż (z zespołem) w piątek."],
+      ["Zadanie czeka na Adama.", "Zadanie czeka na zespół."],
+      ["Chodzi o Adama.", "Chodzi o zespół."],
+      ["zespół zmontował stojak.", "Zespół zmontował stojak."],
+      ["Anna, a także Tomek ustalili termin.", "Ustalono termin."],
+      ["Zadanie dla Alicji i Mai.", "Zadanie dla zespołu."],
+      ["W Jan (przedstawił ofertę)", "W Jan (przedstawił ofertę)"],
+      ["W Jan - przedstawił ofertę", "W Jan - przedstawił ofertę"],
+      ["W Jan też. Przedstawił plan.", "W Jan też. Przedstawił plan."],
+      ["Jan 2026 przedstawił plan.", "Jan 2026 przedstawił plan."],
+      ["Jan również przedstawił plan.", "Również przedstawiono plan."],
+    ];
+    for (const [line, expected] of cases) {
+      d.summary = line!;
+      expect(renderNeutralSummary(d, people)).toContain(`\n${expected}\n`);
+    }
+    d.language = "en";
+    d.summary = "We asked Anna, Adam, and Tomek.";
+    expect(renderNeutralSummary(d, people)).toContain("We asked the team.");
+  });
+
+  it("uses the team at most once per English sentence", () => {
+    const d = demoDraft("m5");
+    d.language = "en";
+    d.summary = "Later Anna called Tomek.";
+    const people = ["Anna", "Tomek"].map((name) => ({ id: name, name }));
+    expect(renderNeutralSummary(d, people)).toContain("Later the team called someone.");
   });
 });

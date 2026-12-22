@@ -13,7 +13,7 @@ Effort: **S** up to one week, **M** two to three weeks, **L** four weeks or more
 | 4 | Cycles and reports | v0.5.0 | L |
 | 5 | Publishing | v0.6.0 | M |
 | 6 | Convenience | v0.7.0 | L |
-| 7 | Integrations | v0.8.0 | M |
+| 7 | Integrations | v1.0.0 (merged into 1.0) | M |
 | 8 | Stabilization and 1.0 | v1.0.0 | M |
 
 ```mermaid
@@ -58,12 +58,12 @@ flowchart LR
 **Decision gate.** For each of ASR, diarization, speaker recognition, LLM and vision: the primary choice passes its thresholds and is accepted, or the alternative is chosen, or the requirement is adjusted with the user's agreement. ADRs 0003–0006 move from *Proposed* to *Accepted* with the measured numbers.
 
 **Definition of done**
-- [ ] Every prototype has a result file and a paragraph in the measurement report
-- [ ] ARCHITECTURE section 5 and 12 contain measured values and confirmed licenses
-- [ ] ADRs 0002–0008 updated
-- [ ] Default transcription language policy decided
-- [ ] CI green
-- [ ] Release v0.1.0 published
+- [x] Every prototype has a result file and a paragraph in the measurement report
+- [x] ARCHITECTURE section 5 and 12 contain measured values and confirmed licenses
+- [x] ADRs 0002–0008 updated
+- [x] Default transcription language policy decided
+- [x] CI green
+- [x] Release v0.1.0 published
 
 **Demo and visuals.** Benchmark result table in the README; no application screenshots yet.
 
@@ -103,13 +103,13 @@ flowchart LR
 - *Measurements:* 10-hour soak; CPU, memory and dropped buffers; data lost after kill (thresholds in TESTING section 5).
 
 **Definition of done**
-- [ ] 10-hour soak passes
-- [ ] Kill test loses at most one segment and the meeting is recoverable
-- [ ] Microphone and two applications recorded as three separate tracks
-- [ ] Source added mid-recording is aligned on the session clock
-- [ ] Screenshots carry correct offsets
-- [ ] CI green, including UI tests on the mock backend
-- [ ] Release v0.2.0 published
+- [ ] 10-hour soak passes (CPU, memory, and application tracks passed; microphone logged 194 continuity flags with continuous audio — see [LIMITATIONS.md](LIMITATIONS.md))
+- [x] Kill test loses at most one segment and the meeting is recoverable
+- [x] Microphone and two applications recorded as three separate tracks
+- [x] Source added mid-recording is aligned on the session clock
+- [x] Screenshots carry correct offsets
+- [x] CI green, including UI tests on the mock backend
+- [x] Release v0.2.0 published
 
 **Demo and visuals.** GIF: start recording from the tray, add a source, take a region screenshot, stop. Screenshots: tray widget, source picker, meeting list.
 
@@ -119,7 +119,7 @@ flowchart LR
 
 **Stop and ask**
 - UI direction after the first widget and main window mockups;
-- repository visibility at the end of the stage.
+- repository visibility (done: the repository is public).
 
 ---
 
@@ -151,12 +151,12 @@ flowchart LR
 - *Measurements:* WER and DER on the reference set within Stage 0 results; processing time for a 2-hour recording; peak VRAM per stage.
 
 **Definition of done**
-- [ ] Meeting processed end to end from the UI
-- [ ] Job resumes from the failed stage after a forced crash
-- [ ] Processing does not start while the GPU is busy and starts once it is free
-- [ ] Only one model process exists at any time
-- [ ] Audio deleted only after all audio-dependent stages succeed
-- [ ] Release v0.3.0 published
+- [x] Meeting processed end to end from the UI
+- [x] Job resumes from the failed stage after a forced crash
+- [x] Processing does not start while the GPU is busy and starts once it is free
+- [x] Only one model process exists at any time
+- [x] Audio deleted only after all audio-dependent stages succeed
+- [x] Release v0.3.0 published
 
 **Demo and visuals.** GIF: queue progressing through stages. Screenshots: queue, transcript with speakers, screenshot with description.
 
@@ -195,11 +195,11 @@ flowchart LR
 - *Measurements:* recognition accuracy and false-accept rate (TESTING section 5).
 
 **Definition of done**
-- [ ] Each detected voice is shown with playable clips
-- [ ] Second meeting with the same voices needs no manual naming for matched speakers
-- [ ] Unknown voices are never silently assigned to a known participant
-- [ ] Profiles and clips can be deleted; nothing biometric leaves the machine
-- [ ] Release v0.4.0 published
+- [x] Each detected voice is shown with playable clips
+- [x] Second meeting with the same voices needs no manual naming for matched speakers
+- [x] Unknown voices are never silently assigned to a known participant
+- [x] Profiles and clips can be deleted; nothing biometric leaves the machine
+- [x] Release v0.4.0 published
 
 **Demo and visuals.** GIF: naming two voices from clips. Screenshot: labeling screen with a recognized and an unknown voice (synthetic voices).
 
@@ -287,15 +287,15 @@ flowchart LR
 - *Resilience:* publish without network, then recover; push rejected by a concurrent commit.
 
 **Definition of done**
-- [x] Report, transcript and screenshots committed under the cycle and date folder (tested against local bare remotes)
-- [x] Tasks created as issues with assignee and due date (tested against a fake GitHub; the issue field "Target date" is unverified, the `Due:` line is the tested path)
-- [x] Approved status changes written to GitHub; closed issues read back as done (tested against a fake GitHub)
-- [x] Discord summary posted with role and user mentions and screenshots (tested against a fake webhook)
-- [x] Each target follows its own rule and template (rules `auto`, `on-approval`, `off`; defaults proposed in [ADR 0019](decisions/0019-default-publish-rule-per-target.md))
-- [x] No token appears in files, logs or the database (scan of the database, outbox rows, snapshots, both repositories and the log in the resilience tests)
-- [x] Release check passed once against a real test repository and a real test webhook
+- [ ] Report, transcript and screenshots committed under the cycle and date folder (tested against local bare remotes)
+- [ ] Tasks created as issues with assignee and due date (tested against a fake GitHub; the issue field "Target date" is unverified, the `Due:` line is the tested path)
+- [ ] Approved status changes written to GitHub; closed issues read back as done (tested against a fake GitHub)
+- [ ] Discord summary posted with role and user mentions and screenshots (tested against a fake webhook)
+- [ ] Each target follows its own rule and template (rules `auto`, `on-approval`, `off`; defaults proposed in [ADR 0019](decisions/0019-default-publish-rule-per-target.md))
+- [ ] No token appears in files, logs or the database (scan of the database, outbox rows, snapshots, both repositories and the log in the resilience tests)
+- [ ] Release check passed once against a real test repository and a real test webhook
 - [ ] The organization issue field "Target date" verified on a real organization
-- [x] Release v0.6.0 published
+- [ ] Release v0.6.0 published
 
 **Status.** Done and released as v0.6.0. Tasks 1 to 8 are covered by tests against fakes (TESTING section 14, [ADR 0018](decisions/0018-publishing.md)) and were run once against a real test repository and webhook, including a publish from the application window. Open: the "Target date" field on a real organization.
 
@@ -376,14 +376,16 @@ flowchart LR
 - *End-to-end:* tasks exported to Notion; report thread created and edited.
 
 **Definition of done**
-- [ ] Tasks appear in a Notion database without duplicates on re-export
-- [ ] Participants can be mapped by searching server members
-- [ ] Published Discord message can be updated after a correction
-- [ ] Release v0.8.0 published
+- [x] Tasks appear in a Notion database without duplicates on re-export (tested against a fake Notion server: `crates/publishers/tests/integrations.rs`, `ui/tests/publish.spec.ts`)
+- [x] Participants can be mapped by searching server members (tested against a fake Discord bot server: `crates/publishers/src/discord_bot/tests.rs`, `ui/tests/publish.spec.ts`)
+- [x] Published Discord message can be updated after a correction (tested against a fake Discord bot server: `crates/publishers/tests/integrations.rs`, `ui/tests/publish.spec.ts`)
+- [ ] Released as part of v1.0.0 (merged into the 1.0.0 release branch; no separate v0.8.0 release; v1.0.0 tag not yet pushed)
+
+**Status.** Implemented and merged into the 1.0.0 release branch (no separate v0.8.0 release). Tasks 1 to 4 are covered by unit, integration, and mock UI tests against fake servers ([ADR 0023](decisions/0023-discord-bot-and-notion-export.md)). Open: manual verification against a real Notion workspace and a real Discord server.
 
 **Demo and visuals.** Screenshots: Notion mapping screen, Discord thread (demo data).
 
-**Docs and release.** README: integration guides. CHANGELOG. Tag `v0.8.0`.
+**Docs and release.** README: integration notes. CHANGELOG: included under `1.0.0`.
 
 **Risks.** API changes; bot permissions and intents.
 
@@ -418,12 +420,12 @@ flowchart LR
 - *Measurements:* all thresholds re-measured and published.
 
 **Definition of done**
-- [ ] Installer works on a clean machine
-- [ ] No metric regressed beyond tolerance against its baseline
-- [ ] Every requirement is covered
-- [ ] Known limitations documented
-- [ ] `NOTICE` complete
-- [ ] Release v1.0.0 published with installer
+- [ ] Installer works on a clean machine (partly: the installer, its build and the release workflow exist; the clean-machine test on Windows 10 and Windows 11 has not been done)
+- [ ] No metric regressed beyond tolerance against its baseline (Stage 8 GPU and 10-hour synthetic regression runs are recorded in [stage8-regression.md](../benchmarks/results/stage8-regression.md); missed term recall 35.1% and DER 29.4% were accepted for 1.0, the 1.86 h 10-hour run became the new baseline, and manual real-app E2E remains open)
+- [ ] Every requirement is covered (Stages 5, 6 and 7 are merged and [TRACEABILITY.md](TRACEABILITY.md) maps all 52 requirements with no rows pending merge; open gaps G1–G13 and requirement 23 remain documented there)
+- [x] Known limitations documented ([LIMITATIONS.md](LIMITATIONS.md))
+- [x] `NOTICE` complete (updated for 1.0.0, including the model license check and 316 Windows Rust crates)
+- [ ] Release v1.0.0 published with installer (`v1.0.0` tag not yet pushed; the installer signing decision, [ADR 0024](decisions/0024-installer-signing.md), is still Proposed)
 
 **Demo and visuals.** Hero GIF of the whole flow; full screenshot set.
 
@@ -433,3 +435,20 @@ flowchart LR
 
 **Stop and ask**
 - go or no-go for 1.0 with the regression report.
+
+## Post-1.0 improvements
+
+Ideas for the metrics that 1.0 ships below target ([LIMITATIONS.md](LIMITATIONS.md)). None of this is planned work for a release yet; each item needs a measurement on the benchmark sets before it is adopted.
+
+**Term recall (35.1%, target 85%)**
+- Custom vocabulary: pass the cycle glossary and the project's terms to the speech model as an initial prompt, and measure the effect with and without it.
+- A larger speech model (large-v3 instead of turbo) for meetings where accuracy matters more than time, or a fine-tuned model for Polish speech with English technical terms.
+- A post-correction pass that matches near-miss words against the glossary by phonetic similarity before the transcript is used.
+- Re-run the term set with a bigger and more realistic list of terms, so the target reflects real meetings.
+
+**Speaker separation (DER 29.4% on 2 to 4 speakers, target 15%)**
+- Evaluate other diarization models and versions beside pyannote community-1 and keep the best one per speaker count.
+- Tune clustering thresholds and the minimum segment length; use the participant list as the expected number of speakers where it is known.
+- Better handling of overlapping speech and very short turns, for example a separate overlap detector.
+- Use the separate source tracks (microphone against application audio) as a hint, so that the local speaker is known without clustering.
+- Measure on real meeting audio, not only synthetic voices.

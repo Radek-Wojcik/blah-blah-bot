@@ -48,6 +48,7 @@ describe("formFromDefaults", () => {
       template: "default",
       meetingType: "budget",
       outputLanguage: "",
+      detailLevel: "",
     });
   });
 
@@ -126,6 +127,13 @@ describe("toReportChoice", () => {
     expect(toReportChoice(form)).not.toHaveProperty("outputLanguage");
   });
 
+  it("sends the detail level override only when one was chosen", () => {
+    expect(toReportChoice({ ...form, detailLevel: "detailed" })).toMatchObject({
+      detailLevel: "detailed",
+    });
+    expect(toReportChoice(form)).not.toHaveProperty("detailLevel");
+  });
+
   it("refuses a form without a mode", () => {
     expect(() => toReportChoice({ ...form, mode: "" })).toThrow();
   });
@@ -146,6 +154,15 @@ describe("the last choice", () => {
     expect(initialCycleId(null, [cycle("A")])).toBe("A");
     expect(initialCycleId(null, [cycle("A"), cycle("B")])).toBe("");
     expect(initialCycleId(null, [cycle("A", false)])).toBe("");
+  });
+
+  it("falls back to the Inbox when nothing was used before, but keeps the last choice", () => {
+    const inbox = cycle("inbox");
+    expect(initialCycleId(null, [cycle("A"), inbox])).toBe("inbox");
+    expect(initialCycleId(null, [cycle("A"), cycle("inbox", false)])).toBe("A");
+    expect(initialCycleId(null, [cycle("A", false), cycle("inbox", false)])).toBe("");
+    const last = { cycleId: "A", mode: "fixed" as const };
+    expect(initialCycleId(last, [cycle("A"), inbox])).toBe("A");
   });
 });
 

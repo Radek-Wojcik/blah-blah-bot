@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { BackButton } from "../components/BackButton";
 import { UnsavedDialog } from "../components/UnsavedDialog";
+import { type SettingsTab } from "../navigation";
 import { AiModelsTab } from "./settings/AiModelsTab";
 import { ConnectorsTab } from "./settings/ConnectorsTab";
 import { PreferencesTab } from "./settings/PreferencesTab";
 import { ProcessingTab } from "./settings/ProcessingTab";
+import { PublishingTab } from "./settings/PublishingTab";
 import { VoiceProfiles } from "./VoiceProfiles";
 
-export type SettingsTab = "models" | "connectors" | "preferences" | "processing" | "voices";
+export type { SettingsTab };
 
 export interface SettingsTabHandle {
   save: () => Promise<boolean>;
@@ -21,6 +24,7 @@ export interface EditableTabProps {
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "models", label: "AI Models" },
   { id: "connectors", label: "Connectors" },
+  { id: "publishing", label: "When to publish" },
   { id: "preferences", label: "Preferences" },
   { id: "processing", label: "Processing" },
   { id: "voices", label: "Voice Profiles" },
@@ -28,10 +32,13 @@ const TABS: { id: SettingsTab; label: string }[] = [
 
 export interface SettingsViewProps {
   initialTab?: SettingsTab;
+  onTabChange?: (tab: SettingsTab) => void;
+  onBack?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   pendingExit?: boolean;
   onConfirmExit?: () => void;
   onCancelExit?: () => void;
+  onRunSetup?: () => void;
 }
 
 /**
@@ -39,12 +46,30 @@ export interface SettingsViewProps {
  * and confirmation before switching away from a modified tab.
  */
 export function SettingsView(props: SettingsViewProps = {}) {
-  const { initialTab, onDirtyChange, pendingExit, onConfirmExit, onCancelExit } = props;
+  const {
+    initialTab,
+    onTabChange,
+    onBack,
+    onDirtyChange,
+    pendingExit,
+    onConfirmExit,
+    onCancelExit,
+    onRunSetup,
+  } = props;
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "models");
+  const [prevInitialTab, setPrevInitialTab] = useState<SettingsTab | undefined>(initialTab);
   const [dirty, setDirty] = useState(false);
   const [pendingTab, setPendingTab] = useState<SettingsTab | null>(null);
   const [saving, setSaving] = useState(false);
   const handleRef = useRef<SettingsTabHandle | null>(null);
+
+  if (prevInitialTab !== initialTab) {
+    setPrevInitialTab(initialTab);
+    // Going back to the plain Settings route (no tab in it) shows the default tab again.
+    if (!dirty) {
+      setTab(initialTab ?? "models");
+    }
+  }
 
   const registerHandle = useCallback((handle: SettingsTabHandle | null) => {
     handleRef.current = handle;
@@ -77,6 +102,7 @@ export function SettingsView(props: SettingsViewProps = {}) {
       return;
     }
     setTab(next);
+    onTabChange?.(next);
   };
 
   const handleSave = async () => {
@@ -89,6 +115,7 @@ export function SettingsView(props: SettingsViewProps = {}) {
         setDirty(false);
         if (pendingTab) {
           setTab(pendingTab);
+          onTabChange?.(pendingTab);
           setPendingTab(null);
         } else if (pendingExit) {
           onConfirmExit?.();
@@ -107,6 +134,7 @@ export function SettingsView(props: SettingsViewProps = {}) {
     setDirty(false);
     if (pendingTab) {
       setTab(pendingTab);
+      onTabChange?.(pendingTab);
       setPendingTab(null);
     } else if (pendingExit) {
       onConfirmExit?.();
@@ -116,11 +144,14 @@ export function SettingsView(props: SettingsViewProps = {}) {
   return (
     <section className="settings-view" aria-labelledby="settings-heading">
       <div className="page-head">
-        <h2 id="settings-heading">
-          <span className="glitch" data-text="Settings">
-            Settings
-          </span>
-        </h2>
+        <div className="page-head-start">
+          {onBack && <BackButton label="Back" onClick={onBack} />}
+          <h2 id="settings-heading">
+            <span className="glitch" data-text="Settings">
+              Settings
+            </span>
+          </h2>
+        </div>
       </div>
 
       <div className="settings-shell">
@@ -174,11 +205,16 @@ export function SettingsView(props: SettingsViewProps = {}) {
           {tab === "connectors" && (
             <ConnectorsTab onDirtyChange={setDirty} registerHandle={registerHandle} />
           )}
+          {tab === "publishing" && <PublishingTab />}
           {tab === "preferences" && (
             <PreferencesTab onDirtyChange={setDirty} registerHandle={registerHandle} />
           )}
           {tab === "processing" && (
-            <ProcessingTab onDirtyChange={setDirty} registerHandle={registerHandle} />
+            <ProcessingTab
+              onDirtyChange={setDirty}
+              registerHandle={registerHandle}
+              onRunSetup={onRunSetup}
+            />
           )}
           {tab === "voices" && (
             <VoiceProfiles onDirtyChange={setDirty} registerHandle={registerHandle} />

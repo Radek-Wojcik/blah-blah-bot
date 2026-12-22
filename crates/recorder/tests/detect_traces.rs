@@ -53,6 +53,7 @@ fn every_expected_trace_is_there() {
         "windows-dictation",
         "muted-call",
         "back-to-back-calls",
+        "declined-then-new-call",
         "already-recording",
         "meet-call",
     ] {
@@ -123,6 +124,28 @@ fn a_call_gets_one_prompt_within_the_sustain_time_plus_two_seconds() {
                 s.delays_ms
             );
         }
+    }
+}
+
+#[test]
+fn declined_call_followed_by_short_gap_and_new_call_prompts_again() {
+    let (_, trace) = traces()
+        .into_iter()
+        .find(|(n, _)| n == "declined-then-new-call")
+        .expect("declined-then-new-call trace is present");
+    for level in Sensitivity::ALL {
+        let s = score(&trace, &replay(&trace, &config(level)));
+        assert_eq!(
+            (
+                s.prompts,
+                s.calls,
+                s.false_prompts,
+                s.missed_calls,
+                s.duplicate_prompts
+            ),
+            (2, 2, 0, 0, 0),
+            "declined-then-new-call with {level}"
+        );
     }
 }
 

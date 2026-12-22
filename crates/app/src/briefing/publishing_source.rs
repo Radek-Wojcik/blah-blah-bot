@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use cycle_store::issues::{IssueCache, IssueLink, OpenIssue};
 use cycle_store::time::format_utc_date;
-use cycle_store::{meeting_tasks, merge_tasks, Draft, MergedTasks, TaskItem, TaskOrigin, Topic};
+use cycle_store::{
+    meeting_tasks, merge_tasks_with_closed, Draft, MergedTasks, TaskItem, TaskOrigin, Topic,
+};
 use publishers::http::HttpClient;
 
 use super::{oldest, BriefingSource, CycleStoreSource, SourceRefresh, TaskFeed, TopicFeed};
@@ -92,45 +94,89 @@ fn merge(
         })
         .collect();
     let open: HashSet<u64> = issues.iter().map(|i| i.number).collect();
+    let closed: HashSet<u64> = dto.done.iter().map(|d| d.number).collect();
 
     // The issue an item was made into, by its marker. A link that says "open" for an issue the
     // list does not hold (beyond the pages that were read) proves nothing: the task stays open.
-    for task in meeting.iter_mut().filter(|t| t.issue.is_none()) {
-        let Some(folder) = task.meeting.clone() else {
+    // A new meeting task whose `relates_to` merely references a closed issue from another meeting
+    // (or an issue not known to be closed) must stay open rather than inheriting that closed state.
+    for task in &mut meeting {
+        let folder_and_item = task.meeting.as_deref().and_then(|folder| {
+            let item = task
+                .id
+                .strip_prefix(folder)
+                .and_then(|rest| rest.strip_prefix('/'))?;
+            Some((folder, item))
+        });
+        let Some((folder, item)) = folder_and_item else {
+            // Not a meeting task of a known folder: keep only a reference that is not known to be stale.
+            if let Some(n) = task.issue {
+                if !open.contains(&n) && !closed.contains(&n) {
+                    task.issue = None;
+                }
+            }
             continue;
         };
-        let item = task
-            .id
-            .strip_prefix(&folder)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or("");
-        task.issue = links
-            .iter()
-            .find(|l| {
-                l.item == item
-                    && folders.get(&l.meeting) == Some(&folder)
-                    && (!l.open || open.contains(&l.number))
-            })
-            .map(|l| l.number);
+        // The task's own marker link always wins over a `relates_to` reference.
+        let own = links.iter().find(|l| {
+            l.item == item && folders.get(&l.meeting).map(String::as_str) == Some(folder)
+        });
+        if let Some(l) = own {
+            task.issue = (!l.open || open.contains(&l.number) || closed.contains(&l.number))
+                .then_some(l.number);
+            continue;
+        }
+        // No own link: a reference to an issue another meeting made (open or closed) is only a
+        // relation. It must neither absorb this task into that issue nor close it.
+        if let Some(n) = task.issue {
+            let owned_by_other = links.iter().any(|l| l.number == n);
+            if owned_by_other || (!open.contains(&n) && !closed.contains(&n)) {
+                task.issue = None;
+            }
+        }
     }
 
-    let mut merged = merge_tasks(&issues, true, meeting, topics);
+    let mut merged = merge_tasks_with_closed(&issues, Some(&closed), meeting, topics);
     let covered: HashSet<u64> = merged.done.iter().filter_map(|t| t.issue).collect();
     for closed in dto.done.iter().filter(|d| !covered.contains(&d.number)) {
+        // Carry draft and folder aliases from matching marker links so ticks recorded under
+        // those keys still match the synthesized closed issue.
+        let mut aliases = Vec::new();
+        for link in links.iter().filter(|l| l.number == closed.number) {
+            let dk = cycle_store::draft_key(&link.meeting, &link.item);
+            if !aliases.contains(&dk) {
+                aliases.push(dk);
+            }
+            if let Some(folder) = folders.get(&link.meeting) {
+                let fk = format!("{folder}/{}", link.item);
+                if !aliases.contains(&fk) {
+                    aliases.push(fk);
+                }
+            }
+        }
+        let meeting_folder = closed
+            .meeting
+            .as_ref()
+            .or_else(|| {
+                links
+                    .iter()
+                    .find(|l| l.number == closed.number)
+                    .map(|l| &l.meeting)
+            })
+            .and_then(|id| folders.get(id).cloned());
         merged.done.push(TaskItem {
             id: format!("#{}", closed.number),
+            aliases,
             text: closed.title.clone(),
             origin: TaskOrigin::Issue,
             github: closed.assignee.clone(),
             participant: None,
+            assignee_name: None,
             due: None,
             issue: Some(closed.number),
             relates_to: None,
             url: closed.url.clone(),
-            meeting: closed
-                .meeting
-                .as_ref()
-                .and_then(|id| folders.get(id).cloned()),
+            meeting: meeting_folder,
         });
     }
     merged
@@ -138,6 +184,10 @@ fn merge(
 
 impl BriefingSource for PublishingSource {
     fn tasks(&self, cycle_id: &str) -> IpcResult<TaskFeed> {
+        // The Inbox never reads GitHub, even when its repository is linked to one.
+        if cycle_store::is_inbox(cycle_id) {
+            return self.fallback.tasks(cycle_id);
+        }
         let located = self.fallback.locate(cycle_id)?;
         let dto = tasks_of(&located, cycle_id)?;
         // Not on GitHub, or the issues were never read: the cycle files are all there is.
@@ -145,7 +195,15 @@ impl BriefingSource for PublishingSource {
             return self.fallback.tasks(cycle_id);
         };
         let repo = &located.repo;
-        let meetings = repo.meetings_dir(cycle_id)?;
+        let meetings = match located
+            .entry
+            .cycle
+            .as_ref()
+            .and_then(|c| c.targets.github.as_ref())
+        {
+            Some(g) => repo.meetings_dir_at(&g.path, cycle_id)?,
+            None => repo.meetings_dir(cycle_id)?,
+        };
         let (meeting, mut warnings) = meeting_tasks(&meetings);
         let topics = repo.load_topics(cycle_id).unwrap_or_else(|e| {
             warnings.push(format!("topics.yaml could not be read: {e}"));
@@ -175,6 +233,9 @@ impl BriefingSource for PublishingSource {
     }
 
     fn refresh(&self, located: &Located, cycle_id: &str) -> Option<SourceRefresh> {
+        if cycle_store::is_inbox(cycle_id) {
+            return None;
+        }
         let list = refresh_cycle_issues(
             self.secrets.as_ref(),
             &located.setting,
@@ -222,6 +283,7 @@ mod tests {
             assignee: assignee.map(String::from),
             url: Some(format!("https://example.invalid/issues/{number}")),
             meeting: None,
+            archived: false,
         }
     }
 
@@ -238,10 +300,12 @@ mod tests {
     fn meeting_item(folder: &str, item: &str, text: &str, relates: Option<&str>) -> TaskItem {
         TaskItem {
             id: format!("{folder}/{item}"),
+            aliases: Vec::new(),
             text: text.into(),
             origin: TaskOrigin::Meeting,
             github: None,
             participant: Some("alex".into()),
+            assignee_name: None,
             due: Some("2026-11-20".into()),
             issue: relates.and_then(cycle_store::issue_number),
             relates_to: relates.map(String::from),
@@ -323,6 +387,20 @@ mod tests {
     }
 
     #[test]
+    fn an_issue_found_by_its_marker_link_keeps_the_keys_of_its_meeting_task() {
+        let d = dto(vec![task(8, "Check the wiring", None)], Vec::new());
+        let mut item = meeting_item("2026-11-06", "i2", "Check the wiring", None);
+        item.aliases = vec![format!("draft:{MEETING_ID}/i2")];
+        let m = merge(&d, &[link(8, "i2", true)], &folders(), vec![item], &[]);
+        assert_eq!(m.open.len(), 1, "{:?}", m.open);
+        let t = &m.open[0];
+        assert_eq!(t.id, "#8");
+        // A tick made on the draft, or on the folder id, still finds the issue.
+        assert!(t.aliases.contains(&format!("draft:{MEETING_ID}/i2")));
+        assert!(t.aliases.contains(&"2026-11-06/i2".to_string()));
+    }
+
+    #[test]
     fn a_link_of_another_meeting_or_an_unlisted_open_issue_does_not_close_a_task() {
         let d = dto(Vec::new(), Vec::new());
         let meeting = vec![
@@ -401,6 +479,7 @@ mod tests {
                 item_id: item.into(),
                 title: format!("Task {item}"),
                 assignee: assignee.map(String::from),
+                assignees: Vec::new(),
                 due: None,
                 meeting_date: "2026-11-06".into(),
                 report_url: None,
@@ -432,7 +511,7 @@ mod tests {
         let open_issue = publish(&api, "i1", Some("sam-sample"));
         let closed_issue = publish(&api, "i2", None);
         gh.close_issue(REPO, closed_issue);
-        gh.add_issue(REPO, "By hand", &["cycle:NOMAD"]);
+        gh.add_issue(REPO, "By hand", &[]);
         let src = source(store, lab.repos().to_vec());
 
         // Nothing was read yet: the briefing is the one of the cycle files, and says nothing
@@ -540,5 +619,146 @@ mod tests {
         let b = briefing(&src, &lab, false);
         assert_eq!(b.topics.len(), 1);
         assert_eq!(b.topics[0].id, "t-1");
+    }
+
+    #[test]
+    fn new_meeting_task_relating_to_closed_issue_from_earlier_meeting_stays_open() {
+        let d = dto(Vec::new(), vec![task(1, "Old task", None)]);
+        let links = [link(1, "i1", false)];
+        let mut f = folders();
+        f.insert("20261210-120000".into(), "2026-12-10-2".into());
+        let meeting = vec![
+            meeting_item("2026-12-10-2", "i1", "Fresh follow-up task", Some("#1")),
+            meeting_item("2026-11-06", "i1", "Old task", None),
+        ];
+        let m = merge(&d, &links, &f, meeting, &[]);
+        let open_ids: Vec<&str> = m.open.iter().map(|t| t.id.as_str()).collect();
+        let done_ids: Vec<&str> = m.done.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            open_ids,
+            ["2026-12-10-2/i1"],
+            "fresh task must remain open, not inherit closed #1"
+        );
+        assert_eq!(done_ids, ["2026-11-06/i1"]);
+    }
+
+    fn two_meeting_folders() -> HashMap<String, String> {
+        let mut f = folders();
+        f.insert("20261210-120000".into(), "2026-12-10-2".into());
+        f
+    }
+
+    fn second_meeting_link(number: u64, item: &str, open: bool) -> IssueLink {
+        IssueLink {
+            number,
+            meeting: "20261210-120000".into(),
+            item: item.into(),
+            open,
+        }
+    }
+
+    #[test]
+    fn a_task_with_its_own_issue_and_a_relation_to_a_closed_one_is_listed_once() {
+        // #1 (meeting 1) is closed; the fresh task of meeting 2 relates to it and has its own #2.
+        let d = dto(
+            vec![task(2, "Follow-up", None)],
+            vec![task(1, "Old task", None)],
+        );
+        let links = [link(1, "i1", false), second_meeting_link(2, "i1", true)];
+        let meeting = vec![
+            meeting_item("2026-12-10-2", "i1", "Follow-up", Some("#1")),
+            meeting_item("2026-11-06", "i1", "Old task", None),
+        ];
+        let m = merge(&d, &links, &two_meeting_folders(), meeting, &[]);
+        let open_ids: Vec<&str> = m.open.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            open_ids,
+            ["#2"],
+            "no standalone duplicate of the fresh task"
+        );
+        assert_eq!(m.done.len(), 1);
+        assert_eq!(m.done[0].issue, Some(1));
+        assert!(m.open[0].aliases.contains(&"2026-12-10-2/i1".to_string()));
+    }
+
+    #[test]
+    fn a_relation_to_an_open_issue_of_another_meeting_does_not_absorb_the_task() {
+        let d = dto(vec![task(1, "Old task", None)], Vec::new());
+        let links = [link(1, "i1", true)];
+        let meeting = vec![
+            meeting_item("2026-12-10-2", "i1", "Fresh task", Some("#1")),
+            meeting_item("2026-11-06", "i1", "Old task", None),
+        ];
+        let m = merge(&d, &links, &two_meeting_folders(), meeting, &[]);
+        let open: Vec<&str> = m.open.iter().map(|t| t.id.as_str()).collect();
+        assert!(open.contains(&"2026-12-10-2/i1"), "{open:?}");
+        let issue = m.open.iter().find(|t| t.id == "#1").expect("issue #1");
+        assert!(
+            !issue.aliases.contains(&"2026-12-10-2/i1".to_string()),
+            "marking the fresh task done must not close #1"
+        );
+    }
+
+    #[test]
+    fn closed_github_issue_ticked_under_issue_key_is_archived_after_next_meeting() {
+        let gh = FakeGithub::start();
+        gh.add_repo(REPO, Visibility::Private);
+        gh.require_token(TOKEN);
+        let lab = linked(&gh);
+        write_meeting(&lab);
+        let secrets = Arc::new(MemorySecrets::default());
+        set_github_token(secrets.as_ref(), Some(&gh.api_base()), TOKEN).unwrap();
+        let api = Github::with_client(client(), &gh.api_base(), TOKEN).unwrap();
+        let _open_issue = publish(&api, "i1", Some("sam-sample"));
+        let closed_issue = publish(&api, "i2", None);
+        gh.close_issue(REPO, closed_issue);
+        let src = source(secrets, lab.repos().to_vec());
+
+        // User ticked the issue locally under `#<number>` before the next meeting started.
+        const T_CLOSE: i64 = 1_794_000_000_000;
+        const T_REC2: i64 = 1_794_500_000_000;
+        lab.store
+            .set_task_done("NOMAD", &format!("#{closed_issue}"), true, None, T_CLOSE)
+            .unwrap();
+
+        let mut b = briefing(&src, &lab, true);
+        assert_eq!(b.open_count, 1);
+        assert_eq!(b.done.len(), 1);
+        assert_eq!(b.done[0].id, "2026-11-06/i2");
+        assert_eq!(b.done[0].issue, Some(closed_issue));
+        assert!(
+            b.done[0].keys.contains(&format!("#{closed_issue}")),
+            "closed meeting task should carry #N key: {:?}",
+            b.done[0].keys
+        );
+
+        let rows = lab.store.list_task_completion_rows("NOMAD").unwrap();
+        crate::briefing::apply_task_completions(&mut b, &rows, Some(T_REC2));
+        assert!(
+            b.done[0].archived,
+            "tick stored under #N before T_REC2 must archive the closed meeting task"
+        );
+    }
+
+    #[test]
+    fn synthesized_closed_issue_carries_draft_and_folder_aliases_from_links() {
+        let d = dto(Vec::new(), vec![task(5, "Design the mount", None)]);
+        let links = [link(5, "i3", false)];
+        let m = merge(&d, &links, &folders(), Vec::new(), &[]);
+        assert_eq!(m.done.len(), 1);
+        assert_eq!(m.done[0].id, "#5");
+        assert!(
+            m.done[0]
+                .aliases
+                .contains(&format!("draft:{MEETING_ID}/i3")),
+            "{:?}",
+            m.done[0].aliases
+        );
+        assert!(
+            m.done[0].aliases.contains(&"2026-11-06/i3".to_string()),
+            "{:?}",
+            m.done[0].aliases
+        );
+        assert_eq!(m.done[0].meeting.as_deref(), Some("2026-11-06"));
     }
 }

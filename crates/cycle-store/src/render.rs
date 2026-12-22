@@ -5,9 +5,8 @@
 //!
 //! * Every item is a bullet `- text`. Tasks are `- [ ] text (@Assignee, due 2026-11-20)`
 //!   (the [`Variant::Chat`] variant drops the `[ ]` box, which Discord and Notion do not
-//!   render).
-//! * A trailing `?` marks a field the model inferred (`@Alex?`, `due 2026-11-20?`); a
-//!   missing or unknown assignee or due date is `@?` and `due ?`.
+//!   render). Missing assignees or due dates are omitted rather than rendered with `?`
+//!   markers: `- [ ] text (@Assignee)`, `- [ ] text (due 2026-11-20)`, or `- [ ] text`.
 //! * `(unverified quote)` is appended when the item's quote was not found in the
 //!   transcript (`source.verified` is false). Items added by hand have no source and no
 //!   marker.
@@ -16,9 +15,12 @@
 //! * The words `due` and `unverified quote` are the same in every report language: item
 //!   lines stay machine-friendly. Only the built-in headings are localised.
 
+use std::collections::HashMap;
+
 use crate::cycle::Participant;
-use crate::draft::{CertaintyLevel, Draft, Item, ItemType, Language, ReportMode};
+use crate::draft::{Draft, Item, ItemType, Language, ReportMode};
 use crate::error::ValidationIssue;
+use crate::style::ProjectStyle;
 use crate::template::{tokenize, Placeholder, Token};
 
 /// Marker appended to items whose quote could not be verified.
@@ -47,6 +49,9 @@ pub struct RenderOptions {
     /// `<@&id>` for a role) instead of `@Name`, and mention syntax in text that came from the
     /// model or the transcript is defused, so only the mentions made here can reach anybody.
     pub discord_mentions: bool,
+    /// Optional project style applied in Auto mode to preserve section order and explicit
+    /// empty-section rendering rules (`render_empty`).
+    pub project_style: Option<ProjectStyle>,
 }
 
 impl Default for RenderOptions {
@@ -57,6 +62,7 @@ impl Default for RenderOptions {
             transcript_link: "transcript.md".to_string(),
             report_link: "report.md".to_string(),
             discord_mentions: false,
+            project_style: None,
         }
     }
 }
@@ -167,11 +173,16 @@ pub fn item_line_with(item: &Item, participants: &[Participant], opts: &RenderOp
             line.push_str("[ ] ");
         }
         line.push_str(&text);
-        line.push_str(&format!(
-            " ({}, {})",
-            assignee_label(item, participants, opts.discord_mentions),
-            due_label(item)
-        ));
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(who) = assignee_label(item, participants, opts.discord_mentions) {
+            meta.push(who);
+        }
+        if let Some(due) = due_label(item) {
+            meta.push(due);
+        }
+        if !meta.is_empty() {
+            line.push_str(&format!(" ({})", meta.join(", ")));
+        }
     } else {
         line.push_str(&text);
     }
@@ -202,37 +213,116 @@ fn discord_mention(person: &Participant) -> Option<String> {
     }
 }
 
-fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> String {
-    match &item.assignee {
-        None => "@?".to_string(),
-        Some(id) => {
-            let person = participants.iter().find(|p| &p.id == id);
-            let mark = if item.certainty.assignee == CertaintyLevel::Stated {
-                ""
-            } else {
-                "?"
-            };
-            if let Some(mention) = person.filter(|_| discord).and_then(discord_mention) {
-                return format!("{mention}{mark}");
-            }
-            let name = person.map_or(id.as_str(), |p| p.name.as_str());
-            format!("@{name}{mark}")
-        }
+fn assignee_label(item: &Item, participants: &[Participant], discord: bool) -> Option<String> {
+    if item.assign_everyone {
+        return Some("Everyone".to_string());
     }
+    let effective = item.effective_assignees();
+    let outside = item
+        .assignee_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let mut labels: Vec<String> = effective
+        .iter()
+        .map(|id| {
+            let person = participants.iter().find(|p| p.id == *id);
+            if let Some(mention) = person.filter(|_| discord).and_then(discord_mention) {
+                return mention;
+            }
+            let name = person.map_or(*id, |p| p.name.as_str());
+            format!("@{name}")
+        })
+        .collect();
+    // A person outside the cycle (spoken name) is shown next to the participants.
+    if let Some(name) = outside {
+        let safe_name = if discord {
+            defuse_discord_mentions(name)
+        } else {
+            name.to_string()
+        };
+        labels.push(format!("@{safe_name}"));
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    Some(labels.join(", "))
 }
 
-fn due_label(item: &Item) -> String {
-    match &item.due {
-        None => "due ?".to_string(),
-        Some(due) => {
-            let mark = if item.certainty.due == CertaintyLevel::Stated {
-                ""
-            } else {
-                "?"
-            };
-            format!("due {due}{mark}")
+fn due_label(item: &Item) -> Option<String> {
+    item.due
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != "?")
+        .map(|due| format!("due {due}"))
+}
+
+/// Folds a participant name for comparison: whitespace collapsed, lowercase, Polish
+/// diacritics reduced to ASCII.
+fn participant_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{105}' => 'a',
+            '\u{107}' => 'c',
+            '\u{119}' => 'e',
+            '\u{142}' => 'l',
+            '\u{144}' => 'n',
+            '\u{f3}' => 'o',
+            '\u{15b}' => 's',
+            '\u{17a}' | '\u{17c}' => 'z',
+            other => other,
+        })
+        .collect()
+}
+
+/// How well a spelling is written: Title Case beats mixed case, which beats ALL CAPS, which
+/// beats all lowercase; a spelling with diacritics wins a tie.
+fn spelling_rank(name: &str) -> (u8, bool) {
+    let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).collect();
+    let all_lower = letters.iter().all(|c| c.is_lowercase());
+    let all_upper = letters.len() > 1 && letters.iter().all(|c| c.is_uppercase());
+    let title = name
+        .split_whitespace()
+        .all(|w| w.chars().next().is_some_and(char::is_uppercase));
+    let class = if all_lower {
+        0
+    } else if all_upper {
+        1
+    } else if title {
+        3
+    } else {
+        2
+    };
+    (class, !name.is_ascii())
+}
+
+/// Deduplicates display names case-insensitively (and across Polish diacritics), keeping
+/// first-seen order and the best spelling seen.
+fn dedupe_participant_names(names: Vec<String>) -> Vec<String> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        match index.get(&participant_key(&collapsed)) {
+            Some(&i) => {
+                if spelling_rank(&collapsed) > spelling_rank(&out[i]) {
+                    out[i] = collapsed;
+                }
+            }
+            None => {
+                index.insert(participant_key(&collapsed), out.len());
+                out.push(collapsed);
+            }
         }
     }
+    out
 }
 
 struct Renderer<'a> {
@@ -294,6 +384,83 @@ impl Renderer<'_> {
                     ));
                 }
             }
+            // An Auto draft without sections of its own still shows the manual sections the
+            // project wants rendered when empty.
+            if self.draft.mode == ReportMode::Auto && self.draft.sections.is_empty() {
+                if let Some(style) = &self.opts.project_style {
+                    let placeholder = match self.draft.language {
+                        Language::En => "_None._",
+                        Language::Pl => "_Brak._",
+                    };
+                    for st in style.sections.iter().filter(|s| s.render_empty) {
+                        blocks.push(format!("## {}\n\n{placeholder}", self.plain(&st.title)));
+                    }
+                }
+            }
+        } else if self.draft.mode == ReportMode::Auto {
+            if let Some(style) = &self.opts.project_style {
+                let empty_placeholder = match self.draft.language {
+                    Language::En => "_None._",
+                    Language::Pl => "_Brak._",
+                };
+                let mut rendered_draft_idx = vec![false; self.draft.sections.len()];
+                for style_sec in &style.sections {
+                    if let Some(idx) = self
+                        .draft
+                        .sections
+                        .iter()
+                        .position(|s| s.id == style_sec.id)
+                    {
+                        rendered_draft_idx[idx] = true;
+                        let section = &self.draft.sections[idx];
+                        let list = self.list(
+                            self.draft
+                                .items
+                                .iter()
+                                .filter(|i| self.section_index(i) == Some(idx)),
+                        );
+                        if !list.is_empty() {
+                            blocks.push(format!("## {}\n\n{list}", self.plain(&section.title)));
+                        } else if style_sec.render_empty {
+                            blocks.push(format!(
+                                "## {}\n\n{empty_placeholder}",
+                                self.plain(&section.title)
+                            ));
+                        }
+                    } else if style_sec.render_empty {
+                        blocks.push(format!(
+                            "## {}\n\n{empty_placeholder}",
+                            self.plain(&style_sec.title)
+                        ));
+                    }
+                }
+                for (idx, section) in self.draft.sections.iter().enumerate() {
+                    if rendered_draft_idx[idx] {
+                        continue;
+                    }
+                    let list = self.list(
+                        self.draft
+                            .items
+                            .iter()
+                            .filter(|i| self.section_index(i) == Some(idx)),
+                    );
+                    if !list.is_empty() {
+                        blocks.push(format!("## {}\n\n{list}", self.plain(&section.title)));
+                    }
+                }
+            } else {
+                for (idx, section) in self.draft.sections.iter().enumerate() {
+                    let list = self.list(
+                        self.draft
+                            .items
+                            .iter()
+                            .filter(|i| self.section_index(i) == Some(idx)),
+                    );
+                    if !list.is_empty() {
+                        blocks.push(format!("## {}\n\n{list}", self.plain(&section.title)));
+                    }
+                }
+            }
         } else {
             for (idx, section) in self.draft.sections.iter().enumerate() {
                 let list = self.list(
@@ -342,12 +509,13 @@ impl Renderer<'_> {
         match p {
             Placeholder::Title => self.plain(&self.opts.title),
             Placeholder::Date => self.draft.date.clone(),
-            Placeholder::Participants => self
-                .participants
-                .iter()
-                .map(|p| self.plain(&p.name))
-                .collect::<Vec<_>>()
-                .join(", "),
+            Placeholder::Participants => dedupe_participant_names(
+                self.participants
+                    .iter()
+                    .map(|p| self.plain(&p.name))
+                    .collect(),
+            )
+            .join(", "),
             Placeholder::Summary => self.plain(self.draft.summary.trim()),
             Placeholder::SummarySection => self.summary_section(),
             Placeholder::Sections => self.sections_block(),
@@ -537,7 +705,7 @@ fn tidy(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::draft::fixtures::*;
-    use crate::draft::{Certainty, Section};
+    use crate::draft::{Certainty, CertaintyLevel, Section};
     use crate::template::DEFAULT_TEMPLATE_TEXT;
 
     fn people() -> Vec<Participant> {
@@ -609,17 +777,51 @@ mod tests {
         );
         assert_eq!(
             item_line(&inferred, &p, Variant::Markdown),
-            "- [ ] Order parts (@Sam Sample?, due 2026-11-27?)"
+            "- [ ] Order parts (@Sam Sample, due 2026-11-27)"
         );
         let unknown = task("3", "Check the wiring", None, None, Unknown, Unknown);
         assert_eq!(
             item_line(&unknown, &p, Variant::Markdown),
-            "- [ ] Check the wiring (@?, due ?)"
+            "- [ ] Check the wiring"
+        );
+        let due_only = task(
+            "3b",
+            "Check the wiring",
+            None,
+            Some("2026-11-25"),
+            Unknown,
+            Inferred,
+        );
+        assert_eq!(
+            item_line(&due_only, &p, Variant::Markdown),
+            "- [ ] Check the wiring (due 2026-11-25)"
         );
         let stranger = task("4", "Ping", Some("zed"), None, Stated, Unknown);
+        assert_eq!(item_line(&stranger, &p, Variant::Chat), "- Ping (@zed)");
+    }
+
+    #[test]
+    fn an_outside_assignee_name_is_shown_and_a_blank_one_is_not() {
+        let p = people();
+        let mut named = task("1", "Ping", None, None, Inferred, Unknown);
+        named.assignee_name = Some("Marta Outside".into());
         assert_eq!(
-            item_line(&stranger, &p, Variant::Chat),
-            "- Ping (@zed, due ?)"
+            item_line(&named, &p, Variant::Markdown),
+            "- [ ] Ping (@Marta Outside)"
+        );
+        named.certainty.assignee = Stated;
+        assert_eq!(
+            item_line(&named, &p, Variant::Chat),
+            "- Ping (@Marta Outside)"
+        );
+        named.assignee_name = Some("   ".into());
+        assert_eq!(item_line(&named, &p, Variant::Chat), "- Ping");
+        // A mixed assignment shows the participant and the outside name.
+        named.assignee = Some("alex".into());
+        named.assignee_name = Some("Marta Outside".into());
+        assert_eq!(
+            item_line(&named, &p, Variant::Chat),
+            "- Ping (@Alex Example, @Marta Outside)"
         );
     }
 
@@ -639,7 +841,7 @@ mod tests {
         t.source = Some(source(false));
         assert_eq!(
             item_line(&t, &p, Variant::Markdown),
-            "- [ ] Do it (@Alex Example, due ?) (unverified quote)"
+            "- [ ] Do it (@Alex Example) (unverified quote)"
         );
     }
 
@@ -890,7 +1092,7 @@ mod tests {
         let md = render(&template_draft(), &people(), "{sections}", &opts()).unwrap();
         assert_eq!(
             md,
-            "## Progress\n\n- Chassis done\n\n## Blockers\n\n- [ ] Fix the motor driver (@Sam Sample, due ?)\n\n## Other\n\n- No section given\n- Unknown section id\n"
+            "## Progress\n\n- Chassis done\n\n## Blockers\n\n- [ ] Fix the motor driver (@Sam Sample)\n\n## Other\n\n- No section given\n- Unknown section id\n"
         );
     }
 
@@ -949,25 +1151,25 @@ mod tests {
         let user = task("1", "Design", Some("alex"), None, Stated, Unknown);
         assert_eq!(
             item_line_with(&user, &p, &o),
-            "- Design (<@111111111111111111>, due ?)"
+            "- Design (<@111111111111111111>)"
         );
         let role = task("2", "Order", Some("sam"), None, Inferred, Unknown);
         assert_eq!(
             item_line_with(&role, &p, &o),
-            "- Order (<@&222222222222222222>?, due ?)"
+            "- Order (<@&222222222222222222>)"
         );
         // Not a participant, or a participant without a Discord id: the name, no mention.
         let stranger = task("3", "Ping", Some("zed"), None, Stated, Unknown);
-        assert_eq!(item_line_with(&stranger, &p, &o), "- Ping (@zed, due ?)");
+        assert_eq!(item_line_with(&stranger, &p, &o), "- Ping (@zed)");
         let plain = task("4", "Ping", Some("alex"), None, Stated, Unknown);
         assert_eq!(
             item_line_with(&plain, &people(), &o),
-            "- Ping (@Alex Example, due ?)"
+            "- Ping (@Alex Example)"
         );
         // Without the option the name is used even when an id exists.
         assert_eq!(
             item_line(&user, &p, Variant::Chat),
-            "- Design (@Alex Example, due ?)"
+            "- Design (@Alex Example)"
         );
     }
 
@@ -981,7 +1183,7 @@ mod tests {
         });
         let t = task("1", "Do", Some("alex"), None, Stated, Unknown);
         let line = item_line_with(&t, &p, &discord_opts());
-        assert_eq!(line, "- Do (@Alex Example, due ?)");
+        assert_eq!(line, "- Do (@Alex Example)");
         assert!(!is_discord_id(""));
         assert!(!is_discord_id("12a"));
         assert!(is_discord_id("123456789012345678"));
@@ -1160,5 +1362,328 @@ mod tests {
         let a = render(&d, &people(), DEFAULT_TEMPLATE_TEXT, &opts()).unwrap();
         let b = render(&d, &people(), DEFAULT_TEMPLATE_TEXT, &opts()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn multi_assignee_and_everyone_render_in_markdown_and_discord() {
+        let mut multi = task(
+            "t1",
+            "Pair on the mount",
+            Some("alex"),
+            None,
+            Stated,
+            Unknown,
+        );
+        multi.assignees = vec!["alex".into(), "sam".into()];
+        let mut everyone = task("t2", "Review release notes", None, None, Stated, Unknown);
+        everyone.assign_everyone = true;
+        let d = draft(vec![multi, everyone]);
+
+        let mut participants = people();
+        participants[0].discord = Some(crate::DiscordRef {
+            user_id: Some("111111111111111111".into()),
+            role_id: None,
+        });
+        let md = render(&d, &participants, "{tasks}", &opts()).unwrap();
+        assert!(md.contains("@Alex Example, @Sam Sample"), "{md}");
+        assert!(md.contains("(Everyone)"), "{md}");
+        assert!(!md.contains("due ?"), "{md}");
+
+        let discord_opts = RenderOptions {
+            variant: Variant::Chat,
+            discord_mentions: true,
+            ..opts()
+        };
+        let chat = render(&d, &participants, "{tasks}", &discord_opts).unwrap();
+        assert!(
+            chat.contains("<@111111111111111111>, @Sam Sample"),
+            "{chat}"
+        );
+        assert!(chat.contains("(Everyone)"), "{chat}");
+        assert!(!chat.contains("due ?"), "{chat}");
+        assert!(!chat.contains("@everyone"), "{chat}");
+    }
+
+    fn style_sec(
+        id: &str,
+        title: &str,
+        manual: bool,
+        render_empty: bool,
+    ) -> crate::style::StyleSection {
+        crate::style::StyleSection {
+            id: id.into(),
+            title: title.into(),
+            description: String::new(),
+            manual,
+            render_empty,
+        }
+    }
+
+    fn sec(id: &str, title: &str) -> Section {
+        Section {
+            id: id.into(),
+            title: title.into(),
+            description: String::new(),
+        }
+    }
+
+    fn style_of(sections: Vec<crate::style::StyleSection>) -> crate::style::ProjectStyle {
+        crate::style::ProjectStyle {
+            sections,
+            item_style: String::new(),
+            learned_from: vec![],
+        }
+    }
+
+    #[test]
+    fn render_empty_manual_section_missing_from_draft_uses_localized_placeholder() {
+        let mut i1 = item("i1", ItemType::Note, "Finished test");
+        i1.section = Some("progress".into());
+        let mut d = draft(vec![i1]);
+        d.mode = ReportMode::Auto;
+        d.sections = vec![sec("progress", "Progress")];
+        let o = RenderOptions {
+            project_style: Some(style_of(vec![
+                style_sec("progress", "Progress", false, false),
+                style_sec("risks", "Risks", true, true),
+            ])),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Risks\n\n_None._"), "{md}");
+        d.language = Language::Pl;
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Risks\n\n_Brak._"), "{md}");
+    }
+
+    #[test]
+    fn auto_draft_without_sections_still_renders_manual_empty_sections() {
+        let mut d = draft(vec![item("i1", ItemType::Note, "A note")]);
+        d.mode = ReportMode::Auto;
+        let o = RenderOptions {
+            project_style: Some(style_of(vec![style_sec("risks", "Risks", true, true)])),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Risks\n\n_None._"), "{md}");
+        assert!(md.contains("A note"), "{md}");
+    }
+
+    #[test]
+    fn draft_sections_outside_style_keep_their_items() {
+        let mut i1 = item("i1", ItemType::Note, "Extra topic note");
+        i1.section = Some("extra".into());
+        let mut d = draft(vec![i1]);
+        d.mode = ReportMode::Auto;
+        d.sections = vec![sec("extra", "Extra")];
+        let o = RenderOptions {
+            project_style: Some(style_of(vec![style_sec(
+                "progress", "Progress", false, false,
+            )])),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &o).unwrap();
+        assert!(md.contains("## Extra"), "{md}");
+        assert!(md.contains("Extra topic note"), "{md}");
+    }
+
+    #[test]
+    fn project_style_is_ignored_outside_auto_mode_and_when_absent() {
+        let mut i1 = item("i1", ItemType::Note, "Alpha note");
+        i1.section = Some("a".into());
+        let mut i2 = item("i2", ItemType::Note, "Beta note");
+        i2.section = Some("b".into());
+        let mut d = draft(vec![i1, i2]);
+        d.sections = vec![sec("a", "Alpha"), sec("b", "Beta")];
+        let styled = RenderOptions {
+            project_style: Some(style_of(vec![
+                style_sec("b", "Beta", false, false),
+                style_sec("a", "Alpha", false, false),
+                style_sec("risks", "Risks", true, true),
+            ])),
+            ..opts()
+        };
+        d.mode = ReportMode::Template;
+        let md = render(&d, &people(), "{sections}", &styled).unwrap();
+        assert!(
+            md.find("## Alpha").unwrap() < md.find("## Beta").unwrap(),
+            "{md}"
+        );
+        assert!(!md.contains("## Risks"), "{md}");
+        d.mode = ReportMode::Auto;
+        let md = render(&d, &people(), "{sections}", &opts()).unwrap();
+        assert!(
+            md.find("## Alpha").unwrap() < md.find("## Beta").unwrap(),
+            "{md}"
+        );
+        assert!(!md.contains("## Risks"), "{md}");
+    }
+
+    #[test]
+    fn auto_mode_renderer_orders_by_project_style_and_applies_empty_section_rule() {
+        use crate::style::{ProjectStyle, StyleSection};
+        let mut i1 = item("i1", ItemType::Note, "Finished motor bench test");
+        i1.section = Some("progress".into());
+        let mut i2 = item("i2", ItemType::Decision, "Use 24V bus");
+        i2.section = Some("decisions".into());
+
+        let mut d = draft(vec![i1, i2]);
+        d.mode = ReportMode::Auto;
+        d.sections = vec![
+            Section {
+                id: "decisions".into(),
+                title: "Decisions".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "progress".into(),
+                title: "Progress".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "risks".into(),
+                title: "Risks".into(),
+                description: String::new(),
+            },
+            Section {
+                id: "blockers".into(),
+                title: "Blockers".into(),
+                description: String::new(),
+            },
+        ];
+
+        let style = ProjectStyle {
+            sections: vec![
+                StyleSection {
+                    id: "progress".into(),
+                    title: "Progress".into(),
+                    description: String::new(),
+                    manual: false,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "risks".into(),
+                    title: "Risks".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: false,
+                },
+                StyleSection {
+                    id: "blockers".into(),
+                    title: "Blockers".into(),
+                    description: String::new(),
+                    manual: true,
+                    render_empty: true,
+                },
+                StyleSection {
+                    id: "decisions".into(),
+                    title: "Decisions".into(),
+                    description: String::new(),
+                    manual: false,
+                    render_empty: false,
+                },
+            ],
+            item_style: String::new(),
+            learned_from: vec![],
+        };
+
+        let styled_opts = RenderOptions {
+            project_style: Some(style),
+            ..opts()
+        };
+        let md = render(&d, &people(), "{sections}", &styled_opts).unwrap();
+        // Progress comes before Decisions per project style.
+        assert!(
+            md.find("## Progress").unwrap() < md.find("## Decisions").unwrap(),
+            "{md}"
+        );
+        // Empty manual section with render_empty=false is omitted from Markdown.
+        assert!(!md.contains("## Risks"), "{md}");
+        // Empty manual section with render_empty=true is rendered with placeholder.
+        assert!(md.contains("## Blockers\n\n_None._"), "{md}");
+    }
+
+    #[test]
+    fn participants_placeholder_dedupes_case_insensitively_and_prefers_capitalised() {
+        let mk = |id: &str, name: &str| Participant {
+            id: id.into(),
+            name: name.into(),
+            github: None,
+            discord: None,
+        };
+        // Exact BUG-37 scenario: cycle entries followed by store-id aliases in mixed case.
+        let list = vec![
+            mk("radek", "Radek"),
+            mk("krystian", "krystian"),
+            mk("patryk", "patryk"),
+            mk("adam", "adam"),
+            mk("bartek", "bartek"),
+            mk("s-adam", "adam"),
+            mk("s-bartek", "bartek"),
+            mk("s-krystian", "krystian"),
+            mk("s-patryk", "patryk"),
+            mk("s-radek", "Radek"),
+        ];
+        let out = render(&draft(vec![]), &list, "{participants}", &opts()).unwrap();
+        assert_eq!(out, "Radek, krystian, patryk, adam, bartek\n");
+
+        // When a later duplicate has a capitalised/profile spelling, upgrade while keeping order.
+        let mixed = vec![
+            mk("p1", "krystian"),
+            mk("p2", "łukasz"),
+            mk("p3", "Radek"),
+            mk("s1", "Krystian"),
+            mk("s2", "Łukasz"),
+            mk("s3", "radek"),
+        ];
+        let out2 = render(&draft(vec![]), &mixed, "{participants}", &opts()).unwrap();
+        assert_eq!(out2, "Krystian, Łukasz, Radek\n");
+
+        // Diacritics, ALL CAPS and extra whitespace do not create duplicates.
+        let noisy = vec![
+            mk("a", "lukasz"),
+            mk("b", "RADEK"),
+            mk("c", "Alex  Smith"),
+            mk("d", "Łukasz"),
+            mk("e", "Radek"),
+            mk("f", "Alex Smith"),
+        ];
+        let out3 = render(&draft(vec![]), &noisy, "{participants}", &opts()).unwrap();
+        assert_eq!(out3, "Łukasz, Radek, Alex Smith\n");
+    }
+
+    #[test]
+    fn report_and_chat_snapshots_never_emit_question_markers() {
+        let p = people();
+        let mut outside = task("t3", "Call vendor", None, None, Inferred, Unknown);
+        outside.assignee_name = Some("bartek".into());
+        let d = draft(vec![
+            task(
+                "t1",
+                "Design the mount",
+                Some("alex"),
+                Some("2026-11-20"),
+                Inferred,
+                Inferred,
+            ),
+            task("t2", "Order parts", Some("sam"), None, Inferred, Unknown),
+            outside,
+            task(
+                "t4",
+                "Check wiring",
+                None,
+                Some("2026-11-25"),
+                Unknown,
+                Inferred,
+            ),
+            task("t5", "Clean bench", None, None, Unknown, Unknown),
+        ]);
+
+        let md = render(&d, &p, DEFAULT_TEMPLATE_TEXT, &opts()).unwrap();
+        assert_eq!(
+            md,
+            "# Weekly sync\n\n2026-11-13 \u{b7} Alex Example, Sam Sample\n\n## Summary\n\nWe agreed on the mount.\n\n## Tasks\n\n- [ ] Design the mount (@Alex Example, due 2026-11-20)\n- [ ] Order parts (@Sam Sample)\n- [ ] Call vendor (@bartek)\n- [ ] Check wiring (due 2026-11-25)\n- [ ] Clean bench\n\n---\n[Full transcript](transcript.md)\n"
+        );
+        assert!(!md.contains('?'), "{md}");
     }
 }

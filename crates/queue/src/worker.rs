@@ -6,6 +6,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use store::{LlmChoice, LlmKind, MeetingDetails, MeetingState, Screenshot, Segment, Store, Track};
 
+use crate::environment::{self, set_python_preference};
 use crate::stage::Stage;
 use crate::supervisor::RunError;
 
@@ -50,6 +52,14 @@ pub struct WorkerConfig {
     pub worker_dir: PathBuf,
     /// Where the Python environment is created (outside the installation folder).
     pub env_dir: PathBuf,
+    /// Dedicated `uv` cache folder under Local AppData (never `%TEMP%`).
+    pub uv_cache_dir: Option<PathBuf>,
+    /// Managed CPython folder (`UV_PYTHON_INSTALL_DIR`); must match the one used when the
+    /// environment was created, so later `uv` calls never fall back to `%APPDATA%\uv\python`.
+    pub uv_python_dir: Option<PathBuf>,
+    /// Build the environment only from `uv`-managed CPython; `false` for a shared development
+    /// environment (`BBB_WORKER_ENV_DIR`) and in tests.
+    pub managed_python: bool,
     /// Cache folder for downloaded models; `None` uses the Hugging Face default cache.
     pub models_dir: Option<PathBuf>,
     /// `llama-server` executable for the managed vision model.
@@ -71,6 +81,9 @@ impl fmt::Debug for WorkerConfig {
             .field("uv", &self.uv)
             .field("worker_dir", &self.worker_dir)
             .field("env_dir", &self.env_dir)
+            .field("uv_cache_dir", &self.uv_cache_dir)
+            .field("uv_python_dir", &self.uv_python_dir)
+            .field("managed_python", &self.managed_python)
             .field("models_dir", &self.models_dir)
             .field("llama_server", &self.llama_server)
             .field(
@@ -94,6 +107,26 @@ pub struct Launcher {
     pub args: Vec<OsString>,
 }
 
+/// Cache state of a managed worker model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelCacheState {
+    Ready,
+    Older,
+    #[default]
+    Missing,
+}
+
+impl ModelCacheState {
+    pub fn from_str_or_missing(s: &str) -> Self {
+        match s {
+            "ready" => Self::Ready,
+            "older" => Self::Older,
+            _ => Self::Missing,
+        }
+    }
+}
+
 /// One line of the worker's output.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -113,6 +146,8 @@ pub enum WorkerEvent {
     },
     Models {
         cached: serde_json::Map<String, Value>,
+        #[serde(default)]
+        states: serde_json::Map<String, Value>,
     },
 }
 
@@ -150,7 +185,7 @@ pub struct LlmOptions {
 pub struct JobOptions {
     /// `auto`, `pl` or `en`.
     pub language: String,
-    /// `turbo` or `large-v3`.
+    /// `turbo`.
     pub asr_model: String,
     pub glossary: Vec<String>,
     pub max_speakers: Option<u32>,
@@ -161,6 +196,10 @@ pub struct JobOptions {
     /// those stages are skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmOptions>,
+    /// Leave the screenshots undescribed: the `vision` stage is skipped (the user turned
+    /// screenshot analysis off). Written to the manifest only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_vision: bool,
 }
 
 impl Default for JobOptions {
@@ -172,13 +211,25 @@ impl Default for JobOptions {
             max_speakers: None,
             vision_base_url: None,
             llm: None,
+            skip_vision: false,
         }
     }
 }
 
 impl JobOptions {
     pub fn from_json(s: &str) -> Self {
-        serde_json::from_str(s).unwrap_or_default()
+        serde_json::from_str::<Self>(s)
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    /// Maps an ASR model that no longer exists (jobs queued before `large-v3` was removed)
+    /// to `turbo`, so old queue rows and retries keep passing the manifest schema.
+    pub fn normalized(mut self) -> Self {
+        if self.asr_model != "turbo" {
+            self.asr_model = "turbo".into();
+        }
+        self
     }
 }
 
@@ -243,7 +294,17 @@ pub fn check_llm_options(options: &JobOptions) -> Result<(), RunError> {
 /// The manifest the worker reads: tracks with their segments, screenshots and options.
 /// Fails for a cloud backend that is not confirmed (see [`check_llm_options`]).
 pub fn build_manifest(details: &MeetingDetails, options: &JobOptions) -> Result<Value, RunError> {
+    build_manifest_with_continuations(details, options, &[])
+}
+
+/// Like [`build_manifest`], also including continuation start offsets when present.
+pub fn build_manifest_with_continuations(
+    details: &MeetingDetails,
+    options: &JobOptions,
+    continuations: &[f64],
+) -> Result<Value, RunError> {
     check_llm_options(options)?;
+    let options = options.clone().normalized();
     let tracks: Vec<Value> = details
         .tracks
         .iter()
@@ -267,23 +328,30 @@ pub fn build_manifest(details: &MeetingDetails, options: &JobOptions) -> Result<
         .iter()
         .map(|s| json!({ "file": s.file, "offset_ms": s.offset_ms }))
         .collect();
-    Ok(json!({
+    let mut doc = json!({
         "version": 1,
         "meeting_id": details.meeting.id,
         "tracks": tracks,
         "screenshots": screenshots,
-        "options": options,
-    }))
+        "options": &options,
+    });
+    if !continuations.is_empty() {
+        doc["continuations"] = json!(continuations);
+    }
+    Ok(doc)
 }
 
 /// Kill a process and everything it started (the worker may have a `llama-server` child).
 fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let _ = Command::new("taskkill")
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .status();
     }
     let _ = child.kill();
@@ -310,19 +378,29 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
     cmd.env("UV_PROJECT_ENVIRONMENT", &cfg.env_dir)
         // Only `run_step` hands the key to a process; nothing inherits it by accident.
         .env_remove(LLM_API_KEY_ENV)
+        // Only `ensure_models` gets `HF_TOKEN`; inference steps and `llama-server` never see it.
+        .env_remove("HF_TOKEN")
+        .env_remove("HUGGING_FACE_HUB_TOKEN")
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        // pyannote sends usage telemetry by default; nothing leaves the machine.
+        .env("PYANNOTE_METRICS_ENABLED", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(cache_dir) = &cfg.uv_cache_dir {
+        cmd.env("UV_CACHE_DIR", cache_dir);
+    }
+    if let Some(python_dir) = &cfg.uv_python_dir {
+        cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
+    }
+    set_python_preference(&mut cmd, cfg.managed_python);
     if let Some(dir) = &cfg.models_dir {
         cmd.env("BBB_MODELS_DIR", dir);
     }
     if let Some(p) = &cfg.llama_server {
         cmd.env("BBB_LLAMA_SERVER", p);
-    }
-    if let Some(t) = &cfg.hf_token {
-        cmd.env("HF_TOKEN", t);
     }
     #[cfg(windows)]
     {
@@ -334,40 +412,214 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
 
 /// Run a command, forwarding worker events, and enforce the timeout.
 fn run_process(
+    cmd: Command,
+    timeout: Duration,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<Option<String>, RunError> {
+    run_process_cancellable(cmd, timeout, None, on_event).map(|_| None)
+}
+
+/// A stage process that prints nothing (stdout or stderr) for this long is considered hung:
+/// it is killed and the stage is retried once (see [`run_step_cancellable`]). Cold starts of
+/// torch/pyannote have been seen to take close to five minutes, so the value is conservative.
+pub const STEP_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Idle limit for the language-model stages, which can be silent while the model generates.
+pub const LLM_STEP_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Prefix of the error message of a stage killed by the idle watchdog twice in a row.
+const IDLE_ERROR_PREFIX: &str = "the worker stopped responding";
+
+/// Idle limit for a worker step (`None` disables the watchdog).
+fn idle_timeout_for_step(step: &str) -> Option<Duration> {
+    match step {
+        "extract" | "reduce" => Some(LLM_STEP_IDLE_TIMEOUT),
+        _ => Some(STEP_IDLE_TIMEOUT),
+    }
+}
+
+/// How a watched process ended, other than by an error.
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessOutcome {
+    Done,
+    Cancelled,
+    /// Killed because nothing was printed for the idle limit.
+    Idle,
+}
+
+/// A gap between two rounds of the watch loop longer than this means the machine was
+/// suspended (or the process starved): the silence in that gap proves nothing.
+const SUSPEND_GAP: Duration = Duration::from_secs(30);
+
+/// The time of the last output to measure silence from: `now` when the loop itself was not
+/// running for longer than `max_gap` (laptop sleep), otherwise unchanged.
+fn after_suspend_gap(
+    last_output: Instant,
+    last_tick: Instant,
+    now: Instant,
+    max_gap: Duration,
+) -> Instant {
+    if now.saturating_duration_since(last_tick) > max_gap {
+        now
+    } else {
+        last_output
+    }
+}
+
+/// Lines of a stream, decoded lossily: a line that is not valid UTF-8 (a legacy code page in
+/// a library message) does not end the reader. Ends at end of stream or a read error.
+fn read_lossy_lines(stream: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(stream);
+    std::iter::from_fn(move || {
+        let mut buf = Vec::new();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                Some(text.trim_end_matches(['\n', '\r']).to_string())
+            }
+        }
+    })
+}
+
+/// Technical summary of the last stderr lines that is safe to log: no line content, only the
+/// number of lines and the names of exceptions (`ImportError`, `RuntimeError`, ...).
+fn summarize_stderr_tail(lines: &[String]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let first = line.trim_start().split([':', ' ']).next().unwrap_or("");
+        let is_exception = !first.is_empty()
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && ["Error", "Exception", "Interrupt", "Exit"]
+                .iter()
+                .any(|suffix| first.ends_with(suffix));
+        if is_exception && !names.iter().any(|n| n == first) {
+            names.push(first.to_string());
+        }
+    }
+    format!("stderr_lines={} exceptions={:?}", lines.len(), names)
+}
+
+fn log_stopped_worker(reason: &str, tail: &std::sync::Mutex<std::collections::VecDeque<String>>) {
+    let lines: Vec<String> = tail
+        .lock()
+        .map(|t| t.iter().cloned().collect())
+        .unwrap_or_default();
+    tracing::warn!(
+        reason,
+        tail = %summarize_stderr_tail(&lines),
+        "the worker process was stopped"
+    );
+}
+
+/// Run a command, forwarding worker events, enforcing `timeout`, and stopping early when
+/// `cancel` is set. Returns `Ok(true)` on normal completion and `Ok(false)` when cancelled.
+fn run_process_cancellable(
+    cmd: Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    match run_process_watched(cmd, timeout, None, cancel, on_event)? {
+        ProcessOutcome::Done => Ok(true),
+        ProcessOutcome::Cancelled => Ok(false),
+        ProcessOutcome::Idle => unreachable!("the idle watchdog is off"),
+    }
+}
+
+/// Like [`run_process_cancellable`] with an idle watchdog: when `idle` is set and neither
+/// stdout nor stderr produced a line for that long, the process tree is killed and
+/// [`ProcessOutcome::Idle`] is returned. The cancel flag (which pause uses as well) is checked
+/// first in every round, so a paused or cancelled stage is never reported as idle. In all
+/// stop cases the stderr tail is logged (without its content, see [`summarize_stderr_tail`]).
+fn run_process_watched(
     mut cmd: Command,
     timeout: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
     mut on_event: impl FnMut(&WorkerEvent),
-) -> Result<Option<String>, RunError> {
+) -> Result<ProcessOutcome, RunError> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Ok(ProcessOutcome::Cancelled);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| RunError::new(format!("could not start the worker: {e}")))?;
+    // The child runs briefly unattached; a crash of the app in that window is accepted.
+    crate::job::attach(&child);
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
+    let started = Instant::now();
+    // Time of the last output line of either stream.
+    let last_output = Arc::new(Mutex::new(started));
+
     let (tx, rx) = mpsc::channel::<String>();
+    let last_for_stdout = Arc::clone(&last_output);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in read_lossy_lines(stdout) {
+            if let Ok(mut t) = last_for_stdout.lock() {
+                *t = Instant::now();
+            }
             if tx.send(line).is_err() {
                 break;
             }
         }
     });
-    // Keep the tail of stderr for the error message.
-    let err_tail = std::thread::spawn(move || {
-        let mut tail = std::collections::VecDeque::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if tail.len() == 12 {
-                tail.pop_front();
+    // Keep the tail of stderr for the error message. It is shared (not joined) so that it can
+    // be read when the process is killed.
+    let tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let tail_for_thread = Arc::clone(&tail);
+    let last_for_stderr = Arc::clone(&last_output);
+    let err_thread = std::thread::spawn(move || {
+        for line in read_lossy_lines(stderr) {
+            if let Ok(mut t) = last_for_stderr.lock() {
+                *t = Instant::now();
             }
-            tail.push_back(line);
+            if let Ok(mut t) = tail_for_thread.lock() {
+                if t.len() == 12 {
+                    t.pop_front();
+                }
+                t.push_back(line);
+            }
         }
-        tail.into_iter().collect::<Vec<_>>().join("\n")
     });
+    let tail_text = |tail: &Mutex<VecDeque<String>>| {
+        tail.lock()
+            .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    };
 
-    let started = Instant::now();
     let mut reported_error: Option<String> = None;
+    let mut stdout_closed = false;
+    let mut last_tick = Instant::now();
     let status = loop {
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        if is_cancelled() {
+            kill_tree(&mut child);
+            log_stopped_worker("cancelled or paused", &tail);
+            return Ok(ProcessOutcome::Cancelled);
+        }
+        // After stdout closed `recv_timeout` would return at once: poll the process instead,
+        // so that cancel, timeout and the watchdog keep working while it winds down.
+        let received = if stdout_closed {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| RunError::new(format!("worker wait failed: {e}")))?
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            Err(mpsc::RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(Duration::from_millis(200))
+        };
+        match received {
             Ok(line) => {
                 if let Some(ev) = parse_event(&line) {
                     if let WorkerEvent::Error { message, .. } = &ev {
@@ -377,23 +629,41 @@ fn run_process(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break child
-                    .wait()
-                    .map_err(|e| RunError::new(format!("worker wait failed: {e}")))?;
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => stdout_closed = true,
         }
         if started.elapsed() > timeout {
             kill_tree(&mut child);
+            log_stopped_worker("timeout", &tail);
             return Err(RunError::new(format!(
                 "the worker was stopped after {} minutes without finishing",
                 timeout.as_secs() / 60
             )));
         }
+        if let Some(idle) = idle {
+            let now = Instant::now();
+            let quiet = last_output
+                .lock()
+                .map(|mut t| {
+                    *t = after_suspend_gap(*t, last_tick, now, SUSPEND_GAP);
+                    t.elapsed()
+                })
+                .unwrap_or(Duration::ZERO);
+            // A pause or cancel that arrived meanwhile wins over the watchdog.
+            if quiet > idle && !is_cancelled() {
+                kill_tree(&mut child);
+                log_stopped_worker("idle", &tail);
+                return Ok(ProcessOutcome::Idle);
+            }
+        }
+        last_tick = Instant::now();
     };
-    let tail = err_tail.join().unwrap_or_default();
+    if is_cancelled() {
+        return Ok(ProcessOutcome::Cancelled);
+    }
+    let _ = err_thread.join();
+    let tail = tail_text(&tail);
     if status.success() {
-        Ok(None)
+        Ok(ProcessOutcome::Done)
     } else {
         Err(RunError::new(match reported_error {
             Some(m) => m,
@@ -403,34 +673,341 @@ fn run_process(
     }
 }
 
-/// Create or update the Python environment from the lock file. Needs the network on the
-/// first run (several GB). `on_event` receives progress lines of the installer as messages.
-pub fn ensure_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
+/// Runs a step process under the idle watchdog. When the watchdog kills it, the step is run
+/// once more (`make_cmd` builds a fresh command) after a visible status message; a second
+/// idle kill is an error. Returns `Ok(true)` on completion and `Ok(false)` when cancelled.
+fn run_step_with_idle_retry(
+    mut make_cmd: impl FnMut() -> Command,
+    step: &str,
+    timeout: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    mut on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    for attempt in 0..2 {
+        match run_process_watched(make_cmd(), timeout, idle, cancel, &mut on_event)? {
+            ProcessOutcome::Done => return Ok(true),
+            ProcessOutcome::Cancelled => return Ok(false),
+            ProcessOutcome::Idle if attempt == 0 => {
+                tracing::warn!(
+                    step,
+                    "no output from the worker for too long; retrying once"
+                );
+                // A pause or cancel that arrived meanwhile: no status message for the UI.
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Ok(false);
+                }
+                on_event(&WorkerEvent::Progress {
+                    step: step.to_string(),
+                    fraction: 0.0,
+                    message: "The worker stopped responding; retrying this step".to_string(),
+                });
+            }
+            ProcessOutcome::Idle => {}
+        }
+    }
+    Err(RunError::new(format!(
+        "{IDLE_ERROR_PREFIX} (no output for {} minutes, retried once); retry the stage",
+        idle.map_or(0, |d| d.as_secs() / 60)
+    )))
+}
+
+fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
     let mut cmd = Command::new(&cfg.uv);
-    cmd.args(["sync", "--frozen", "--project"])
+    cmd.args(["sync", "--frozen", "--color", "never", "--project"])
         .arg(&cfg.worker_dir)
         .env("UV_PROJECT_ENVIRONMENT", &cfg.env_dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    if let Some(cache_dir) = &cfg.uv_cache_dir {
+        cmd.env("UV_CACHE_DIR", cache_dir);
+    }
+    if let Some(python_dir) = &cfg.uv_python_dir {
+        cmd.env("UV_PYTHON_INSTALL_DIR", python_dir);
+    }
+    set_python_preference(&mut cmd, cfg.managed_python);
+    environment::set_uv_defaults(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(8).collect();
-        Err(RunError::new(format!(
-            "creating the Python environment failed: {}",
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        )))
+    cmd
+}
+
+/// Create or update the Python environment from the lock file. Needs the network on the
+/// first run (several GB) and waits while another process uses the environment.
+pub fn ensure_environment(cfg: &WorkerConfig) -> Result<(), RunError> {
+    ensure_environment_cancellable(cfg, &AtomicBool::new(false)).map(|_| ())
+}
+
+/// Longest `uv sync --check` may take.
+const ENV_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Pauses before a sync that could not remove a file in use is tried again.
+#[cfg(not(test))]
+const IN_USE_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+#[cfg(test)]
+const IN_USE_BACKOFF: [Duration; 3] = [Duration::from_millis(10); 3];
+
+/// Longest an environment preparation (`uv sync`) may run before it is stopped.
+const ENSURE_ENV_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
+
+/// How a waited-for child process ended.
+enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    Cancelled,
+    TimedOut,
+}
+
+/// Waits for `child`, killing its process tree on cancellation, timeout or a wait error.
+fn wait_cancellable(
+    child: &mut std::process::Child,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<WaitOutcome, RunError> {
+    let started = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            kill_tree(child);
+            return Ok(WaitOutcome::Cancelled);
+        }
+        if started.elapsed() > timeout {
+            kill_tree(child);
+            return Ok(WaitOutcome::TimedOut);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(WaitOutcome::Exited(status)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                kill_tree(child);
+                return Err(RunError::new(format!("waiting for uv failed: {e}")));
+            }
+        }
     }
+}
+
+/// Cancellable variant of [`ensure_environment`]. Returns `Ok(true)` on success and
+/// `Ok(false)` when stopped via `cancel`. A hung `uv` is stopped after two hours.
+pub fn ensure_environment_cancellable(
+    cfg: &WorkerConfig,
+    cancel: &AtomicBool,
+) -> Result<bool, RunError> {
+    ensure_environment_with_timeout(cfg, cancel, ENSURE_ENV_TIMEOUT)
+}
+
+fn ensure_environment_with_timeout(
+    cfg: &WorkerConfig,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<bool, RunError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let lock = environment::env_lock(&cfg.env_dir);
+    {
+        // Usually there is nothing to do, and other processes can keep using the environment.
+        let Some(_shared) = lock.shared(Some(cancel)) else {
+            return Ok(false);
+        };
+        if environment::env_ready(&cfg.env_dir) {
+            match run_sync(cfg, environment_check_command(cfg), cancel, timeout)? {
+                SyncRun::Ok => return Ok(true),
+                SyncRun::Cancelled => return Ok(false),
+                SyncRun::Failed(_) => {}
+            }
+        }
+    }
+    let Some(_exclusive) = lock.exclusive(Some(cancel)) else {
+        return Ok(false);
+    };
+    let was_ready = environment::env_ready(&cfg.env_dir);
+    _exclusive.set_updating_ready(was_ready);
+    if cfg.managed_python && was_ready {
+        // Without the interpreter (offline) the working environment is not touched.
+        let install = environment::python_install_command(
+            &cfg.uv,
+            &cfg.worker_dir,
+            cfg.uv_python_dir.as_deref(),
+            cfg.uv_cache_dir.as_deref(),
+        );
+        let failure = match run_sync(cfg, install, cancel, timeout) {
+            Ok(SyncRun::Ok) => None,
+            Ok(SyncRun::Cancelled) => return Ok(false),
+            Ok(SyncRun::Failed(tail)) => Some(tail),
+            Err(e) => Some(e.message),
+        };
+        if let Some(error) = failure {
+            tracing::warn!(
+                %error,
+                "Python could not be downloaded; using the current environment for now"
+            );
+            return Ok(true);
+        }
+    }
+    // Stays until a sync succeeds: a stopped or failed one leaves the environment not ready.
+    environment::mark_sync_started(&cfg.env_dir);
+    let mut retries = IN_USE_BACKOFF.iter();
+    loop {
+        match run_sync(cfg, ensure_environment_command(cfg), cancel, timeout)? {
+            SyncRun::Ok => {
+                environment::mark_sync_finished(&cfg.env_dir);
+                return Ok(true);
+            }
+            SyncRun::Cancelled => return Ok(false),
+            SyncRun::Failed(tail) if environment::environment_in_use(&tail) => {
+                let Some(delay) = retries.next() else {
+                    return Err(RunError::new(format!(
+                        "{}: {tail}",
+                        environment::IN_USE_MESSAGE
+                    )));
+                };
+                let until = std::time::Instant::now() + *delay;
+                while std::time::Instant::now() < until {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            SyncRun::Failed(tail) => {
+                return Err(RunError::new(format!(
+                    "creating the Python environment failed: {tail}"
+                )));
+            }
+        }
+    }
+}
+
+/// Fails unless the environment can be used as it is. For callers that must not wait or start a
+/// long rebuild (voice enrollment runs while the database is locked). Hold the returned guard
+/// while using the environment.
+pub fn require_current_environment(cfg: &WorkerConfig) -> Result<environment::EnvGuard, RunError> {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let shared = lock.try_shared().ok_or_else(environment_busy)?;
+    let current = environment::env_ready(&cfg.env_dir)
+        && matches!(
+            run_sync(
+                cfg,
+                environment_check_command(cfg),
+                &AtomicBool::new(false),
+                ENV_CHECK_TIMEOUT,
+            )?,
+            SyncRun::Ok
+        );
+    if current {
+        Ok(shared)
+    } else {
+        Err(RunError::new(
+            "the processing environment has to be prepared or updated first; use \"Update \
+             environment\" or \"Prepare environment\" in the setup, or process a meeting, then \
+             try again",
+        ))
+    }
+}
+
+fn environment_busy() -> RunError {
+    RunError::new("the processing environment is being updated; try again when it has finished")
+}
+
+/// `uv sync --check`: succeeds only when a sync would change nothing. It changes nothing itself.
+fn environment_check_command(cfg: &WorkerConfig) -> Command {
+    let mut cmd = ensure_environment_command(cfg);
+    cmd.arg("--check").env("UV_PYTHON_DOWNLOADS", "never");
+    cmd
+}
+
+/// Whether a ready environment would be changed by the next sync (an older interpreter or lock
+/// file). `false` while that cannot be told.
+pub fn environment_outdated(cfg: &WorkerConfig) -> bool {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let Some(_shared) = lock.try_shared() else {
+        return false;
+    };
+    environment::env_ready(&cfg.env_dir)
+        && matches!(
+            run_sync(
+                cfg,
+                environment_check_command(cfg),
+                &AtomicBool::new(false),
+                ENV_CHECK_TIMEOUT,
+            ),
+            Ok(SyncRun::Failed(_))
+        )
+}
+
+enum SyncRun {
+    Ok,
+    Cancelled,
+    /// The last lines of the error output.
+    Failed(String),
+}
+
+fn run_sync(
+    cfg: &WorkerConfig,
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<SyncRun, RunError> {
+    // Only stderr is read: an unread stdout pipe could fill up and block `uv`.
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
+    // The child runs briefly unattached; a crash of the app in that window is accepted.
+    crate::job::attach(&child);
+    let stderr = child.stderr.take();
+    let err_tail = std::thread::spawn(move || {
+        let mut tail = std::collections::VecDeque::new();
+        // Only `--check` says "Would ..."; it can exit with 0 although it would replace.
+        let mut replaces = false;
+        if let Some(stderr) = stderr {
+            // Read bytes: the system error text may not be UTF-8.
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                if tail.len() == 8 {
+                    tail.pop_front();
+                }
+                let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                replaces |= line.starts_with("Would replace project environment");
+                tail.push_back(line);
+            }
+        }
+        (tail.into_iter().collect::<Vec<_>>().join(" | "), replaces)
+    });
+    let status = match wait_cancellable(&mut child, cancel, timeout)? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::Cancelled => return Ok(SyncRun::Cancelled),
+        WaitOutcome::TimedOut => {
+            return Err(RunError::new(
+                "creating the Python environment timed out; check your connection and retry",
+            ));
+        }
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(SyncRun::Cancelled);
+    }
+    let (tail, replaces) = err_tail.join().unwrap_or_default();
+    Ok(if status.success() && !replaces {
+        SyncRun::Ok
+    } else {
+        SyncRun::Failed(tail)
+    })
+}
+
+fn ensure_models_command(cfg: &WorkerConfig, keys: &[&str]) -> Command {
+    let list = keys.join(",");
+    command(cfg, &["run", "--frozen", "--no-sync"]).tap(|c| {
+        c.args(["python", "-m", "bbb_worker", "models", "--ensure", &list]);
+        if let Some(t) = &cfg.hf_token {
+            c.env("HF_TOKEN", t);
+        }
+    })
 }
 
 /// Download models (needs the network). `keys` are model keys known to the worker.
@@ -439,25 +1016,103 @@ pub fn ensure_models(
     keys: &[&str],
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<(), RunError> {
-    let list = keys.join(",");
-    let cmd = command(cfg, &["run", "--frozen"]).tap(|c| {
-        c.args(["python", "-m", "bbb_worker", "models", "--ensure", &list]);
-    });
+    let lock = environment::env_lock(&cfg.env_dir);
+    let _env = lock.shared(None);
+    let cmd = ensure_models_command(cfg, keys);
     run_process(cmd, Duration::from_secs(6 * 3600), on_event).map(|_| ())
+}
+
+/// Cancellable variant of [`ensure_models`]. Returns `Ok(true)` on success and `Ok(false)`
+/// when stopped via `cancel`.
+pub fn ensure_models_cancellable(
+    cfg: &WorkerConfig,
+    keys: &[&str],
+    cancel: &AtomicBool,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let Some(_env) = lock.shared(Some(cancel)) else {
+        return Ok(false);
+    };
+    let cmd = ensure_models_command(cfg, keys);
+    run_process_cancellable(cmd, Duration::from_secs(6 * 3600), Some(cancel), on_event)
+}
+
+/// Parse per-model cache states from a `WorkerEvent::Models` payload, falling back to the
+/// legacy `cached` booleans when `states` is absent.
+pub fn parse_model_states(
+    cached: &serde_json::Map<String, Value>,
+    states: &serde_json::Map<String, Value>,
+) -> Vec<(String, ModelCacheState)> {
+    if !states.is_empty() {
+        states
+            .iter()
+            .map(|(k, v)| {
+                let state = v
+                    .as_str()
+                    .map(ModelCacheState::from_str_or_missing)
+                    .unwrap_or(ModelCacheState::Missing);
+                (k.clone(), state)
+            })
+            .collect()
+    } else {
+        cached
+            .iter()
+            .map(|(k, v)| {
+                let state = if v.as_bool().unwrap_or(false) {
+                    ModelCacheState::Ready
+                } else {
+                    ModelCacheState::Missing
+                };
+                (k.clone(), state)
+            })
+            .collect()
+    }
+}
+
+/// The command that asks the worker which models are cached.
+fn model_status_command(cfg: &WorkerConfig) -> Command {
+    command(cfg, &["run", "--frozen", "--no-sync"]).tap(|c| {
+        c.args(["python", "-m", "bbb_worker", "models", "--status"]);
+    })
+}
+
+/// A status probe never builds or changes the environment and never waits for a rebuild: without
+/// a ready environment `uv` is not started at all (`uv run` would create an empty one).
+fn status_probe_guard(cfg: &WorkerConfig) -> Result<environment::EnvGuard, RunError> {
+    let guard = environment::env_lock(&cfg.env_dir)
+        .try_shared()
+        .ok_or_else(environment_busy)?;
+    if !environment::env_ready(&cfg.env_dir) {
+        return Err(RunError::new("the processing environment is not ready"));
+    }
+    Ok(guard)
 }
 
 /// Which models are cached: `(key, cached)` pairs.
 pub fn model_status(cfg: &WorkerConfig) -> Result<Vec<(String, bool)>, RunError> {
-    let cmd = command(cfg, &["run", "--frozen"]).tap(|c| {
-        c.args(["python", "-m", "bbb_worker", "models", "--status"]);
-    });
+    let _env = status_probe_guard(cfg)?;
+    let cmd = model_status_command(cfg);
     let mut out = Vec::new();
     run_process(cmd, Duration::from_secs(120), |ev| {
-        if let WorkerEvent::Models { cached } = ev {
+        if let WorkerEvent::Models { cached, .. } = ev {
             out = cached
                 .iter()
                 .map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false)))
                 .collect();
+        }
+    })?;
+    Ok(out)
+}
+
+/// Cache state (`ready`, `older`, `missing`) for each model known to the worker.
+pub fn model_cache_status(cfg: &WorkerConfig) -> Result<Vec<(String, ModelCacheState)>, RunError> {
+    let _env = status_probe_guard(cfg)?;
+    let cmd = model_status_command(cfg);
+    let mut out = Vec::new();
+    run_process(cmd, Duration::from_secs(120), |ev| {
+        if let WorkerEvent::Models { cached, states } = ev {
+            out = parse_model_states(cached, states);
         }
     })?;
     Ok(out)
@@ -489,35 +1144,23 @@ pub fn run_step(
 /// The worker is not started when the options would send the meeting to the cloud without
 /// confirmation. The API key, when there is one, goes into the environment of the
 /// `extract` and `reduce` steps of an external or cloud backend and nowhere else.
-pub fn run_step_with(
+fn step_command(
     launcher: Option<&Launcher>,
     cfg: &WorkerConfig,
-    details: &MeetingDetails,
-    meeting_root: &Path,
+    manifest_path: &Path,
+    meeting_dir: &Path,
     options: &JobOptions,
     step: &str,
-    on_event: impl FnMut(&WorkerEvent),
-) -> Result<(), RunError> {
-    let manifest = build_manifest(details, options)?;
-    let meeting_dir = meeting_root.join(&details.meeting.dir);
-    let work = meeting_dir.join("work");
-    std::fs::create_dir_all(&work).map_err(|e| RunError::new(e.to_string()))?;
-    let manifest_path = work.join("manifest.json");
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-    )
-    .map_err(|e| RunError::new(e.to_string()))?;
-
-    let mut cmd = command_with(cfg, launcher, &["run", "--frozen"]).tap(|c| {
+) -> Command {
+    let mut cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
         }
         c.arg(step)
             .arg("--manifest")
-            .arg(&manifest_path)
+            .arg(manifest_path)
             .arg("--meeting-dir")
-            .arg(&meeting_dir);
+            .arg(meeting_dir);
     });
     let remote = options
         .llm
@@ -528,7 +1171,76 @@ pub fn run_step_with(
             cmd.env(LLM_API_KEY_ENV, key.expose());
         }
     }
-    run_process(cmd, cfg.step_timeout, on_event).map(|_| ())
+    cmd
+}
+
+pub fn run_step_with(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    details: &MeetingDetails,
+    meeting_root: &Path,
+    options: &JobOptions,
+    step: &str,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<(), RunError> {
+    run_step_cancellable(
+        launcher,
+        cfg,
+        details,
+        &[],
+        meeting_root,
+        options,
+        step,
+        None,
+        on_event,
+    )
+    .map(|_| ())
+}
+
+/// Like [`run_step_with`], passing continuation offsets to the manifest and supporting safe
+/// cancellation via `cancel` (which kills the worker process tree). Returns `Ok(true)` on
+/// normal completion and `Ok(false)` when cancelled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_step_cancellable(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    details: &MeetingDetails,
+    continuations: &[f64],
+    meeting_root: &Path,
+    options: &JobOptions,
+    step: &str,
+    cancel: Option<&AtomicBool>,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    let manifest = build_manifest_with_continuations(details, options, continuations)?;
+    let meeting_dir = meeting_root.join(&details.meeting.dir);
+    let work = meeting_dir.join("work");
+    std::fs::create_dir_all(&work).map_err(|e| RunError::new(e.to_string()))?;
+    let manifest_path = work.join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+    )
+    .map_err(|e| RunError::new(e.to_string()))?;
+
+    // The environment must not be replaced under a running step.
+    let lock = environment::env_lock(&cfg.env_dir);
+    let _env = match launcher {
+        Some(_) => None,
+        None => match lock.shared(cancel) {
+            Some(guard) => Some(guard),
+            None => return Ok(false),
+        },
+    };
+
+    run_step_with_idle_retry(
+        || step_command(launcher, cfg, &manifest_path, &meeting_dir, options, step),
+        step,
+        cfg.step_timeout,
+        idle_timeout_for_step(step),
+        cancel,
+        on_event,
+    )
 }
 
 /// The worker step that implements a stage, if the stage is not done in Rust.
@@ -643,6 +1355,9 @@ pub struct IngestResponse {
     pub screenshots: Vec<IngestScreenshot>,
 }
 
+/// Longest an ingest run may take before it is stopped (scaled for multi-hour recordings).
+const INGEST_MIN_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+
 /// Run the worker's `"ingest"` command for an imported audio or video file.
 pub fn run_ingest(
     cfg: &WorkerConfig,
@@ -659,6 +1374,22 @@ pub fn run_ingest_with(
     req: &IngestRequest,
     on_event: impl FnMut(&WorkerEvent),
 ) -> Result<IngestResponse, RunError> {
+    run_ingest_cancellable(launcher, cfg, req, None, on_event)?
+        .ok_or_else(|| RunError::new("import cancelled"))
+}
+
+/// Cancellable variant of [`run_ingest_with`]. Returns `Ok(Some(response))` on completion and
+/// `Ok(None)` when stopped via `cancel`.
+pub fn run_ingest_cancellable(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    req: &IngestRequest,
+    cancel: Option<&AtomicBool>,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<Option<IngestResponse>, RunError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
     let work = req.meeting_dir.join("work");
     std::fs::create_dir_all(&work).map_err(|e| RunError::new(e.to_string()))?;
     let manifest_path = work.join("ingest-manifest.json");
@@ -680,7 +1411,11 @@ pub fn run_ingest_with(
     )
     .map_err(|e| RunError::new(e.to_string()))?;
 
-    let cmd = command_with(cfg, launcher, &["run", "--frozen"]).tap(|c| {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let Some(_env) = lock.shared(cancel) else {
+        return Ok(None);
+    };
+    let cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
         }
@@ -694,7 +1429,11 @@ pub fn run_ingest_with(
             .arg("--mode")
             .arg(req.mode.as_str());
     });
-    run_process(cmd, cfg.step_timeout, on_event)?;
+    let timeout = cfg.step_timeout.max(INGEST_MIN_TIMEOUT);
+    let completed = run_process_cancellable(cmd, timeout, cancel, on_event)?;
+    if !completed {
+        return Ok(None);
+    }
 
     let out_path = work.join("ingest.json");
     let bytes = std::fs::read(&out_path)
@@ -709,7 +1448,7 @@ pub fn run_ingest_with(
             seg.segment = idx as u32;
         }
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 /// Record the tracks, segments, screenshots and duration from [`IngestResponse`] in the store.
@@ -808,7 +1547,8 @@ pub fn run_enroll(
     run_enroll_with(None, cfg, req, on_event)
 }
 
-/// [`run_enroll`] with an optional replacement launcher for tests.
+/// [`run_enroll`] with an optional replacement launcher for tests. The caller holds the
+/// environment (see [`require_current_environment`]).
 pub fn run_enroll_with(
     launcher: Option<&Launcher>,
     cfg: &WorkerConfig,
@@ -846,7 +1586,7 @@ pub fn run_enroll_with(
     )
     .map_err(|e| RunError::new(e.to_string()))?;
 
-    let cmd = command_with(cfg, launcher, &["run", "--frozen"]).tap(|c| {
+    let cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
             c.args(["python", "-m", "bbb_worker"]);
         }
@@ -881,6 +1621,46 @@ mod tests {
     use super::*;
     use store::{Meeting, MeetingState, Screenshot, Segment, Track};
 
+    fn sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a sleeping process")
+    }
+
+    #[test]
+    fn wait_cancellable_stops_a_process_that_runs_past_the_timeout() {
+        let mut child = sleeper();
+        let cancel = AtomicBool::new(false);
+        let outcome = wait_cancellable(&mut child, &cancel, Duration::from_millis(300))
+            .expect("wait must not fail");
+        assert!(matches!(outcome, WaitOutcome::TimedOut));
+        assert!(child.try_wait().expect("try_wait").is_some());
+    }
+
+    #[test]
+    fn wait_cancellable_stops_a_process_when_cancelled() {
+        let mut child = sleeper();
+        let cancel = AtomicBool::new(true);
+        let outcome = wait_cancellable(&mut child, &cancel, Duration::from_secs(60))
+            .expect("wait must not fail");
+        assert!(matches!(outcome, WaitOutcome::Cancelled));
+        assert!(child.try_wait().expect("try_wait").is_some());
+    }
+
     #[test]
     fn parses_protocol_lines_and_ignores_noise() {
         assert_eq!(
@@ -907,6 +1687,20 @@ mod tests {
         assert_eq!(o.language, "pl");
         assert_eq!(o.max_speakers, Some(4));
         assert_eq!(o.asr_model, "turbo");
+    }
+
+    #[test]
+    fn removed_asr_model_in_old_jobs_is_normalized_to_turbo() {
+        let o = JobOptions::from_json(r#"{"language":"pl","asr_model":"large-v3"}"#);
+        assert_eq!(o.asr_model, "turbo");
+        assert_eq!(o.language, "pl");
+        // A manifest built from options that still carry the old value passes the schema.
+        let legacy = JobOptions {
+            asr_model: "large-v3".into(),
+            ..JobOptions::default()
+        };
+        let doc = build_manifest(&details(), &legacy).unwrap();
+        assert_eq!(doc["options"]["asr_model"], "turbo");
     }
 
     #[test]
@@ -1092,6 +1886,557 @@ mod tests {
         );
     }
 
+    fn env_of(cmd: &Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+            .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+    }
+
+    fn python_cfg(env_dir: PathBuf) -> WorkerConfig {
+        WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: "worker".into(),
+            env_dir,
+            uv_cache_dir: None,
+            uv_python_dir: Some("uv-python".into()),
+            managed_python: true,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            llm_api_key: None,
+            step_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// A stand-in for `uv` that appends its arguments to `calls.txt` and then runs `body`.
+    fn fake_uv(dir: &Path, windows: &str, unix: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let _ = unix;
+            let path = dir.join("uv.cmd");
+            let log = dir.join("calls.txt");
+            std::fs::write(
+                &path,
+                format!(
+                    "@echo off\r\necho %*>>\"{}\"\r\n{windows}\r\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = windows;
+            let path = dir.join("uv.sh");
+            let log = dir.join("calls.txt");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho \"$@\" >> '{}'\n{unix}\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect()
+    }
+
+    fn make_env(env_dir: &Path) {
+        std::fs::create_dir_all(env_dir.join("Scripts")).unwrap();
+        std::fs::write(env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        std::fs::write(env_dir.join("Scripts").join("python.exe"), "x").unwrap();
+    }
+
+    #[test]
+    fn every_uv_command_follows_the_python_setting_and_run_never_syncs() {
+        for (managed, expected) in [(true, Some("1".to_string())), (false, None)] {
+            let mut cfg = python_cfg("env".into());
+            cfg.managed_python = managed;
+            let step = step_command(
+                None,
+                &cfg,
+                Path::new("m.json"),
+                Path::new("dir"),
+                &JobOptions::default(),
+                "asr",
+            );
+            let runs = [
+                ensure_models_command(&cfg, &["whisper-turbo"]),
+                model_status_command(&cfg),
+                step,
+            ];
+            for cmd in &runs {
+                assert!(cmd.get_args().any(|a| a == "--no-sync"));
+            }
+            for cmd in runs.into_iter().chain([ensure_environment_command(&cfg)]) {
+                assert_eq!(env_of(&cmd, "UV_MANAGED_PYTHON"), Some(expected.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_rebuild_is_not_ready_and_the_next_run_repairs_it() {
+        let dir = crate::test_util::TestDir::new("env-interrupted");
+        let mut cfg = python_cfg(dir.join("env"));
+        make_env(&cfg.env_dir);
+        // The interpreter is there, the sync itself stops.
+        cfg.uv = fake_uv(
+            &dir,
+            "if \"%1\"==\"python\" exit /b 0\r\nexit /b 2",
+            "case \"$*\" in python*) exit 0;; *) exit 2;; esac",
+        );
+        let never = AtomicBool::new(false);
+        assert!(ensure_environment_cancellable(&cfg, &never).is_err());
+        assert!(!environment::env_ready(&cfg.env_dir));
+
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        std::fs::remove_file(dir.join("calls.txt")).unwrap();
+        assert!(ensure_environment_cancellable(&cfg, &never).unwrap());
+        assert!(environment::env_ready(&cfg.env_dir));
+        // Not ready: synced at once, without asking first.
+        let repair = calls(&dir);
+        assert_eq!(repair.len(), 1, "{repair:?}");
+        assert!(!repair[0].contains("--check"));
+
+        // Ready and current: only the check, which changes nothing.
+        std::fs::remove_file(dir.join("calls.txt")).unwrap();
+        ensure_environment(&cfg).unwrap();
+        drop(require_current_environment(&cfg).unwrap());
+        assert!(calls(&dir).iter().all(|c| c.contains("--check")));
+    }
+
+    #[test]
+    fn a_file_in_use_is_retried_and_explained() {
+        let dir = crate::test_util::TestDir::new("env-in-use");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(
+            &dir,
+            "echo error: failed to remove directory x: denied. (os error 5) 1>&2\r\nexit /b 2",
+            "echo 'error: failed to remove directory x: denied. (os error 5)' >&2; exit 2",
+        );
+        let err = ensure_environment(&cfg).unwrap_err();
+        assert!(
+            err.message.starts_with(environment::IN_USE_MESSAGE),
+            "{}",
+            err.message
+        );
+        assert_eq!(calls(&dir).len(), 1 + IN_USE_BACKOFF.len());
+    }
+
+    #[test]
+    fn a_rebuild_waits_until_the_environment_is_free() {
+        let dir = crate::test_util::TestDir::new("env-wait");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        let running = environment::env_lock(&cfg.env_dir).try_shared().unwrap();
+        let worker = {
+            let cfg = cfg.clone();
+            std::thread::spawn(move || ensure_environment(&cfg))
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(calls(&dir).is_empty(), "synced under a running process");
+        drop(running);
+        worker.join().unwrap().unwrap();
+        assert_eq!(calls(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_step_waits_for_a_rebuild_and_can_be_cancelled_meanwhile() {
+        let dir = crate::test_util::TestDir::new("env-step");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        let sync = environment::env_lock(&cfg.env_dir).exclusive(None).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let step = {
+            let (cfg, cancel, root) = (cfg.clone(), cancel.clone(), dir.to_path_buf());
+            std::thread::spawn(move || {
+                run_step_cancellable(
+                    None,
+                    &cfg,
+                    &details(),
+                    &[],
+                    &root,
+                    &JobOptions::default(),
+                    "asr",
+                    Some(&cancel),
+                    |_| {},
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(calls(&dir).is_empty(), "started during a rebuild");
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!step.join().unwrap().unwrap());
+        assert!(calls(&dir).is_empty());
+        drop(sync);
+    }
+
+    /// A `uv` whose check reports an outdated environment and whose Python download fails.
+    fn offline_uv(dir: &Path) -> PathBuf {
+        fake_uv(
+            dir,
+            "if \"%1\"==\"python\" exit /b 2\r\necho %* | findstr /C:--check >nul && exit /b 1\r\nexit /b 0",
+            "case \"$*\" in python*) exit 2;; *--check*) exit 1;; esac",
+        )
+    }
+
+    #[test]
+    fn without_the_interpreter_a_ready_environment_stays_usable() {
+        let dir = crate::test_util::TestDir::new("env-offline");
+        let mut cfg = python_cfg(dir.join("env"));
+        make_env(&cfg.env_dir);
+        cfg.uv = offline_uv(&dir);
+        ensure_environment(&cfg).unwrap();
+        assert!(environment::env_ready(&cfg.env_dir));
+        let seen = calls(&dir);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].starts_with("python install --color never"));
+        // The next run tries again, and it stays reported as outdated.
+        ensure_environment(&cfg).unwrap();
+        assert_eq!(calls(&dir).len(), 4);
+        assert!(environment_outdated(&cfg));
+        assert!(require_current_environment(&cfg).is_err());
+    }
+
+    #[test]
+    fn the_check_never_downloads_and_a_replacement_is_outdated_despite_exit_0() {
+        let cfg = python_cfg("env".into());
+        assert_eq!(
+            env_of(&environment_check_command(&cfg), "UV_PYTHON_DOWNLOADS"),
+            Some(Some("never".to_string()))
+        );
+        assert_eq!(
+            env_of(&ensure_environment_command(&cfg), "UV_PYTHON_DOWNLOADS"),
+            Some(None)
+        );
+        // The output is matched as text: no inherited colour or offline switch.
+        let check = environment_check_command(&cfg);
+        assert!(check.get_args().any(|a| a == "never"));
+        for removed in ["FORCE_COLOR", "CLICOLOR_FORCE", "UV_OFFLINE"] {
+            assert_eq!(env_of(&check, removed), Some(None), "{removed}");
+        }
+        let dir = crate::test_util::TestDir::new("env-replace");
+        let mut cfg = python_cfg(dir.join("env"));
+        make_env(&cfg.env_dir);
+        cfg.uv = fake_uv(
+            &dir,
+            "echo Would replace project environment at: x 1>&2\r\nexit /b 0",
+            "echo 'Would replace project environment at: x' >&2",
+        );
+        assert!(environment_outdated(&cfg));
+    }
+
+    #[test]
+    fn a_status_probe_without_an_environment_does_not_run_uv() {
+        let dir = crate::test_util::TestDir::new("env-probe");
+        let mut cfg = python_cfg(dir.join("env"));
+        cfg.uv = fake_uv(&dir, "exit /b 0", "exit 0");
+        assert!(model_status(&cfg).is_err());
+        assert!(model_cache_status(&cfg).is_err());
+        assert!(require_current_environment(&cfg).is_err());
+        // Half built: the files are there, the marker too.
+        make_env(&cfg.env_dir);
+        environment::mark_sync_started(&cfg.env_dir);
+        assert!(model_status(&cfg).is_err());
+        assert!(calls(&dir).is_empty());
+        assert!(!dir.join("env").join("Lib").exists());
+
+        environment::mark_sync_finished(&cfg.env_dir);
+        model_status(&cfg).unwrap();
+        assert!(calls(&dir)[0].contains("--no-sync"));
+    }
+
+    #[test]
+    fn worker_commands_disable_python_bytecode_writes() {
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: "worker".into(),
+            env_dir: "env".into(),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            llm_api_key: None,
+            step_timeout: Duration::from_secs(10),
+        };
+        let has_no_bytecode = |cmd: &Command| {
+            cmd.get_envs().any(|(k, v)| {
+                k == std::ffi::OsStr::new("PYTHONDONTWRITEBYTECODE")
+                    && v == Some(std::ffi::OsStr::new("1"))
+            })
+        };
+        assert!(has_no_bytecode(&command_with(&cfg, None, &["run"])));
+        assert!(has_no_bytecode(&ensure_environment_command(&cfg)));
+    }
+
+    #[test]
+    fn worker_commands_disable_pyannote_telemetry() {
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: "worker".into(),
+            env_dir: "env".into(),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            llm_api_key: None,
+            step_timeout: Duration::from_secs(10),
+        };
+        let cmd = command_with(&cfg, None, &["run"]);
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("PYANNOTE_METRICS_ENABLED")
+                && v == Some(std::ffi::OsStr::new("0"))
+        }));
+        let step = step_command(
+            None,
+            &cfg,
+            Path::new("m.json"),
+            Path::new("dir"),
+            &JobOptions::default(),
+            "diarize",
+        );
+        assert!(step.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("PYANNOTE_METRICS_ENABLED")
+                && v == Some(std::ffi::OsStr::new("0"))
+        }));
+    }
+
+    #[test]
+    fn stderr_tail_summary_keeps_no_line_content() {
+        let lines = vec![
+            "transcript text that must not be logged".to_string(),
+            "Traceback (most recent call last):".to_string(),
+            "RuntimeError: secret words here".to_string(),
+        ];
+        let s = summarize_stderr_tail(&lines);
+        assert!(s.contains("stderr_lines=3"), "{s}");
+        assert!(s.contains("RuntimeError"), "{s}");
+        assert!(!s.contains("transcript"), "{s}");
+        assert!(!s.contains("secret"), "{s}");
+    }
+
+    /// A Python interpreter for the fake-worker tests. Without one the test is skipped
+    /// locally but fails when `CI` is set.
+    fn find_python() -> Option<&'static str> {
+        let found = find_python_inner();
+        assert!(
+            found.is_some() || std::env::var_os("CI").is_none(),
+            "no Python interpreter found, but CI is set"
+        );
+        found
+    }
+
+    fn find_python_inner() -> Option<&'static str> {
+        ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    fn piped_python(python: &str, script: &Path, arg: Option<&Path>) -> Command {
+        let mut c = Command::new(python);
+        c.arg(script);
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    #[test]
+    fn a_suspend_gap_resets_the_silence_clock() {
+        let t0 = Instant::now();
+        let gap = Duration::from_secs(30);
+        // Normal rounds keep the old time.
+        let near = t0 + Duration::from_millis(300);
+        assert_eq!(after_suspend_gap(t0, t0, near, gap), t0);
+        // A long gap between rounds (sleep) moves it to now.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(after_suspend_gap(t0, t0, later, gap), later);
+    }
+
+    #[test]
+    fn lines_that_are_not_utf8_do_not_end_the_reader() {
+        let data: &[u8] = b"first\r\nbad \xb1\xea line\nlast";
+        let lines: Vec<String> = read_lossy_lines(data).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first");
+        assert!(lines[1].starts_with("bad ") && lines[1].ends_with(" line"));
+        assert_eq!(lines[2], "last");
+    }
+
+    #[test]
+    fn output_in_a_legacy_code_page_does_not_hide_later_events() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-cp1250");
+        let script = dir.join("legacy.py");
+        std::fs::write(
+            &script,
+            "import json, sys\nsys.stderr.buffer.write(b'bad \\xb1\\xea\\n'); sys.stderr.flush()\nsys.stdout.buffer.write(b'junk \\xb1\\xea\\n')\nsys.stdout.flush()\nprint(json.dumps({'event': 'progress', 'step': 'diarize', 'fraction': 0.5, 'message': 'x'}), flush=True)\n",
+        )
+        .unwrap();
+        let mut seen = 0;
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(10)),
+            None,
+            |_| seen += 1,
+        )
+        .unwrap();
+        assert_eq!(out, ProcessOutcome::Done);
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn idle_watchdog_kills_a_silent_process() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-kill");
+        let script = dir.join("silent.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let started = Instant::now();
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(120),
+            Some(Duration::from_secs(1)),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(out, ProcessOutcome::Idle);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn idle_watchdog_does_not_fire_while_output_keeps_coming() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-chatty");
+        let script = dir.join("chatty.py");
+        std::fs::write(
+            &script,
+            "import sys, time\nfor i in range(8):\n    sys.stderr.write('tick\\n'); sys.stderr.flush()\n    time.sleep(0.4)\n",
+        )
+        .unwrap();
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(8)),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(out, ProcessOutcome::Done);
+    }
+
+    #[test]
+    fn idle_watchdog_does_not_fire_when_cancelled_or_paused() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-cancel");
+        let script = dir.join("silent.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            setter.store(true, Ordering::SeqCst);
+        });
+        let out = run_process_watched(
+            piped_python(python, &script, None),
+            Duration::from_secs(120),
+            Some(Duration::from_secs(10)),
+            Some(&cancel),
+            |_| {},
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(out, ProcessOutcome::Cancelled);
+    }
+
+    #[test]
+    fn a_hung_step_is_retried_once_with_a_status_message() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-retry");
+        let script = dir.join("flaky.py");
+        // The first run hangs; the second one (marker exists) finishes.
+        std::fs::write(
+            &script,
+            "import json, os, sys, time\nm = sys.argv[1]\nif not os.path.exists(m):\n    open(m, 'w').close()\n    time.sleep(60)\nprint(json.dumps({'event': 'done', 'step': 'diarize'}), flush=True)\n",
+        )
+        .unwrap();
+        let marker = dir.join("marker");
+        let mut messages = Vec::new();
+        let done = run_step_with_idle_retry(
+            || piped_python(python, &script, Some(&marker)),
+            "diarize",
+            Duration::from_secs(120),
+            Some(Duration::from_secs(3)),
+            None,
+            |ev| {
+                if let WorkerEvent::Progress { message, .. } = ev {
+                    messages.push(message.clone());
+                }
+            },
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("retrying"), "{messages:?}");
+    }
+
+    #[test]
+    fn a_step_that_hangs_twice_fails() {
+        let Some(python) = find_python() else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let dir = crate::test_util::TestDir::new("idle-twice");
+        let script = dir.join("silent.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let err = run_step_with_idle_retry(
+            || piped_python(python, &script, None),
+            "diarize",
+            Duration::from_secs(120),
+            Some(Duration::from_secs(1)),
+            None,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.message.starts_with(IDLE_ERROR_PREFIX), "{err}");
+    }
+
     #[test]
     fn hosts_are_read_from_urls() {
         let host = |u: &str| url_host(u);
@@ -1119,6 +2464,9 @@ mod tests {
             uv: "uv".into(),
             worker_dir: "worker".into(),
             env_dir: "env".into(),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
             models_dir: None,
             llama_server: None,
             hf_token: Some("hf_SECRETTOKEN".into()),
@@ -1156,6 +2504,57 @@ mod tests {
     fn language_model_stages_map_to_worker_steps() {
         assert_eq!(step_name(Stage::Extract), Some("extract"));
         assert_eq!(step_name(Stage::Reduce), Some("reduce"));
+    }
+
+    #[test]
+    fn hf_token_is_passed_only_to_model_downloads() {
+        use std::ffi::OsStr;
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            worker_dir: "worker".into(),
+            env_dir: "env".into(),
+            models_dir: None,
+            llama_server: None,
+            hf_token: Some("hf_SECRETTOKEN".into()),
+            step_timeout: Duration::from_secs(1),
+            llm_api_key: None,
+        };
+        let env_of = |cmd: &Command, key: &str| -> Option<Option<String>> {
+            cmd.get_envs()
+                .find(|(k, _)| *k == OsStr::new(key))
+                .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+
+        let models_cmd = ensure_models_command(&cfg, &["diarization"]);
+        assert_eq!(
+            env_of(&models_cmd, "HF_TOKEN"),
+            Some(Some("hf_SECRETTOKEN".to_string()))
+        );
+
+        let opts = JobOptions::default();
+        for step in ["asr", "diarize", "vision", "extract", "reduce"] {
+            let cmd = step_command(
+                None,
+                &cfg,
+                Path::new("m.json"),
+                Path::new("dir"),
+                &opts,
+                step,
+            );
+            assert_eq!(
+                env_of(&cmd, "HF_TOKEN"),
+                Some(None),
+                "step {step} must strip HF_TOKEN"
+            );
+            assert_eq!(
+                env_of(&cmd, "HUGGING_FACE_HUB_TOKEN"),
+                Some(None),
+                "step {step} must strip HUGGING_FACE_HUB_TOKEN"
+            );
+        }
     }
 
     #[test]
@@ -1220,5 +2619,193 @@ mod tests {
         assert_eq!(d.tracks.len(), 1);
         assert_eq!(d.segments.len(), 2);
         assert_eq!(d.screenshots.len(), 2);
+    }
+
+    #[test]
+    fn uv_cache_dir_is_passed_to_uv_commands() {
+        use std::ffi::OsStr;
+        let cache = PathBuf::from("C:/Users/test/AppData/Local/BlahBlahBot/uv-cache");
+        let cfg = WorkerConfig {
+            uv: "C:/app/bin/uv.exe".into(),
+            worker_dir: "C:/app/worker".into(),
+            env_dir: "C:/Users/test/AppData/Local/BlahBlahBot/worker-venv".into(),
+            uv_cache_dir: Some(cache.clone()),
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            step_timeout: Duration::from_secs(1),
+            llm_api_key: None,
+        };
+        let env_of = |cmd: &Command, key: &str| -> Option<Option<String>> {
+            cmd.get_envs()
+                .find(|(k, _)| *k == OsStr::new(key))
+                .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+        let expected = Some(Some(cache.to_string_lossy().into_owned()));
+
+        let sync_cmd = ensure_environment_command(&cfg);
+        assert_eq!(env_of(&sync_cmd, "UV_CACHE_DIR"), expected);
+
+        let models_cmd = ensure_models_command(&cfg, &["whisper-turbo"]);
+        assert_eq!(env_of(&models_cmd, "UV_CACHE_DIR"), expected);
+
+        let step_cmd = step_command(
+            None,
+            &cfg,
+            Path::new("m.json"),
+            Path::new("dir"),
+            &JobOptions::default(),
+            "asr",
+        );
+        assert_eq!(env_of(&step_cmd, "UV_CACHE_DIR"), expected);
+
+        // The managed CPython folder reaches every uv command (sync and run).
+        let mut cfg = cfg.clone();
+        let py = PathBuf::from("C:/Users/test/AppData/Local/BlahBlahBot/uv-python");
+        cfg.uv_python_dir = Some(py.clone());
+        let expected_py = Some(Some(py.to_string_lossy().into_owned()));
+        assert_eq!(
+            env_of(&ensure_environment_command(&cfg), "UV_PYTHON_INSTALL_DIR"),
+            expected_py
+        );
+        assert_eq!(
+            env_of(
+                &ensure_models_command(&cfg, &["whisper-turbo"]),
+                "UV_PYTHON_INSTALL_DIR"
+            ),
+            expected_py
+        );
+    }
+
+    #[test]
+    fn parses_model_states_and_falls_back_to_cached_booleans() {
+        let ev = parse_event(
+            r#"{"event":"models","cached":{"whisper-turbo":true,"vision":false,"diarization":false},"states":{"whisper-turbo":"ready","vision":"older","diarization":"missing"}}"#,
+        )
+        .unwrap();
+        let WorkerEvent::Models { cached, states } = ev else {
+            panic!("expected models event");
+        };
+        let parsed: std::collections::HashMap<_, _> =
+            parse_model_states(&cached, &states).into_iter().collect();
+        assert_eq!(parsed.get("whisper-turbo"), Some(&ModelCacheState::Ready));
+        assert_eq!(parsed.get("vision"), Some(&ModelCacheState::Older));
+        assert_eq!(parsed.get("diarization"), Some(&ModelCacheState::Missing));
+
+        let legacy =
+            parse_event(r#"{"event":"models","cached":{"whisper-turbo":true,"vision":false}}"#)
+                .unwrap();
+        let WorkerEvent::Models { cached, states } = legacy else {
+            panic!("expected legacy models event");
+        };
+        let fallback: std::collections::HashMap<_, _> =
+            parse_model_states(&cached, &states).into_iter().collect();
+        assert_eq!(fallback.get("whisper-turbo"), Some(&ModelCacheState::Ready));
+        assert_eq!(fallback.get("vision"), Some(&ModelCacheState::Missing));
+    }
+
+    #[test]
+    fn run_ingest_cancellable_stops_worker_promptly_and_handles_corrupt_media_gracefully() {
+        let dir = crate::test_util::TestDir::new("ingest-cancel");
+        let synthetic_media = dir.join("sample.mkv");
+        std::fs::write(&synthetic_media, b"synthetic-mkv-bytes").unwrap();
+        let meeting_dir = dir.join("m-cancel");
+        std::fs::create_dir_all(&meeting_dir).unwrap();
+
+        let Some(python) = ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+
+        // 1) Cancellable slow ingest stops promptly and returns Ok(None).
+        let slow_script = dir.join("slow_ingest.py");
+        std::fs::write(
+            &slow_script,
+            "import json, sys, time\n\
+             print(json.dumps({'event': 'progress', 'step': 'ingest', 'fraction': 0.25, 'message': 'decoding audio'}), flush=True)\n\
+             time.sleep(30)\n",
+        )
+        .unwrap();
+
+        let cfg = WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: dir.to_path_buf(),
+            env_dir: dir.join("env"),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            hf_token: None,
+            step_timeout: Duration::from_secs(60),
+            llm_api_key: None,
+        };
+        let req = IngestRequest {
+            meeting_id: "m-cancel".into(),
+            input_path: synthetic_media.clone(),
+            meeting_dir: meeting_dir.clone(),
+            mode: IngestMode::AudioAndSlides,
+        };
+        let launcher = Launcher {
+            program: python.into(),
+            args: vec![slow_script.into()],
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_on_progress = cancel.clone();
+        let started = Instant::now();
+        let mut saw_progress = false;
+        let res = run_ingest_cancellable(Some(&launcher), &cfg, &req, Some(&cancel), |ev| {
+            if matches!(ev, WorkerEvent::Progress { .. }) {
+                saw_progress = true;
+                cancel_on_progress.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        assert!(
+            saw_progress,
+            "expected at least one progress event before cancel"
+        );
+        assert!(res.is_none(), "expected Ok(None) on cancellation");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancellation took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2) Corrupt media returns a graceful RunError without panicking.
+        let err_script = dir.join("err_ingest.py");
+        std::fs::write(
+            &err_script,
+            "import json, sys\n\
+             print(json.dumps({'event': 'error', 'step': 'ingest', 'message': 'ValueError: corrupt mkv container'}), flush=True)\n\
+             sys.exit(1)\n",
+        )
+        .unwrap();
+        let err_launcher = Launcher {
+            program: python.into(),
+            args: vec![err_script.into()],
+        };
+        let err = run_ingest_cancellable(
+            Some(&err_launcher),
+            &cfg,
+            &req,
+            Some(&AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("corrupt mkv container"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

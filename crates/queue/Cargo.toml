@@ -18,6 +18,9 @@ nvml-wrapper = "0.13"
 tracing.workspace = true
 sha2 = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_JobObjects", "Win32_Security"] }
+
 [dev-dependencies]
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"

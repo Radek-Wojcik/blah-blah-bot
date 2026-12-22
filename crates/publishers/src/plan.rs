@@ -23,19 +23,21 @@ use std::collections::BTreeMap;
 
 use cycle_store::topics::TopicsMerge;
 use cycle_store::{
-    Cycle, Decision, Draft, ItemType, ProposedStatus, PublishMode, Topic, TopicStatus,
+    Cycle, Decision, DiscordMode, Draft, ItemType, ProposedStatus, PublishMode, Topic, TopicStatus,
 };
 use serde::{Deserialize, Serialize};
-use store::{NewOp, OpState, OutboxKind, OutboxOp, OutboxTarget};
+use store::{ExternalRef, NewOp, OpState, OutboxKind, OutboxOp, OutboxTarget, RefTarget};
 
 use crate::gate::{self, RepoVisibility};
 use crate::github::RepoRef;
-use crate::rules::{PublishTarget, TargetRules, Trigger};
+use crate::rules::{GlobalPublishRules, PublishTarget, TargetRules, Trigger};
 
 /// `op_key` of the commit.
 pub const COMMIT_KEY: &str = "commit";
 /// `op_key` of the Discord post.
 pub const DISCORD_KEY: &str = "discord";
+/// `ref_key` of the Discord post in `external_refs`.
+pub const DISCORD_POST_REF_KEY: &str = "post";
 
 pub fn issue_key(item_id: &str) -> String {
     format!("issue:{item_id}")
@@ -43,6 +45,16 @@ pub fn issue_key(item_id: &str) -> String {
 
 pub fn status_key(proposal_id: &str) -> String {
     format!("status:{proposal_id}")
+}
+
+/// `op_key` of exporting one task to Notion.
+pub fn notion_key(item_id: &str) -> String {
+    format!("notion:{item_id}")
+}
+
+/// `ref_key` of one task in `external_refs` for Notion.
+pub fn notion_ref_key(item_id: &str) -> String {
+    format!("task:{item_id}")
 }
 
 // ----- payloads -----------------------------------------------------------------------------
@@ -83,8 +95,11 @@ pub struct IssuePayload {
     pub date: String,
     pub item_id: String,
     pub title: String,
-    /// The GitHub login of the assignee.
+    /// Primary GitHub login of the assignee (backward compatible).
     pub assignee: Option<String>,
+    /// All mapped GitHub logins when multiple assignees or "everyone" are set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignees: Vec<String>,
     pub due: Option<String>,
     pub time_ms: Option<u64>,
     /// Only a quote that was found in the transcript.
@@ -107,16 +122,65 @@ pub struct StatusPayload {
     pub anchor: Option<String>,
 }
 
+/// Bot settings stored in [`DiscordPayload`] when the cycle posts through a bot. Never holds
+/// a secret: `token` is a `cred:` reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordBotPayload {
+    /// The `cred:` reference of the bot token, never the token.
+    pub token: String,
+    pub guild: String,
+    pub channel: String,
+    pub thread: bool,
+    pub edit_on_correction: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordPayload {
     pub cycle: String,
     pub date: String,
     pub snapshot: String,
-    /// The `cred:` reference of the webhook, not the webhook.
+    /// The `cred:` reference of the webhook (empty in bot mode), not the webhook.
+    #[serde(default)]
     pub reference: String,
+    /// Present when posting through a Discord bot instead of a webhook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<DiscordBotPayload>,
     pub template: Option<String>,
     /// Screenshots of the snapshot (`img/...`).
     pub files: Vec<String>,
+}
+
+/// Frozen task fields exported to Notion. Never holds a secret: `token_ref` is a `cred:`
+/// reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotionPayload {
+    pub cycle: String,
+    pub cycle_name: String,
+    pub date: String,
+    pub item_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignee_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assign_everyone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<u64>,
+    /// Only a quote that was found in the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    /// The `cred:` reference of the Notion integration token, never the token.
+    pub token_ref: String,
+    pub database: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
 }
 
 // ----- input and output ---------------------------------------------------------------------
@@ -156,8 +220,16 @@ pub struct PlanInput<'a> {
     /// The topics of the cycle as they are in this clone.
     pub local_topics: &'a [Topic],
     pub repo: &'a RepoFacts,
+    /// The global rules of the preferences, which a target without its own rule follows.
+    pub global_rules: GlobalPublishRules,
     /// A webhook is stored under the cycle's Discord reference.
     pub discord_webhook_set: bool,
+    /// A bot token is stored under the cycle's Discord bot reference.
+    pub discord_bot_token_set: bool,
+    /// A Notion integration token is stored under the cycle's Notion reference.
+    pub notion_token_set: bool,
+    /// External references already stored for this meeting (existing Notion pages, Discord post).
+    pub existing_refs: &'a [ExternalRef],
     /// Anchor in the published transcript, by item id and by proposal id.
     pub anchors: &'a BTreeMap<String, String>,
     pub snapshot: &'a SnapshotRef,
@@ -166,6 +238,11 @@ pub struct PlanInput<'a> {
     pub trigger: Trigger,
     /// The targets the user asked for (an explicit publication).
     pub targets: &'a [PublishTarget],
+    /// Whether all speakers of the meeting are confirmed (manually or at >= threshold).
+    pub speakers_confirmed: bool,
+    /// Ids of the task items of this meeting that the user already ticked as done in the
+    /// application before publishing: no GitHub issue is created for them.
+    pub locally_done: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -175,6 +252,16 @@ pub struct PlannedIssue {
     pub title: String,
     pub assignee: Option<String>,
     pub due: Option<String>,
+}
+
+/// One task that exporting to Notion creates a page for, or updates when it is already there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedNotionPage {
+    pub item_id: String,
+    pub title: String,
+    /// The page of an earlier export, when there is one.
+    pub existing_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -301,6 +388,12 @@ pub struct PlanSummary {
     /// falls back to `topics_added` and `topics_set`).
     pub topics: Option<TopicsPlan>,
     pub discord: bool,
+    /// How the message is sent (`webhook` or `bot`); `None` when Discord is not part of the plan.
+    pub discord_mode: Option<&'static str>,
+    /// Bot mode: the rest of the message goes into a thread under the summary.
+    pub discord_thread: bool,
+    /// The tasks exported to Notion, one page each.
+    pub notion: Vec<PlannedNotionPage>,
     /// Status changes that were not approved: they are not written back.
     pub proposals_pending: usize,
 }
@@ -311,22 +404,28 @@ pub struct PlanSummary {
 pub enum Block {
     /// The repository is public or its visibility is unknown, and not confirmed.
     PublicRepoUnconfirmed { visibility: String },
-    /// A Discord post was asked for and no webhook is stored for the reference.
-    DiscordWebhookMissing,
+    /// A Discord bot post or edit was asked for and no bot token is stored for the reference.
+    DiscordBotTokenMissing,
+    /// A Notion export was asked for and no integration token is stored for the reference.
+    NotionTokenMissing,
     /// Nothing is left to publish.
     NothingToPublish,
     /// A correction needs the meeting in the repository, and it is not there (its commit has
     /// not been queued, or it was cancelled).
     MeetingNotInRepository,
+    /// Automatic publishing is waiting because some speakers of the meeting are not confirmed.
+    SpeakersUnconfirmed,
 }
 
 impl Block {
     pub fn code(&self) -> &'static str {
         match self {
             Self::PublicRepoUnconfirmed { .. } => gate::PUBLIC_REPO_CODE,
-            Self::DiscordWebhookMissing => "discord_webhook_missing",
+            Self::DiscordBotTokenMissing => "discord_bot_token_missing",
+            Self::NotionTokenMissing => "notion_token_missing",
             Self::NothingToPublish => "nothing_to_publish",
             Self::MeetingNotInRepository => "not_in_repository",
+            Self::SpeakersUnconfirmed => "speakers_unconfirmed",
         }
     }
 
@@ -335,15 +434,23 @@ impl Block {
             Self::PublicRepoUnconfirmed { visibility } => format!(
                 "the repository is {visibility}, so what is published is visible to everybody: confirm publishing to it first"
             ),
-            Self::DiscordWebhookMissing => {
-                "no Discord webhook is stored for this cycle: add it in the publishing settings"
+            Self::DiscordBotTokenMissing => {
+                "no Discord bot token is stored for this project: add it in the publishing settings"
+                    .into()
+            }
+            Self::NotionTokenMissing => {
+                "no Notion token is stored for this project: add it in the publishing settings"
                     .into()
             }
             Self::NothingToPublish => {
-                "there is nothing to publish with the rules of this cycle".into()
+                "there is nothing to publish with the rules of this project".into()
             }
             Self::MeetingNotInRepository => {
                 "the meeting is not in the repository: publish it to GitHub first, then its corrections can follow"
+                    .into()
+            }
+            Self::SpeakersUnconfirmed => {
+                "some speakers are not confirmed: confirm speakers before automatic publishing can proceed"
                     .into()
             }
         }
@@ -377,6 +484,148 @@ impl PublishPlan {
 
 // ----- building -----------------------------------------------------------------------------
 
+/// The spoken assignee outside the project people, trimmed; `None` when it is blank.
+pub(crate) fn outside_assignee(item: &cycle_store::Item) -> Option<String> {
+    item.assignee_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
+/// The payload of the GitHub issue of one task. Shared by publishing and by meeting updates, so
+/// assignee rules and titles cannot drift apart. `verb` ("created" or "updated") only words the
+/// note about an assignee outside the project people.
+pub(crate) fn issue_payload(
+    cycle: &Cycle,
+    draft: &Draft,
+    item: &cycle_store::Item,
+    anchor: Option<String>,
+    verb: &str,
+    notes: &mut Vec<String>,
+) -> IssuePayload {
+    let mut github_logins: Vec<String> = Vec::new();
+    if item.assign_everyone {
+        for p in &cycle.participants {
+            if let Some(gh) = p.github.as_ref() {
+                if !github_logins.contains(gh) {
+                    github_logins.push(gh.clone());
+                }
+            }
+        }
+    } else {
+        for id in item.effective_assignees() {
+            if let Some(gh) = cycle.participant(id).and_then(|p| p.github.as_ref()) {
+                if !github_logins.contains(gh) {
+                    github_logins.push(gh.clone());
+                }
+            }
+        }
+    }
+    let assignee = github_logins.first().cloned();
+    let assignees = if github_logins.len() > 1 {
+        github_logins
+    } else {
+        Vec::new()
+    };
+    let outside = if item.assign_everyone {
+        None
+    } else {
+        outside_assignee(item)
+    };
+    if let Some(name) = outside.as_deref() {
+        if assignee.is_none() {
+            notes.push(format!(
+                "task {} is assigned to \"{name}\" (not in project people): the GitHub issue will be {verb} unassigned",
+                item.id
+            ));
+        }
+    }
+    // GitHub can only assign real accounts, so a person outside the project people
+    // is named in the issue title (mentions are defused when the issue is written).
+    let title = match outside.as_deref() {
+        Some(name) => format!("{} (@{name})", item.text),
+        None => item.text.clone(),
+    };
+    let source = item.source.as_ref();
+    IssuePayload {
+        cycle: cycle.id.clone(),
+        date: draft.date.clone(),
+        item_id: item.id.clone(),
+        title,
+        assignee,
+        assignees,
+        due: item.due.clone(),
+        time_ms: source.map(|s| s.t_start_ms),
+        quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
+        anchor,
+    }
+}
+
+/// The payload of the Notion page of one task. Shared by publishing, the re-export and meeting
+/// updates.
+pub(crate) fn notion_payload(
+    cycle: &Cycle,
+    draft: &Draft,
+    item: &cycle_store::Item,
+    target: &cycle_store::NotionTarget,
+    anchor: Option<String>,
+) -> NotionPayload {
+    let (assignee_id, assignee_name, assignee_names) = if item.assign_everyone {
+        (
+            None,
+            Some("Everyone".to_string()),
+            vec!["Everyone".to_string()],
+        )
+    } else {
+        let ids = item.effective_assignees();
+        let outside = outside_assignee(item);
+        if ids.is_empty() {
+            let names: Vec<String> = outside.into_iter().collect();
+            let combined = (!names.is_empty()).then(|| names.join(", "));
+            (None, combined, names)
+        } else {
+            let resolved: Vec<(&str, String)> = ids
+                .iter()
+                .filter_map(|id| {
+                    cycle
+                        .participant(id)
+                        .map(|p| (p.id.as_str(), p.name.clone()))
+                })
+                .collect();
+            let primary_id = resolved.first().map(|(id, _)| (*id).to_string());
+            let mut names: Vec<String> = resolved.into_iter().map(|(_, name)| name).collect();
+            // A person outside the project people stays next to the participants.
+            if let Some(name) = outside {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+            let combined_name = (!names.is_empty()).then(|| names.join(", "));
+            (primary_id, combined_name, names)
+        }
+    };
+    let source = item.source.as_ref();
+    NotionPayload {
+        cycle: cycle.id.clone(),
+        cycle_name: cycle.name.clone(),
+        date: draft.date.clone(),
+        item_id: item.id.clone(),
+        title: item.text.clone(),
+        assignee_id,
+        assignee_name,
+        assignee_names,
+        assign_everyone: item.assign_everyone,
+        due: item.due.clone(),
+        time_ms: source.map(|s| s.t_start_ms),
+        quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
+        anchor,
+        token_ref: target.token.clone(),
+        database: target.database.clone(),
+        data_source: target.data_source.clone(),
+    }
+}
+
 fn normalized(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -397,8 +646,29 @@ fn is_live(op: &OutboxOp) -> bool {
     op.state != OpState::Cancelled
 }
 
+/// A finished commit that stayed on this computer (`pushed: false`): it sent nothing anywhere.
+pub fn is_unpushed_local_commit(op: &OutboxOp) -> bool {
+    op.state == OpState::Done
+        && matches!(
+            op.kind,
+            OutboxKind::CommitMeeting | OutboxKind::CommitCorrection
+        )
+        && op
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+            .and_then(|v| v.get("pushed").and_then(serde_json::Value::as_bool))
+            == Some(false)
+}
+
 pub fn build(input: &PlanInput<'_>) -> PublishPlan {
-    let rules = TargetRules::of(input.cycle);
+    let github_configured = input.repo.has_remote || input.repo.github.is_some();
+    let rules = TargetRules::for_repo(
+        input.cycle,
+        &input.global_rules,
+        github_configured,
+        input.discord_webhook_set,
+    );
     let mut plan = PublishPlan {
         rules,
         ops: Vec::new(),
@@ -415,8 +685,17 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
         for t in input.targets {
             if !rules.allows(*t, Trigger::Explicit) {
                 plan.notes.push(match rules.mode(*t) {
-                    None => format!("this cycle has no {} target", t.as_str()),
-                    Some(_) => format!("{} is off in cycle.yaml and was left out", t.as_str()),
+                    None => format!("this project has no {} target", t.as_str()),
+                    Some(_) if !rules.is_configured(*t) => match t {
+                        PublishTarget::Github => "connect a GitHub repository first".into(),
+                        PublishTarget::Discord => {
+                            "configure a Discord webhook or bot channel first".into()
+                        }
+                        PublishTarget::Notion => "configure a Notion database first".into(),
+                    },
+                    Some(_) => {
+                        format!("{} is off in project settings and was left out", t.as_str())
+                    }
                 });
             }
         }
@@ -424,10 +703,12 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
     let draft = input.draft;
     let date = draft.date.clone();
     let cycle_id = input.cycle.id.clone();
-    let live_commit = input
-        .existing
-        .iter()
-        .any(|o| o.op_key == COMMIT_KEY && is_live(o));
+    let live_commit = input.existing.iter().any(|o| {
+        o.op_key == COMMIT_KEY
+                && is_live(o)
+                // A commit that only stayed local is queued again once a remote exists.
+                && !(input.repo.has_remote && is_unpushed_local_commit(o))
+    });
     let anchor = |id: &str| input.anchors.get(id).cloned();
 
     plan.summary.proposals_pending = draft
@@ -507,27 +788,34 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                     .into(),
             );
         } else {
+            let skipped = draft
+                .items
+                .iter()
+                .filter(|i| i.item_type == ItemType::Task && input.locally_done.contains(&i.id))
+                .count();
+            if skipped > 0 {
+                plan.notes.push(format!(
+                    "{skipped} done {} will not get a GitHub issue (marked done in the app before publishing)",
+                    if skipped == 1 { "task" } else { "tasks" }
+                ));
+            }
             for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
-                let assignee = item
-                    .assignee
-                    .as_deref()
-                    .and_then(|id| input.cycle.participant(id))
-                    .and_then(|p| p.github.clone());
-                let source = item.source.as_ref();
-                let payload = IssuePayload {
-                    cycle: cycle_id.clone(),
-                    date: date.clone(),
-                    item_id: item.id.clone(),
-                    title: item.text.clone(),
-                    assignee: assignee.clone(),
-                    due: item.due.clone(),
-                    time_ms: source.map(|s| s.t_start_ms),
-                    quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
-                    anchor: anchor(&item.id),
-                };
+                if input.locally_done.contains(&item.id) {
+                    continue;
+                }
+                let payload = issue_payload(
+                    input.cycle,
+                    draft,
+                    item,
+                    anchor(&item.id),
+                    "created",
+                    &mut plan.notes,
+                );
+                let title = payload.title.clone();
+                let assignee = payload.assignee.clone();
                 plan.summary.issues.push(PlannedIssue {
                     item_id: item.id.clone(),
-                    title: item.text.clone(),
+                    title,
                     assignee,
                     due: item.due.clone(),
                 });
@@ -582,10 +870,58 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
         }
     }
 
+    // ----- the Notion task export
+    if wants(PublishTarget::Notion) {
+        match input.cycle.targets.notion.as_ref() {
+            Some(target) if input.notion_token_set => {
+                let mut exported = 0usize;
+                for item in draft.items.iter().filter(|i| i.item_type == ItemType::Task) {
+                    let ref_key = notion_ref_key(&item.id);
+                    let existing_url = input
+                        .existing_refs
+                        .iter()
+                        .find(|r| r.target == RefTarget::Notion && r.ref_key == ref_key)
+                        .and_then(|r| r.url.clone());
+                    let payload =
+                        notion_payload(input.cycle, draft, item, target, anchor(&item.id));
+                    plan.summary.notion.push(PlannedNotionPage {
+                        item_id: item.id.clone(),
+                        title: item.text.clone(),
+                        existing_url,
+                    });
+                    plan.ops.push(NewOp {
+                        meeting_id: input.meeting_id.to_string(),
+                        target: OutboxTarget::Notion,
+                        kind: OutboxKind::ExportNotion,
+                        op_key: notion_key(&item.id),
+                        payload: to_json(&payload),
+                        after_op_key: after_commit.clone(),
+                    });
+                    exported += 1;
+                }
+                if exported == 0 {
+                    plan.notes
+                        .push("there are no tasks in the draft to export to Notion".into());
+                }
+            }
+            Some(_) if explicit => plan.blocks.push(Block::NotionTokenMissing),
+            Some(_) => plan
+                .notes
+                .push("no Notion token is stored: tasks are not exported to Notion".into()),
+            None => {}
+        }
+    }
+
     // ----- the Discord post
     if wants(PublishTarget::Discord) {
-        match input.cycle.targets.discord.as_ref() {
-            Some(target) if input.discord_webhook_set => {
+        let mode = input
+            .cycle
+            .targets
+            .discord
+            .as_ref()
+            .and_then(|t| t.mode().map(|m| (t, m)));
+        match mode {
+            Some((target, DiscordMode::Webhook(webhook_ref))) if input.discord_webhook_set => {
                 if !github && !live_commit && rules.github != PublishMode::Off {
                     plan.notes.push(
                         "the report is not published yet: the link in the message points to report.md"
@@ -593,6 +929,8 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                     );
                 }
                 plan.summary.discord = true;
+                plan.summary.discord_mode = Some("webhook");
+                plan.summary.discord_thread = false;
                 let files = input
                     .snapshot
                     .files
@@ -609,17 +947,62 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                         cycle: cycle_id,
                         date,
                         snapshot: input.snapshot.dir.clone(),
-                        reference: target.webhook.clone(),
+                        reference: webhook_ref.to_string(),
+                        bot: None,
                         template: target.template.clone(),
                         files,
                     }),
                     after_op_key: after_commit,
                 });
             }
-            Some(_) if explicit => plan.blocks.push(Block::DiscordWebhookMissing),
-            Some(_) => plan
+            // A webhook without a stored secret is an unconfigured target: `wants` is false.
+            Some((_, DiscordMode::Webhook(_))) => {}
+            Some((target, DiscordMode::Bot(bot))) if input.discord_bot_token_set => {
+                if !github && !live_commit && rules.github != PublishMode::Off {
+                    plan.notes.push(
+                        "the report is not published yet: the link in the message points to report.md"
+                            .into(),
+                    );
+                }
+                plan.summary.discord = true;
+                plan.summary.discord_mode = Some("bot");
+                plan.summary.discord_thread = bot.thread;
+                let files = input
+                    .snapshot
+                    .files
+                    .iter()
+                    .filter(|f| f.starts_with("img/"))
+                    .cloned()
+                    .collect();
+                plan.ops.push(NewOp {
+                    meeting_id: input.meeting_id.to_string(),
+                    target: OutboxTarget::Discord,
+                    kind: OutboxKind::PostDiscord,
+                    op_key: DISCORD_KEY.to_string(),
+                    payload: to_json(&DiscordPayload {
+                        cycle: cycle_id,
+                        date,
+                        snapshot: input.snapshot.dir.clone(),
+                        reference: String::new(),
+                        bot: Some(DiscordBotPayload {
+                            token: bot.token.clone(),
+                            guild: bot.guild.clone(),
+                            channel: bot.channel.clone(),
+                            thread: bot.thread,
+                            edit_on_correction: bot.edit_on_correction,
+                        }),
+                        template: target.template.clone(),
+                        files,
+                    }),
+                    after_op_key: after_commit,
+                });
+            }
+            Some((_, DiscordMode::Bot(_))) if explicit => {
+                plan.blocks.push(Block::DiscordBotTokenMissing);
+            }
+            Some((_, DiscordMode::Bot(_))) => plan
                 .notes
-                .push("no Discord webhook is stored: the message is not posted".into()),
+                .push("no Discord bot token is stored: the message is not posted".into()),
             None => {}
         }
     }
@@ -635,6 +1018,9 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 visibility: e.visibility.as_str().to_string(),
             });
         }
+    }
+    if !input.speakers_confirmed && !explicit && !plan.ops.is_empty() {
+        plan.blocks.push(Block::SpeakersUnconfirmed);
     }
     if plan.ops.is_empty() && explicit && plan.blocks.is_empty() {
         plan.blocks.push(Block::NothingToPublish);

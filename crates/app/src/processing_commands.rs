@@ -7,7 +7,7 @@ use queue::worker::JobOptions;
 use serde::{Deserialize, Serialize};
 use store::LlmKind;
 use tauri::ipc::Response;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::ipc::{IpcError, IpcResult};
 use crate::llm::{self, CloudPreview};
@@ -74,6 +74,8 @@ pub struct TranscriptData {
     pub speakers: Vec<TranscriptSpeakerDto>,
     pub segments: Vec<TranscriptSegmentDto>,
     pub screenshots: Vec<ScreenshotDescriptionDto>,
+    #[serde(default)]
+    pub continuations: Vec<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,15 +100,24 @@ fn transcript_error(e: TranscriptError) -> IpcError {
     }
 }
 
+/// Async: the readiness check asks the worker which models are cached (a process). A missing
+/// piece of the setup is refused with a `setup_*` code (see `crate::setup`) and a message that
+/// says how to fix it, instead of failing deep inside the worker.
 #[tauri::command]
-pub fn process_meeting(
+pub async fn process_meeting(
     state: State<'_, AppState>,
     id: String,
     options: Option<ProcessOptions>,
 ) -> IpcResult<()> {
-    // A published meeting keeps the draft that was published: running the pipeline again
-    // would replace it.
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &id))?;
+    // A published meeting keeps the draft that was published unless a continuation recording
+    // was appended (`needs_reprocess`), in which case reprocessing is allowed and unlocks it.
+    state.with_store_ipc(|s| {
+        if s.meeting_needs_reprocess(&id).unwrap_or(false) {
+            Ok(())
+        } else {
+            crate::draft_commands::ensure_draft_unlocked(s, &id)
+        }
+    })?;
     let mut job = JobOptions::default();
     let mut requested = None;
     if let Some(o) = options {
@@ -130,6 +141,7 @@ pub fn process_meeting(
     state.with_store_ipc(|s| {
         processing::apply_project_prefs_to_job_options(s, &id, &settings, &mut job)
     })?;
+    crate::setup_commands::ensure_ready(&state, &id, &job)?;
     state.processing().process(&id, job)
 }
 
@@ -148,7 +160,13 @@ pub fn set_queue_gpu_override(
 
 #[tauri::command]
 pub fn force_process(state: State<'_, AppState>, meeting_id: String) -> IpcResult<JobView> {
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &meeting_id))?;
+    state.with_store_ipc(|s| {
+        if s.meeting_needs_reprocess(&meeting_id).unwrap_or(false) {
+            Ok(())
+        } else {
+            crate::draft_commands::ensure_draft_unlocked(s, &meeting_id)
+        }
+    })?;
     state.processing().force_process(&meeting_id)
 }
 
@@ -165,14 +183,53 @@ pub fn schedule_job(
 }
 
 #[tauri::command]
-pub fn retry_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &id))?;
-    state.processing().retry(&id)
+pub async fn retry_job(app: AppHandle, id: String) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let id_for_ready = id.clone();
+        state.processing().retry_with(
+            &id,
+            |name| secrets::get(name).is_some(),
+            |job| crate::setup_commands::ensure_ready(state.inner(), &id_for_ready, job),
+        )
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]
-pub fn cancel_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
-    state.processing().cancel(&id)
+pub async fn cancel_job(app: AppHandle, id: String) -> IpcResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.processing().cancel(&id)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+#[tauri::command]
+pub async fn pause_job(app: AppHandle, id: String) -> IpcResult<JobView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.processing().pause(&id)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+#[tauri::command]
+pub async fn resume_job(app: AppHandle, id: String) -> IpcResult<JobView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.processing().resume(&id)
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
+}
+
+#[tauri::command]
+pub fn dismiss_job(state: State<'_, AppState>, id: String) -> IpcResult<()> {
+    state.processing().dismiss(&id)
 }
 
 #[tauri::command]
@@ -181,12 +238,8 @@ pub fn get_transcript(state: State<'_, AppState>, id: String) -> IpcResult<Trans
     let files = TranscriptFiles::new(&dir);
     let mut view = files.view().map_err(transcript_error)?;
     // Names the user (or an automatic match) gave to voices replace the generic labels.
-    let (voices, participants) = state.with_store(|s| {
-        Ok((
-            s.list_meeting_voices(&id)?,
-            queue::voices::participants_for_meeting(s, &id)?,
-        ))
-    })?;
+    let (voices, participants) =
+        state.with_store(|s| Ok((s.list_meeting_voices(&id)?, s.list_participants()?)))?;
     let names = queue::voices::speaker_names(&voices, &participants);
     queue::voices::apply_names(&mut view, &voices, &names);
     let screenshots = std::fs::read(dir.join("work").join("descriptions.json"))
@@ -232,6 +285,7 @@ pub fn get_transcript(state: State<'_, AppState>, id: String) -> IpcResult<Trans
             })
             .collect(),
         screenshots,
+        continuations: view.continuations,
     })
 }
 
@@ -279,7 +333,13 @@ pub fn save_processing_settings(
     state: State<'_, AppState>,
     settings: ProcessingSettings,
 ) -> IpcResult<()> {
-    state.processing().save_settings(settings)
+    let threshold = state
+        .settings()
+        .map(|s| s.speaker_recognition_threshold)
+        .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
+    state
+        .processing()
+        .save_settings_with_threshold(settings, threshold)
 }
 
 #[tauri::command]
@@ -330,6 +390,11 @@ pub fn cloud_key_present(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub fn set_external_key(state: State<'_, AppState>, key: String) -> IpcResult<()> {
+    // A key is not stored for an address it would be sent to in clear text.
+    state
+        .processing()
+        .llm_settings()?
+        .check_external_key_transport(true)?;
     secrets::set(&key_entry(&state, LlmKind::External)?, &key)
 }
 

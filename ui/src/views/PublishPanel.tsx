@@ -1,29 +1,30 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
+import { ExternalLink } from "./ExternalLink";
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type {
+  MeetingUpdateResult,
   OutboxOp,
-  PublishMode,
   PublishPlan,
   PublishTargetName,
-  PublishTargetView,
   Topic,
-  TopicsPlan,
+  UpdatePreview,
 } from "../ipc/types";
 import {
   OP_STATE_LABELS,
   OP_TARGET_LABELS,
-  STATUS_WRITE_BACK_NOTE,
   TARGET_LABELS,
   canCancel,
   canRetry,
   chosenTargets,
   committedOp,
   conflictRows,
+  filterConnectNotes,
   isCorrectionOp,
-  lockedByOps,
+  meetingJsonWarning,
+  notConnectedLine,
   offlineText,
   opBadgeClass,
   opLink,
@@ -32,18 +33,20 @@ import {
   otherBlocks,
   outboxHeadline,
   pendingStatusNote,
-  planLines,
-  plannedTopicLine,
-  planTopicsSummary,
+  planTargetBlocks,
   publicRepoBlock,
+  publishedByOps,
   repoWarning,
+  sendingByOps,
   targetsSent,
+  targetsStarted,
   topicDifference,
   topicLine,
   topicsSummary,
+  undecidedStatusQuestion,
 } from "../publish";
 import { Modal } from "./Modal";
-import { RuleChoice } from "./RuleChoice";
+import { UpdateConfirmDialog, UpdatePublishedSection } from "./UpdatePublishedSection";
 
 /**
  * Publishing a meeting: where it goes and by which rule, what exactly will happen, the Publish
@@ -51,6 +54,9 @@ import { RuleChoice } from "./RuleChoice";
  * what was sent: a failed or waiting operation can be retried or cancelled, and cancelling all of
  * them gives the draft back.
  */
+/** How long the plan waits for further changes before it is asked for again. */
+export const PLAN_DEBOUNCE_MS = 300;
+
 export function PublishPanel(props: {
   meetingId: string;
   cycleId: string;
@@ -58,54 +64,109 @@ export function PublishPanel(props: {
   draftVersion: unknown;
   /** A newer draft waits for a decision. */
   hasNewDraft: boolean;
+  /** Notifies the parent editor when the update preview changes (e.g. unsent changes chip). */
+  onUpdatePreviewChange?: (update: UpdatePreview | null) => void;
 }) {
-  const { meetingId, cycleId, draftVersion, hasNewDraft } = props;
+  const { meetingId, cycleId, draftVersion, hasNewDraft, onUpdatePreviewChange } = props;
   const backend = useBackend();
   const outbox = useOutbox();
-  const { topics, reload: reloadFacts } = useCycleFacts(cycleId);
+  const { topics, discordGuildId, reload: reloadFacts } = useCycleFacts(cycleId);
   const [plan, setPlan] = useState<PublishPlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState<null | "publish" | "update">(null);
+  const [confirmingUpdate, setConfirmingUpdate] = useState(false);
+  const [confirmingUndecided, setConfirmingUndecided] = useState(false);
+  const [lastUpdateResult, setLastUpdateResult] = useState<MeetingUpdateResult | null>(null);
+  // Where this meeting goes follows the project's settings; the boxes only narrow it down when
+  // more than one target is still waiting.
   const [ticked, setTicked] = useState<Record<PublishTargetName, boolean>>({
     github: true,
     discord: true,
+    notion: true,
   });
-  const [confirming, setConfirming] = useState(false);
-  const [ruleBusy, setRuleBusy] = useState(false);
 
   const allOps = useMemo(() => opsOf(outbox, meetingId), [outbox, meetingId]);
-  // The operations of corrections have their own panel; here is the publication of the meeting.
+  // The operations of corrections have their own panel; here is the publication and updates of the meeting.
   const ops = useMemo(() => allOps.filter((o) => !isCorrectionOp(o)), [allOps]);
-  const locked = lockedByOps(allOps);
+  const sending = sendingByOps(allOps);
+  const publishedByOutbox = publishedByOps(allOps);
+  const outboxSig = allOps.map((o) => `${o.id}:${o.state}`).join(",");
 
+  // Counts the requests for a plan: only the answer to the latest one is shown, so a slow
+  // earlier answer can never overwrite a newer one.
+  const planRequest = useRef(0);
+  // The shown plan is older than the last change: nothing may be sent from it.
+  const [planStale, setPlanStale] = useState(false);
   const loadPlan = useCallback(() => {
+    planRequest.current += 1;
+    const mine = planRequest.current;
     return backend
       .publishPlan(meetingId)
       .then((p) => {
+        if (mine !== planRequest.current) return;
         setPlanError(null);
         setPlan(p);
+        setPlanStale(false);
       })
       .catch((e) => {
+        if (mine !== planRequest.current) return;
         setPlan(null);
         setPlanError(errorMessage(e));
+        setPlanStale(false);
       });
   }, [backend, meetingId]);
 
-  // The plan follows the draft (approving a status change changes what happens).
+  // The plan that came with a command's result is shown only if nothing was asked for or
+  // changed since the command started; otherwise it may be the older one, so ask again.
+  const applyPlan = (p: PublishPlan, startedAt: number) => {
+    if (planRequest.current !== startedAt) {
+      void loadPlan();
+      return;
+    }
+    planRequest.current += 1;
+    setPlanError(null);
+    setPlan(p);
+    setPlanStale(false);
+  };
+
+  // The plan follows the draft and outbox transitions (unsent changes, previews). The first
+  // plan of a meeting is asked for at once; after that a burst of changes (typing in the
+  // draft, operations changing state one after another) asks once, when it has calmed down.
+  const planLoadedFor = useRef<string | null>(null);
   useEffect(() => {
-    void loadPlan();
-  }, [loadPlan, draftVersion]);
+    if (planLoadedFor.current !== meetingId) {
+      planLoadedFor.current = meetingId;
+      void loadPlan();
+      return;
+    }
+    planRequest.current += 1;
+    setPlanStale(true);
+    const timer = setTimeout(() => void loadPlan(), PLAN_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [loadPlan, meetingId, draftVersion, outboxSig]);
+
+  // The result of the last update stays until new unsent changes appear. It must not follow
+  // `draftVersion`: the editor reloads its view whenever sending starts or ends, which would
+  // wipe the result right after it was shown.
+  const unsentNow = plan?.update?.unsentChanges === true;
+  const shownUpdateResult = unsentNow ? null : lastUpdateResult;
+
+  useEffect(() => {
+    onUpdatePreviewChange?.(plan?.update ?? null);
+  }, [onUpdatePreviewChange, plan?.update]);
 
   const publish = (targets: PublishTargetName[]) => {
     setError(null);
     setBusy(true);
+    const startedAt = planRequest.current;
     backend
       .publishMeeting(meetingId, targets)
-      .then((r) => setPlan(r.plan))
+      .then((r) => applyPlan(r.plan, startedAt))
       .catch((e) => {
         if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
-          void loadPlan().then(() => setConfirming(true));
+          void loadPlan().then(() => setConfirming("publish"));
         } else {
           setError(errorMessage(e));
         }
@@ -116,14 +177,55 @@ export function PublishPanel(props: {
   const confirmAndPublish = (targets: PublishTargetName[]) => {
     setError(null);
     setBusy(true);
+    const startedAt = planRequest.current;
     backend
       .confirmPublicRepo(cycleId)
       .then(() => backend.publishMeeting(meetingId, targets))
-      .then((r) => setPlan(r.plan))
+      .then((r) => applyPlan(r.plan, startedAt))
       .catch((e) => setError(errorMessage(e)))
       .finally(() => {
         setBusy(false);
-        setConfirming(false);
+        setConfirming(null);
+      });
+  };
+
+  const sendMeetingUpdate = () => {
+    setError(null);
+    setBusy(true);
+    const startedAt = planRequest.current;
+    backend
+      .publishMeetingUpdate(meetingId)
+      .then((r) => {
+        applyPlan(r.plan, startedAt);
+        setLastUpdateResult(r);
+        setConfirmingUpdate(false);
+      })
+      .catch((e) => {
+        setConfirmingUpdate(false);
+        if (isIpcError(e) && e.code === "public_repo_unconfirmed") {
+          void loadPlan().then(() => setConfirming("update"));
+        } else {
+          setError(errorMessage(e));
+        }
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const confirmPublicAndUpdate = () => {
+    setError(null);
+    setBusy(true);
+    const startedAt = planRequest.current;
+    backend
+      .confirmPublicRepo(cycleId)
+      .then(() => backend.publishMeetingUpdate(meetingId))
+      .then((r) => {
+        applyPlan(r.plan, startedAt);
+        setLastUpdateResult(r);
+      })
+      .catch((e) => setError(errorMessage(e)))
+      .finally(() => {
+        setBusy(false);
+        setConfirming(null);
       });
   };
 
@@ -132,14 +234,14 @@ export function PublishPanel(props: {
     work.then(() => loadPlan()).catch((e) => setError(errorMessage(e)));
   };
 
-  const setRule = (target: PublishTargetName, mode: PublishMode) => {
+  const reexportNotion = () => {
     setError(null);
-    setRuleBusy(true);
+    setBusy(true);
     backend
-      .setTargetRule(cycleId, target, mode)
+      .reexportNotion(meetingId)
       .then(() => loadPlan())
       .catch((e) => setError(errorMessage(e)))
-      .finally(() => setRuleBusy(false));
+      .finally(() => setBusy(false));
   };
 
   // The topics change when the commit is done.
@@ -148,38 +250,49 @@ export function PublishPanel(props: {
     if (commitId !== null) reloadFacts();
   }, [commitId, reloadFacts]);
 
-  const targets = chosenTargets(plan, ticked);
+  const available = useMemo(
+    () => (plan ? plan.targets.filter((t) => t.available).map((t) => t.target) : []),
+    [plan],
+  );
   const publicBlock = publicRepoBlock(plan);
-  const needsConfirm = publicBlock !== null && targets.includes("github");
+  const updatePublicBlock =
+    plan?.update?.blocks.find((b) => b.code === "public_repo_unconfirmed") ?? null;
   const blockers = otherBlocks(plan);
-  const lines = plan ? planLines(plan, topics) : [];
+  const planBlocks = plan ? planTargetBlocks(plan) : [];
+  const filteredNotes = plan ? filterConnectNotes(plan.notes, plan.notConnected) : [];
   const offline = offlineText(outbox);
   const pending = pendingStatusNote(plan);
   const waiting = ops.some((o) => canRetry(o));
-  // Publishing again is idempotent, but there is nothing to do when everything chosen was sent.
+  // Publishing again is idempotent, but there is nothing to do when everything was sent.
   const sent = targetsSent(ops);
-  const allSent = targets.length > 0 && targets.every((t) => sent.has(t));
+  const started = targetsStarted(ops);
+  // Waiting for a target (queued, retrying, failed) is in the outbox below: Publish is for the
+  // ones that were not started.
+  const unsent = available.filter((t) => !started.has(t));
+  const targets = chosenTargets(plan, ticked).filter((t) => !started.has(t));
+  const needsConfirm = publicBlock !== null && targets.includes("github");
+  // Once published, the decisions are read-only: asking about them would lead nowhere.
+  const decisionsLocked = Boolean(plan?.locked) || publishedByOutbox;
+  const undecided = decisionsLocked ? 0 : (plan?.summary.proposalsPending ?? 0);
+  const startPublish = () => (needsConfirm ? setConfirming("publish") : publish(targets));
+  const allSent = available.length > 0 && available.every((t) => sent.has(t));
+  // Something went out (or is going out): a failed or cancelled attempt is still "will be".
+  const published = allSent || sent.size > 0 || publishedByOutbox || Boolean(plan?.locked);
+  const heading = published ? "What was published" : "What will be published";
+  const notionAvailable = plan?.targets.some((t) => t.target === "notion" && t.available) ?? false;
+  // After a partial publication (GitHub done, Discord newly enabled) the rest can still go out.
+  const showManualPublish = plan !== null && unsent.length > 0;
   const canPublish =
     plan !== null &&
+    !planStale &&
     targets.length > 0 &&
-    !allSent &&
     !busy &&
     !hasNewDraft &&
     blockers.length === 0;
 
   return (
-    <section className="panel quiet publish-panel" aria-label="Publishing">
+    <section className="panel quiet publish-panel" aria-label={heading}>
       <div className="panel-body">
-        <div className="publish-head">
-          <h3 className="sub-head tight">Publishing</h3>
-          {plan?.repo.github && (
-            <span className="chip" title="The GitHub repository the report goes to">
-              {plan.repo.github} · {plan.repo.visibility}
-            </span>
-          )}
-          {locked && <span className="chip chip-locked">Draft locked</span>}
-        </div>
-
         {offline && (
           <div className="banner banner-offline" role="status">
             <span>{offline}</span>
@@ -202,41 +315,50 @@ export function PublishPanel(props: {
         )}
 
         {plan && (
-          <ul className="targets-list" aria-label="Targets">
-            {plan.targets.map((t) => (
-              <TargetRow
-                key={t.target}
-                view={t}
-                ticked={ticked[t.target]}
-                onTick={(v) => setTicked({ ...ticked, [t.target]: v })}
-                onRule={(rule) => setRule(t.target, rule)}
-                ruleBusy={ruleBusy}
-              />
-            ))}
-          </ul>
-        )}
-
-        {plan && (
           <>
-            <h4 className="sub-head tight">
-              {allSent ? "What was published" : "What will happen"}
-            </h4>
-            {lines.length === 0 ? (
-              <p className="empty">Nothing: there is nothing to publish with these rules.</p>
+            <div className="publish-head">
+              <h3 className="sub-head tight">{heading}</h3>
+              {plan.repo.github && (
+                <span className="chip" title="The GitHub repository the report goes to">
+                  {plan.repo.github} · {plan.repo.visibility}
+                </span>
+              )}
+              {plan.summary.discordMode === "bot" && (
+                <span className="chip">
+                  {plan.summary.discordThread ? "Discord bot · thread" : "Discord bot"}
+                </span>
+              )}
+              {published && <span className="chip">Published</span>}
+              {sending && <span className="chip chip-locked">Sending…</span>}
+              {plan.update?.unsentChanges && (
+                <span className="badge badge-job-queued">Unsent changes</span>
+              )}
+            </div>
+            <NotConnectedBlock notConnected={plan.notConnected} />
+            {planBlocks.length === 0 ? (
+              <p className="empty">
+                Nothing: there is nothing to publish with these rules. Turn a target on in the
+                project settings, under Integrations.
+              </p>
             ) : (
-              <ul
-                className="plan-lines"
-                aria-label={allSent ? "What was published" : "What will happen"}
-              >
-                {lines.map((l, i) => (
-                  <li key={i}>{l}</li>
+              <ul className="targets-list" aria-label={heading}>
+                {planBlocks.map((b) => (
+                  <li key={b.id} className="target-row" data-plan-target={b.id}>
+                    <span>
+                      <strong>{b.target}:</strong> {b.summary}
+                    </span>
+                    {b.details && <p className="target-rule-help">{b.details}</p>}
+                    {b.warning && (
+                      <p className="notice notice-warn" role="status">
+                        {b.warning}
+                      </p>
+                    )}
+                  </li>
                 ))}
               </ul>
             )}
-            {/* Once the commit is done the result below shows what it changed. */}
-            {!committedOp(ops) && <TopicsPlanView plan={plan.summary.topics ?? null} />}
             {pending && <p className="section-hint">{pending}</p>}
-            {plan.notes.map((n, i) => (
+            {filteredNotes.map((n, i) => (
               <p key={i} className="notice">
                 {n}
               </p>
@@ -246,7 +368,7 @@ export function PublishPanel(props: {
                 {b.message}
               </p>
             ))}
-            {publicBlock && needsConfirm && !locked && (
+            {publicBlock && needsConfirm && !published && (
               <p className="notice notice-warn">
                 {repoWarning(publicBlock.visibility, plan.repo.github)} You confirm this once, when
                 you press Publish.
@@ -255,19 +377,71 @@ export function PublishPanel(props: {
           </>
         )}
 
-        <div className="actions publish-actions">
-          <button
-            className="btn btn-record"
-            disabled={!canPublish}
-            onClick={() => (needsConfirm ? setConfirming(true) : publish(targets))}
-          >
-            Publish
-          </button>
-        </div>
+        {showManualPublish && unsent.length > 1 && (
+          <ul className="targets-list" aria-label="Publish to">
+            {unsent.map((t) => {
+              const name = t === "github" ? "GitHub" : t === "discord" ? "Discord" : "Notion";
+              return (
+                <li key={t} className="target-row">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={ticked[t]}
+                      onChange={(e) => setTicked({ ...ticked, [t]: e.target.checked })}
+                    />
+                    <span>
+                      Publish to {name}
+                      <small className="target-what">{TARGET_LABELS[t]}</small>
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {(showManualPublish || (published && notionAvailable)) && (
+          <div className="actions publish-actions">
+            {showManualPublish && (
+              <button
+                className="btn btn-record"
+                disabled={!canPublish}
+                onClick={() => (undecided > 0 ? setConfirmingUndecided(true) : startPublish())}
+              >
+                Publish
+              </button>
+            )}
+            {published && notionAvailable && (
+              <button
+                className="btn btn-ghost"
+                type="button"
+                disabled={busy || sending || hasNewDraft}
+                title="Update exported Notion pages with current mapped fields while keeping manual status changes and skipping trashed pages."
+                onClick={reexportNotion}
+              >
+                Re-export tasks
+              </button>
+            )}
+          </div>
+        )}
+
+        {published && plan?.update && (
+          <UpdatePublishedSection
+            preview={plan.update}
+            busy={busy}
+            stale={planStale}
+            sending={sending}
+            hasNewDraft={hasNewDraft}
+            lastResult={shownUpdateResult}
+            meetingJsonWarning={meetingJsonWarning(ops)}
+            onRequestUpdate={() => setConfirmingUpdate(true)}
+          />
+        )}
 
         {ops.length > 0 && (
           <Outbox
             ops={ops}
+            guildId={discordGuildId}
             now={outbox?.nowUnixMs ?? 0}
             offline={(outbox?.offline.length ?? 0) > 0}
             canRetryAny={waiting}
@@ -279,66 +453,73 @@ export function PublishPanel(props: {
         <TopicsDiff ops={ops} topics={topics} />
       </div>
 
-      {confirming && plan && (
+      {confirmingUndecided && undecided > 0 && (
+        <Modal
+          title="Publish with undecided status changes?"
+          onClose={() => setConfirmingUndecided(false)}
+        >
+          <p className="modal-text">{undecidedStatusQuestion(undecided)}</p>
+          <div className="actions">
+            <button
+              className="btn btn-ghost"
+              autoFocus
+              onClick={() => setConfirmingUndecided(false)}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn btn-record"
+              disabled={!canPublish}
+              onClick={() => {
+                setConfirmingUndecided(false);
+                startPublish();
+              }}
+            >
+              Publish anyway
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {confirmingUpdate && plan?.update && (
+        <UpdateConfirmDialog
+          preview={plan.update}
+          busy={busy}
+          onCancel={() => setConfirmingUpdate(false)}
+          onConfirm={() => {
+            if (updatePublicBlock) {
+              setConfirmingUpdate(false);
+              setConfirming("update");
+            } else {
+              sendMeetingUpdate();
+            }
+          }}
+        />
+      )}
+
+      {confirming !== null && plan && (
         <PublicRepoDialog
-          visibility={publicBlock?.visibility ?? "public"}
+          visibility={
+            (confirming === "update" ? updatePublicBlock?.visibility : publicBlock?.visibility) ??
+            "public"
+          }
           repo={plan.repo.github}
           busy={busy}
-          onCancel={() => setConfirming(false)}
-          onConfirm={() => confirmAndPublish(targets.length > 0 ? targets : ["github"])}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() =>
+            confirming === "update"
+              ? confirmPublicAndUpdate()
+              : confirmAndPublish(targets.length > 0 ? targets : ["github"])
+          }
         />
       )}
     </section>
   );
 }
 
-function TargetRow(props: {
-  view: PublishTargetView;
-  ticked: boolean;
-  onTick: (v: boolean) => void;
-  onRule: (rule: PublishMode) => void;
-  ruleBusy: boolean;
-}) {
-  const { view } = props;
-  const name = view.target === "github" ? "GitHub" : "Discord";
-  return (
-    <li className="target-row">
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={view.available && props.ticked}
-          disabled={!view.available}
-          onChange={(e) => props.onTick(e.target.checked)}
-        />
-        <span>
-          Publish to {name}
-          <small className="target-what">{TARGET_LABELS[view.target]}</small>
-        </span>
-      </label>
-      {view.mode === null ? (
-        <p className="target-rule-help">
-          The project has no Discord target. Add one in the project settings, under Integrations.
-        </p>
-      ) : (
-        <>
-          <RuleChoice
-            name={name}
-            target={view.target}
-            value={view.mode}
-            disabled={props.ruleBusy}
-            onChange={props.onRule}
-          />
-          {view.target === "github" && (
-            <span className="target-rule-help">{STATUS_WRITE_BACK_NOTE}</span>
-          )}
-        </>
-      )}
-    </li>
-  );
-}
-
 function Outbox(props: {
   ops: OutboxOp[];
+  guildId: string | null;
   now: number;
   offline: boolean;
   canRetryAny: boolean;
@@ -370,13 +551,14 @@ function Outbox(props: {
 
 function OpRow(props: {
   op: OutboxOp;
+  guildId: string | null;
   now: number;
   offline: boolean;
   onRetry: (id?: number) => void;
   onCancel: (id: number) => void;
 }) {
   const { op } = props;
-  const link = opLink(op);
+  const link = opLink(op, props.guildId);
   const line = opStatusLine(op, props.now, props.offline);
   return (
     <li className={`op op-${op.state}`}>
@@ -389,11 +571,7 @@ function OpRow(props: {
             {op.attempts === 1 ? "1 attempt" : `${op.attempts} attempts`}
           </span>
         )}
-        {link && (
-          <a href={link.href} target="_blank" rel="noreferrer noopener">
-            {link.text}
-          </a>
-        )}
+        {link && <ExternalLink href={link.href}>{link.text}</ExternalLink>}
       </div>
       {line && (
         <p className={op.state === "failed" ? "op-line op-error" : "op-line"} role="status">
@@ -427,69 +605,15 @@ function OpRow(props: {
 }
 
 /**
- * `topics.yaml` before and after the commit, per topic, before anything is published: what the
- * remote has (as of the last fetch) against what the commit will write. A topic the remote
- * changed since the last pull and this meeting changes too is marked: the last write wins, so
- * the remote's version is replaced.
+ * Single combined block listing enabled integrations that are not connected yet (N-15).
  */
-function TopicsPlanView(props: { plan: TopicsPlan | null }) {
-  const { plan } = props;
-  if (!plan || plan.changes.length === 0) return null;
-  const others =
-    plan.unchanged === 0
-      ? ""
-      : `; ${plan.unchanged === 1 ? "1 other topic stays" : `${plan.unchanged} other topics stay`} as it is`;
+function NotConnectedBlock(props: { notConnected?: PublishTargetName[] }) {
+  const line = notConnectedLine(props.notConnected);
+  if (!line) return null;
   return (
-    <div className="topics-diff topics-plan">
-      <h4 className="sub-head tight">topics.yaml: before and after</h4>
-      <p className="section-hint">
-        {planTopicsSummary(plan)}
-        {others}.{" "}
-        {plan.againstRemote
-          ? "Compared with the remote as of the last time it was fetched."
-          : "Compared with this clone only."}
-      </p>
-      <ul className="conflicts" aria-label="Planned topic changes">
-        {plan.changes.map((c) => (
-          <li
-            key={c.id}
-            className={c.overridesRemote ? "conflict" : "conflict conflict-plain"}
-            aria-label={`Topic ${c.id} ${c.change}`}
-          >
-            <p className="conflict-id">
-              Topic {c.id}
-              <span className="badge badge-job-queued">{c.change}</span>
-              {c.change === "changed" &&
-                topicDifference(c.before, c.after).map((d) => (
-                  <span key={d} className="badge badge-job-queued">
-                    {d} differs
-                  </span>
-                ))}
-            </p>
-            {c.before && (
-              <p className="diff diff-del">
-                <span className="diff-label">On the remote</span>
-                {"− "}
-                {plannedTopicLine(c.before)}
-              </p>
-            )}
-            {c.after && (
-              <p className="diff diff-add">
-                <span className="diff-label">After the commit</span>
-                {"+ "}
-                {plannedTopicLine(c.after)}
-              </p>
-            )}
-            {c.overridesRemote && (
-              <p className="notice notice-warn" role="status">
-                Someone else changed this topic since your last pull. The last write wins: the
-                remote version above is replaced.
-              </p>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
+    <p className="notice" role="status" aria-label="Not connected integrations">
+      {line}
+    </p>
   );
 }
 

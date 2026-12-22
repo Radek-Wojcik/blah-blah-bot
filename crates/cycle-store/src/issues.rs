@@ -1,4 +1,4 @@
-//! Open issues of a cycle (GitHub Issues labelled `cycle:<id>`), read-only, with a cache so
+//! Open issues of a cycle (GitHub Issues), read-only, with a cache so
 //! the briefing still works offline.
 //!
 //! The token is a parameter of [`fetch_open_issues`]; nothing here reads it from disk or
@@ -15,7 +15,7 @@ use crate::error::{CycleError, Result};
 use crate::fsutil::write_atomic;
 use crate::time::{format_utc_date, now_unix_ms};
 
-/// Pages of 100 issues fetched at most (500 open issues per cycle).
+/// Pages of 100 issues fetched at most (500 most recently updated issues in the repository).
 pub const MAX_PAGES: u32 = 5;
 const PER_PAGE: usize = 100;
 
@@ -36,7 +36,7 @@ impl OpenIssue {
     }
 }
 
-/// The cached list for one repository and label.
+/// The cached list for one repository (and optional legacy label).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueCache {
     #[serde(default)]
@@ -52,12 +52,23 @@ pub struct IssueCache {
     /// Old cache files have none.
     #[serde(default)]
     pub closed: Vec<u64>,
+    /// True when `closed` came from a fetch of all states. A cache written before `closed`
+    /// existed (or by an open-only fetch) has it false and an empty `closed`: it says nothing
+    /// about which issues are closed.
+    #[serde(default)]
+    pub closed_known: bool,
     /// The issues created from meeting items, found by their marker, open or closed.
     #[serde(default)]
     pub links: Vec<IssueLink>,
 }
 
 impl IssueCache {
+    /// Whether `closed` is trustworthy: it was read from GitHub (or holds numbers, which only
+    /// such a read produces).
+    pub fn closed_is_known(&self) -> bool {
+        self.closed_known || !self.closed.is_empty()
+    }
+
     /// Reads a cache file. A missing or unreadable file is an empty cache: the cache is only
     /// ever a fallback.
     pub fn load(path: &Path) -> IssueCache {
@@ -240,6 +251,27 @@ pub fn parse_issue_record(entry: &Value) -> Option<IssueRecord> {
     })
 }
 
+/// Whether a listed entry belongs to `cycle_id`: its marker names that cycle, or it has no
+/// marker (a hand-made issue) and no `cycle:<other>` label from the time cycles were
+/// labels. A legacy issue labelled `cycle:<other>` stays with that other cycle.
+pub fn belongs_to_cycle(entry: &Value, marker: Option<&ItemMarker>, cycle_id: &str) -> bool {
+    if let Some(m) = marker {
+        return m.cycle == cycle_id;
+    }
+    let names: Vec<&str> = entry
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|l| l.get("name").and_then(Value::as_str).or_else(|| l.as_str()))
+                .filter_map(|n| n.strip_prefix("cycle:"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.is_empty() || names.contains(&cycle_id)
+}
+
 impl IssueCache {
     /// The cache for a fetch of all states: open issues, closed numbers and the links of the
     /// issues that carry a marker of `cycle_id`.
@@ -252,11 +284,16 @@ impl IssueCache {
     ) -> IssueCache {
         let mut cache = IssueCache {
             repo: repo.to_string(),
-            label: label.to_string(),
+            label: label.trim().to_string(),
             fetched_unix_ms: Some(fetched_unix_ms),
+            closed_known: true,
             ..IssueCache::default()
         };
         for r in records {
+            // Records of another cycle (shared repository) never enter this cycle's cache.
+            if r.marker.as_ref().is_some_and(|m| m.cycle != cycle_id) {
+                continue;
+            }
             if r.open {
                 cache.issues.push(OpenIssue {
                     number: r.number,
@@ -282,8 +319,9 @@ impl IssueCache {
 
 /// Stores the outcome of a fetch of all issues of a cycle (`fetched`, from
 /// `publishers::github::Github::list_cycle_issues`) in the cache at `cache_path`. A failure
-/// returns the cached state for the same repository and label with its date and the reason,
-/// and leaves the cache untouched.
+/// returns the cached state for the same repository (accepting both unlabeled caches and
+/// legacy `cycle:<id>` caches when `label` is empty) with its date and the reason, and
+/// leaves the cache untouched.
 pub fn apply_fetch(
     fetched: std::result::Result<Vec<IssueRecord>, String>,
     repo: &str,
@@ -308,14 +346,39 @@ pub fn apply_fetch(
                 links: cache.links,
             }
         }
-        Err(message) => cached_list(cache_path, repo, label, message),
+        Err(message) => cached_list(cache_path, repo, label, Some(cycle_id), message),
+    }
+}
+
+/// Whether `cache_label` matches the requested `label` (and optional `cycle_id`).
+///
+/// When `label` is empty, both caches written without a label and legacy caches that stored
+/// `cycle:<cycle_id>` (or any `cycle:` label when `cycle_id` is not given) are accepted so
+/// upgrading does not discard cached issue state.
+fn cache_label_matches(cache_label: &str, label: &str, cycle_id: Option<&str>) -> bool {
+    let (cache_label, label) = (cache_label.trim(), label.trim());
+    if !label.is_empty() {
+        return cache_label == label;
+    }
+    if cache_label.is_empty() {
+        return true;
+    }
+    match cycle_id {
+        Some(id) => cache_label == format!("cycle:{id}"),
+        None => cache_label.starts_with("cycle:"),
     }
 }
 
 /// The cached list for `repo` and `label`, marked as such, with the reason it is used.
-fn cached_list(cache_path: &Path, repo: &str, label: &str, message: String) -> IssueList {
+fn cached_list(
+    cache_path: &Path,
+    repo: &str,
+    label: &str,
+    cycle_id: Option<&str>,
+    message: String,
+) -> IssueList {
     let cache = IssueCache::load(cache_path);
-    if cache.repo == repo && cache.label == label {
+    if cache.repo == repo && cache_label_matches(&cache.label, label, cycle_id) {
         IssueList {
             issues: cache.issues,
             as_of_unix_ms: cache.fetched_unix_ms,
@@ -359,10 +422,14 @@ impl IssueList {
     }
 }
 
-/// Fetches the open issues labelled `label` of `repo` (`owner/name`) from a GitHub-style
-/// REST API at `api_base`, skipping pull requests, over at most [`MAX_PAGES`] pages. On
-/// success the list is stored in the cache file at `cache_path`. On any failure (network,
-/// status, malformed body) the cached list for the same repository and label is returned
+/// Fetches the open issues of `repo` (`owner/name`) from a GitHub-style REST API at
+/// `api_base`, skipping pull requests, over at most [`MAX_PAGES`] pages (500 most recently
+/// updated issues when `label` is empty). When `label` is non-empty, the query filters by
+/// `labels=<label>`. With an empty label the result is repo-wide: it can hold the open
+/// issues of every cycle of a shared repository; use [`fetch_open_issues_of_cycle`] to keep
+/// one cycle. On success the list is stored in the cache file at `cache_path`. On any
+/// failure (network, status, malformed body) the cached list for the same repository (and
+/// matching label, accepting any legacy `cycle:` cache when `label` is empty) is returned
 /// with its date and the reason.
 pub fn fetch_open_issues(
     api_base: &str,
@@ -371,7 +438,33 @@ pub fn fetch_open_issues(
     token: Option<&str>,
     cache_path: &Path,
 ) -> IssueList {
-    match fetch_all(api_base, repo, label, token) {
+    fetch_open_issues_impl(api_base, repo, label, None, token, cache_path)
+}
+
+/// Like [`fetch_open_issues`] for the cycle `cycle_id`: with an empty `label`, issues whose
+/// marker names another cycle (and legacy ones labelled `cycle:<other>`) are left out, and
+/// a failure accepts only unlabeled caches and the legacy cache of this cycle.
+pub fn fetch_open_issues_of_cycle(
+    api_base: &str,
+    repo: &str,
+    label: &str,
+    cycle_id: &str,
+    token: Option<&str>,
+    cache_path: &Path,
+) -> IssueList {
+    fetch_open_issues_impl(api_base, repo, label, Some(cycle_id), token, cache_path)
+}
+
+fn fetch_open_issues_impl(
+    api_base: &str,
+    repo: &str,
+    label: &str,
+    cycle_id: Option<&str>,
+    token: Option<&str>,
+    cache_path: &Path,
+) -> IssueList {
+    let label = label.trim();
+    match fetch_all(api_base, repo, label, cycle_id, token) {
         Ok(issues) => {
             let now = now_unix_ms();
             let cache = IssueCache {
@@ -394,7 +487,7 @@ pub fn fetch_open_issues(
                 links: Vec::new(),
             }
         }
-        Err(message) => cached_list(cache_path, repo, label, message),
+        Err(message) => cached_list(cache_path, repo, label, cycle_id, message),
     }
 }
 
@@ -421,9 +514,41 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+fn validate_api_base(api_base: &str) -> std::result::Result<(), String> {
+    let (scheme, rest) = api_base
+        .split_once("://")
+        .ok_or_else(|| "API address must be a URL".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err("API address must use https://".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("API address must not contain credentials".to_string());
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("API address has no host".to_string());
+    }
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if scheme == "http" && !is_loopback {
+        return Err("plain http:// is only allowed for loopback hosts; use https://".to_string());
+    }
+    Ok(())
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
@@ -439,24 +564,29 @@ fn fetch_all(
     api_base: &str,
     repo: &str,
     label: &str,
+    cycle_id: Option<&str>,
     token: Option<&str>,
 ) -> std::result::Result<Vec<OpenIssue>, String> {
+    validate_api_base(api_base)?;
     if !valid_repo(repo) {
         return Err(format!(
             "invalid repository name {repo:?}, expected owner/name"
         ));
     }
-    if label.trim().is_empty() {
-        return Err("empty label".to_string());
-    }
     let base = api_base.trim_end_matches('/');
     let agent = agent();
     let mut issues = Vec::new();
     for page in 1..=MAX_PAGES {
-        let url = format!(
-            "{base}/repos/{repo}/issues?state=open&labels={}&per_page={PER_PAGE}&page={page}",
-            percent_encode(label)
-        );
+        let url = if label.is_empty() {
+            format!(
+                "{base}/repos/{repo}/issues?state=open&sort=updated&direction=desc&per_page={PER_PAGE}&page={page}"
+            )
+        } else {
+            format!(
+                "{base}/repos/{repo}/issues?state=open&labels={}&per_page={PER_PAGE}&page={page}",
+                percent_encode(label)
+            )
+        };
         let mut request = agent
             .get(&url)
             .header("Accept", "application/vnd.github+json")
@@ -479,6 +609,15 @@ fn fetch_all(
             // The issues endpoint also lists pull requests.
             if entry.get("pull_request").is_some() {
                 continue;
+            }
+            if let Some(cycle) = cycle_id.filter(|_| label.is_empty()) {
+                let marker = entry
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .and_then(ItemMarker::parse);
+                if !belongs_to_cycle(entry, marker.as_ref(), cycle) {
+                    continue;
+                }
             }
             if let Some(issue) = parse_issue(entry) {
                 issues.push(issue);
@@ -643,7 +782,7 @@ mod tests {
         let list = fetch_open_issues(
             &server.base,
             "owner/rover",
-            "cycle:NOMAD",
+            "",
             Some("secret-token"),
             &cache_path,
         );
@@ -655,12 +794,12 @@ mod tests {
         assert_eq!(list.issues[1].assignee, None);
         assert!(list.as_of_date().unwrap().starts_with("20"));
 
-        // Request shape: path, label encoding, token only in the header.
+        // Request shape: path without labels filter, token only in the header.
         assert_eq!(requests.len(), 1);
         let (path, headers) = &requests[0];
         assert_eq!(
             path,
-            "/repos/owner/rover/issues?state=open&labels=cycle%3ANOMAD&per_page=100&page=1"
+            "/repos/owner/rover/issues?state=open&sort=updated&direction=desc&per_page=100&page=1"
         );
         let header = |name: &str| {
             headers
@@ -677,7 +816,7 @@ mod tests {
         assert!(!cache_text.contains("secret-token"));
         let cache = IssueCache::load(&cache_path);
         assert_eq!(cache.issues, list.issues);
-        assert_eq!(cache.label, "cycle:NOMAD");
+        assert_eq!(cache.label, "");
     }
 
     #[test]
@@ -687,7 +826,7 @@ mod tests {
         let list = fetch_open_issues(
             &server.base,
             "owner/rover",
-            "cycle:X",
+            "",
             None,
             &dir.path().join("c.json"),
         );
@@ -711,13 +850,7 @@ mod tests {
             full(101),
             page(vec![issue_json(500, "last", None, false)]),
         ]);
-        let list = fetch_open_issues(
-            &server.base,
-            "o/r",
-            "cycle:A",
-            None,
-            &dir.path().join("c.json"),
-        );
+        let list = fetch_open_issues(&server.base, "o/r", "", None, &dir.path().join("c.json"));
         let requests = server.finish();
         assert_eq!(list.issues.len(), 201);
         assert_eq!(requests.len(), 3);
@@ -726,13 +859,7 @@ mod tests {
         // Never more than MAX_PAGES requests even when every page is full.
         let responses = (0..MAX_PAGES as u64).map(|p| full(p * 100 + 1)).collect();
         let server = MockServer::start(responses);
-        let list = fetch_open_issues(
-            &server.base,
-            "o/r",
-            "cycle:A",
-            None,
-            &dir.path().join("d.json"),
-        );
+        let list = fetch_open_issues(&server.base, "o/r", "", None, &dir.path().join("d.json"));
         assert_eq!(server.finish().len(), MAX_PAGES as usize);
         assert_eq!(list.issues.len(), 100 * MAX_PAGES as usize);
     }
@@ -743,7 +870,7 @@ mod tests {
         let cache_path = dir.path().join("issues.json");
         let cached = IssueCache {
             repo: "owner/rover".into(),
-            label: "cycle:NOMAD".into(),
+            label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
             issues: vec![OpenIssue {
                 number: 7,
@@ -757,13 +884,7 @@ mod tests {
 
         // Server error.
         let server = MockServer::start(vec![(500, "{}".into())]);
-        let list = fetch_open_issues(
-            &server.base,
-            "owner/rover",
-            "cycle:NOMAD",
-            None,
-            &cache_path,
-        );
+        let list = fetch_open_issues(&server.base, "owner/rover", "", None, &cache_path);
         server.finish();
         assert!(list.from_cache);
         assert_eq!(list.issues, cached.issues);
@@ -772,25 +893,13 @@ mod tests {
 
         // Malformed body.
         let server = MockServer::start(vec![(200, "not json".into())]);
-        let list = fetch_open_issues(
-            &server.base,
-            "owner/rover",
-            "cycle:NOMAD",
-            None,
-            &cache_path,
-        );
+        let list = fetch_open_issues(&server.base, "owner/rover", "", None, &cache_path);
         server.finish();
         assert!(list.from_cache && list.error.as_deref().unwrap().contains("malformed"));
 
         // Not a list (an API error object with status 200).
         let server = MockServer::start(vec![(200, "{\"message\":\"x\"}".into())]);
-        let list = fetch_open_issues(
-            &server.base,
-            "owner/rover",
-            "cycle:NOMAD",
-            None,
-            &cache_path,
-        );
+        let list = fetch_open_issues(&server.base, "owner/rover", "", None, &cache_path);
         server.finish();
         assert!(list.from_cache && list.issues == cached.issues);
 
@@ -799,7 +908,7 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", l.local_addr().unwrap())
         };
-        let list = fetch_open_issues(&closed, "owner/rover", "cycle:NOMAD", None, &cache_path);
+        let list = fetch_open_issues(&closed, "owner/rover", "", None, &cache_path);
         assert!(list.from_cache && list.issues == cached.issues && list.error.is_some());
 
         // The cache survives all failures untouched.
@@ -812,7 +921,7 @@ mod tests {
         let cache_path = dir.path().join("issues.json");
         IssueCache {
             repo: "owner/rover".into(),
-            label: "cycle:OTHER".into(),
+            label: "tag:other".into(),
             fetched_unix_ms: Some(1),
             issues: vec![OpenIssue {
                 number: 1,
@@ -828,7 +937,7 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", l.local_addr().unwrap())
         };
-        let list = fetch_open_issues(&closed, "owner/rover", "cycle:NOMAD", None, &cache_path);
+        let list = fetch_open_issues(&closed, "owner/rover", "tag:alpha", None, &cache_path);
         assert!(list.issues.is_empty() && list.as_of_unix_ms.is_none() && list.error.is_some());
     }
 
@@ -940,10 +1049,11 @@ mod tests {
         ];
         let records: Vec<IssueRecord> = entries.iter().filter_map(parse_issue_record).collect();
         assert_eq!(records.len(), 5, "pull requests are skipped");
-        let cache = IssueCache::from_records("o/r", "cycle:NOMAD", "NOMAD", 7, &records);
+        let cache = IssueCache::from_records("o/r", "", "NOMAD", 7, &records);
         assert_eq!(
             cache.issues.iter().map(|i| i.number).collect::<Vec<_>>(),
-            [1, 3, 6]
+            [1, 3],
+            "issue 6 belongs to another cycle"
         );
         assert_eq!(cache.closed, [2, 4]);
         assert_eq!(
@@ -979,10 +1089,10 @@ mod tests {
         let cache = IssueCache::load(&path);
         assert_eq!(cache.issues.len(), 1);
         assert!(cache.closed.is_empty() && cache.links.is_empty());
-        // And a new one round-trips.
+        // And a new one round-trips (without a label).
         let full = IssueCache::from_records(
             "o/r",
-            "cycle:A",
+            "",
             "A",
             9,
             &[IssueRecord {
@@ -1004,6 +1114,62 @@ mod tests {
     }
 
     #[test]
+    fn a_cycle_fetch_without_label_leaves_out_other_cycles_and_whitespace_label_is_empty() {
+        let dir = test_tmp::TestDir::new("issues");
+        let cache_path = dir.path().join("issues.json");
+        let mine = ItemMarker {
+            item: "i1".into(),
+            ..marker()
+        }
+        .to_comment()
+        .unwrap();
+        let theirs = ItemMarker {
+            cycle: "ROVER".into(),
+            ..marker()
+        }
+        .to_comment()
+        .unwrap();
+        let mut legacy = issue_json(4, "Legacy rover", None, false);
+        legacy["labels"] = json!([{"name": "cycle:ROVER"}]);
+        let mut a = issue_json(1, "Mine", None, false);
+        a["body"] = json!(mine);
+        let mut b = issue_json(2, "Theirs", None, false);
+        b["body"] = json!(theirs);
+        let server = MockServer::start(vec![page(vec![
+            a,
+            b,
+            issue_json(3, "By hand", None, false),
+            legacy,
+        ])]);
+        let list = fetch_open_issues_of_cycle(
+            &server.base,
+            "owner/rover",
+            "  ",
+            "NOMAD",
+            None,
+            &cache_path,
+        );
+        server.finish();
+        let numbers: Vec<u64> = list.issues.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(IssueCache::load(&cache_path).label, "", "label is trimmed");
+
+        // Offline: the cache of this cycle is accepted, the legacy cache of another is not.
+        let offline = fetch_open_issues_of_cycle(
+            "http://127.0.0.1:9",
+            "owner/rover",
+            " ",
+            "NOMAD",
+            None,
+            &cache_path,
+        );
+        assert!(offline.from_cache && offline.as_of_unix_ms.is_some());
+        assert!(cache_label_matches("cycle:NOMAD", "", Some("NOMAD")));
+        assert!(!cache_label_matches("cycle:ROVER", " ", Some("NOMAD")));
+        assert!(cache_label_matches(" ", "", Some("NOMAD")));
+    }
+
+    #[test]
     fn apply_fetch_stores_a_success_and_falls_back_to_the_cache_on_failure() {
         let dir = test_tmp::TestDir::new("issues");
         let path = dir.path().join("issues.json");
@@ -1015,19 +1181,52 @@ mod tests {
             open: false,
             marker: None,
         };
-        let list = apply_fetch(Ok(vec![record]), "o/r", "cycle:A", "A", &path);
+        let list = apply_fetch(Ok(vec![record]), "o/r", "", "A", &path);
         assert!(!list.from_cache && list.error.is_none());
         assert_eq!(list.closed, [3]);
         assert!(list.as_of_unix_ms.is_some());
 
-        let failed = apply_fetch(Err("offline".into()), "o/r", "cycle:A", "A", &path);
+        let failed = apply_fetch(Err("offline".into()), "o/r", "", "A", &path);
         assert!(failed.from_cache);
         assert_eq!(failed.error.as_deref(), Some("offline"));
         assert_eq!(failed.closed, [3], "the closed issues come from the cache");
         assert_eq!(failed.as_of_unix_ms, list.as_of_unix_ms);
 
-        let other = apply_fetch(Err("offline".into()), "o/r", "cycle:B", "B", &path);
-        assert!(other.closed.is_empty() && other.as_of_unix_ms.is_none());
+        let other_repo = apply_fetch(Err("offline".into()), "o/other", "", "A", &path);
+        assert!(other_repo.closed.is_empty() && other_repo.as_of_unix_ms.is_none());
+    }
+
+    #[test]
+    fn legacy_cycle_label_cache_is_accepted_on_upgrade() {
+        let dir = test_tmp::TestDir::new("issues");
+        let path = dir.path().join("issues.json");
+        fs::write(
+            &path,
+            r#"{"repo":"o/r","label":"cycle:NOMAD","fetched_unix_ms":5,"issues":[{"number":7,"title":"Old"}],"closed":[2],"closed_known":true}"#,
+        )
+        .unwrap();
+
+        // Matching cycle accepts the legacy cache when fetching without a label.
+        let hit = apply_fetch(Err("offline".into()), "o/r", "", "NOMAD", &path);
+        assert!(hit.from_cache);
+        assert_eq!(hit.issues.len(), 1);
+        assert_eq!(hit.issues[0].number, 7);
+        assert_eq!(hit.closed, [2]);
+        assert_eq!(hit.as_of_unix_ms, Some(5));
+
+        // A different cycle does not reuse another cycle's legacy cache.
+        let miss = apply_fetch(Err("offline".into()), "o/r", "", "ROVER", &path);
+        assert!(miss.issues.is_empty() && miss.as_of_unix_ms.is_none());
+
+        // fetch_open_issues with empty label also accepts the legacy cache on failure.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let open_hit = fetch_open_issues(&closed, "o/r", "", None, &path);
+        assert!(open_hit.from_cache);
+        assert_eq!(open_hit.issues.len(), 1);
+        assert_eq!(open_hit.issues[0].number, 7);
     }
 
     #[test]
@@ -1037,7 +1236,7 @@ mod tests {
             let list = fetch_open_issues(
                 "http://127.0.0.1:1",
                 bad,
-                "cycle:A",
+                "",
                 None,
                 &dir.path().join("c.json"),
             );
@@ -1049,5 +1248,31 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn non_loopback_plain_http_and_bad_schemes_are_refused() {
+        let dir = test_tmp::TestDir::new("issues");
+        for bad in [
+            "http://api.github.com",
+            "http://example.com:8080",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "https://user:pass@api.github.com",
+            "not-a-url",
+        ] {
+            let list = fetch_open_issues(
+                bad,
+                "owner/rover",
+                "",
+                Some("tok"),
+                &dir.path().join("c.json"),
+            );
+            assert!(list.from_cache || list.error.is_some(), "{bad}");
+            assert!(list.error.is_some(), "expected error for {bad}");
+        }
+        assert!(validate_api_base("https://api.github.com").is_ok());
+        assert!(validate_api_base("http://127.0.0.1:8080").is_ok());
+        assert!(validate_api_base("http://localhost:8080").is_ok());
     }
 }

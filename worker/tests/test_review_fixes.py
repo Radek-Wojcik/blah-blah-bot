@@ -118,6 +118,14 @@ def test_has_user_edits_on_missing_and_broken_files(tmp_path):
     assert draft.has_user_edits(tmp_path / "draft.json") is True
 
 
+def test_a_hand_edited_report_counts_as_a_user_edit(tmp_path):
+    target = tmp_path / "draft.json"
+    target.write_text("{}", encoding="utf-8")
+    assert draft.has_user_edits(target) is False
+    (tmp_path / "report.edited.md").write_text("# Mine\n", encoding="utf-8")
+    assert draft.has_user_edits(target) is True
+
+
 def test_atomic_writes_use_a_unique_temporary_file_and_leave_none_behind(tmp_path, monkeypatch):
     used: list[str] = []
     real_replace = os.replace
