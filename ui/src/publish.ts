@@ -705,7 +705,8 @@ export function isUpdateOpKey(opKey: string): boolean {
   return (
     opKey.startsWith("report-update:") ||
     opKey.startsWith("discord-update:") ||
-    opKey.startsWith("issue-update:")
+    opKey.startsWith("issue-update:") ||
+    opKey.startsWith("status-update:")
   );
 }
 
@@ -1029,6 +1030,39 @@ export function decisionLabel(p: StatusProposal): string {
     : p.decision === "rejected"
       ? "Rejected"
       : "Waiting for your decision";
+}
+
+/** Where a decision about a published meeting stands; null when there is nothing to say. */
+export type StatusSendState = "unsent" | "sending" | "sent" | null;
+
+/**
+ * `statusesChanged` (from the update preview) says what differs from what was sent; the outbox
+ * says whether anything was sent at all.
+ */
+export function statusSendState(
+  p: StatusProposal,
+  statusesChanged: string[],
+  ops: OutboxOp[],
+): StatusSendState {
+  if (statusesChanged.includes(p.id)) return "unsent";
+  if (targetKind(p.target) === "issue") {
+    const newest = ops
+      .filter(
+        (o) =>
+          o.kind === "set_issue_state" &&
+          o.state !== "cancelled" &&
+          /^status(-update:\d+)?:/.test(o.opKey) &&
+          o.opKey.slice(o.opKey.lastIndexOf(":") + 1) === p.id,
+      )
+      .sort((a, b) => b.id - a.id)[0];
+    if (!newest || newest.state === "failed") return null;
+    return newest.state === "done" ? "sent" : "sending";
+  }
+  // A topic change has no operation of its own: it travels with a commit.
+  const commits = ops.filter((o) => o.opKey === "commit" || o.opKey.startsWith("report-update:"));
+  const done = commits.some((o) => o.opKey === "commit" && o.state === "done");
+  if (p.decision !== "approved" || !done) return null;
+  return commits.some((o) => o.state === "queued" || o.state === "running") ? "sending" : "sent";
 }
 
 /** Targets a status change may still be added for: not already in the list, open ones only. */

@@ -356,7 +356,7 @@ describe("the full loop", () => {
     expect(posts[0].content).toContain("Issues: #13, #14, #15, #16");
   });
 
-  it("keeps items and report mode editable after publication, while locking status decisions and new drafts", async () => {
+  it("keeps items and report mode editable after publication, and status decisions, while locking new drafts", async () => {
     const b = fresh();
     await approveAll(b);
     await publishAll(b);
@@ -364,12 +364,10 @@ describe("the full loop", () => {
     const view = await b.getDraft("m5");
     expect(view.locked).toBe(false);
     expect(view.published).toBe(true);
-    for (const attempt of [
-      b.setStatusDecision("m5", "s1", "rejected"),
-      b.addStatusProposal("m5", "#20", "done"),
-      b.discardNewDraft("m5"),
-    ])
-      expect(await codeOf(attempt)).toBe("published");
+    expect(await codeOf(b.discardNewDraft("m5"))).toBe("published");
+    expect(await codeOf(b.acceptNewDraft("m5"))).toBe("published");
+    const decided = await b.setStatusDecision("m5", "s1", "rejected");
+    expect(decided.draft.statusProposals![0].decision).toBe("rejected");
     // Items, sections, and report mode stay editable after publication.
     const edited = await b.updateDraftItem("m5", "i01", { text: "changed after publish" });
     expect(edited.draft.items.find((i) => i.id === "i01")?.text).toBe("changed after publish");
@@ -1094,7 +1092,7 @@ describe("corrections to a published meeting", () => {
     expect(after.draft).toEqual(before.draft);
     expect(after.published).toBe(true);
     expect(after.locked).toBe(false);
-    expect(await codeOf(b.setStatusDecision("m5", "s1", "rejected"))).toBe("published");
+    expect(await codeOf(b.discardNewDraft("m5"))).toBe("published");
   });
 });
 
@@ -1509,5 +1507,108 @@ describe("task descriptions", () => {
         .issues()
         .find((i) => i.item === "i03")?.details,
     ).toBe("Only the description changed.");
+  });
+});
+
+describe("status changes after publication", () => {
+  /** Published with every status change left undecided. */
+  async function published(): Promise<Backend> {
+    const b = fresh();
+    await b.setTargetSecret("cred:discord/nomad", WEBHOOK);
+    await b.setGithubToken(TOKEN);
+    await publishAll(b);
+    await settled(b);
+    return b;
+  }
+  const preview = async (b: Backend) => (await b.publishPlan("m5")).update!;
+  const state12 = () =>
+    hooks()
+      .issues()
+      .find((i) => i.number === 12)!.state;
+  async function send(b: Backend) {
+    const before = (await b.outboxState()).ops.length;
+    await b.publishMeetingUpdate("m5");
+    return (await settled(b)).ops.slice(before).map((o) => o.opKey);
+  }
+
+  it("approves, withdraws and approves again, each sent only on the click", async () => {
+    const b = await published();
+    const posts = hooks().discordPosts().length;
+    await b.setStatusDecision("m5", "s1", "approved");
+    const update = await preview(b);
+    expect(update.diff.statusesChanged).toEqual(["s1"]);
+    expect(update.lines).toEqual([{ target: "issues", line: "Close issue #12" }]);
+    expect(state12()).toBe("open");
+
+    // A second Publish does not send it under another key.
+    await b.publishMeeting("m5", ["github"]);
+    expect((await b.outboxState()).ops.some((o) => o.opKey.startsWith("status:"))).toBe(false);
+
+    expect(await send(b)).toEqual(["status-update:1:s1"]);
+    expect(state12()).toBe("closed");
+    expect((await preview(b)).diff.statusesChanged).toEqual([]);
+
+    await b.setStatusDecision("m5", "s1", "proposed");
+    expect((await preview(b)).lines.map((l) => l.line)).toEqual(["Reopen issue #12"]);
+    expect(await send(b)).toEqual(["status-update:2:s1"]);
+    expect(state12()).toBe("open");
+    expect(hooks().issueComments(12).join()).toContain("was withdrawn");
+
+    await b.setStatusDecision("m5", "s1", "approved");
+    expect(await send(b)).toEqual(["status-update:3:s1"]);
+    expect(state12()).toBe("closed");
+    expect(hooks().discordPosts()).toHaveLength(posts);
+  });
+
+  it("does not reopen an issue that was closed before the meeting's change", async () => {
+    const b = await published();
+    hooks().closeIssue(12);
+    await b.setStatusDecision("m5", "s1", "approved");
+    await send(b);
+    await b.setStatusDecision("m5", "s1", "rejected");
+    const update = await preview(b);
+    expect(update.diff.statusesChanged).toEqual([]);
+    expect(update.notes).toContain("issue #12: it was already closed before this meeting");
+    expect(state12()).toBe("closed");
+  });
+
+  it("cancels a queued close when the approval is withdrawn", async () => {
+    const b = await published();
+    hooks().setOffline(true);
+    await b.setStatusDecision("m5", "s1", "approved");
+    await b.publishMeetingUpdate("m5");
+    await until(
+      () => b.outboxState(),
+      (s) => s.ops.every((o) => o.state !== "running"),
+    );
+    await b.setStatusDecision("m5", "s1", "proposed");
+    const op = (await b.outboxState()).ops.find((o) => o.opKey === "status-update:1:s1")!;
+    expect(op.state).toBe("cancelled");
+    hooks().setOffline(false);
+    expect(state12()).toBe("open");
+    expect((await preview(b)).diff.statusesChanged).toEqual([]);
+  });
+
+  it("closes a topic in the commit that updates meeting.json, without a report file", async () => {
+    const b = await published();
+    await b.setStatusDecision("m5", "s3", "approved");
+    const update = await preview(b);
+    expect(update.lines.map((l) => l.line)).toEqual([
+      "Update meeting.json in the repository and push",
+      "Close topic t-1",
+    ]);
+    const files = hooks().correctionFiles().length;
+    expect(await send(b)).toEqual(["report-update:1"]);
+    expect(hooks().correctionFiles()).toHaveLength(files);
+    const status = () =>
+      hooks()
+        .remoteTopics()
+        .find((t) => t.id === "t-1")?.status;
+    expect(status()).toBe("closed");
+
+    await b.setStatusDecision("m5", "s3", "rejected");
+    expect((await preview(b)).lines.map((l) => l.line)).toContain("Reopen topic t-1");
+    await send(b);
+    expect(status()).toBe("open");
   });
 });

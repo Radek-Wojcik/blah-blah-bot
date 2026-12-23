@@ -90,6 +90,7 @@ import {
   safeHttpUrl,
   safeHttpsUrl,
   reportedLine,
+  statusSendState,
 } from "./publish";
 
 const op = (id: number, patch: Partial<OutboxOp> = {}): OutboxOp => ({
@@ -1347,5 +1348,18 @@ describe("descriptions and confidence", () => {
     const p = plan();
     p.summary.issues = [issue("i1", true), issue("i2", false), issue("i3", true)];
     expect(planTargetBlocks(p)[0].details).toContain("2 issues with a description");
+  });
+});
+
+describe("statusSendState of a topic", () => {
+  const topic = { id: "s3", target: "t-1", decision: "approved" } as StatusProposal;
+  const op = (opKey: string, state: OutboxOp["state"]) => ({ opKey, state }) as OutboxOp;
+  const commit = op("commit", "done");
+
+  it("follows the commit that carries it", () => {
+    expect(statusSendState(topic, ["s3"], [commit])).toBe("unsent");
+    expect(statusSendState(topic, [], [])).toBeNull();
+    expect(statusSendState(topic, [], [commit, op("report-update:1", "queued")])).toBe("sending");
+    expect(statusSendState(topic, [], [commit, op("report-update:1", "done")])).toBe("sent");
   });
 });

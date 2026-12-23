@@ -1543,6 +1543,8 @@ export interface OpResult {
   /** A correction: the path of the file in the repository. */
   path?: string;
   /** A meeting update: what happened to `meeting.json` of the meeting folder. */
+  /** Status changes: false when the issue already was in the wanted state. */
+  changed?: boolean;
   meeting_json?: "updated" | "unchanged" | "kept_foreign" | "missing";
   /** A correction comment: false when an earlier attempt had posted it. */
   commented?: boolean;
@@ -1587,6 +1589,8 @@ export interface UpdateDiff {
   tasksAdded: string[];
   tasksRemoved: string[];
   otherChanged: boolean;
+  /** Ids of the status changes whose decision differs from what was sent. */
+  statusesChanged: string[];
   /** The people in the report header differ from the published ones: only the report follows. */
   peopleChanged: boolean;
   /** Operations of an earlier update that never went out and are carried into the next update. */

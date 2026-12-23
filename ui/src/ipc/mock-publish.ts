@@ -58,6 +58,7 @@ import type {
   OutboxOp,
   OutboxState,
   PlanBlock,
+  ProposedStatus,
   PlanSummary,
   PlannedTopicView,
   PublicRepoConfirmation,
@@ -295,6 +296,8 @@ type Payload =
       snapshot?: string;
       /** False: only `meeting.json` changes. */
       writeReport?: boolean;
+      /** Topic changes that go into the same commit. */
+      topics?: StatusChange[];
     }
   | {
       kind: "issue";
@@ -305,7 +308,15 @@ type Payload =
       details?: string | null;
       snapshot?: string;
     }
-  | { kind: "status"; proposalId: string; number: number; open: boolean; comment: string | null }
+  | {
+      kind: "status";
+      proposalId: string;
+      number: number;
+      open: boolean;
+      comment: string | null;
+      /** The approval was withdrawn: undo what was sent. */
+      reverse?: boolean;
+    }
   | { kind: "discord"; reference: string; bot: DiscordBotTarget | null }
   | {
       kind: "discord-update";
@@ -319,6 +330,19 @@ type Payload =
       bot: DiscordBotTarget | null;
     }
   | { kind: "notion"; itemId: string; task: NotionTask; snapshot?: string };
+
+/** One status change an update sends: apply the proposal, or undo it. */
+interface StatusChange {
+  proposalId: string;
+  target: string;
+  status: ProposedStatus;
+  reverse: boolean;
+}
+
+/** What was sent for one proposal so far; `changed` false: it was in that state already. */
+type SentStatus = { applied: boolean; changed: boolean };
+
+const STATUS_KEY = /^status(?:-update:\d+)?:(.+)$/;
 
 interface Snapshot {
   draft: Draft;
@@ -527,6 +551,17 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       }
     }
   }
+
+  drafts.onStatusDecision((meetingId, proposalId, decision) => {
+    for (const o of opsOfMeeting(meetingId)) {
+      const p = payloads.get(o.id);
+      if (p?.kind !== "status" || p.proposalId !== proposalId) continue;
+      const stale =
+        o.state === "queued" || (o.state === "failed" && o.opKey.startsWith("status-update:"));
+      if (stale && !p.reverse !== (decision === "approved"))
+        settle(o, { state: "cancelled", nextAttemptUnixMs: null });
+    }
+  });
 
   // ----- what the fake servers do -----
   const refuse = (message: string): never => {
@@ -746,8 +781,15 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       );
     const issue = world.issues.find((i) => i.number === p.number);
     if (!issue) return refuse(`Issue #${p.number} was not found in ${snap.github}.`);
-    issue.state = p.open ? "open" : "closed";
-    return { number: issue.number, url: issueUrl(snap.github!, issue.number, snap.api) };
+    const wanted = p.open ? "open" : "closed";
+    const changed = issue.state !== wanted;
+    issue.state = wanted;
+    if (changed && p.reverse)
+      world.comments.push({
+        issue: issue.number,
+        text: `The approval of this change was withdrawn after the meeting of ${snap.draft.date}.`,
+      });
+    return { number: issue.number, url: issueUrl(snap.github!, issue.number, snap.api), changed };
   }
 
   function exportNotion(
@@ -1239,6 +1281,23 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         : `report-update-${p.seq}.md`;
     const path = `${folder}/${file}`;
     if (writeReport) world.correctionFiles.push({ meeting: op.meetingId, path, text: p.markdown });
+    if (p.topics?.length) {
+      const published = snapshots.get(op.meetingId)!.draft.date;
+      const topics = cycles.topics(snap.cycleId).map((t): Topic => {
+        const change = p.topics!.find((c) => c.target === t.id);
+        if (!change) return t;
+        const open = change.reverse === (change.status === "done");
+        // A topic is reopened only when this meeting is still the one that closed it.
+        if (open && change.reverse && t.closedIn !== published) return t;
+        const rest: Topic = { ...t };
+        delete rest.closedIn;
+        return open
+          ? { ...rest, status: "open" }
+          : { ...rest, status: "closed", closedIn: published };
+      });
+      cycles.setTopics(snap.cycleId, topics);
+      world.remoteTopics = structuredClone(topics);
+    }
     const pushed = cycles.repoOf(snap.cycleId).remote !== null;
     return {
       file,
@@ -1443,7 +1502,11 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
               ? "1 issue includes a description from the meeting"
               : `${described} issues include a description from the meeting`,
           );
-        for (const p of draft.statusProposals ?? []) {
+        // Once the commit is out, status changes are sent by "Update published..." only.
+        const committed = opsOfMeeting(meetingId).some(
+          (o) => o.opKey === "commit" && o.state === "done" && o.result?.pushed !== false,
+        );
+        for (const p of committed ? [] : (draft.statusProposals ?? [])) {
           if (p.decision === "approved" && p.target.startsWith("#"))
             summary.statuses.push({
               proposalId: p.id,
@@ -1656,7 +1719,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     if (
       op.opKey.startsWith("report-update:") ||
       op.opKey.startsWith("discord-update:") ||
-      op.opKey.startsWith("issue-update:")
+      op.opKey.startsWith("issue-update:") ||
+      op.opKey.startsWith("status-update:")
     ) {
       return true;
     }
@@ -1680,7 +1744,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
   }
 
   function updateSeqOfKey(key: string): number {
-    for (const prefix of ["report-update:", "discord-update:", "issue-update:"]) {
+    for (const prefix of ["report-update:", "discord-update:", "issue-update:", "status-update:"]) {
       if (key.startsWith(prefix)) {
         const rest = key.slice(prefix.length);
         const n = Number(rest.split(":")[0]);
@@ -1729,6 +1793,74 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     payload: Payload;
     afterReport?: boolean;
   }
+
+  /** `settled` ignores queued updates: a new update cancels them and plans them again. */
+  function sentStatuses(meetingId: string, settled: boolean): Map<string, SentStatus> {
+    const sent = new Map<string, SentStatus>();
+    const live = opsOfMeeting(meetingId)
+      .filter((o) => o.state !== "cancelled" && o.state !== "failed")
+      .sort((a, b) => a.id - b.id);
+    for (const o of live) {
+      if (settled && o.state === "queued" && isUpdateOpRecord(o)) continue;
+      const p = payloads.get(o.id);
+      if (p?.kind === "commit") {
+        // Topics travel with the commit of the publication, frozen at Publish.
+        for (const s of snapshots.get(meetingId)?.draft.statusProposals ?? [])
+          if (s.decision === "approved" && !s.target.startsWith("#"))
+            sent.set(s.id, { applied: true, changed: true });
+      } else if (p?.kind === "report-update") {
+        for (const t of p.topics ?? [])
+          sent.set(t.proposalId, { applied: !t.reverse, changed: true });
+      } else if (p?.kind === "status") {
+        const id = STATUS_KEY.exec(o.opKey)![1];
+        sent.set(id, { applied: !p.reverse, changed: o.result?.changed !== false });
+      }
+    }
+    return sent;
+  }
+
+  /** The status changes whose decision differs from what was sent, and why others are not. */
+  function statusChanges(meetingId: string, draft: Draft, settled: boolean) {
+    const mine = opsOfMeeting(meetingId);
+    const sent = sentStatuses(meetingId, settled);
+    const info = repoInfo(draft.cycle);
+    const github = targetViews(draft.cycle).find((t) => t.target === "github")!;
+    const commitDone = mine.some(
+      (o) => o.opKey === "commit" && o.state === "done" && o.result?.pushed !== false,
+    );
+    const issuesOn = cycles.cycle(draft.cycle)?.targets.github?.issues !== false;
+    const anyIssueDone = mine.some((o) => o.kind === "create_issue" && o.state === "done");
+    const changes: StatusChange[] = [];
+    const notes: string[] = [];
+    for (const p of draft.statusProposals ?? []) {
+      const issue = p.target.startsWith("#");
+      const name = issue ? `issue ${p.target}` : `topic ${p.target}`;
+      const before = sent.get(p.id);
+      const approved = p.decision === "approved";
+      if (approved === (before?.applied ?? false)) continue;
+      if (!approved && !before!.changed) {
+        const state = p.status === "done" ? "closed" : "open";
+        notes.push(`${name}: it was already ${state} before this meeting`);
+        continue;
+      }
+      if (mine.some((o) => o.opKey === `status:${p.id}` && o.state === "failed")) {
+        notes.push(`${name}: retry or cancel it in the outbox first`);
+        continue;
+      }
+      const possible = issue
+        ? github.available && issuesOn && Boolean(info.github) && (commitDone || anyIssueDone)
+        : github.available && commitDone;
+      if (!possible) {
+        notes.push(`${name}: GitHub is not available for this meeting, so nothing is sent`);
+        continue;
+      }
+      changes.push({ proposalId: p.id, target: p.target, status: p.status, reverse: !approved });
+    }
+    return { changes, notes };
+  }
+
+  /** `reverse` of a `done` change opens again; of a reopening it closes. */
+  const opensTarget = (c: StatusChange) => c.reverse === (c.status === "done");
 
   function buildUpdatePlan(
     meetingId: string,
@@ -1827,6 +1959,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       tasksRemoved.length > 0 ||
       otherChanged;
     const differs = visiblyDiffers || taskDetailsChanged.length > 0;
+    const unsentStatuses = statusChanges(meetingId, currentDraft, false);
+    const statusesChanged = unsentStatuses.changes.map((c) => c.proposalId);
 
     const superseded = mine.filter(
       (o) => isUpdateOpRecord(o) && (o.state === "queued" || o.state === "failed"),
@@ -1836,7 +1970,11 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       !view.reportEdited &&
       baselineReport !== view.reportMarkdown &&
       JSON.stringify(baselineSnap.headerPeople) !== JSON.stringify(view.headerPeople);
-    const carry = differs || peopleChanged || superseded.some((o) => o.state === "failed");
+    const carry =
+      differs ||
+      peopleChanged ||
+      statusesChanged.length > 0 ||
+      superseded.some((o) => o.state === "failed");
     const carried = {
       report: false,
       discord: false,
@@ -1879,6 +2017,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       tasksAdded,
       tasksRemoved,
       otherChanged,
+      statusesChanged,
       peopleChanged,
       pendingOps,
     };
@@ -1908,7 +2047,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       if (!targetsOut.includes(t)) targetsOut.push(t);
     };
 
-    const hasChanges = differs || peopleChanged || pendingOps;
+    const hasChanges = differs || peopleChanged || pendingOps || statusesChanged.length > 0;
     if (!hasChanges) {
       return {
         preview: {
@@ -1918,7 +2057,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
           targets: [],
           lines: [],
           blocks: [],
-          notes: [],
+          notes: unsentStatuses.notes,
           busyCode: busy?.code ?? null,
           busyMessage: busy?.message ?? null,
         },
@@ -1948,6 +2087,10 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     const tasksAffected =
       tasksChanged.length > 0 || tasksAdded.length > 0 || tasksRemoved.length > 0;
     const snapKey = `update:${meetingId}:${seq}`;
+    // Planned against what really went out, so a cancelled queued update is planned again.
+    const statuses = statusChanges(meetingId, currentDraft, true);
+    notes.push(...statuses.notes);
+    const topicChanges = statuses.changes.filter((c) => !c.target.startsWith("#"));
 
     // GitHub report
     const ghView = targetView("github");
@@ -1963,6 +2106,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         peopleChanged ||
         carried.report ||
         taskDetailsChanged.length > 0 ||
+        topicChanges.length > 0 ||
         superseded.some((o) => o.state === "failed" && o.opKey.startsWith("report-update:")))
     ) {
       const writeReport =
@@ -1990,6 +2134,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
             meetingLine: mline,
             snapshot: snapKey,
             writeReport,
+            topics: topicChanges,
           },
         });
         pushTarget("github");
@@ -1998,6 +2143,11 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
           target: "github",
           line: `${what} meeting.json in the repository${info.repo.remote !== null ? " and push" : ""}`,
         });
+        for (const c of topicChanges)
+          lines.push({
+            target: "github",
+            line: `${opensTarget(c) ? "Reopen" : "Close"} topic ${c.target}`,
+          });
       }
     }
 
@@ -2102,6 +2252,29 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         const num = doneOp?.result?.number;
         if (num) notes.push(`issue #${num} stays open on GitHub`);
       }
+    }
+
+    for (const c of statuses.changes.filter((x) => x.target.startsWith("#"))) {
+      const number = Number(c.target.slice(1));
+      const open = opensTarget(c);
+      const line = `${open ? "Reopen" : "Close"} issue #${number}`;
+      const comment = currentDraft.statusProposals!.find((p) => p.id === c.proposalId)!.comment;
+      plannedOps.push({
+        kind: "set_issue_state",
+        target: "issues",
+        opKey: `status-update:${seq}:${c.proposalId}`,
+        label: line,
+        payload: {
+          kind: "status",
+          proposalId: c.proposalId,
+          number,
+          open,
+          comment: c.reverse ? null : comment,
+          reverse: c.reverse,
+        },
+      });
+      pushTarget("github");
+      lines.push({ target: "issues", line });
     }
 
     // Notion

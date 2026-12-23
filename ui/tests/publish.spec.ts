@@ -169,7 +169,7 @@ test.describe("publishing on the mock backend", () => {
     await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
     await expect(panel(page).getByRole("list", { name: "What was published" })).toBeVisible();
 
-    // The published meeting stays editable for items and report mode, while status decisions stay locked.
+    // The published meeting stays editable for items and report mode, and so do the status decisions.
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     await expect(
       page
@@ -179,7 +179,7 @@ test.describe("publishing on the mock backend", () => {
         .first(),
     ).toBeVisible();
     await expect(page.getByRole("button", { name: /^Delete:/ }).first()).toBeVisible();
-    await expect(page.getByRole("button", { name: "Approve #12" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Approve #12" })).toBeEnabled();
     await expect(page.getByLabel("Report mode", { exact: true })).toBeEnabled();
     await expect(page.getByRole("button", { name: /^Add item/ }).first()).toBeVisible();
   });
