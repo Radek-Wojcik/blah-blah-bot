@@ -1701,3 +1701,37 @@ describe("DraftEditor report header", () => {
     );
   });
 });
+
+describe("DraftEditor chat preview", () => {
+  it("is rendered again when the people change beside a hand-edited report", async () => {
+    const backend = createMockBackend();
+    const view = (headerPeople: string[]) =>
+      makeView(makeTask(), { headerPeople, reportEdited: true });
+    const getDraft = vi.spyOn(backend, "getDraft").mockResolvedValue(view(["Speaker 1"]));
+    const renderReport = vi.spyOn(backend, "renderReport").mockResolvedValue("chat text");
+    let draftChanged: ((id: string) => void) | undefined;
+    vi.spyOn(backend, "onDraftChanged").mockImplementation((cb) => {
+      draftChanged = cb;
+      return Promise.resolve(() => undefined);
+    });
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Rendered report");
+    await flush();
+    const format = host.querySelector<HTMLSelectElement>('select[aria-label="Report format"]')!;
+    act(() => {
+      format.value = "chat";
+      format.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(renderReport).toHaveBeenCalledTimes(1);
+
+    getDraft.mockResolvedValue(view(["Kasia Demo"]));
+    await act(async () => {
+      draftChanged?.("m1");
+    });
+    await flush();
+    expect(renderReport).toHaveBeenCalledTimes(2);
+  });
+});

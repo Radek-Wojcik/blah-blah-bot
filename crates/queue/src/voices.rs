@@ -1731,15 +1731,15 @@ pub fn meeting_people(
 /// The microphone recorded speech that is published, but no voice profile is marked as the
 /// owner's, so the person recording is missing from the report header.
 pub fn recorder_unnamed(view: Option<&TranscriptView>, participants: &[ParticipantInfo]) -> bool {
-    if participants.iter().any(|p| p.is_owner) {
-        return false;
-    }
-    view.is_some_and(|view| {
-        view.segments.iter().filter(|s| !s.excluded).any(|segment| {
-            view.speakers
-                .iter()
-                .any(|s| s.id == segment.speaker && s.kind == "user")
-        })
+    !participants.iter().any(|p| p.is_owner) && view.is_some_and(microphone_spoke)
+}
+
+/// The microphone recorded speech that is not excluded: the owner profile is in the header.
+pub fn microphone_spoke(view: &TranscriptView) -> bool {
+    view.segments.iter().filter(|s| !s.excluded).any(|segment| {
+        view.speakers
+            .iter()
+            .any(|s| s.id == segment.speaker && s.kind == "user")
     })
 }
 

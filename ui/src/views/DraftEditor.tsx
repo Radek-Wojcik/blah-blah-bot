@@ -2191,7 +2191,9 @@ function ReportPane({
     }, REPORT_AUTOSAVE_DEBOUNCE_MS);
   };
 
-  const chatKey = `${meetingId}\n${markdown}`;
+  // The chat version is generated even when the Markdown report is hand-edited and stays the
+  // same, so the people in its header are part of the key.
+  const chatKey = `${meetingId}\n${view.headerPeople.join(", ")}\n${markdown}`;
   useEffect(() => {
     if (reportKind !== "classic" || variant !== "chat") return;
     let cancelled = false;

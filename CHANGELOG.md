@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Download note (.md)** uses the project's report template, the meeting title and the current speaker names.
-- Renaming a participant updates the local Markdown export, and deleting one refreshes open reports.
+- Renaming or deleting a participant, changing which voice profile is the owner and excluding a transcript passage update the local Markdown export and open reports.
 
 ## [1.0.0] - 2026-12-23
 
