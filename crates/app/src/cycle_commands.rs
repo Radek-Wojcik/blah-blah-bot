@@ -155,6 +155,8 @@ fn delete_project_blocking(
     let ((folder, finished), knowledge_gone) = cycles::delete_with_knowledge(
         state.knowledge(),
         cycle_id,
+        // Its save folder goes with the project preferences; the meetings written there stay.
+        || state.warn_save_folders(),
         || {
             state.with_store_ipc(|store| {
                 idle(store)?;

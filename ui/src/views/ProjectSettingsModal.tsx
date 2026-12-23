@@ -800,7 +800,10 @@ export function ProjectSettingsModal({
                   onPicked={(path) => setPrefs({ ...prefs, localSaveDir: path })}
                 />
               </span>
-              <small>Leave empty to fall back to the global folder in Settings.</small>
+              <small>
+                Leave empty to fall back to the global folder in Settings. In a project that
+                publishes nowhere, approved meetings are also copied to the folder set here.
+              </small>
             </label>
           </fieldset>
 

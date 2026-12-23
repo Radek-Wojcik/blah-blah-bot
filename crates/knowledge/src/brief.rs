@@ -36,6 +36,14 @@ pub fn generated(dir: &Path) -> Result<Option<String>, SourceError> {
     }
 }
 
+/// Removes the summary; the notes it was made from are pruned by the next scan.
+pub fn forget(dir: &Path) -> Result<(), SourceError> {
+    match fs::remove_file(dir.join(paths::BRIEF_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// A mark of every text of each meeting, by meeting id.
 pub type MeetingMarks = BTreeMap<String, BTreeSet<u64>>;
 

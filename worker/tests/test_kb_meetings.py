@@ -243,3 +243,14 @@ def test_a_busy_index_is_reported_as_busy(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(chunk, "load_tokenizer", lambda _dir: WORDS)
     with pytest.raises(contracts.KbError, match="index_busy"):
         meetings.run(_request(tmp_path, {"version": 1, "meetings": [meeting()]}))
+
+
+def test_a_scan_that_rebuilds_meanwhile_is_not_undone(tmp_path, monkeypatch):
+    revision = models.MODELS["search"].revision
+    _document(tmp_path / "kb", revision, "1")
+    # What was read before the scan rebuilt the index without "-approx".
+    monkeypatch.setattr(meetings, "_index_versions", lambda _dir: (revision, "1-approx"))
+    meetings.run(_request(tmp_path, {"version": 1, "meetings": [meeting()]}))
+    paths, versions = _paths(tmp_path / "kb")
+    assert "plan.txt" in paths
+    assert versions == (revision, "1")

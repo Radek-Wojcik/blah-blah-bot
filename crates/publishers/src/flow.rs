@@ -971,6 +971,52 @@ pub fn reexport_notion_with_visibility(
     }
 }
 
+// ----- approval without publishing -----------------------------------------------------------
+
+/// Whether the publication row is the approval of a meeting that was sent nowhere: it has a
+/// time although no operation of the outbox carried anything.
+pub fn is_local_approval(publication: &Publication, ops: &[OutboxOp]) -> bool {
+    publication.published_unix_ms.is_some() && ops.iter().all(|o| o.state == OpState::Cancelled)
+}
+
+/// Approves a meeting of a project that publishes nowhere: freezes the same snapshot as
+/// publishing and records it. Nothing is queued, so nothing is ever sent. Returns the
+/// snapshot, relative to the snapshot root. The caller has checked that the meeting has no
+/// operation in the outbox.
+pub fn approve_locally(store: &Store, p: &Prepared<'_>) -> Result<String, StartError> {
+    let frozen = freeze_with_people(
+        &p.env.snapshot_root().join(p.meeting_rel),
+        &SnapshotInput {
+            draft: p.draft,
+            report_md: p.report_md,
+            transcript_md: p.transcript_md,
+            images: p.images,
+        },
+        p.header_people,
+    )
+    .map_err(|e| StartError::Files(e.to_string()))?;
+    let snapshot_dir = format!(
+        "{}/{SNAPSHOT_DIR}/{}",
+        p.meeting_rel.trim_end_matches('/'),
+        frozen.n
+    );
+    let stored = store.put_publication(&Publication {
+        meeting_id: p.meeting_id.to_string(),
+        cycle_id: p.ctx.cycle.id.clone(),
+        folder: None,
+        repo_key: None,
+        commit_sha: None,
+        report_url: None,
+        snapshot_dir: snapshot_dir.clone(),
+        published_unix_ms: Some(p.env.now_ms()),
+    });
+    if let Err(e) = stored {
+        let _ = fs::remove_dir_all(&frozen.dir);
+        return Err(e.into());
+    }
+    Ok(snapshot_dir)
+}
+
 // ----- corrections ---------------------------------------------------------------------------
 
 /// What the application knows when a correction is published (or when it is written under an

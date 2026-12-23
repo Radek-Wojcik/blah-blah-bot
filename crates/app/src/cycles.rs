@@ -2993,7 +2993,8 @@ pub fn finish_project_deletion(
     Ok(())
 }
 
-/// Deletes a project together with its knowledge base. `check` holds everything that can
+/// Deletes a project together with its knowledge base. `remember` runs first, while the
+/// preferences of the project still name its save folder. `check` holds everything that can
 /// refuse, so that a refused deletion keeps the knowledge base. Then the scan of the project is
 /// stopped and the knowledge base removed; when that fails `commit` does not run and the
 /// project stays. The second value reports a knowledge base that a scan or a change of the
@@ -3003,6 +3004,7 @@ pub fn finish_project_deletion(
 pub fn delete_with_knowledge<T>(
     knowledge: &Knowledge,
     cycle_id: &str,
+    remember: impl FnOnce(),
     check: impl FnOnce() -> IpcResult<()>,
     commit: impl FnOnce() -> IpcResult<T>,
 ) -> IpcResult<(T, IpcResult<()>)> {
@@ -3018,6 +3020,7 @@ pub fn delete_with_knowledge<T>(
             )
         })
     };
+    remember();
     check()?;
     let had_one = knowledge
         .project_dir(cycle_id)
@@ -4756,6 +4759,7 @@ targets:
             let (committed, again) = delete_with_knowledge(
                 &knowledge,
                 "NOMAD",
+                || (),
                 || Ok(()),
                 || {
                     assert!(!base.exists(), "the knowledge base goes first");
@@ -4775,11 +4779,36 @@ targets:
     }
 
     #[test]
+    fn the_save_folder_of_a_deleted_project_is_remembered() {
+        let (dir, knowledge) = knowledge_lab();
+        let store = Store::open_in_memory().unwrap();
+        let mut prefs = store.get_project_prefs("NOMAD").unwrap();
+        prefs.local_save_dir = dir.path().join("notes").to_string_lossy().into_owned();
+        store.set_project_prefs(&prefs).unwrap();
+        let keep = || crate::state::keep_save_folders(&knowledge, &store, "");
+
+        let ((), removed) = delete_with_knowledge(
+            &knowledge,
+            "NOMAD",
+            || {
+                keep().unwrap();
+            },
+            || Ok(()),
+            || finish_project_deletion(&store, None, "NOMAD", false),
+        )
+        .unwrap();
+        removed.unwrap();
+        assert!(store.list_local_save_dirs().unwrap().is_empty());
+        assert_eq!(keep().unwrap(), [dir.path().join("notes")]);
+    }
+
+    #[test]
     fn a_refused_deletion_keeps_the_knowledge_base() {
         let (_dir, knowledge) = knowledge_lab();
         let err = delete_with_knowledge(
             &knowledge,
             "NOMAD",
+            || (),
             || Err(IpcError::new("busy", "Stop the recording first")),
             || -> IpcResult<()> { panic!("nothing may be deleted") },
         )
@@ -4792,14 +4821,14 @@ targets:
     fn a_failed_deletion_says_that_the_knowledge_base_is_gone() {
         let (_dir, knowledge) = knowledge_lab();
         let fail = || -> IpcResult<()> { Err(IpcError::new("busy", "a job is running")) };
-        let err = delete_with_knowledge(&knowledge, "NOMAD", || Ok(()), fail).unwrap_err();
+        let err = delete_with_knowledge(&knowledge, "NOMAD", || (), || Ok(()), fail).unwrap_err();
         assert_eq!(err.code, "busy");
         assert_eq!(
             err.message,
             "the project was not deleted, but its knowledge base already was: a job is running"
         );
         // Nothing is claimed about a knowledge base there never was.
-        let err = delete_with_knowledge(&knowledge, "NONE", || Ok(()), fail).unwrap_err();
+        let err = delete_with_knowledge(&knowledge, "NONE", || (), || Ok(()), fail).unwrap_err();
         assert_eq!(err.message, "a job is running");
     }
 
@@ -4818,6 +4847,7 @@ targets:
         let err = delete_with_knowledge(
             &knowledge,
             "NOMAD",
+            || (),
             || Ok(()),
             || -> IpcResult<()> { panic!("the project must stay") },
         )

@@ -1329,14 +1329,16 @@ test.describe("Stage 7: Notion and Discord bot integrations", () => {
     await expect(row.getByRole("button", { name: "Open" })).toBeVisible({ timeout: 20_000 });
     await row.getByRole("button", { name: "Open" }).click();
 
-    // Draft is editable (not locked), and the Publishing panel lists GitHub in the Not connected block and queues nothing.
+    // Draft is editable (not locked), and the panel offers local approval instead of publishing.
     await expect(page.getByText("This draft is locked.")).toHaveCount(0);
     await expect(page.getByLabel("Report mode", { exact: true })).toBeEnabled();
-    await expect(panel(page)).toContainText("Not connected: GitHub");
-    await expect(panel(page)).not.toContainText("Connect a GitHub repository first");
-    await expect(panel(page).getByRole("checkbox", { name: /Publish to GitHub/ })).toHaveCount(0);
-    await expect(panel(page).getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
-    await expect(panel(page).getByRole("list", { name: "Outbox" })).toHaveCount(0);
+    const approval = page.getByRole("region", { name: "Approval" });
+    await expect(approval).toContainText("This project publishes nowhere.");
+    await expect(approval).not.toContainText("Connect a GitHub repository first");
+    await expect(approval.getByRole("checkbox", { name: /Publish to GitHub/ })).toHaveCount(0);
+    await expect(approval.getByRole("button", { name: "Publish", exact: true })).toHaveCount(0);
+    await expect(approval.getByRole("button", { name: "Approve", exact: true })).toBeVisible();
+    await expect(approval.getByRole("list", { name: "Outbox" })).toHaveCount(0);
   });
 
   test("N-10/N-14: edit a published meeting assignee, see Unsent changes, confirm and update everywhere", async ({

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use crate::runner::{key, Card, Scans};
@@ -16,12 +16,26 @@ use crate::{brief, paths};
 pub struct Project {
     files: RwLock<()>,
     removing: AtomicBool,
+    removals: AtomicU64,
 }
 
 impl Project {
     /// Held by a process while it works with the index.
     pub fn read(&self) -> RwLockReadGuard<'_, ()> {
         self.files.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For work that writes into the folder: take it before the first wait, then lock with
+    /// [`Project::read_unless_removed`].
+    pub fn ticket(&self) -> u64 {
+        self.removals.load(Ordering::SeqCst)
+    }
+
+    /// [`Project::read`], or `None` when the knowledge base was deleted since `ticket`: what
+    /// writes now would bring it back.
+    pub fn read_unless_removed(&self, ticket: u64) -> Option<RwLockReadGuard<'_, ()>> {
+        let read = self.read();
+        (self.ticket() == ticket).then_some(read)
     }
 
     /// Set while the removal waits: a process holding [`Project::read`] has to stop.
@@ -74,7 +88,10 @@ impl Knowledge {
     pub fn save_corrections(&self, cycle_id: &str, text: &str) -> Result<(), SourceError> {
         let dir = self.project_dir(cycle_id)?;
         let project = self.project(cycle_id);
-        let _read = project.read();
+        let ticket = project.ticket();
+        let Some(_read) = project.read_unless_removed(ticket) else {
+            return Err(SourceError::NotFound);
+        };
         let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
         brief::save(&dir, text)
     }
@@ -112,8 +129,17 @@ impl Knowledge {
     /// Adds `current` to the recordings folders used so far and returns all of them, so that
     /// old recordings stay out of every knowledge base after the folder has been changed.
     pub fn remember_recordings(&self, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
+        self.remember(paths::RECORDINGS_FILE, current)
+    }
+
+    /// Like [`Knowledge::remember_recordings`], for the folders the meetings are saved to.
+    pub fn remember_saves(&self, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
+        self.remember(paths::SAVES_FILE, current)
+    }
+
+    fn remember(&self, name: &str, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
         let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
-        let file = self.root.join(paths::RECORDINGS_FILE);
+        let file = self.root.join(name);
         let mut known: Vec<PathBuf> = match fs::read(&file) {
             Ok(text) => serde_json::from_slice(&text).map_err(|_| SourceError::Corrupt)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -153,7 +179,25 @@ impl Knowledge {
         if sources != before {
             sources.save(&dir)?;
         }
+        if sources.narrowed_from(&before) {
+            brief::forget(&dir)?;
+        }
         Ok(sources)
+    }
+
+    /// Removes the summary when a source or a file has been taken out of it since `before`:
+    /// a scan that started earlier has just written it from the old list.
+    pub fn forget_brief_if_narrowed(
+        &self,
+        cycle_id: &str,
+        before: &Sources,
+    ) -> Result<(), SourceError> {
+        let dir = self.project_dir(cycle_id)?;
+        let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
+        if Sources::load(&dir)?.narrowed_from(before) {
+            brief::forget(&dir)?;
+        }
+        Ok(())
     }
 
     /// Stops the scan of the project and removes its knowledge base: the index, the summary
@@ -185,6 +229,8 @@ impl Knowledge {
             Ok(_) => fs::remove_dir_all(&dir),
             Err(e) => Err(e),
         };
+        // Under the write lock: whoever waited for it sees that the base is gone.
+        project.removals.fetch_add(1, Ordering::SeqCst);
         match removed {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -300,6 +346,56 @@ mod tests {
             delete.join().unwrap().unwrap();
         });
         assert!(!project.removing());
+    }
+
+    #[test]
+    fn work_that_waited_for_a_deletion_does_not_bring_the_base_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        kb.save_corrections("a", "text").unwrap();
+        let project = kb.project("a");
+        let ticket = project.ticket();
+        kb.delete("a").unwrap();
+        assert!(project.read_unless_removed(ticket).is_none());
+        assert!(project.read_unless_removed(project.ticket()).is_some());
+    }
+
+    #[test]
+    fn taking_something_out_of_the_sources_removes_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        let protected = crate::sources::Protected::default();
+        let listed = kb
+            .edit_sources("a", |s| {
+                s.add(&files, crate::sources::SourceKind::Folder, &protected)
+            })
+            .unwrap();
+        let id = listed.sources[0].id.clone();
+        let summary = kb.project_dir("a").unwrap().join(paths::BRIEF_FILE);
+        let write = || fs::write(&summary, "Goal").unwrap();
+
+        let exclude = ["old".to_string()];
+        for (index_only, exclude) in [(true, &[][..]), (false, &exclude[..])] {
+            kb.edit_sources("a", |s| s.update(&id, false, &[])).unwrap();
+            write();
+            kb.forget_brief_if_narrowed("a", &listed).unwrap();
+            assert!(summary.is_file());
+            kb.edit_sources("a", |s| s.update(&id, index_only, exclude))
+                .unwrap();
+            assert!(!summary.exists());
+            write();
+            kb.forget_brief_if_narrowed("a", &listed).unwrap();
+            assert!(!summary.exists());
+        }
+        write();
+        kb.edit_sources("a", |s| {
+            s.remove(&id);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!summary.exists());
     }
 
     #[test]

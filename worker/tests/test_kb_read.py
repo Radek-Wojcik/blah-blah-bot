@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from bbb_worker.kb import contracts, parse_pdf, parse_table, parse_text, sandbox, walk
+from bbb_worker.kb import contracts, parse_office, parse_pdf, parse_table, parse_text, sandbox, walk
 from bbb_worker.kb.parse_text import ReadError
 
 STUBS = {"reader": "kb_reader_stubs:read", "import_paths": [str(Path(__file__).parent)]}
@@ -424,3 +424,20 @@ def test_machine_data_and_minified_files_are_refused(tmp_path, reader):
     ):
         (tmp_path / name).write_text(text, "utf-8")
         assert _read(reader, tmp_path / name)
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        b"\x4c\x6f\xa7\x94" + b"\x40" * 40,
+        b'<?xml version="1.0"' + b" " * 600 + b'encoding="UTF-7"?><a/>',
+        b'<?xml version="1.0"' + b" " * (2 << 20) + b'encoding="UTF-7"?><a/>',
+    ],
+)
+def test_xml_that_hides_its_encoding_is_refused(tmp_path, part):
+    path = tmp_path / "hidden.docx"
+    with zipfile.ZipFile(path, "w") as package:
+        package.writestr("word/document.xml", part)
+    with pytest.raises(ReadError) as refused:
+        parse_office.check_package(path)
+    assert refused.value.reason == "corrupt"

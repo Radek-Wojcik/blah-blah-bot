@@ -213,6 +213,99 @@ fn exclusions(entries: &[String]) -> Result<Vec<String>, SourceError> {
     Ok(out)
 }
 
+/// Excludes `folder` from a source that is around it.
+fn leave_out(source: &mut Source, folder: &Path) {
+    let path = Path::new(&source.path);
+    if !inside(folder, path) {
+        return;
+    }
+    let relative: Vec<String> = plain(folder)
+        .components()
+        .skip(parts(path).len())
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let relative = relative.join("/");
+    if !relative.is_empty() && !source.exclude.contains(&relative) {
+        source.exclude.push(relative);
+    }
+}
+
+/// The folders in `folder`, links not included.
+fn folders(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+}
+
+fn holds(folder: &Path, files: [&str; 2]) -> bool {
+    files.iter().all(|name| folder.join(name).is_file())
+}
+
+fn is_named(folder: &Path, expected: &str) -> bool {
+    folder
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(expected))
+}
+
+/// `2026-12-01`, the name of the folder of an exported meeting.
+fn is_date(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.len() == 10
+                && n.bytes().enumerate().all(|(i, b)| match i {
+                    4 | 7 => b == b'-',
+                    _ => b.is_ascii_digit(),
+                })
+        })
+}
+
+/// The copies of meetings in a save folder: the exports `<project>/<date>` and the copies of
+/// local approvals `approved/<meeting>`, in the folder itself or in one of a project.
+fn meeting_copies(save: &Path) -> Vec<PathBuf> {
+    let approvals = |folder: &Path| {
+        folders(folder)
+            .filter(|f| holds(f, ["report.md", "meeting.json"]))
+            .collect::<Vec<_>>()
+    };
+    let mut copies = Vec::new();
+    for project in folders(save) {
+        if is_named(&project, "approved") {
+            copies.extend(approvals(&project));
+            continue;
+        }
+        for folder in folders(&project) {
+            if is_named(&folder, "approved") {
+                copies.extend(approvals(&folder));
+            } else if is_date(&folder) && holds(&folder, ["report.md", "transcript.md"]) {
+                copies.push(folder);
+            }
+        }
+    }
+    copies
+}
+
+/// Keeps the meetings written to the save folders out of the sources: they are copies, of
+/// drafts too, which outlive a deleted meeting. A source around them leaves them out, and one
+/// that is such a folder or lies inside one is not read at all. Everything else in a save
+/// folder is the owner's and stays.
+pub fn leave_out_exports(sources: &mut Vec<Source>, saves: &[PathBuf]) {
+    let copies: Vec<PathBuf> = saves
+        .iter()
+        .flat_map(|save| meeting_copies(&resolved(save)))
+        .collect();
+    sources.retain(|s| !copies.iter().any(|c| inside(Path::new(&s.path), c)));
+    for source in sources {
+        for copy in &copies {
+            leave_out(source, copy);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
@@ -298,6 +391,19 @@ impl Sources {
         Ok(())
     }
 
+    /// Whether something that `before` let into the summary is not let in any more.
+    pub fn narrowed_from(&self, before: &Self) -> bool {
+        before.sources.iter().any(|old| {
+            self.sources
+                .iter()
+                .find(|s| s.id == old.id)
+                .is_none_or(|new| {
+                    (new.index_only && !old.index_only)
+                        || new.exclude.iter().any(|e| !old.exclude.contains(e))
+                })
+        })
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.sources.retain(|s| s.id != id);
     }
@@ -344,18 +450,7 @@ impl Sources {
                 }
             }
             for folder in &protected.left_out {
-                let folder = resolved(folder);
-                if inside(&folder, &path) {
-                    let relative: Vec<String> = plain(&folder)
-                        .components()
-                        .skip(parts(&path).len())
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect();
-                    let relative = relative.join("/");
-                    if !relative.is_empty() && !source.exclude.contains(&relative) {
-                        source.exclude.push(relative);
-                    }
-                }
+                leave_out(&mut source, &resolved(folder));
             }
             out.push(source);
         }
@@ -383,6 +478,7 @@ pub(crate) fn link_dir(target: &Path, link: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn folder(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -524,5 +620,87 @@ mod tests {
             list.for_request(&none),
             Err(SourceError::Unusable { id: failed, .. }) if failed == id
         ));
+    }
+
+    fn listed(path: &Path) -> Source {
+        Source {
+            id: "s1".into(),
+            path: path.to_str().unwrap().into(),
+            kind: SourceKind::Folder,
+            index_only: false,
+            exclude: Vec::new(),
+        }
+    }
+
+    fn write(folder: &Path, files: &[&str]) {
+        fs::create_dir_all(folder).unwrap();
+        for file in files {
+            fs::write(folder.join(file), "x").unwrap();
+        }
+    }
+
+    #[test]
+    fn exported_meetings_are_left_out_and_the_owners_files_beside_them_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = plain(&fs::canonicalize(dir.path()).unwrap());
+        let notes = root.join("Documents").join("notes");
+        let project = notes.join("NOMAD");
+        let export = ["report.md", "transcript.md"];
+        let approval = ["report.md", "meeting.json"];
+        write(&project.join("2026-12-01"), &export);
+        write(&notes.join("approved").join("m1"), &approval);
+        write(&project.join("approved").join("m2-2"), &approval);
+        // The owner's: one of the two files, another name, or files beside the date folders.
+        write(&project.join("2026-12-02"), &["report.md"]);
+        write(&project.join("design"), &export);
+        write(&project, &["plan.md", "report.md", "transcript.md"]);
+        write(&notes.join("approved").join("budget"), &["report.md"]);
+
+        let mut sources = vec![
+            listed(&root.join("Documents")),
+            listed(&notes),
+            listed(&project),
+        ];
+        leave_out_exports(&mut sources, &[notes.clone(), root.join("missing")]);
+        let excluded: Vec<BTreeSet<&str>> = sources
+            .iter()
+            .map(|s| s.exclude.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            excluded,
+            [
+                BTreeSet::from([
+                    "notes/NOMAD/2026-12-01",
+                    "notes/NOMAD/approved/m2-2",
+                    "notes/approved/m1"
+                ]),
+                BTreeSet::from(["NOMAD/2026-12-01", "NOMAD/approved/m2-2", "approved/m1"]),
+                BTreeSet::from(["2026-12-01", "approved/m2-2"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_source_that_is_an_exported_meeting_or_inside_one_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = plain(&fs::canonicalize(dir.path()).unwrap());
+        let meeting = root.join("NOMAD").join("2026-12-01");
+        write(&meeting, &["report.md", "transcript.md"]);
+        write(&meeting.join("img"), &[]);
+        let copy = root.join("approved").join("m1");
+        write(&copy, &["report.md", "meeting.json"]);
+        let mut report = listed(&meeting.join("report.md"));
+        report.kind = SourceKind::File;
+
+        let mut sources = vec![
+            listed(&meeting),
+            listed(&meeting.join("img")),
+            report,
+            listed(&copy),
+            listed(&root.join("NOMAD")),
+        ];
+        leave_out_exports(&mut sources, std::slice::from_ref(&root));
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].exclude, ["2026-12-01"]);
     }
 }

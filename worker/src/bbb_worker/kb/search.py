@@ -5,12 +5,12 @@ from __future__ import annotations
 import itertools
 import re
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from . import contracts, db, rank
+from . import contracts, db, rank, walk
 from .embed import TextEmbedder
 
 TOP_K = 6
@@ -24,6 +24,9 @@ MEANING_WEIGHT = 1.0
 # The terms that few passages hold (a name, a part number) are ranked once more on their own.
 RARE_WEIGHT = 2.0
 RARE_PASSAGES = 8
+# A question in another language than the passage shares almost no word with it, so the closest
+# passage by meaning is ranked once more when its language differs.
+OTHER_LANGUAGE_WEIGHT = 0.5
 # How far apart the two words of a pair may be, in trigrams: enough for the cut endings.
 NEAR_GAP = 5
 # These two cap the time of a long question; an ordinary one has about 14 terms and fewer than
@@ -52,6 +55,25 @@ _STOPWORDS = frozenset(
         "zostala", "zostaly", "ile",
     }
 )  # fmt: skip
+
+
+# Frequent words of one language only, folded, to tell the two apart.
+_ENGLISH = frozenset("the and of is are to in for what how which who does with on".split())  # noqa: SIM905
+_POLISH = frozenset(
+    "w z na nie sie jest czy jak jaki jaka jakie ktory ktora ktore gdzie kiedy ile co po dla "  # noqa: SIM905
+    "przez przy oraz".split()
+)
+_POLISH_LETTERS = re.compile("[ąćęłńóśźż]")
+
+
+def _language(text: str) -> str | None:
+    """`pl` or `en`, or `None` when the text does not tell."""
+    words = _WORD.findall(db.fold(text))
+    english = sum(w in _ENGLISH for w in words)
+    polish = sum(w in _POLISH for w in words) + 2 * len(_POLISH_LETTERS.findall(text.lower()))
+    if polish == english:
+        return None
+    return "pl" if polish > english else "en"
 
 
 def _stem(word: str) -> str:
@@ -147,7 +169,9 @@ class Searcher:
     """Searches one index; the vectors are read once, so make a new one after writing.
 
     Passages of meetings and tasks are returned only when their meeting is in
-    `allowed_meetings`; this is checked again on every passage that leaves. Without an embedder,
+    `allowed_meetings`; this is checked again on every passage that leaves. With `sources`,
+    a document of a removed source or of an excluded file is left out at once, before a scan
+    takes it out of the index. Without an embedder,
     or while no vectors of its model commit exist, the search is by words only.
     """
 
@@ -157,9 +181,13 @@ class Searcher:
         embedder: TextEmbedder | None = None,
         *,
         allowed_meetings: Collection[str] = (),
+        sources: Sequence[contracts.Source] | None = None,
     ) -> None:
         self._conn = conn
         self._allowed = frozenset(allowed_meetings)
+        self._excluded = (
+            None if sources is None else {s["id"]: walk._excluded_names(s) for s in sources}
+        )
         with db.reading():
             self._blocked = self._find_blocked()
             self._boosts = dict(conn.execute("SELECT id, weight FROM chunks WHERE weight != 1.0"))
@@ -167,16 +195,25 @@ class Searcher:
             self._embedder = embedder if same_model else None
             self._ids, self._matrix = self._load_vectors() if self._embedder else (None, None)
 
-    def _allows(self, kind: str, meeting_id: str | None) -> bool:
-        return kind == "document" or meeting_id in self._allowed
+    def _allows(self, kind: str, meeting_id: str | None, source_id: str, path: str) -> bool:
+        if kind != "document":
+            return meeting_id in self._allowed
+        if self._excluded is None:
+            return True
+        names = self._excluded.get(source_id)
+        return names is not None and not walk.is_excluded(path, names)
 
     def _find_blocked(self) -> set[int]:
         """Passages that may not be found, so that they take no place among the candidates."""
-        rows = self._conn.execute(
-            "SELECT c.id, f.kind, f.meeting_id FROM files f JOIN chunks c ON c.file_id = f.id"
-            " WHERE f.kind != 'document'"
-        )
-        return {chunk_id for chunk_id, *file in rows if not self._allows(*file)}
+        files = self._conn.execute(
+            "SELECT id, kind, meeting_id, source_id, path FROM files"
+        ).fetchall()
+        blocked: set[int] = set()
+        for file_id, *file in files:
+            if not self._allows(*file):
+                rows = self._conn.execute("SELECT id FROM chunks WHERE file_id = ?", (file_id,))
+                blocked.update(chunk_id for (chunk_id,) in rows)
+        return blocked
 
     def _load_vectors(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         total = self._conn.execute("SELECT count(*) FROM vectors").fetchone()[0]
@@ -275,10 +312,23 @@ class Searcher:
                 (NAMES_WEIGHT, names),
                 (RARE_WEIGHT, rare),
                 (MEANING_WEIGHT, meaning),
+                (OTHER_LANGUAGE_WEIGHT, self._other_language(question, meaning[:1])),
             ],
             boosts=boosts,
         )
         return self.passages([chunk_id for chunk_id, _ in fused], top_k)
+
+    def _other_language(self, question: str, chunk_ids: list[int]) -> list[int]:
+        """Those of these passages that are in another language than the question."""
+        asked = _language(question)
+        if asked is None:
+            return []
+        other: list[int] = []
+        for chunk_id in chunk_ids:
+            row = self._conn.execute("SELECT text FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
+            if row and _language(row[0]) not in (asked, None):
+                other.append(chunk_id)
+        return other
 
     def passages(self, chunk_ids: list[int], limit: int = TOP_K) -> list[contracts.Passage]:
         """The first `limit` of these passages that exist and may be shown."""
@@ -287,14 +337,15 @@ class Searcher:
             if len(found) >= limit:
                 break
             row = self._conn.execute(
-                "SELECT f.kind, f.meeting_id, f.path, c.location, f.date, c.text FROM chunks c"
+                "SELECT f.kind, f.meeting_id, f.source_id, f.path, c.location, f.date, c.text"
+                " FROM chunks c"
                 " JOIN files f ON f.id = c.file_id WHERE c.id = ?",
                 (chunk_id,),
             ).fetchone()
             if not row:  # removed by a scan since the search
                 continue
-            kind, meeting_id, path, location, date, text = row
-            if self._allows(kind, meeting_id):
+            kind, meeting_id, source_id, path, location, date, text = row
+            if self._allows(kind, meeting_id, source_id, path):
                 found.append(
                     {"kind": kind, "file": path, "location": location, "date": date, "text": text}
                 )

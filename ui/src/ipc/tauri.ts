@@ -162,6 +162,7 @@ export function createTauriBackend(): Backend {
     reexportNotion: (meetingId) => invoke("reexport_notion", { meetingId }),
     publishPlan: (meetingId, targets) => invoke("publish_plan", { meetingId, targets }),
     publishMeeting: (meetingId, targets) => invoke("publish_meeting", { meetingId, targets }),
+    approveMeeting: (meetingId) => invoke("approve_meeting", { meetingId }),
     confirmPublicRepo: (cycleId) => invoke("confirm_public_repo", { cycleId }),
     outboxState: () => invoke("outbox_state"),
     retryOutboxOp: (id) => invoke("retry_outbox_op", { id }),

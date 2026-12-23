@@ -153,3 +153,18 @@ def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tm
     assert set(left.values()) == {"ignored"}
     # A folder that the owner selects is read, whatever its name.
     assert _walk(_source(tmp_path / "dist"))[0] == ["bundle.js"]
+
+
+def test_prefixed_secrets_and_secret_roots_are_not_read(tmp_path):
+    secrets = ["app_secrets.yaml", "prod-secrets.json", "db_credentials.yaml", "oauth_token.json"]
+    secrets += ["google_credentials.json", "auth_token.txt", "appsettings.Development.json"]
+    secrets += ["local.settings.json", "google-services.json"]
+    _make(tmp_path / "repo", *secrets, "design_tokens.json", "secret-santa.md")
+    _make(tmp_path / "repo", ".docker/config.json", ".docker/daemon.json")
+    found, skipped = _walk(_source(tmp_path / "repo"))
+    assert found == ["design_tokens.json", "secret-santa.md", ".docker/daemon.json"]
+    assert skipped == dict.fromkeys([*secrets, ".docker/config.json"], "secret")
+    config = _source(tmp_path / "repo" / ".docker" / "config.json", kind="file")
+    assert _walk(config) == ([], {"config.json": "secret"})
+    _make(tmp_path, "secrets.d/a.txt")
+    assert _walk(_source(tmp_path / "secrets.d")) == ([], {".": "secret"})

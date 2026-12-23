@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use knowledge::runner::{watched, Block, Card, Progress, Scans, Slot};
-use knowledge::sources::{Protected, Source, SourceError, SourceKind, Sources};
+use knowledge::sources::{self, Protected, Source, SourceError, SourceKind, Sources};
 use knowledge::state::Knowledge;
 use knowledge::{brief, paths};
 use queue::worker::{self, KbOp, Secret, WorkerEvent};
@@ -30,7 +30,7 @@ use crate::ipc::{background_task_error, IpcError, IpcResult};
 use crate::llm::{self, LlmSettings};
 use crate::processing::{JobState, JobView, SearchModelStatus};
 use crate::state::AppState;
-use crate::{knowledge_meetings, secrets};
+use crate::{knowledge_meetings, local_export, secrets};
 
 /// Progress of a scan.
 const EVENT_PROGRESS: &str = "knowledge-progress";
@@ -295,7 +295,7 @@ fn recordings_folders(
         .map_err(source_failure)
 }
 
-fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
+pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
         .into_iter()
@@ -426,11 +426,33 @@ fn overview(state: &AppState, cycle_id: &str, sources: Sources) -> IpcResult<Ove
 
 fn request_sources(app: &AppHandle, state: &AppState, cycle_id: &str) -> IpcResult<Vec<Source>> {
     let protected = protected(app, state)?;
-    state
+    let mut sources = state
         .knowledge()
         .sources(cycle_id)
         .and_then(|s| s.for_request(&protected))
-        .map_err(source_failure)
+        .map_err(source_failure)?;
+    sources::leave_out_exports(&mut sources, &export_folders(state)?);
+    Ok(sources)
+}
+
+/// Every folder the meetings are or were saved to.
+fn export_folders(state: &AppState) -> IpcResult<Vec<PathBuf>> {
+    let mut folders = state.save_folders()?;
+    folders.push(local_export::default_local_save_dir(state.data_dir()));
+    Ok(folders)
+}
+
+/// The sources as a question sees them, so that a removed or excluded file is not quoted
+/// before the next scan. Unlike [`request_sources`], a source that cannot be used any more
+/// does not stop the question.
+fn listed_sources(state: &AppState, cycle_id: &str) -> IpcResult<Vec<Source>> {
+    let mut listed = state
+        .knowledge()
+        .sources(cycle_id)
+        .map_err(source_failure)?
+        .sources;
+    sources::leave_out_exports(&mut listed, &export_folders(state)?);
+    Ok(listed)
 }
 
 fn scan_config(mut cfg: worker::WorkerConfig) -> worker::WorkerConfig {
@@ -889,6 +911,7 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
         // Claimed before the sources are read, so that a removal cannot come in between.
         let slot = claim_scan(knowledge.scans(), &cycle_id)
             .ok_or_else(|| IpcError::new("busy", "a scan is already running"))?;
+        let listed = knowledge.sources(&cycle_id).map_err(source_failure)?;
         let sources = request_sources(app, state, &cycle_id)?;
         let dir = knowledge.project_dir(&cycle_id).map_err(source_failure)?;
         if sources.is_empty() && !dir.join(paths::INDEX_FILE).is_file() {
@@ -932,13 +955,21 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                         // Read first: what is deleted while the summary is written is gone.
                         let export =
                             knowledge_meetings::export(&app.state::<AppState>(), &cycle_id);
-                        write_brief(
+                        let written = write_brief(
                             knowledge.card(),
                             stop,
                             || blocked(&app, &llm_cfg.env_dir, gpu_block_of),
                             WATCH_EVERY,
                             |cancel| kb(&llm_cfg, KbOp::Brief, &request, cancel, on_event),
-                        )?;
+                        );
+                        // The sources may have been changed while the scan ran.
+                        if knowledge
+                            .forget_brief_if_narrowed(&cycle_id, &listed)
+                            .is_err()
+                        {
+                            tracing::warn!("could not check the summary against the sources");
+                        }
+                        written?;
                         if let Ok(export) = export {
                             if brief::save_marks(&dir, &brief::marks(allowed, &export)).is_err() {
                                 tracing::warn!("could not record what the summary was made from");
@@ -1035,6 +1066,7 @@ pub async fn knowledge_ask(
             .map_err(source_failure)?;
         let (llm, cfg) = with_llm(state, ASK_TIMEOUT);
         let mut request = json!({ "kb_dir": dir, "question": question, "llm": llm });
+        request["sources"] = json!(listed_sources(state, &cycle_id)?);
         if let Some(language) = language_of(state, &cycle_id) {
             request["language"] = language.into();
         }

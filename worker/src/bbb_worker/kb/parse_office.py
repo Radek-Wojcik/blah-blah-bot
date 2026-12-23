@@ -21,6 +21,8 @@ _RATIO_FROM_BYTES = 20 * 1024 * 1024
 MAX_RATIO = 100
 _ENCODING = re.compile(rb"<\?xml[^>]*?encoding\s*=\s*[\"']([^\"']*)")
 _ENCODINGS = (b"utf-8", b"utf-16", b"us-ascii", b"ascii")
+# "<?xm" in EBCDIC, which an XML parser recognises and the byte search below does not.
+_EBCDIC = b"\x4c\x6f\xa7\x94"
 _MACRO_DOCUMENT = "application/vnd.ms-word.document.macroEnabled.main+xml"
 _MEDIA_TYPES = ("image/", "audio/", "video/")
 # The last word of a relationship type whose target is shown or played, never parsed.
@@ -107,10 +109,15 @@ def _media_entries(package: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> 
 def _check_xml(package: zipfile.ZipFile, entry: zipfile.ZipInfo) -> None:
     with package.open(entry) as stream:
         data = stream.read(1 << 20)
+        if data.startswith(_EBCDIC):
+            raise ReadError("corrupt")
         # Without the zero bytes, UTF-16 reads like ASCII.
-        head = data[:400].replace(b"\0", b"").lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n")
+        head = data.replace(b"\0", b"").lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n")
         if head and not head.startswith(b"<"):
             return
+        # A declaration padded beyond what is looked at would hide its encoding.
+        if head.startswith(b"<?xml") and b"?>" not in head:
+            raise ReadError("corrupt")
         declared = _ENCODING.match(head)
         if declared and declared[1].lower() not in _ENCODINGS:
             raise ReadError("corrupt")
