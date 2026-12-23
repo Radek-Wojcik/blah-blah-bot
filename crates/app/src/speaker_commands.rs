@@ -877,7 +877,8 @@ fn after_change(
         voices::sweep_clips(s, &root, days, queue::now_ms(), threshold).map(|_| ())
     })?;
     if synced || new_title.is_some() || names_changed {
-        if let Err(e) = crate::local_export::auto_export_if_enabled(state, meeting_id) {
+        // A refresh: a voice change must not write a stub or replace a newer report.
+        if let Err(e) = crate::local_export::refresh_export(state, meeting_id) {
             tracing::warn!(
                 meeting = %meeting_id,
                 error = %e,
@@ -1710,6 +1711,8 @@ struct ListedMeeting {
     dir: String,
     /// A voice of the meeting is named after the participant.
     named: bool,
+    /// The participant whose name changes, which a task of the meeting may be assigned to.
+    participant: Option<String>,
 }
 
 /// Every meeting, oldest first: meetings of one day share an export folder and the newest is
@@ -1728,12 +1731,14 @@ fn listed_meetings(store: &Store, participant_id: Option<&str>) -> IpcResult<Vec
             id: m.meeting.id,
             dir: m.meeting.dir,
             named,
+            participant: participant_id.map(str::to_string),
         });
     }
     Ok(listed)
 }
 
-/// The meetings with a voice named after the participant, those with a report of one of
+/// The meetings with a voice named after the participant or a task assigned to them (a profile
+/// of no project is listed without a voice), those with a report of one of
 /// `projects` (its header may list the project's participants) and, for the owner profile, those
 /// with a report where the microphone recorded speech (it has no voice). Reads files, so call it
 /// without the store lock.
@@ -1753,7 +1758,14 @@ fn affected_meetings(
             let Ok(draft) = queue::draft::DraftFiles::new(&dir).load() else {
                 return false;
             };
-            projects.contains(&draft.cycle)
+            let assigned = m.participant.as_deref().is_some_and(|id| {
+                draft
+                    .items
+                    .iter()
+                    .any(|i| i.effective_assignees().contains(&id))
+            });
+            assigned
+                || projects.contains(&draft.cycle)
                 || owner
                     && queue::transcript::TranscriptFiles::new(&dir)
                         .view()
@@ -3529,6 +3541,53 @@ mod tests {
             ["m-named", "m-mic", "m-excluded"]
         );
         assert_eq!(meetings_with_voices(&store).unwrap(), ["m-named"]);
+    }
+
+    #[test]
+    fn a_profile_of_no_project_refreshes_the_meetings_with_its_task() {
+        let store = Store::open_in_memory().unwrap();
+        let root = test_tmp::TestDir::new("affected-assignee");
+        store
+            .create_meeting(&store::Meeting {
+                id: "m1".into(),
+                title: "m1".into(),
+                started_unix_ms: 1,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "m1".into(),
+            })
+            .unwrap();
+        let work = root.path().join("m1").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut draft: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../worker/tests/fixtures/meeting.valid.json"
+        ))
+        .unwrap();
+        draft["meeting_id"] = "m1".into();
+        draft["items"][0]["assignee"] = "p-guest".into();
+        std::fs::write(work.join("draft.json"), draft.to_string()).unwrap();
+        store.create_participant("p-guest", "Elena", 1).unwrap();
+        store.create_participant("p-other", "Ola", 2).unwrap();
+
+        let affected = |id: &str| {
+            let projects = projects_of(&store, id).unwrap();
+            assert!(projects.is_empty());
+            let listed = listed_meetings(&store, Some(id)).unwrap();
+            affected_meetings(listed, root.path(), false, &projects)
+        };
+        assert_eq!(affected("p-guest"), ["m1"]);
+        assert!(affected("p-other").is_empty());
+    }
+
+    /// `after_change` needs a running application, so its source says which export it runs:
+    /// the refresh, which writes no stub and keeps a newer report.
+    #[test]
+    fn a_voice_change_refreshes_the_export() {
+        let source = include_str!("speaker_commands.rs");
+        let body = source.split("\nfn after_change(").nth(1).unwrap();
+        let body = body.split("\nfn new_id(").next().unwrap();
+        assert!(body.contains("local_export::refresh_export("));
+        assert!(!body.contains("auto_export_if_enabled"));
     }
 
     #[test]

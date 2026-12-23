@@ -697,8 +697,39 @@ fn of_another_project(person: &ParticipantInfo, cycle: &str) -> bool {
     !here && (person.cycle_id.is_some() || !person.projects.is_empty())
 }
 
-/// What `{participants}` lists: the detected people, else the project's participants. The
-/// fallback never names a profile of another project, even one that a task is assigned to.
+/// The person's slug in `cycle`. The store's list carries the slug of the profile's own cycle
+/// only, so a person shared with `cycle` must not be looked up by it.
+fn slug_in<'a>(person: &'a ParticipantInfo, cycle: &str) -> Option<&'a str> {
+    person
+        .cycle_participant_id
+        .as_deref()
+        .filter(|_| person.cycle_id.as_deref() == Some(cycle))
+}
+
+/// The draft without the assignees who belong to another project only: the report would print
+/// the id of somebody it does not know as it is.
+fn without_outsiders(draft: &Draft, known: &[Participant], profiles: &[ParticipantInfo]) -> Draft {
+    let outsiders: HashSet<&str> = profiles
+        .iter()
+        .filter(|p| of_another_project(p, &draft.cycle))
+        .map(|p| p.id.as_str())
+        .filter(|id| !known.iter().any(|k| k.id == *id))
+        .collect();
+    let mut out = draft.clone();
+    for item in &mut out.items {
+        item.assignees.retain(|a| !outsiders.contains(a.trim()));
+        if item
+            .assignee
+            .as_deref()
+            .is_some_and(|a| outsiders.contains(a.trim()))
+        {
+            item.assignee = None;
+        }
+    }
+    out
+}
+
+/// What `{participants}` lists: the detected people, else the project's participants.
 fn report_header(
     base: &[Participant],
     people: &ReportPeople,
@@ -706,13 +737,7 @@ fn report_header(
     draft: &Draft,
 ) -> Vec<String> {
     detected.unwrap_or_else(|| {
-        let own: Vec<ParticipantInfo> = people
-            .profiles
-            .iter()
-            .filter(|p| !of_another_project(p, &draft.cycle))
-            .cloned()
-            .collect();
-        render_participants(base, &own, draft)
+        render_participants(base, &people.profiles, draft)
             .into_iter()
             .map(|p| p.name)
             .collect()
@@ -748,7 +773,7 @@ fn in_draft_cycle(base: &[Participant], person: &ParticipantInfo, draft: &Draft)
 }
 
 /// The people the report knows: the project participants plus the voice profiles the draft
-/// needs. Profiles of other people stay out: `{participants}` is published.
+/// needs. Profiles of other people and of other projects stay out: the report is published.
 pub(crate) fn render_participants(
     base: &[Participant],
     store_people: &[ParticipantInfo],
@@ -757,12 +782,10 @@ pub(crate) fn render_participants(
     let mut out = base.to_vec();
     let referenced = referenced_people(draft);
     for p in store_people {
-        // A slug such as `alex` means the person of this project only: another project's
-        // profile is taken when a task holds its own id, and never stands in for the slug.
-        let slug = p
-            .cycle_participant_id
-            .as_deref()
-            .filter(|_| !of_another_project(p, &draft.cycle));
+        if of_another_project(p, &draft.cycle) {
+            continue;
+        }
+        let slug = slug_in(p, &draft.cycle);
         let needed = referenced.contains(p.id.as_str())
             || slug.is_some_and(|cid| referenced.contains(cid))
             || in_draft_cycle(base, p, draft);
@@ -817,10 +840,10 @@ fn view_participants(
     let referenced = referenced_people(draft);
 
     for p in store_people {
-        let slug = p
-            .cycle_participant_id
-            .as_deref()
-            .filter(|_| !of_another_project(p, &draft.cycle));
+        if of_another_project(p, &draft.cycle) {
+            continue;
+        }
+        let slug = slug_in(p, &draft.cycle);
         let linked_cycle = slug.and_then(|cid| base.iter().find(|existing| existing.id == cid));
         let display_name = linked_cycle
             .map(|c| c.name.as_str())
@@ -870,16 +893,25 @@ pub(crate) fn render(
     let base = participants_of(located);
     let participants = render_participants(&base, &people.profiles, draft);
     let header = report_header(&base, people, header_people(transcript, people), draft);
-    render_with_participants(located, &participants, header, draft, variant)
+    render_with_participants(
+        located,
+        &participants,
+        &people.profiles,
+        header,
+        draft,
+        variant,
+    )
 }
 
 fn render_with_participants(
     located: Option<&Located>,
     participants: &[Participant],
+    profiles: &[ParticipantInfo],
     header_people: Vec<String>,
     draft: &Draft,
     variant: Variant,
 ) -> IpcResult<(String, Option<String>)> {
+    let draft = &without_outsiders(draft, participants, profiles);
     let project_style = located
         .and_then(|l| l.entry.cycle.as_ref())
         .filter(|c| c.report.follow_style && draft.mode == ReportMode::Auto)
@@ -999,6 +1031,7 @@ fn view_of_with_participants(
         render_with_participants(
             located.as_ref(),
             &render_people,
+            &people.profiles,
             report_header(&base, people, header.clone(), draft),
             draft,
             Variant::Markdown,
@@ -1805,7 +1838,15 @@ pub fn render_variant_with_participants(
     let participants = render_participants(&base, &people.profiles, &draft);
     let detected = header_people(read_transcript(meeting_dir).as_ref(), people);
     let header = report_header(&base, people, detected, &draft);
-    Ok(render_with_participants(located.as_ref(), &participants, header, &draft, variant)?.0)
+    let (text, _) = render_with_participants(
+        located.as_ref(),
+        &participants,
+        &people.profiles,
+        header,
+        &draft,
+        variant,
+    )?;
+    Ok(text)
 }
 
 /// Saves a user-edited rendered report Markdown override and returns the updated draft view.
@@ -1830,6 +1871,7 @@ pub fn save_report_markdown_with_participants(
                 match render_with_participants(
                     located.as_ref(),
                     &participants,
+                    &people.profiles,
                     header,
                     &draft,
                     Variant::Markdown,
@@ -3407,19 +3449,84 @@ mod tests {
 
         let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
         let chat = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
-        for text in [&view.report_markdown, &chat] {
+        let publish = render(
+            cycles::locate(lab.repos(), "TEAM").unwrap().as_ref(),
+            &ReportPeople::load(&lab.store, "20261116-100000").unwrap(),
+            None,
+            &DraftFiles::new(&dir).load().unwrap(),
+            Variant::Markdown,
+        )
+        .unwrap()
+        .0;
+        for text in [&view.report_markdown, &chat, &publish] {
             assert_eq!(
                 text.lines().next(),
                 Some("Alex Example, Sam Sample"),
                 "{text}"
             );
-            assert!(!text.contains("Kim Secret"), "{text}");
+            // The task keeps the assignee of this project and loses the other one.
+            assert!(text.contains("@kim"), "{text}");
+            for leak in ["Kim Secret", "Lee Elsewhere", "OTHER:"] {
+                assert!(!text.contains(leak), "{leak}: {text}");
+            }
         }
         assert!(
-            !view.participants.iter().any(|p| p.name == "Kim Secret"),
+            !view
+                .participants
+                .iter()
+                .any(|p| p.name == "Kim Secret" || p.name == "Lee Elsewhere"),
             "{:?}",
             view.participants
         );
+    }
+
+    #[test]
+    fn a_shared_person_is_not_looked_up_by_the_slug_of_their_own_project() {
+        let (lab, dir) = lab_with_draft();
+        // `alex` of another project, shared with TEAM, where `alex` is somebody else.
+        lab.store
+            .create_participant_in(Some("OTHER"), "OTHER:alex", "Alex Other", 100)
+            .unwrap();
+        lab.store
+            .add_participant_to_project("OTHER:alex", "TEAM", Some("alex-other"), 101)
+            .unwrap();
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.items[0].item_type = ItemType::Task;
+                d.items[0].assignee = Some("OTHER:alex".into());
+                d.items[0].assignees = vec!["OTHER:alex".into()];
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        let chat = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        for text in [&view.report_markdown, &chat] {
+            assert!(text.contains("@Alex Other"), "{text}");
+        }
+        assert!(
+            view.participants
+                .iter()
+                .any(|p| p.id == "OTHER:alex" && p.name == "Alex Other"),
+            "{:?}",
+            view.participants
+        );
+
+        // Where the project has no `alex` of its own, the shared person does not become one.
+        let mut draft = DraftFiles::new(&dir).load().unwrap();
+        draft.items[0].assignee = Some("alex".into());
+        draft.items[0].assignees = vec!["alex".into()];
+        let shared = lab.store.list_participants().unwrap();
+        let shared: Vec<ParticipantInfo> = shared
+            .into_iter()
+            .filter(|p| p.id == "OTHER:alex")
+            .collect();
+        assert!(!render_participants(&[], &shared, &draft)
+            .iter()
+            .any(|p| p.id == "alex"));
+        assert!(!view_participants(&[], &shared, &draft)
+            .iter()
+            .any(|p| p.id == "alex"));
     }
 
     #[test]
