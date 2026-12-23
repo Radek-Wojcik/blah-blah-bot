@@ -500,13 +500,20 @@ struct DraftDownload {
     failed: bool,
 }
 
-/// Marks the draft download as over when dropped, also after a panic.
-struct DraftRunning(Arc<Processing>);
+/// Marks the draft download as over when dropped, also after a panic. The flag tells its own
+/// run from a later one, which it must leave alone.
+struct DraftRunning(Arc<Processing>, Arc<AtomicBool>);
 
 impl Drop for DraftRunning {
     fn drop(&mut self) {
         let mut draft = self.0.draft.lock().unwrap_or_else(PoisonError::into_inner);
-        draft.running = None;
+        if draft
+            .running
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &self.1))
+        {
+            draft.running = None;
+        }
     }
 }
 
@@ -965,13 +972,26 @@ impl Processing {
         gate: Arc<dyn GpuGate>,
         cycle_repos: RepoList,
     ) -> Arc<Self> {
+        let hooks = Arc::new(NoopProcessingHooks);
+        Self::new_for_test_with_hooks(hooks, store, dir, runner, gate, cycle_repos)
+    }
+
+    #[cfg(test)]
+    fn new_for_test_with_hooks(
+        hooks: Arc<dyn ProcessingHooks>,
+        store: Arc<Mutex<Store>>,
+        dir: &Path,
+        runner: Arc<dyn queue::StageRunner>,
+        gate: Arc<dyn GpuGate>,
+        cycle_repos: RepoList,
+    ) -> Arc<Self> {
         let settings_path = dir.join("processing.json");
         let settings = Arc::new(Mutex::new(ProcessingSettings::default()));
         let gpu_override: Arc<Mutex<Option<QueueGpuOverrideDto>>> = Arc::default();
         let supervisor = Arc::new(Supervisor::new(store.clone(), runner, gate, MAX_CRASHES));
         let root_buf = dir.to_path_buf();
         let this = Arc::new(Self {
-            hooks: Arc::new(NoopProcessingHooks),
+            hooks,
             store,
             supervisor,
             settings,
@@ -2924,7 +2944,7 @@ impl Processing {
             draft.failed = false;
             draft.running = Some(cancel.clone());
         }
-        let running = DraftRunning(self.clone());
+        let running = DraftRunning(self.clone(), cancel.clone());
         std::thread::Builder::new()
             .name("draft-download".into())
             .spawn(move || {
@@ -2970,14 +2990,12 @@ impl Processing {
                 },
             );
         });
-        if matches!(result, Err(DownloadError::Failed(_))) {
-            if let Ok(mut draft) = self.draft.lock() {
-                draft.failed = true;
-            }
-        }
-        // Over before the last event, so an immediate Retry is not refused. That event concerns
-        // the draft alone: `models-changed` would also clear the bars of other downloads.
-        drop(running);
+        // Over before the last event, so an immediate Retry is not refused. The lock is held
+        // until that event is out, so no new run can report before it. The event concerns the
+        // draft alone: `models-changed` would also clear the bars of other downloads.
+        let mut draft = self.draft.lock().unwrap_or_else(PoisonError::into_inner);
+        draft.failed = matches!(result, Err(DownloadError::Failed(_)));
+        draft.running = None;
         match result {
             Ok(()) => progress(1.0, DRAFT_FINISHED),
             Err(DownloadError::Cancelled) => progress(0.0, "Cancelled."),
@@ -2986,6 +3004,9 @@ impl Processing {
                 progress(0.0, &format!("Failed: {message}"));
             }
         }
+        // Unlock first: dropping `running` takes the lock again.
+        drop(draft);
+        drop(running);
     }
 }
 
@@ -4275,6 +4296,58 @@ mod tests {
         proc.start_draft_download(false, until_cancelled).unwrap();
         assert!(!draft_running(&proc));
         assert!(!proc.settings_snapshot().draft_download_declined);
+    }
+
+    /// Reports whether the draft lock was held while the last event of a download went out.
+    struct LastEventProbe {
+        proc: std::sync::OnceLock<std::sync::Weak<Processing>>,
+        locked: Mutex<std::sync::mpsc::Sender<bool>>,
+    }
+
+    impl ProcessingHooks for LastEventProbe {
+        fn emit_queue(&self, _: &QueueState) {}
+        fn emit_models_progress(&self, payload: serde_json::Value) {
+            if !payload["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Failed"))
+            {
+                return;
+            }
+            let proc = self.proc.get().and_then(std::sync::Weak::upgrade).unwrap();
+            let locked = proc.draft.try_lock().is_err();
+            self.locked.lock().unwrap().send(locked).unwrap();
+        }
+        fn emit_models_changed(&self) {}
+        fn emit_setup_progress(&self, _: serde_json::Value) {}
+        fn emit_model_scan_progress(&self, _: serde_json::Value) {}
+        fn on_reduce_completed(&self, _: &str) {}
+        fn speaker_recognition_threshold(&self) -> f32 {
+            crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD
+        }
+    }
+
+    #[test]
+    fn no_new_draft_download_can_report_before_the_last_event_of_the_old_one() {
+        let dir = test_tmp::TestDir::new("proc-draft-last-event");
+        let (locked, answers) = std::sync::mpsc::channel();
+        let probe = Arc::new(LastEventProbe {
+            proc: std::sync::OnceLock::new(),
+            locked: Mutex::new(locked),
+        });
+        let proc = Processing::new_for_test_with_hooks(
+            probe.clone(),
+            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+            Arc::new(Vec::new),
+        );
+        probe.proc.set(Arc::downgrade(&proc)).unwrap();
+
+        proc.start_draft_download(true, failing).unwrap();
+
+        assert!(answers.recv_timeout(Duration::from_secs(5)).unwrap());
+        wait_for_the_draft(&proc);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -149,7 +150,8 @@ def _start(cmd: list[str], base: str, startup_timeout_s: float) -> subprocess.Po
         while True:
             if proc.poll() is not None:
                 raise _ExitedEarly(f"llama-server exited early with code {proc.returncode}")
-            with suppress(OSError, ValueError):
+            # A server that dies while answering raises `HTTPException`, which is no `OSError`.
+            with suppress(OSError, ValueError, http.client.HTTPException):
                 if json.loads(_get(f"{base}/health")).get("status") == "ok":
                     return proc
             # Also reached by an answer that is not "ok", so that one cannot loop for ever.
