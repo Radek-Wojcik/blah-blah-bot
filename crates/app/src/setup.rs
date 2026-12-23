@@ -488,6 +488,28 @@ impl DetectEnv {
     }
 }
 
+/// Whether a drive letter is a disk of this computer (fixed, removable or RAM), and not a
+/// mapped network drive or a letter with nothing behind it. Asks Windows without touching the
+/// drive.
+pub fn is_local_drive(letter: u8) -> bool {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        }
+        let root_w: [u16; 4] = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: `root_w` is a valid null-terminated UTF-16 drive root path.
+        let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK.
+        matches!(drive_type, 2 | 3 | 6)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = letter;
+        true
+    }
+}
+
 /// Returns the root directories of all fixed local drives (never network, removable, or optical
 /// drives). On Windows, queries `GetLogicalDrives` and filters by `DRIVE_FIXED`.
 pub fn fixed_local_drives() -> Vec<PathBuf> {

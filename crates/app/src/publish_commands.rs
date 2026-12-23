@@ -350,9 +350,10 @@ pub async fn approve_meeting(
     state: State<'_, AppState>,
     meeting_id: String,
 ) -> IpcResult<ApproveResultDto> {
-    let protected = crate::knowledge_commands::protected(&app, &state)?;
+    // Only the copy to the local folder needs this: the approval does not depend on it.
+    let protected = crate::knowledge_commands::protected(&app, &state);
     let publishing = state.publishing().clone();
-    tauri::async_runtime::spawn_blocking(move || publishing.approve(&meeting_id, &protected))
+    tauri::async_runtime::spawn_blocking(move || publishing.approve(&meeting_id, protected))
         .await
         .map_err(join_error)?
 }

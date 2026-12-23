@@ -328,7 +328,6 @@ export function PublishPanel(props: {
             disabled={busy || planStale || hasNewDraft}
             onApprove={approve}
           />
-          <NotConnectedBlock notConnected={plan.notConnected} />
         </div>
       </section>
     );
@@ -656,7 +655,8 @@ function ApprovalSection(props: {
   disabled: boolean;
   onApprove: () => void;
 }) {
-  const { approvedUnixMs, changed, folder } = props.approval;
+  const { approvedUnixMs, changed, folder, disconnected } = props.approval;
+  const names = disconnected.map((t) => OP_TARGET_LABELS[t]).join(", ");
   const approved = approvedUnixMs !== null;
   return (
     <>
@@ -665,9 +665,17 @@ function ApprovalSection(props: {
         {approved && !changed && <span className="chip">Approved</span>}
         {changed && <span className="badge badge-job-queued">Changed since approval</span>}
       </div>
+      {disconnected.length > 0 ? (
+        <p className="notice notice-warn" role="status">
+          {names} {disconnected.length === 1 ? "is" : "are"} not connected, so this meeting cannot
+          be published there. Connect in Project settings &gt; Integrations.
+        </p>
+      ) : (
+        <p className="section-hint">This project publishes nowhere.</p>
+      )}
       <p className="section-hint">
-        This project publishes nowhere. Approving saves the report on this computer and adds the
-        meeting to the project knowledge base. Nothing is sent.
+        Approving saves the report on this computer and adds the meeting to the project knowledge
+        base. Nothing is sent.
       </p>
       <p className="section-hint">
         {folder

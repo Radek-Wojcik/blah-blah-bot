@@ -1491,6 +1491,15 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       approvedUnixMs: approved?.at ?? null,
       changed: approved !== undefined && approved.content !== approvalContent(view),
       folder: deps.localFolder?.(cycleId).trim() || null,
+      disconnected: targetViews(cycleId)
+        .filter(
+          (t) =>
+            !isInboxCycle(cycleId) &&
+            !t.configured &&
+            t.mode !== "off" &&
+            cycles.cycle(cycleId)?.targets[t.target],
+        )
+        .map((t) => t.target),
     };
   }
 

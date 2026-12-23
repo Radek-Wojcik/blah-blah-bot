@@ -53,7 +53,12 @@ const button = (name: string) =>
 
 describe("approval of a project that publishes nowhere", () => {
   it("offers Approve instead of Publish and reports the copy", async () => {
-    const approval = { approvedUnixMs: null, changed: false, folder: "D:\\notes" };
+    const approval = {
+      approvedUnixMs: null,
+      changed: false,
+      folder: "D:\\notes",
+      disconnected: [],
+    };
     const { backend, plan } = await show(approval);
     const approve = vi.spyOn(backend, "approveMeeting").mockResolvedValue({
       plan: { ...plan, approval: { ...approval, approvedUnixMs: 1 } },
@@ -71,9 +76,15 @@ describe("approval of a project that publishes nowhere", () => {
   });
 
   it("says when an edit needs a new approval", async () => {
-    await show({ approvedUnixMs: 1, changed: true, folder: null });
+    await show({ approvedUnixMs: 1, changed: true, folder: null, disconnected: [] });
     expect(host.textContent).toContain("Changed since approval");
     expect(button("Approve again")).toBeDefined();
+  });
+
+  it("names a target that is not connected", async () => {
+    await show({ approvedUnixMs: null, changed: false, folder: null, disconnected: ["discord"] });
+    expect(host.textContent).toContain("Discord is not connected");
+    expect(host.textContent).not.toContain("publishes nowhere");
   });
 
   it("is not shown for a project that publishes", async () => {

@@ -1670,6 +1670,8 @@ export interface LocalApproval {
   changed: boolean;
   /** The local folder of the project that gets a copy, when one is chosen. */
   folder: string | null;
+  /** Targets of the project that are switched on but not connected. */
+  disconnected: PublishTargetName[];
 }
 
 export interface ApproveResult {

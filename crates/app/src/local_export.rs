@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use knowledge::sources::{Protected, SourceKind};
 use queue::draft::DraftFiles;
@@ -265,25 +265,23 @@ pub(crate) fn copy_approved(
 }
 
 /// The chosen folder, resolved and created when it is not there yet. Refused: anything that is
-/// not a full path on a local disk, `..`, a link, application and Windows folders (also
-/// through a parent that is a link) and the recordings folder.
+/// not a full path on a local disk (also behind a link), `..`, a link, application and Windows
+/// folders (also through a parent that is a link) and the recordings folder. Nothing on the
+/// path is opened or created before it is known to stay on this computer.
 fn approved_copy_base(folder: &Path, protected: &Protected) -> IpcResult<PathBuf> {
     let refused = |why: String| IpcError::new("invalid", why);
-    let network = folder.to_str().is_none_or(|s| s.starts_with(r"\\"));
-    if !folder.is_absolute() || network || folder.components().any(|c| c == Component::ParentDir) {
-        return Err(refused(
-            "choose a full path on a disk of this computer".into(),
-        ));
-    }
+    let unlinked = local_target(folder, 0).ok_or_else(|| {
+        refused("choose a full path on a disk of this computer (not a network location)".into())
+    })?;
     // Checked before anything is created: where the folder would really be.
-    let mut existing = folder;
+    let mut existing = unlinked.as_path();
     while !existing.exists() {
         existing = existing
             .parent()
             .ok_or_else(|| refused("this disk cannot be opened".into()))?;
     }
     let would_be = fs::canonicalize(existing)?.join(
-        folder
+        unlinked
             .strip_prefix(existing)
             .map_err(|_| refused("this folder cannot be used".into()))?,
     );
@@ -307,6 +305,38 @@ fn approved_copy_base(folder: &Path, protected: &Protected) -> IpcResult<PathBuf
     fs::create_dir_all(folder)?;
     knowledge::sources::check_path(folder, SourceKind::Folder, protected)
         .map_err(|e| refused(e.to_string()))
+}
+
+/// `path` with every link on it replaced by its target, when it is a full path that stays on
+/// disks of this computer all the way: no UNC or device path, no mapped network drive, no
+/// `..`, and no link that leads to one of those. Links are read, never followed.
+fn local_target(path: &Path, links: u8) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        // Only Windows has drive prefixes.
+        return (!cfg!(windows) && path.is_absolute()).then(|| path.to_path_buf());
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return None,
+    };
+    if !path.has_root() || !crate::setup::is_local_drive(letter) || links > 16 {
+        return None;
+    }
+    let mut out = PathBuf::from(format!("{}:\\", char::from(letter)));
+    let mut rest = parts.filter(|c| *c != Component::RootDir);
+    while let Some(part) = rest.next() {
+        if !matches!(part, Component::Normal(_)) {
+            return None;
+        }
+        out.push(part);
+        if fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) {
+            let mut target = fs::read_link(&out).ok()?;
+            target.extend(rest);
+            return local_target(&target, links + 1);
+        }
+    }
+    Some(out)
 }
 
 /// Creates `dir` when it is missing; a link or a file in its place is refused.
@@ -336,6 +366,14 @@ fn free_for(snapshot: &Path, target: &Path, files: &[String]) -> IpcResult<bool>
     }
     for rel in files {
         let dest = target.join(rel);
+        // A link inside the folder is not followed: it could lead anywhere.
+        let linked = dest
+            .ancestors()
+            .take_while(|p| *p != target)
+            .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()));
+        if linked {
+            return Ok(false);
+        }
         if dest.exists() && fs::read(&dest).ok() != Some(fs::read(snapshot.join(rel))?) {
             return Ok(false);
         }
@@ -2384,6 +2422,46 @@ pub fn auto_export_if_enabled(state: &AppState, meeting_id: &str) -> IpcResult<O
 mod tests {
     use super::*;
     use store::{Meeting, MeetingState, ReportSettings};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_for_approved_copies_stays_on_this_computer() {
+        for path in [
+            "//server/share/notes",
+            r"\\server\share\notes",
+            r"\\?\UNC\server\share",
+            r"\\.\pipe\x",
+            "notes",
+            r"C:notes",
+            r"C:\kept\..\elsewhere",
+        ] {
+            assert_eq!(local_target(Path::new(path), 0), None, "{path}");
+            let e = approved_copy_base(Path::new(path), &Protected::default()).unwrap_err();
+            assert!(
+                e.message.contains("not a network location"),
+                "{path}: {e:?}"
+            );
+        }
+
+        // A junction is resolved before anything is created behind it.
+        let dir = test_tmp::TestDir::new("export-approved-junction");
+        let refused = dir.path().join("appdata");
+        fs::create_dir_all(&refused).unwrap();
+        let link = dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &refused])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let protected = Protected {
+            refused: vec![refused.clone()],
+            left_out: Vec::new(),
+        };
+        assert!(approved_copy_base(&link.join("notes"), &protected).is_err());
+        assert!(!refused.join("notes").exists());
+        fs::remove_dir(&link).unwrap();
+    }
 
     fn seed_meeting(store: &Store, id: &str, cycle_id: Option<&str>) {
         store

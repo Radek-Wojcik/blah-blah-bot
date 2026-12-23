@@ -2250,7 +2250,7 @@ fn a_project_that_publishes_nowhere_approves_locally_and_an_edit_needs_a_new_app
     set_local_folder(&rig, &folder);
     let done = rig
         .publishing
-        .approve(MEETING, &protected_of(&rig))
+        .approve(MEETING, Ok(protected_of(&rig)))
         .unwrap();
     assert_eq!(done.folder_problem, None);
     let approval = done.plan.approval.unwrap();
@@ -2290,7 +2290,7 @@ fn a_project_that_publishes_nowhere_approves_locally_and_an_edit_needs_a_new_app
     std::fs::write(copy.join("report.md"), "my notes").unwrap();
     let again = rig
         .publishing
-        .approve(MEETING, &protected_of(&rig))
+        .approve(MEETING, Ok(protected_of(&rig)))
         .unwrap();
     assert!(!again.plan.approval.unwrap().changed);
     assert_eq!(
@@ -2318,13 +2318,64 @@ fn an_unsafe_local_folder_gets_no_copy() {
         set_local_folder(&rig, &folder);
         let done = rig
             .publishing
-            .approve(MEETING, &protected_of(&rig))
+            .approve(MEETING, Ok(protected_of(&rig)))
             .unwrap();
         assert!(done.folder_problem.is_some(), "{}", folder.display());
         assert_eq!(done.copied_to, None);
     }
     assert!(!base.join("appdata").exists());
     assert!(!rig.root.join("notes").exists());
+}
+
+#[test]
+fn a_disconnected_target_is_named_and_unknown_protected_folders_only_stop_the_copy() {
+    let mut cycle = fixture_cycle(
+        Some(PublishMode::OnApproval),
+        Some(("cred:discord/nomad", PublishMode::OnApproval)),
+    );
+    let (rig, lab) = Rig::local(Some(cycle.clone()));
+    rig.save_draft(&draft());
+    let approval = rig.publishing.plan(MEETING, &[]).unwrap().approval.unwrap();
+    assert_eq!(approval.disconnected, ["github", "discord"]);
+
+    cycle.targets = Default::default();
+    lab.repo().save_cycle(&cycle).unwrap();
+    let folder = lab.dir.path().join("kept");
+    set_local_folder(&rig, &folder);
+    let done = rig
+        .publishing
+        .approve(
+            MEETING,
+            Err(IpcError::new("internal", "no documents folder")),
+        )
+        .unwrap();
+    assert_eq!(done.folder_problem.as_deref(), Some("no documents folder"));
+    let approval = done.plan.approval.unwrap();
+    assert!(approval.approved_unix_ms.is_some() && approval.disconnected.is_empty());
+    assert!(!folder.exists());
+}
+
+#[test]
+fn approving_locally_records_the_finished_tasks_of_approved_changes() {
+    let (rig, _lab) = Rig::local(None);
+    let mut d = draft();
+    d.status_proposals = vec![
+        automatic("s1", "2026-11-10/t1"),
+        proposal(
+            "s2",
+            "2026-11-10/t2",
+            ProposedStatus::Done,
+            Decision::Proposed,
+        ),
+    ];
+    rig.save_draft(&d);
+    assert!(done_tasks(&rig).is_empty());
+
+    rig.publishing
+        .approve(MEETING, Ok(protected_of(&rig)))
+        .unwrap();
+    assert_eq!(done_tasks(&rig), ["2026-11-10/t1"]);
+    assert!(rig.ops().is_empty());
 }
 
 #[test]
@@ -2339,7 +2390,7 @@ fn a_project_that_publishes_is_not_approved_locally() {
         .is_none());
     let e = rig
         .publishing
-        .approve(MEETING, &protected_of(&rig))
+        .approve(MEETING, Ok(protected_of(&rig)))
         .unwrap_err();
     assert_eq!(e.code, "publishes");
     assert!(!rig.meeting_dir().join("work/publish").exists());

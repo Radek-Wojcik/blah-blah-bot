@@ -344,6 +344,9 @@ pub struct ApprovalDto {
     pub changed: bool,
     /// The local folder of the project that gets a copy, when one is chosen.
     pub folder: Option<String>,
+    /// Targets the project has, switched on, that cannot be used because they are not
+    /// connected. Empty for a project that publishes nowhere by its settings.
+    pub disconnected: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1013,6 +1016,27 @@ impl Publishing {
             || read("transcript.md") != material.transcript_md
     }
 
+    fn disconnected(&self, loaded: &Loaded) -> Vec<&'static str> {
+        if cycle_store::is_inbox(&loaded.draft.cycle) {
+            return Vec::new();
+        }
+        let rules = flow::target_rules(self.env.as_ref(), &loaded.ctx);
+        let targets = &loaded.ctx.cycle.targets;
+        [
+            (PublishTarget::Github, targets.github.is_some()),
+            (PublishTarget::Discord, targets.discord.is_some()),
+            (PublishTarget::Notion, targets.notion.is_some()),
+        ]
+        .into_iter()
+        .filter(|&(t, exists)| {
+            exists
+                && !rules.is_configured(t)
+                && rules.mode(t) != Some(cycle_store::PublishMode::Off)
+        })
+        .map(|(t, _)| t.as_str())
+        .collect()
+    }
+
     /// `None` when the project publishes, or the meeting has operations in the outbox.
     fn approval_dto(
         &self,
@@ -1031,13 +1055,20 @@ impl Publishing {
             changed: approved
                 .is_some_and(|p| self.changed_since(loaded, material, &p.snapshot_dir)),
             folder: self.local_folder(&loaded.ctx.cycle.id)?,
+            disconnected: self.disconnected(loaded),
         }))
     }
 
     /// Approves a meeting of a project that publishes nowhere: freezes the report, the
     /// transcript and `meeting.json` as publishing would, sends nothing, and copies them to
     /// the local folder of the project when one is chosen (never over an existing file).
-    pub fn approve(&self, meeting_id: &str, protected: &Protected) -> IpcResult<ApproveResultDto> {
+    /// `protected` are the folders no copy may go to; when they cannot be told, the meeting
+    /// is approved and only the copy is left out.
+    pub fn approve(
+        &self,
+        meeting_id: &str,
+        protected: IpcResult<Protected>,
+    ) -> IpcResult<ApproveResultDto> {
         let loaded = self.load(meeting_id)?;
         if !self.publishes_nowhere(&loaded) {
             return Err(IpcError::new(
@@ -1069,10 +1100,18 @@ impl Publishing {
         let (mut copied_to, mut folder_problem) = (None, None);
         if let Some(folder) = self.local_folder(&loaded.ctx.cycle.id)? {
             let from = self.env.snapshot_root().join(snapshot);
-            match crate::local_export::copy_approved(&from, &folder, meeting_id, protected) {
+            let copied = protected
+                .and_then(|p| crate::local_export::copy_approved(&from, &folder, meeting_id, &p));
+            match copied {
                 Ok(to) => copied_to = Some(to.display().to_string()),
                 Err(e) => folder_problem = Some(e.message),
             }
+        }
+        // Approving confirms the finished tasks and topics, as pressing Publish does. There
+        // is nothing to queue them for, so every approved change counts.
+        let now = self.env.now_ms();
+        if let Err(e) = self.with_store(|s| record_completions(s, &loaded.draft, now, |_| true)) {
+            tracing::warn!(error = %e.message, "could not record the completed tasks");
         }
         self.learn_project_style(&loaded);
         // Never asks GitHub: a project that publishes nowhere has no repository to ask about.
@@ -1941,13 +1980,21 @@ fn completion_sent(ops: &[OutboxOp], p: &cycle_store::StatusProposal) -> bool {
 /// Records as done every task or topic whose approved change says it is finished and was
 /// queued for GitHub. A completion that is there already is left as it is.
 fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::Result<()> {
-    let done = store.list_task_completions(&draft.cycle)?;
     let ops = store.list_ops(Some(&draft.meeting_id))?;
-    for p in draft
-        .status_proposals
-        .iter()
-        .filter(|p| completion_sent(&ops, p))
-    {
+    record_completions(store, draft, now, |p| completion_sent(&ops, p))
+}
+
+/// Records as done the targets of the approved "finished" changes that `counts` accepts.
+fn record_completions(
+    store: &Store,
+    draft: &Draft,
+    now: i64,
+    counts: impl Fn(&cycle_store::StatusProposal) -> bool,
+) -> store::Result<()> {
+    let done = store.list_task_completions(&draft.cycle)?;
+    for p in draft.status_proposals.iter().filter(|p| {
+        p.decision == Decision::Approved && p.status == ProposedStatus::Done && counts(p)
+    }) {
         if !done.iter().any(|c| c.task_key == p.target) {
             store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
         }
