@@ -90,6 +90,7 @@ import {
   safeHttpUrl,
   safeHttpsUrl,
   reportedLine,
+  statusSendState,
 } from "./publish";
 
 const op = (id: number, patch: Partial<OutboxOp> = {}): OutboxOp => ({
@@ -139,7 +140,6 @@ const plan = (patch: Partial<PublishPlan> = {}): PublishPlan => ({
     statuses: [{ proposalId: "s1", target: "#12", open: false }],
     topicsAdded: ["m5-i07"],
     topicsSet: [{ id: "t-1", open: false }],
-    statusUnsent: [],
     discord: false,
     discordMode: null,
     discordThread: false,
@@ -450,15 +450,6 @@ describe("plan", () => {
     ]);
   });
 
-  it("leaves changes that are not sent out of what was published", () => {
-    const base = plan();
-    const unsent = plan({
-      summary: { ...base.summary, statusUnsent: base.summary.statuses.map((s) => s.proposalId) },
-    });
-    expect(planTargetBlocks(unsent)[0].details).toContain("1 status change");
-    expect(planTargetBlocks(unsent, true)[0].details).not.toContain("status change");
-  });
-
   it("summarizes GitHub local commit, local export, and Discord modes concisely", () => {
     const p = plan({
       summary: {
@@ -469,7 +460,6 @@ describe("plan", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
-        statusUnsent: [],
         discord: true,
       },
     });
@@ -498,7 +488,6 @@ describe("plan", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
-        statusUnsent: [],
         discord: false,
       },
     });
@@ -783,7 +772,6 @@ describe("planTargetBlocks branches", () => {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
-      statusUnsent: [],
       topics: null,
       notion: [],
       discord: false,
@@ -799,7 +787,6 @@ describe("planTargetBlocks branches", () => {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
-      statusUnsent: [],
       discord: true,
       discordMode: "bot" as const,
       discordThread: false,
@@ -820,7 +807,6 @@ describe("planTargetBlocks branches", () => {
             statuses: [],
             topicsAdded: [],
             topicsSet: [],
-            statusUnsent: [],
             discord: false,
             notion,
           },
@@ -843,7 +829,6 @@ describe("planTargetBlocks branches", () => {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
-      statusUnsent: [],
       notion: [],
       discord: false,
     };
@@ -1095,7 +1080,6 @@ describe("Stage 7: Discord bot and Notion helpers", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
-        statusUnsent: [],
         discord: true,
         discordMode: "bot",
         discordThread: true,
@@ -1364,5 +1348,39 @@ describe("descriptions and confidence", () => {
     const p = plan();
     p.summary.issues = [issue("i1", true), issue("i2", false), issue("i3", true)];
     expect(planTargetBlocks(p)[0].details).toContain("2 issues with a description");
+  });
+});
+
+describe("statusSendState", () => {
+  const proposal = (target: string, decision: StatusProposal["decision"]) =>
+    ({ id: "s1", target, status: "done", decision }) as StatusProposal;
+  const op = (opKey: string, state: OutboxOp["state"], more: Partial<OutboxOp> = {}) =>
+    ({ id: 1, opKey, state, result: null, ...more }) as OutboxOp;
+  const commit = op("commit", "done");
+  const topics = (status: Topic["status"]) => [{ id: "t-1", status }] as Topic[];
+
+  it("follows the commit and the topic for a topic change", () => {
+    const p = proposal("t-1", "approved");
+    const update = (state: OutboxOp["state"]) => [commit, op("report-update:1", state)];
+    expect(statusSendState(p, ["s1"], [commit], topics("open"))).toBe("unsent");
+    expect(statusSendState(p, [], [], topics("closed"))).toBeNull();
+    expect(statusSendState(p, [], update("queued"), topics("open"))).toBe("sending");
+    expect(statusSendState(p, [], update("done"), topics("closed"))).toBe("sent");
+    // Left out of the update (GitHub switched off): the topic is still open.
+    expect(statusSendState(p, [], [commit], topics("open"))).toBeNull();
+    const local = op("commit", "done", { result: { pushed: false } as OutboxOp["result"] });
+    expect(statusSendState(p, [], [local], topics("closed"))).toBeNull();
+  });
+
+  it("does not call a withdrawal sent when the last operation applied the change", () => {
+    const close = op("status-update:1:s1", "done", {
+      kind: "set_issue_state",
+      label: "Close issue #12",
+    });
+    expect(statusSendState(proposal("#12", "approved"), [], [close], [])).toBe("sent");
+    expect(statusSendState(proposal("#12", "rejected"), [], [close], [])).toBeNull();
+    const reopen = { ...close, id: 2, label: "Reopen issue #12" };
+    expect(statusSendState(proposal("#12", "rejected"), [], [close, reopen], [])).toBe("sent");
+    expect(statusSendState(proposal("#12", "approved"), [], [close, reopen], [])).toBeNull();
   });
 });

@@ -1362,7 +1362,6 @@ describe("PublishPanel Automatic mode visibility", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
-        statusUnsent: [],
         topics: null,
         discord: false,
         discordMode: null,

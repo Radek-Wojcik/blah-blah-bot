@@ -4,6 +4,7 @@ import { ExternalLink } from "./ExternalLink";
 import { formatClock, formatSourceSpeaker, matchPercent } from "../draft";
 import type {
   CycleTasks,
+  OutboxOp,
   ProposedStatus,
   StatusDecision,
   StatusProposal,
@@ -19,19 +20,27 @@ import {
   proposalEffect,
   safeHttpUrl,
   reportedLine,
+  statusSendState,
   statusVerb,
   taskOfTarget,
+  type StatusSendState,
 } from "../publish";
 
 /**
  * The status changes the model found in the meeting: an open issue or topic that was said to be
  * done. Each card says who reported it; the quote, the reason and what approving does are behind
  * its details button. A change the model is sure of arrives pre-approved; nothing is written back
- * before publishing. Once the meeting is published the decisions are read-only.
+ * before publishing. After publishing a changed decision waits for "Update published..."; the
+ * decisions are read-only only while something is being sent.
  */
 export function StatusProposals(props: {
   proposals: StatusProposal[];
   locked: boolean;
+  published?: boolean;
+  /** `update.diff.statusesChanged` of a published meeting; null while it is not known. */
+  statusesChanged?: string[] | null;
+  /** The outbox operations of this meeting. */
+  ops?: OutboxOp[];
   tasks: CycleTasks | null;
   topics: Topic[];
   speakerMap?: Record<string, string>;
@@ -41,7 +50,7 @@ export function StatusProposals(props: {
   onAdd: (target: string, status: ProposedStatus, comment: string) => Promise<boolean>;
   onJump: (ms: number) => void;
 }) {
-  const { proposals, locked, tasks, topics } = props;
+  const { proposals, locked, published, statusesChanged, tasks, topics } = props;
   const counts = countProposals(proposals);
   const options = addableTargets(proposals, tasks, topics);
   const [adding, setAdding] = useState(false);
@@ -52,8 +61,14 @@ export function StatusProposals(props: {
         <h3 className="sub-head tight">Status changes</h3>
         <p className="section-hint">
           Places where an open issue or topic was said to be done. Changes the model is at least 90%
-          sure of are pre-approved. Nothing is sent until you press Publish.
+          sure of are pre-approved. Nothing is sent until you press{" "}
+          {published ? "Update published..." : "Publish"}.
         </p>
+        {published && (
+          <p className="section-hint">
+            Withdrawing an approval that was sent reopens the issue only if this app closed it.
+          </p>
+        )}
         {proposals.length > 0 && (
           <p className="status-count" role="status">
             {counts.approved} of {proposals.length} approved
@@ -62,14 +77,21 @@ export function StatusProposals(props: {
           </p>
         )}
         {locked && (
-          <p className="notice">
-            The decisions are read-only: the meeting is published or queued for publishing.
-          </p>
+          <p className="notice">The decisions are read-only while the meeting is being sent.</p>
         )}
         {proposals.length === 0 && <p className="empty">The model found no status changes.</p>}
         <ul className="proposals" aria-label="Status change proposals">
           {proposals.map((p) => (
-            <ProposalCard key={`${p.id}:${p.comment ?? ""}`} {...props} proposal={p} />
+            <ProposalCard
+              key={`${p.id}:${p.comment ?? ""}`}
+              {...props}
+              proposal={p}
+              sendState={
+                published && statusesChanged
+                  ? statusSendState(p, statusesChanged, props.ops ?? [], topics)
+                  : null
+              }
+            />
           ))}
         </ul>
         {!locked && options.length > 0 && !adding && (
@@ -95,13 +117,16 @@ export function StatusProposals(props: {
 function ProposalCard(props: {
   proposal: StatusProposal;
   locked: boolean;
+  sendState: StatusSendState;
   tasks: CycleTasks | null;
   speakerMap?: Record<string, string>;
   transcriptPresent: boolean;
   onDecide: (proposalId: string, decision: StatusDecision, comment?: string) => Promise<boolean>;
   onJump: (ms: number) => void;
 }) {
-  const { proposal: p, locked, tasks } = props;
+  const { proposal: p, locked, sendState, tasks } = props;
+  // A comment goes out with the change, so it is fixed once that decision was sent.
+  const commentLocked = locked || sendState === "sent" || sendState === "sending";
   const [comment, setComment] = useState(p.comment ?? "");
   const number = issueNumber(p.target);
   const task = taskOfTarget(tasks, p.target);
@@ -109,7 +134,7 @@ function ProposalCard(props: {
     number === null || !tasks?.repo ? null : safeHttpUrl(task?.url ?? issueUrl(tasks.repo, number));
   const unverified = p.source !== null && !p.source.verified;
   const saveComment = () => {
-    if (locked || comment.trim() === (p.comment ?? "")) return;
+    if (commentLocked || comment.trim() === (p.comment ?? "")) return;
     void props.onDecide(p.id, p.decision, comment);
   };
   const decide = (decision: StatusDecision) =>
@@ -191,7 +216,7 @@ function ProposalCard(props: {
         <textarea
           rows={1}
           value={comment}
-          disabled={locked}
+          disabled={commentLocked}
           placeholder="Posted with the change (optional)"
           onChange={(e) => setComment(e.target.value)}
           onBlur={saveComment}
@@ -218,6 +243,10 @@ function ProposalCard(props: {
         </button>
         <span className="proposal-verb">{statusVerb(p.status)}</span>
       </div>
+      {sendState === "unsent" && (
+        <p className="notice">Changed, not sent yet. Press Update published...</p>
+      )}
+      {sendState === "sent" && <p className="proposal-meta">Sent</p>}
     </li>
   );
 }

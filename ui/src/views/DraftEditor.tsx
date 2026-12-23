@@ -871,23 +871,24 @@ export function DraftEditor(props: {
         />
       )}
 
-      {(draft.statusProposals?.length ?? 0) > 0 || !published ? (
-        <StatusProposals
-          proposals={draft.statusProposals ?? []}
-          locked={published}
-          tasks={tasks}
-          topics={topics}
-          speakerMap={speakerMap}
-          transcriptPresent={view.transcriptPresent}
-          onDecide={(id, decision, comment) =>
-            apply(backend.setStatusDecision(meetingId, id, decision, comment))
-          }
-          onAdd={(target, status, comment) =>
-            apply(backend.addStatusProposal(meetingId, target, status, comment || undefined))
-          }
-          onJump={(ms) => onOpenTranscript(ms)}
-        />
-      ) : null}
+      <StatusProposals
+        proposals={draft.statusProposals ?? []}
+        locked={sending}
+        published={published}
+        statusesChanged={updatePreview?.diff.statusesChanged ?? null}
+        ops={meetingOps ?? []}
+        tasks={tasks}
+        topics={topics}
+        speakerMap={speakerMap}
+        transcriptPresent={view.transcriptPresent}
+        onDecide={(id, decision, comment) =>
+          apply(backend.setStatusDecision(meetingId, id, decision, comment))
+        }
+        onAdd={(target, status, comment) =>
+          apply(backend.addStatusProposal(meetingId, target, status, comment || undefined))
+        }
+        onJump={(ms) => onOpenTranscript(ms)}
+      />
 
       <PublishPanel
         meetingId={meetingId}

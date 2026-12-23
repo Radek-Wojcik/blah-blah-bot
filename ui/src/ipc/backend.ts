@@ -487,8 +487,6 @@ export interface Backend {
    * `new_draft_pending` while a newer draft waits, with `nothing_to_publish`. From then on the draft is read-only.
    */
   publishMeeting(meetingId: string, targets: string[]): Promise<PublishResult>;
-  /** Sends the approved status changes of a published meeting that were not sent yet. */
-  sendStatusChanges(meetingId: string): Promise<PublishResult>;
   /** The user accepts publishing to the repository of the cycle although it is (or may be) public. */
   confirmPublicRepo(cycleId: string): Promise<PublicRepoConfirmation>;
   outboxState(): Promise<OutboxState>;

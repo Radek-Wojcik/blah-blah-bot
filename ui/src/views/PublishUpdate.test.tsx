@@ -84,12 +84,12 @@ describe("W8 UI: N-10 unlocked published meetings and N-14 update everywhere", (
       "Saved in the app. Click Update published... to send it where the report was published.",
     );
 
-    // Report mode, items, and add buttons stay enabled; status proposals stay disabled.
+    // Report mode, items, and add buttons stay enabled; status proposals stay changeable too.
     const reportMode = host.querySelector<HTMLSelectElement>('select[aria-label="Report mode"]')!;
     expect(reportMode.disabled).toBe(false);
     expect(host.querySelectorAll('button[aria-label^="Delete:"]').length).toBeGreaterThan(0);
     const approveBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Approve #12"]')!;
-    expect(approveBtn.disabled).toBe(true);
+    expect(approveBtn.disabled).toBe(false);
 
     // Before edits, "Update published..." is disabled and no "Unsent changes" indicator is shown.
     const panel = host.querySelector('section[aria-label="What was published"]')!;
@@ -317,7 +317,6 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
-        statusUnsent: [],
         discord: true,
         discordMode: "bot",
         discordThread: true,
@@ -444,7 +443,6 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
         ],
         topicsAdded: ["Battery supplier"],
         topicsSet: [{ id: "t-1", open: false }],
-        statusUnsent: [],
         topics: {
           againstRemote: true,
           unchanged: 2,
@@ -585,5 +583,53 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
       (x) => x.textContent?.trim() === "Publish",
     );
     expect(blockedBtn!.disabled).toBe(true);
+  });
+});
+
+describe("N-27 UI: status decisions after publication", () => {
+  it("marks a changed decision, names the issue in the dialog and clears the mark once sent", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 20 });
+    await backend.confirmPublicRepo("NOMAD");
+    await backend.setGithubToken("ghp_demoSecretToken0123456789");
+    await backend.publishMeeting("m5", ["github"]);
+    await waitForOutboxSettled(backend);
+    await act(async () => {
+      root.render(
+        <BackendProvider value={backend}>
+          <DraftEditor
+            meetingId="m5"
+            onOpenTranscript={() => undefined}
+            onOpenQueue={() => undefined}
+          />
+        </BackendProvider>,
+      );
+    });
+    await flush();
+    await flushPlanDebounce();
+    const card = () => host.querySelector('li[aria-label="Status change #12"]')!;
+    const press = async (from: ParentNode, text: string) => {
+      const found = [...from.querySelectorAll<HTMLButtonElement>("button")].find(
+        (b) => b.textContent?.trim() === text,
+      )!;
+      await act(async () => found.click());
+      await flush();
+    };
+
+    await press(card(), "Approve");
+    await flushPlanDebounce();
+    expect(card().textContent).toContain("Changed, not sent yet. Press Update published...");
+
+    await press(
+      host.querySelector('section[aria-label="What was published"]')!,
+      "Update published...",
+    );
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Close issue #12");
+    await press(dialog, "Send update");
+    await waitForOutboxSettled(backend);
+    await flushPlanDebounce();
+    expect(card().textContent).not.toContain("not sent yet");
+    expect(card().textContent).toContain("Sent");
+    expect(card().querySelector("textarea")!.disabled).toBe(true);
   });
 });

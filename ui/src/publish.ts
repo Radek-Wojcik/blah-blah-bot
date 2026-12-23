@@ -705,7 +705,8 @@ export function isUpdateOpKey(opKey: string): boolean {
   return (
     opKey.startsWith("report-update:") ||
     opKey.startsWith("discord-update:") ||
-    opKey.startsWith("issue-update:")
+    opKey.startsWith("issue-update:") ||
+    opKey.startsWith("status-update:")
   );
 }
 
@@ -762,18 +763,8 @@ export interface PlanTargetBlock {
 }
 
 /** Concise one-block-per-target summary of what a publish plan will send. */
-/** `1 status change` or `2 status changes`. */
-export function statusChangesText(n: number): string {
-  return n === 1 ? "1 status change" : `${n} status changes`;
-}
-
-/** `published`: changes that are not sent yet are not listed as part of the publication. */
-export function planTargetBlocks(plan: PublishPlan, published = false): PlanTargetBlock[] {
+export function planTargetBlocks(plan: PublishPlan): PlanTargetBlock[] {
   const s: PlanSummary = plan.summary;
-  const unsent = published ? s.statusUnsent : [];
-  const statuses = s.statuses.filter((c) => !unsent.includes(c.proposalId));
-  // An unsent change that is not an issue is a topic: the preview of topics.yaml includes it.
-  const topicUnsent = unsent.some((id) => !s.statuses.some((c) => c.proposalId === id));
   const blocks: PlanTargetBlock[] = [];
   const hasTopics = s.topics
     ? s.topics.changes.length > 0
@@ -806,9 +797,13 @@ export function planTargetBlocks(plan: PublishPlan, published = false): PlanTarg
         described === 1 ? "1 issue with a description" : `${described} issues with a description`,
       );
     }
-    if (statuses.length > 0) detailParts.push(statusChangesText(statuses.length));
+    if (s.statuses.length > 0) {
+      detailParts.push(
+        s.statuses.length === 1 ? "1 status change" : `${s.statuses.length} status changes`,
+      );
+    }
     const overrides = s.topics ? s.topics.changes.filter((c) => c.overridesRemote).length : 0;
-    const topicsLine = topicUnsent ? null : conciseTopicsCount(s);
+    const topicsLine = conciseTopicsCount(s);
     if (topicsLine) {
       detailParts.push(topicsLine);
     }
@@ -1035,6 +1030,48 @@ export function decisionLabel(p: StatusProposal): string {
     : p.decision === "rejected"
       ? "Rejected"
       : "Waiting for your decision";
+}
+
+/** Where a decision about a published meeting stands; null when there is nothing to say. */
+export type StatusSendState = "unsent" | "sending" | "sent" | null;
+
+/**
+ * `statusesChanged` (from the update preview) lists what an update would send. A decision that
+ * is not listed counts as sent only when the outbox (issues) or the project's topics agree with
+ * it: a change can also be left out because it cannot be sent.
+ */
+export function statusSendState(
+  p: StatusProposal,
+  statusesChanged: string[],
+  ops: OutboxOp[],
+  topics: Topic[],
+): StatusSendState {
+  if (statusesChanged.includes(p.id)) return "unsent";
+  if (targetKind(p.target) === "issue") {
+    const newest = ops
+      .filter(
+        (o) =>
+          o.kind === "set_issue_state" &&
+          o.state !== "cancelled" &&
+          /^status(-update:\d+)?:/.test(o.opKey) &&
+          o.opKey.slice(o.opKey.lastIndexOf(":") + 1) === p.id,
+      )
+      .sort((a, b) => b.id - a.id)[0];
+    if (!newest || newest.state === "failed") return null;
+    // The label says which way the operation goes ("Close issue #12", "Reopen issue #12").
+    const applied = newest.label.startsWith("Reopen") === (p.status === "open");
+    if (applied !== (p.decision === "approved")) return null;
+    return newest.state === "done" ? "sent" : "sending";
+  }
+  // A topic change has no operation of its own: it travels with a commit.
+  const commits = ops.filter((o) => o.opKey === "commit" || o.opKey.startsWith("report-update:"));
+  const pushed = commits.some(
+    (o) => o.opKey === "commit" && o.state === "done" && o.result?.pushed !== false,
+  );
+  if (p.decision !== "approved" || !pushed) return null;
+  if (commits.some((o) => o.state === "queued" || o.state === "running")) return "sending";
+  const wanted = p.status === "done" ? "closed" : "open";
+  return topics.some((t) => t.id === p.target && t.status === wanted) ? "sent" : null;
 }
 
 /** Targets a status change may still be added for: not already in the list, open ones only. */

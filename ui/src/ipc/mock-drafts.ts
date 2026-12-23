@@ -9,7 +9,7 @@ import { demoDraft, demoNewDraft } from "./mock-draft";
 import * as ops from "./mock-draft";
 import { DEFAULT_TEMPLATE_TEXT, renderNeutralSummary, renderReport } from "./mock-render";
 import { fail } from "./mock-util";
-import type { Draft, DraftView, RenderVariant, ReportMode } from "./types";
+import type { Draft, DraftView, RenderVariant, ReportMode, StatusDecision } from "./types";
 
 type DraftMethods = Pick<
   Backend,
@@ -36,7 +36,11 @@ interface Held {
   reportOverride?: string | null;
 }
 
+type DecisionListener = (meetingId: string, proposalId: string, decision: StatusDecision) => void;
+
 export interface MockDrafts {
+  /** Called before a status decision is stored. */
+  onStatusDecision: (cb: DecisionListener) => void;
   methods: DraftMethods;
   has(meetingId: string): boolean;
   /** Items in the drafts of the cycle's meetings other than `exceptMeetingId`. */
@@ -101,7 +105,7 @@ export function createMockDrafts(
     return { text: run(DEFAULT_TEMPLATE_TEXT), warning };
   }
 
-  /** Like `ensure_draft_unlocked`: status decisions and new-draft actions stay locked once published. */
+  /** Like `ensure_draft_unlocked`: new-draft actions stay locked once published. */
   function unlocked(id: string) {
     if (isPublished(id))
       fail(
@@ -153,17 +157,6 @@ export function createMockDrafts(
     return view(id);
   }
 
-  /** Applies a publish-locked draft change (status decisions/proposals) to a copy. */
-  function editUnlocked(id: string, change: (d: Draft) => void): DraftView {
-    const h = held(id);
-    unlocked(id);
-    const copy = structuredClone(h.draft);
-    change(copy);
-    h.draft = copy;
-    emit(id);
-    return view(id);
-  }
-
   /** An assignee must be a participant of the cycle (or none). */
   function checkAssignee(id: string, assignee: string | null | undefined) {
     if (!assignee) return;
@@ -197,6 +190,8 @@ export function createMockDrafts(
     });
     return d;
   }
+
+  const decisionListeners: DecisionListener[] = [];
 
   const methods: DraftMethods = {
     getDraft: async (id) => view(id),
@@ -263,10 +258,14 @@ export function createMockDrafts(
       emit(id);
       return view(id);
     },
-    setStatusDecision: async (id, proposalId, decision, comment) =>
-      editUnlocked(id, (d) => ops.setStatusDecision(d, proposalId, decision, comment)),
+    setStatusDecision: async (id, proposalId, decision, comment) => {
+      editable(id);
+      // Queued operations that no longer agree with the decision go away before the view is made.
+      decisionListeners.forEach((cb) => cb(id, proposalId, decision));
+      return edit(id, (d) => ops.setStatusDecision(d, proposalId, decision, comment));
+    },
     addStatusProposal: async (id, target, status, comment) =>
-      editUnlocked(
+      edit(
         id,
         (d) =>
           void ops.addStatusProposal(
@@ -286,6 +285,7 @@ export function createMockDrafts(
 
   return {
     methods,
+    onStatusDecision: (cb) => void decisionListeners.push(cb),
     has: (id) => drafts.has(id),
     undecidedStatusChanges: (id) =>
       (drafts.get(id)?.draft.statusProposals ?? []).filter((p) => p.decision === "proposed").length,
