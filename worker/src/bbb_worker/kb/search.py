@@ -9,7 +9,6 @@ from collections.abc import Collection
 
 import numpy as np
 
-from .. import models
 from . import contracts, db, rank
 from .embed import TextEmbedder
 
@@ -21,7 +20,8 @@ WORDS_WEIGHT = 1.0
 # the document, its common words outweigh the one name they share.
 NAMES_WEIGHT = 1.0
 MEANING_WEIGHT = 1.0
-MAX_TERMS = 64
+# Caps the time of a long question; an ordinary one has about 14 terms.
+MAX_TERMS = 32
 
 # Words with inner punctuation (part numbers, file names, versions), then plain words.
 _COMPOUND = re.compile(r"\w+(?:[-./]\w+)+")
@@ -79,7 +79,8 @@ def fts_query(question: str) -> str | None:
     character of the question is read as FTS syntax. Trigrams need three characters.
     """
     names, words = _terms(question)
-    return _any_of([*names, *words])
+    # Words first: in a very long question the cap then drops pairs, which `names_query` has.
+    return _any_of([*words, *names])
 
 
 def names_query(question: str) -> str | None:
@@ -90,8 +91,9 @@ def names_query(question: str) -> str | None:
 class Searcher:
     """Searches one index; the vectors are read once, so make a new one after writing.
 
-    Passages of meetings and tasks are left out unless their meeting is in `allowed_meetings`.
-    Without an embedder, or while no vectors exist, the search is by words only.
+    Passages of meetings and tasks are returned only when their meeting is in
+    `allowed_meetings`; this is checked again on every passage that leaves. Without an embedder,
+    or while no vectors of its model commit exist, the search is by words only.
     """
 
     def __init__(
@@ -102,20 +104,24 @@ class Searcher:
         allowed_meetings: Collection[str] = (),
     ) -> None:
         self._conn = conn
-        allowed = set(allowed_meetings)
-        self._blocked = {
-            chunk_id
-            for chunk_id, meeting_id in conn.execute(
-                "SELECT c.id, f.meeting_id FROM chunks c JOIN files f ON f.id = c.file_id"
-                " WHERE f.kind != 'document'"
-            )
-            if meeting_id not in allowed
-        }
-        self._boosts = dict(conn.execute("SELECT id, weight FROM chunks WHERE weight != 1.0"))
-        # Vectors of another model commit cannot be compared with the question.
-        same_model = db.meta(conn, "model_revision") == models.MODELS["search"].revision
-        self._embedder = embedder if same_model else None
-        self._ids, self._matrix = self._load_vectors() if self._embedder else (None, None)
+        self._allowed = frozenset(allowed_meetings)
+        with db.reading():
+            self._blocked = self._find_blocked()
+            self._boosts = dict(conn.execute("SELECT id, weight FROM chunks WHERE weight != 1.0"))
+            same_model = embedder and db.meta(conn, "model_revision") == embedder.revision
+            self._embedder = embedder if same_model else None
+            self._ids, self._matrix = self._load_vectors() if self._embedder else (None, None)
+
+    def _allows(self, kind: str, meeting_id: str | None) -> bool:
+        return kind == "document" or meeting_id in self._allowed
+
+    def _find_blocked(self) -> set[int]:
+        """Passages that may not be found, so that they take no place among the candidates."""
+        rows = self._conn.execute(
+            "SELECT c.id, f.kind, f.meeting_id FROM files f JOIN chunks c ON c.file_id = f.id"
+            " WHERE f.kind != 'document'"
+        )
+        return {chunk_id for chunk_id, *file in rows if not self._allows(*file)}
 
     def _load_vectors(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         total = self._conn.execute("SELECT count(*) FROM vectors").fetchone()[0]
@@ -172,6 +178,12 @@ class Searcher:
         return [int(i) for i in self._ids[best]]
 
     def search(self, question: str, top_k: int = TOP_K) -> list[contracts.Passage]:
+        with db.reading():
+            return self._search(question, top_k)
+
+    def _search(self, question: str, top_k: int) -> list[contracts.Passage]:
+        # A scan may have added meetings since this searcher was made.
+        self._blocked = self._find_blocked()
         words = self.by_words(question)
         names = self.by_names(question)
         meaning = self.by_meaning(question)
@@ -187,18 +199,23 @@ class Searcher:
             [(WORDS_WEIGHT, words), (NAMES_WEIGHT, names), (MEANING_WEIGHT, meaning)],
             boosts=boosts,
         )
-        return self.passages([chunk_id for chunk_id, _ in fused[:top_k]])
+        return self.passages([chunk_id for chunk_id, _ in fused], top_k)
 
-    def passages(self, chunk_ids: list[int]) -> list[contracts.Passage]:
+    def passages(self, chunk_ids: list[int], limit: int = TOP_K) -> list[contracts.Passage]:
+        """The first `limit` of these passages that exist and may be shown."""
         found: list[contracts.Passage] = []
         for chunk_id in chunk_ids:
+            if len(found) >= limit:
+                break
             row = self._conn.execute(
-                "SELECT f.kind, f.path, c.location, f.date, c.text FROM chunks c"
+                "SELECT f.kind, f.meeting_id, f.path, c.location, f.date, c.text FROM chunks c"
                 " JOIN files f ON f.id = c.file_id WHERE c.id = ?",
                 (chunk_id,),
             ).fetchone()
-            if row:  # removed by a scan since the search
-                kind, path, location, date, text = row
+            if not row:  # removed by a scan since the search
+                continue
+            kind, meeting_id, path, location, date, text = row
+            if self._allows(kind, meeting_id):
                 found.append(
                     {"kind": kind, "file": path, "location": location, "date": date, "text": text}
                 )

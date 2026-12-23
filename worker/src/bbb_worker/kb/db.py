@@ -2,6 +2,10 @@
 
 Every file is replaced in one transaction and vectors are stored in batches, so a killed process
 leaves a database that opens and continues: a passage without a vector is simply still pending.
+
+Text that is removed from the index must not stay in the file: freed space is overwritten
+(`secure_delete`), the word index removes its entries in place (FTS5 `secure-delete`) and the
+write-ahead log, which holds earlier pages, is emptied after every removal.
 """
 
 from __future__ import annotations
@@ -18,6 +22,11 @@ from . import contracts
 
 DB_NAME = "kb.sqlite"
 SCHEMA_VERSION = 1
+BUSY_SECONDS = 30
+# A search holds the log only for a moment; a scan must not stall on every changed file.
+PURGE_WAIT_MS = 2000
+# FTS5 removes entries in place from this version; older ones need the whole index merged.
+SECURE_DELETE_SQLITE = (3, 42, 0)
 
 _TABLES = (
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -95,15 +104,52 @@ def transaction(conn: sqlite3.Connection) -> Iterator[None]:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, isolation_level=None, timeout=30)
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn = sqlite3.connect(path, isolation_level=None, timeout=BUSY_SECONDS)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA secure_delete = ON")
+        # Statement journals would otherwise copy passages into the temp directory.
+        conn.execute("PRAGMA temp_store = MEMORY")
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def is_corrupt(error: sqlite3.DatabaseError) -> bool:
+    """Whether the file is damaged, as opposed to locked, full or unreadable."""
+    name = getattr(error, "sqlite_errorname", "") or ""
+    return name.startswith(("SQLITE_CORRUPT", "SQLITE_NOTADB"))
+
+
+@contextmanager
+def reading() -> Iterator[None]:
+    """A damaged index is reported to a reader as no knowledge base: a scan builds it again."""
+    try:
+        yield
+    except sqlite3.DatabaseError as e:
+        if not is_corrupt(e):
+            raise
+        raise contracts.KbError("no_knowledge_base") from None
+
+
+def purge(conn: sqlite3.Connection) -> bool:
+    """Empty the write-ahead log, which still holds pages of removed text.
+
+    `False` when a search running at the same time kept it: the next removal, scan or writer
+    tries again, and closing the last connection does it too.
+    """
+    conn.execute(f"PRAGMA busy_timeout = {PURGE_WAIT_MS}")
+    try:
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_SECONDS * 1000}")
+    return not busy
 
 
 def _version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
-        conn.close()
         raise contracts.KbError("newer_database")
     return version
 
@@ -113,31 +159,74 @@ def meta(conn: sqlite3.Connection, key: str) -> str | None:
     return row[0] if row else None
 
 
-def open_writer(kb_dir: Path, *, model_revision: str, chunker_version: str) -> sqlite3.Connection:
+def open_writer(
+    kb_dir: Path, *, model_revision: str, chunker_version: str, check: bool = True
+) -> sqlite3.Connection:
     """Open the index for writing, creating it or building it again when it does not fit.
 
     A different schema, search model commit or splitting version empties the index, so the next
-    scan reads every file again. A database of a newer version is refused and left untouched.
+    scan reads every file again. A damaged database is removed and created again. A database of
+    a newer version is refused and left untouched.
+
+    `check` reads the whole database to find damaged pages (seconds for a large one); a short
+    operation that is not a scan may skip it.
     """
     kb_dir = Path(kb_dir)
     kb_dir.mkdir(parents=True, exist_ok=True)
-    conn = _connect(kb_dir / DB_NAME)
-    _version(conn)
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
     wanted = {"model_revision": model_revision, "chunker_version": chunker_version}
-    with transaction(conn):
-        fits = _version(conn) == SCHEMA_VERSION and all(
-            meta(conn, k) == v for k, v in wanted.items()
-        )
-        if not fits:
-            for table in _DROP:
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-            for statement in _TABLES:
-                conn.execute(statement)
-            conn.executemany("INSERT INTO meta VALUES (?, ?)", wanted.items())
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    try:
+        return _open_writer(kb_dir / DB_NAME, wanted, check)
+    except sqlite3.DatabaseError as error:
+        if not is_corrupt(error):
+            raise
+    # The index only repeats the files, so nothing is lost. Only its own files are removed.
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        (kb_dir / (DB_NAME + suffix)).unlink(missing_ok=True)
+    return _open_writer(kb_dir / DB_NAME, wanted, check)
+
+
+def _open_writer(path: Path, wanted: dict[str, str], check: bool) -> sqlite3.Connection:
+    existed = path.is_file()
+    conn = _connect(path)
+    try:
+        version = _version(conn)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        if check and existed and conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+            error = sqlite3.DatabaseError("quick_check failed")
+            error.sqlite_errorname = "SQLITE_CORRUPT"
+            raise error
+        with transaction(conn):
+            fits = version == SCHEMA_VERSION and all(meta(conn, k) == v for k, v in wanted.items())
+            if not fits:
+                _create(conn, wanted)
+        purge(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _last_id(conn: sqlite3.Connection) -> int:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_sequence'").fetchone():
+        return 0
+    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'chunks'").fetchone()
+    return row[0] if row else 0
+
+
+def _create(conn: sqlite3.Connection, wanted: dict[str, str]) -> None:
+    # A rebuild must not give out the ids of the passages it drops: a process still computing
+    # vectors of the old ones would put them on new text. The clock covers a removed database.
+    first = max(_last_id(conn), int(time.time() * 1000))
+    for table in _DROP:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    for statement in _TABLES:
+        conn.execute(statement)
+    conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('chunks', ?)", (first,))
+    if sqlite3.sqlite_version_info >= SECURE_DELETE_SQLITE:
+        conn.execute("INSERT INTO passages_fts (passages_fts, rank) VALUES ('secure-delete', 1)")
+    conn.executemany("INSERT INTO meta VALUES (?, ?)", wanted.items())
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def open_reader(kb_dir: Path) -> sqlite3.Connection:
@@ -145,23 +234,34 @@ def open_reader(kb_dir: Path) -> sqlite3.Connection:
     path = Path(kb_dir) / DB_NAME
     if not path.is_file():
         raise contracts.KbError("no_knowledge_base")
-    conn = _connect(path)
-    if _version(conn) != SCHEMA_VERSION:
-        conn.close()
-        raise contracts.KbError("no_knowledge_base")
-    conn.execute("PRAGMA query_only = ON")
-    # Word search reads much of a large index; mapped memory saves a fifth of its time.
-    conn.execute("PRAGMA mmap_size = 2000000000")
+    with reading():
+        conn = _connect(path)
+        try:
+            if _version(conn) != SCHEMA_VERSION:
+                raise contracts.KbError("no_knowledge_base")
+            conn.execute("PRAGMA query_only = ON")
+            # Word search reads much of a large index; mapped memory saves a fifth of its time.
+            conn.execute("PRAGMA mmap_size = 2000000000")
+        except BaseException:
+            conn.close()
+            raise
     return conn
 
 
 def _delete_file(conn: sqlite3.Connection, file_id: int) -> None:
-    conn.execute(
-        "DELETE FROM passages_fts WHERE rowid IN (SELECT id FROM chunks WHERE file_id = ?)",
-        (file_id,),
+    # One row at a time: with `rowid IN (...)` FTS5 reads the whole index for each file.
+    conn.executemany(
+        "DELETE FROM passages_fts WHERE rowid = ?",
+        conn.execute("SELECT id FROM chunks WHERE file_id = ?", (file_id,)).fetchall(),
     )
     # Passages and vectors follow by the foreign keys.
     conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+    in_place = conn.execute(
+        "SELECT 1 FROM passages_fts_config WHERE k = 'secure-delete' AND v = 1"
+    ).fetchone()
+    if not in_place:
+        # Without it a removal only marks the words as deleted; merging drops them.
+        conn.execute("INSERT INTO passages_fts (passages_fts) VALUES ('optimize')")
 
 
 def _file_id(conn: sqlite3.Connection, source_id: str, path: str) -> int | None:
@@ -210,6 +310,8 @@ def replace_file(
                 "INSERT INTO passages_fts (rowid, path, body) VALUES (?, ?, ?)",
                 (chunk_id, folded_path, fold(text)),
             )
+    if old is not None:
+        purge(conn)
 
 
 def remove_file(conn: sqlite3.Connection, source_id: str, path: str) -> None:
@@ -217,6 +319,8 @@ def remove_file(conn: sqlite3.Connection, source_id: str, path: str) -> None:
         file_id = _file_id(conn, source_id, storable(path))
         if file_id is not None:
             _delete_file(conn, file_id)
+    if file_id is not None:
+        purge(conn)
 
 
 def file_states(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[int, int, str, bool]]:
@@ -234,14 +338,22 @@ def pending_chunks(conn: sqlite3.Connection, limit: int) -> list[tuple[int, str]
     ).fetchall()
 
 
-def store_vectors(conn: sqlite3.Connection, vectors: Sequence[tuple[int, bytes]]) -> None:
-    """Store a batch; a passage removed in the meantime is skipped."""
+def store_vectors(
+    conn: sqlite3.Connection, vectors: Sequence[tuple[int, bytes]], *, revision: str
+) -> bool:
+    """Store a batch; a passage removed in the meantime is skipped.
+
+    Nothing is stored, and `False` returned, when the index now belongs to another model commit.
+    """
     with transaction(conn):
+        if meta(conn, "model_revision") != revision:
+            return False
         conn.executemany(
             "INSERT OR REPLACE INTO vectors (chunk_id, v)"
             " SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?1)",
             vectors,
         )
+    return True
 
 
 def mark_scanned(conn: sqlite3.Connection) -> None:
@@ -249,6 +361,7 @@ def mark_scanned(conn: sqlite3.Connection) -> None:
         "INSERT OR REPLACE INTO meta VALUES ('last_scan_unix_ms', ?)",
         (str(int(time.time() * 1000)),),
     )
+    purge(conn)
 
 
 def counts(conn: sqlite3.Connection) -> dict[str, int | None]:

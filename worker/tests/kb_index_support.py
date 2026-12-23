@@ -16,6 +16,8 @@ DIMENSIONS = 64
 class WordEmbedder:
     """Stands in for the search model: texts that share words get close vectors."""
 
+    revision = REVISION
+
     def __init__(self, synonyms: dict[str, str] | None = None):
         self.synonyms = synonyms or {}
 

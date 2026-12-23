@@ -106,6 +106,13 @@ def test_one_search_alone_can_put_a_passage_among_the_first():
     assert {0, 100} <= set(first)
 
 
+def test_a_very_long_question_is_capped_and_keeps_its_words():
+    question = " ".join(f"word{i}x" for i in range(300))
+    query = search.fts_query(question)
+    assert query.count(" OR ") + 1 == search.MAX_TERMS
+    assert '"word0x"' in query and " word1x" not in query
+
+
 def test_meaning_finds_what_shares_no_words(tmp_path):
     embedder = WordEmbedder({"akumulator": "battery"})
     conn = _index(tmp_path, embedder)
@@ -125,7 +132,34 @@ def test_vectors_of_another_model_are_not_used(tmp_path):
     conn = _index(tmp_path, embedder)
     conn.execute("UPDATE meta SET value = 'older' WHERE key = 'model_revision'")
     assert search.Searcher(conn, embedder).search("akumulator") == []
-    assert models.MODELS["search"].revision != "older"
+
+
+def test_an_embedder_of_another_commit_than_the_index_is_not_used(tmp_path):
+    embedder = WordEmbedder({"akumulator": "battery"})
+    conn = _index(tmp_path, embedder)
+    embedder.revision = "another"
+    assert search.Searcher(conn, embedder).search("akumulator") == []
+
+
+@pytest.mark.parametrize("kind", ["meeting", "task"])
+def test_meetings_added_after_the_searcher_was_made_are_not_returned(tmp_path, kind):
+    conn = open_index(tmp_path)
+    add(conn, "doc.md", "the quarterly budget of the project, in a much longer passage")
+    searcher = search.Searcher(conn, allowed_meetings=["ok"])
+    for i in range(search.CANDIDATES + 10):
+        add(conn, f"m{i}", "quarterly budget", kind=kind, meeting_id=f"m{i}")
+    assert _files(searcher.search("quarterly budget")) == ["doc.md"]
+
+
+def test_every_returned_passage_is_checked_and_later_candidates_fill_the_places(tmp_path):
+    conn = open_index(tmp_path)
+    add(conn, "secret", "one", kind="meeting", meeting_id="no")
+    add(conn, "open", "two", kind="meeting", meeting_id="ok")
+    add(conn, "a.md", "three")
+    add(conn, "b.md", "four")
+    ids = [i for i, _ in db.pending_chunks(conn, 10)]
+    searcher = search.Searcher(conn, allowed_meetings=["ok"])
+    assert _files(searcher.passages(ids, 2)) == ["open", "a.md"]
 
 
 @pytest.mark.parametrize("kind", ["meeting", "task"])

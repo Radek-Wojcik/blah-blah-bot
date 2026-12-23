@@ -25,6 +25,9 @@ MODEL_FILE = "onnx/model_quint8_avx2.onnx"
 
 
 class TextEmbedder(Protocol):
+    # The model commit its vectors belong to; they are only comparable within one.
+    revision: str
+
     def embed(self, texts: Sequence[str]) -> np.ndarray:
         """One normalized float32 row per text, in the order of the texts."""
 
@@ -37,11 +40,14 @@ def quantize(vectors: np.ndarray) -> np.ndarray:
 class Embedder:
     """The search model in onnxruntime. Raises when the folder does not hold a usable model."""
 
-    def __init__(self, model_dir: Path, *, threads: int = THREADS) -> None:
+    def __init__(
+        self, model_dir: Path, *, revision: str | None = None, threads: int = THREADS
+    ) -> None:
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
         model_dir = Path(model_dir)
+        self.revision = revision or models.MODELS["search"].revision
         pooling = json.loads((model_dir / "1_Pooling" / "config.json").read_text(encoding="utf-8"))
         self._cls = bool(pooling.get("pooling_mode_cls_token"))
         self._tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
@@ -101,19 +107,23 @@ def embed_pending(
 ) -> int:
     """Compute the missing vectors, committing in small groups; returns how many were stored.
 
+    Does nothing when the index was built for another model commit than the embedder's.
+
     `progress(done, total)` counts all passages of the index, so a resumed run continues the bar.
     """
     stored = 0
     state = db.counts(conn)
     done, total = state["embedded_chunks"], state["chunks"]
+    if db.meta(conn, "model_revision") != embedder.revision:
+        return 0
     while not (should_stop and should_stop()):
         pending = db.pending_chunks(conn, COMMIT_SIZE)
         if not pending:
             break
         rows = quantize(embedder.embed([text for _, text in pending]))
-        db.store_vectors(
-            conn, [(chunk_id, rows[i].tobytes()) for i, (chunk_id, _) in enumerate(pending)]
-        )
+        vectors = [(chunk_id, rows[i].tobytes()) for i, (chunk_id, _) in enumerate(pending)]
+        if not db.store_vectors(conn, vectors, revision=embedder.revision):
+            break
         stored += len(pending)
         done += len(pending)
         if progress:
