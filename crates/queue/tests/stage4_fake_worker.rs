@@ -298,6 +298,7 @@ fn lab_inner(
                 env_dir: PathBuf::from("env"),
                 models_dir: None,
                 llama_server: None,
+                llama_draft: None,
                 hf_token: None,
                 step_timeout: Duration::from_secs(60),
                 llm_api_key: key.clone(),

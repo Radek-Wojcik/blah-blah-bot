@@ -471,6 +471,16 @@ pub fn save_project_prefs_in(store: &Store, prefs: ProjectPrefsDto) -> IpcResult
         return Err(IpcError::new("invalid", "project id cannot be empty"));
     }
     let domain: ProjectPrefs = prefs.into();
+    let draft_file = domain.llm_model_override.as_deref().is_some_and(|m| {
+        let path = Path::new(m.trim());
+        is_gguf_path(path) && crate::setup::is_draft_model_path(path)
+    });
+    if draft_file {
+        return Err(IpcError::new(
+            "invalid",
+            "this is a helper file for faster summaries, not a language model",
+        ));
+    }
     store.set_project_prefs(&domain).map_err(|e| match e {
         store::StoreError::Invalid(msg) => IpcError::new("invalid", msg),
         other => IpcError::from(other),
@@ -603,7 +613,7 @@ fn scan_models_in_dir(
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if name_lower.contains("mmproj") {
+        if name_lower.contains("mmproj") || crate::setup::is_draft_model_name(&name_lower) {
             continue;
         }
         let full = path.to_string_lossy().into_owned();
@@ -683,7 +693,7 @@ fn scan_hf_snapshot_dir(
             if !target.starts_with(cache_canon) || !target.is_file() {
                 continue;
             }
-            if is_gguf_path(&path) {
+            if is_gguf_path(&path) && !crate::setup::is_draft_model_name(&name_lower) {
                 let full = path.to_string_lossy().into_owned();
                 if name_lower.contains("mmproj") {
                     mmproj_files.insert(full);
@@ -702,7 +712,10 @@ fn scan_hf_snapshot_dir(
             continue;
         }
 
-        if file_type.is_file() && is_gguf_path(&path) {
+        if file_type.is_file()
+            && is_gguf_path(&path)
+            && !crate::setup::is_draft_model_name(&name_lower)
+        {
             let full = path.to_string_lossy().into_owned();
             if name_lower.contains("mmproj") {
                 mmproj_files.insert(full);
@@ -915,7 +928,7 @@ pub fn auto_detect_models_in(
 
     if !proc_settings.llm.managed.model_path.trim().is_empty() {
         let p = Path::new(proc_settings.llm.managed.model_path.trim());
-        if p.is_file() {
+        if p.is_file() && !crate::setup::is_draft_model_path(p) {
             llm_models.insert(p.to_string_lossy().into_owned());
         }
     }
@@ -1469,6 +1482,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_project_cannot_use_the_draft_model_as_its_language_model() {
+        let store = Store::open_in_memory().unwrap();
+        let prefs = ProjectPrefsDto {
+            cycle_id: "ALPHA".into(),
+            llm_model_override: Some("D:/models/mtp-gemma-4-12B-it-Q8_0.gguf".into()),
+            ..get_project_prefs_in(&store, "ALPHA").unwrap()
+        };
+        let refused = save_project_prefs_in(&store, prefs).unwrap_err();
+        assert_eq!(refused.code, "invalid");
+        assert!(
+            refused.message.contains("helper file"),
+            "{}",
+            refused.message
+        );
+    }
+
+    #[test]
     fn wizard_create_project_and_project_prefs_round_trip() {
         let dir = test_tmp::TestDir::new("wizard-project");
         let store = Store::open_in_memory().unwrap();
@@ -1686,6 +1716,62 @@ mod tests {
         assert!(detected.llm_models[0].contains("gemma-3-12b-q4.gguf"));
         assert_eq!(detected.vision_models.len(), 1);
         assert!(detected.vision_models[0].contains("qwen3-vl-8b-q4.gguf"));
+    }
+
+    #[test]
+    fn auto_detect_skips_the_draft_model_in_folders_and_the_hf_cache() {
+        let dir = test_tmp::TestDir::new("detect-draft");
+        let models_dir = dir.path().join("models");
+        let hf_hub = dir.path().join("hub");
+        let snap = hf_hub
+            .join("models--ggml-org--gemma-4-12B-it-GGUF")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(models_dir.join("MTP-local-Q8_0.gguf"), b"GGUF").unwrap();
+        // A draft saved as the language model is not offered either.
+        let mut configured = processing::ProcessingSettings::default();
+        configured.llm.managed.model_path = models_dir
+            .join("MTP-local-Q8_0.gguf")
+            .to_string_lossy()
+            .into_owned();
+        fs::write(snap.join("mtp-gemma-4-12B-it-Q8_0.gguf"), b"GGUF").unwrap();
+
+        let detected = auto_detect_models_in(
+            &configured,
+            dir.path(),
+            std::slice::from_ref(&models_dir),
+            Some(&hf_hub),
+        );
+        assert!(detected.llm_models.is_empty(), "{:?}", detected.llm_models);
+        assert!(detected.vision_models.is_empty());
+        assert!(detected.vision_pairs.is_empty());
+    }
+
+    #[test]
+    fn scan_hf_cache_skips_a_symlinked_draft_model() {
+        let dir = test_tmp::TestDir::new("detect-hf-draft-link");
+        let hf_hub = dir.path().join("hub");
+        let repo = hf_hub.join("models--ggml-org--gemma-4-12B-it-GGUF");
+        let blobs = repo.join("blobs");
+        let snap = repo.join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        let blob = blobs.join("deadbeef");
+        fs::write(&blob, b"GGUF").unwrap();
+        if !try_symlink(&blob, &snap.join("mtp-gemma-4-12B-it-Q8_0.gguf")) {
+            eprintln!("skipping: symlink creation is not permitted");
+            return;
+        }
+
+        let mut llm = BTreeSet::new();
+        let mut vision = BTreeSet::new();
+        let mut pairs = BTreeMap::new();
+        scan_hf_cache(&hf_hub, &mut llm, &mut vision, &mut pairs);
+
+        assert!(llm.is_empty(), "{llm:?}");
+        assert!(vision.is_empty());
     }
 
     #[test]

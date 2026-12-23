@@ -226,6 +226,11 @@ export interface Backend {
   clearHfToken(): Promise<void>;
   modelStatus(): Promise<ModelStatus[]>;
   downloadModels(keys: string[]): Promise<void>;
+  /**
+   * Stops the download of the optional speed-up model (`gemma-mtp`) and keeps it from starting
+   * by itself. `cancelSetupTask` leaves it alone.
+   */
+  cancelDraftDownload(): Promise<void>;
 
   /** What is set up and what is not, item by item. Never returns a token. */
   setupStatus(): Promise<SetupStatus>;

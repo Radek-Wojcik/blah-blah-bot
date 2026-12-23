@@ -229,6 +229,44 @@ describe("first-run wizard", () => {
     expect(alerts()).toContain("A .gguf file is expected");
   });
 
+  const DRAFT = "Faster summaries for Gemma 4 12B";
+  const draftRow = () => host.querySelector("ul[aria-label='Summary speed-up'] li");
+
+  it("offers the speed-up model in the language model step and downloads it", async () => {
+    const backend = backendFor("fresh");
+    const download = vi.spyOn(backend, "downloadModels");
+    await show(backend, { initialStep: "llm" });
+    await until(() => draftRow() !== null, "speed-up row");
+    expect(text()).toContain("needs a 12 GB graphics card");
+    await click(`Download ${DRAFT}`);
+    expect(download).toHaveBeenCalledWith(["gemma-mtp"]);
+    await until(() => draftRow()?.textContent?.includes("Downloaded") ?? false, "download done");
+  });
+
+  it("cancels the speed-up model alone and leaves the other models available", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 4000, setup: "fresh" });
+    const cancelDraft = vi.spyOn(backend, "cancelDraftDownload");
+    const cancelSetup = vi.spyOn(backend, "cancelSetupTask");
+    await show(backend, { initialStep: "llm" });
+    await until(() => draftRow() !== null, "speed-up row");
+    await click(`Download ${DRAFT}`);
+    await click("Next");
+    await click("Back");
+    await click(`Cancel download of ${DRAFT}`);
+    expect(cancelDraft).toHaveBeenCalled();
+    expect(cancelSetup).not.toHaveBeenCalled();
+    expect(button(`Retry download of ${DRAFT}`)).toBeDefined();
+  });
+
+  it("does not hold back speech models while the speed-up model downloads", async () => {
+    const backend = createMockBackend({ clockRate: 0, jobStepMs: 4000, setup: "fresh" });
+    await show(backend, { initialStep: "models" });
+    await act(async () => void (await backend.downloadModels(["gemma-mtp"])));
+    await wait(1100);
+    expect(button(/^Download Whisper/)?.disabled).toBe(false);
+    await act(async () => void (await backend.cancelDraftDownload()));
+  });
+
   it("skips reports and says what that means, and can turn them on again", async () => {
     const backend = backendFor("fresh");
     await show(backend, { initialStep: "llm" });

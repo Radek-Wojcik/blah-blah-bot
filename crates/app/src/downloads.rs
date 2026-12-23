@@ -100,6 +100,15 @@ pub const GEMMA_12B_Q4_K_M: Pin = Pin {
     sha256: "3962624dcd25b947d889dc9ae1bf275b61db6cd4dbe694057f34fffef1671509",
 };
 
+/// The small MTP draft model that speeds up the default language model (optional). The size and
+/// digest are the ones Hugging Face records for the file at this commit.
+pub const GEMMA_12B_MTP: Pin = Pin {
+    url: "https://huggingface.co/ggml-org/gemma-4-12B-it-GGUF/resolve/501d13dba70e3c02b1b12c78fd9e6b08ad413960/mtp-gemma-4-12B-it-Q8_0.gguf",
+    file_name: "mtp-gemma-4-12B-it-Q8_0.gguf",
+    size: 465_109_152,
+    sha256: "16c90eb9f2b2891cc138f3d2b3bf11e23b2ced2aeab9a9d39d90fe446f2f0610",
+};
+
 /// Phase of an active download reported to callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPhase {
@@ -1230,6 +1239,17 @@ mod tests {
             let _ = stream.flush();
         });
         (format!("http://{addr}/artifact.bin"), handle)
+    }
+
+    #[test]
+    fn the_draft_model_pin_is_well_formed() {
+        let pin = GEMMA_12B_MTP;
+        assert!(validate_url_host(pin.url, DownloadPolicy::PRODUCTION).is_ok());
+        assert!(validate_file_name(pin.file_name).is_ok());
+        assert!(pin.url.ends_with(pin.file_name));
+        assert_eq!(pin.sha256.len(), 64);
+        // The worker checks the same size before it uses the file.
+        assert_eq!(pin.size, 465_109_152);
     }
 
     #[test]

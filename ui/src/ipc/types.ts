@@ -542,7 +542,7 @@ export interface ProcessingSettings {
   skipScreenshotAnalysis?: boolean;
 }
 
-export type ModelKey = "whisper-turbo" | "diarization" | "vision";
+export type ModelKey = "whisper-turbo" | "diarization" | "vision" | "gemma-mtp";
 
 export type ModelCacheStatus = "ready" | "older" | "missing";
 
@@ -553,6 +553,8 @@ export interface ModelStatus {
   status?: ModelCacheStatus;
   gated: boolean;
   sizeMb: number | null;
+  /** A background download of this model is running (the optional speed-up model only). */
+  downloading?: boolean;
 }
 
 export interface ModelsProgress {

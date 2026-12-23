@@ -337,9 +337,14 @@ pub fn save_processing_settings(
         .settings()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
-    state
-        .processing()
-        .save_settings_with_threshold(settings, threshold)
+    let processing = state.processing();
+    let wanted_before = crate::processing::draft_wanted(&processing.settings_snapshot());
+    processing.save_settings_with_threshold(settings, threshold)?;
+    // Choosing the default model fetches its draft.
+    if !wanted_before {
+        processing.auto_download_draft();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -443,4 +448,10 @@ pub async fn model_status(state: State<'_, AppState>) -> IpcResult<Vec<ModelStat
 #[tauri::command]
 pub fn download_models(state: State<'_, AppState>, keys: Vec<String>) -> IpcResult<()> {
     state.processing().download_models(keys)
+}
+
+/// Stops the background download of the draft model and keeps it from starting by itself.
+#[tauri::command]
+pub fn cancel_draft_download(state: State<'_, AppState>) -> IpcResult<()> {
+    state.processing().cancel_draft_download()
 }

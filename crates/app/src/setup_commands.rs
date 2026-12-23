@@ -765,6 +765,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                         message: "Language model downloaded and configured".to_string(),
                         ..Default::default()
                     });
+                    processing.auto_download_draft();
                 }
                 Err(DownloadError::Cancelled) => {
                     processing.emit_setup_event(SetupProgressEvent {
