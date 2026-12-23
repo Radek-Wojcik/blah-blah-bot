@@ -602,12 +602,14 @@ describe("DraftEditor reordering & section limits", () => {
     );
     expect(perSectionShowAll).toHaveLength(0);
 
-    // Single "Browse all items" button sits next to Items in the view switcher.
+    // A single "Browse all items" button, at the far right of the view switcher.
     const viewBar = document.body.querySelector('.pane-toggle[aria-label="View"]')!;
     const browseBtn = [...viewBar.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     expect(browseBtn).toBeTruthy();
+    expect(viewBar.lastElementChild).toBe(browseBtn);
+    expect(browseBtn.classList.contains("browse-all")).toBe(true);
 
     act(() => {
       browseBtn.click();

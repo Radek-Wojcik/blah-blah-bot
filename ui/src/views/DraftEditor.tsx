@@ -715,15 +715,6 @@ export function DraftEditor(props: {
         </button>
         <button
           type="button"
-          className="btn btn-small btn-ghost"
-          aria-haspopup="dialog"
-          aria-expanded={browseOpen}
-          onClick={() => setBrowseOpen(true)}
-        >
-          Browse all items
-        </button>
-        <button
-          type="button"
           className={pane === "report" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
           aria-pressed={pane === "report"}
           onClick={() => setPane("report")}
@@ -764,6 +755,15 @@ export function DraftEditor(props: {
             Edit sections
           </button>
         )}
+        <button
+          type="button"
+          className="btn btn-small btn-ghost browse-all"
+          aria-haspopup="dialog"
+          aria-expanded={browseOpen}
+          onClick={() => setBrowseOpen(true)}
+        >
+          Browse all items
+        </button>
       </div>
 
       {pane === "items" && editingSections && draft.mode !== "fixed" && !locked && (

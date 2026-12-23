@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Browse all items** sits at the far right of its toolbar.
 - Draft model files (`mtp-*.gguf`) are never offered or accepted as a language model.
 - The report header (`{participants}`) lists the people detected in the meeting instead of the project's participants: named or numbered voices with speech that was not excluded, and the owner profile for the microphone. It falls back to the project's participants when nobody is detected.
 - A speaker named or renamed after publishing is an unsent change: **Update published...** adds a new report file, without a Discord message, Notion or issue change. Custom Discord templates list the detected people too.
