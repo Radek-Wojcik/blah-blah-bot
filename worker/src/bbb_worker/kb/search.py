@@ -6,6 +6,7 @@ import itertools
 import re
 import sqlite3
 from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -20,8 +21,17 @@ WORDS_WEIGHT = 1.0
 # the document, its common words outweigh the one name they share.
 NAMES_WEIGHT = 1.0
 MEANING_WEIGHT = 1.0
-# Caps the time of a long question; an ordinary one has about 14 terms.
-MAX_TERMS = 32
+# The terms that few passages hold (a name, a part number) are ranked once more on their own.
+RARE_WEIGHT = 2.0
+RARE_PASSAGES = 8
+# How far apart the two words of a pair may be, in trigrams: enough for the cut endings.
+NEAR_GAP = 5
+# These two cap the time of a long question; an ordinary one has about 14 terms and fewer than
+# 200 characters.
+MAX_TERMS = 18
+# The model reads this much of the start and of the end of a longer question: the time of its
+# vector grows with the length, and a long question usually asks at one of its ends.
+MEANING_CHARS = 200
 
 # Words with inner punctuation (part numbers, file names, versions), then plain words.
 _COMPOUND = re.compile(r"\w+(?:[-./]\w+)+")
@@ -51,25 +61,70 @@ def _stem(word: str) -> str:
     return word[:-1] if len(word) == 5 else word[:-2]
 
 
+def _bare(word: str) -> str:
+    """Drop only a case ending: other forms of a name match, without matching other names."""
+    for ending in ("owi", "em", "a", "e", "i", "o", "u", "y"):
+        if word.endswith(ending) and word.isalpha() and len(word) - len(ending) >= 4:
+            return word[: -len(ending)]
+    return word
+
+
 def _terms(question: str) -> tuple[list[str], list[str]]:
-    """The names (compounds and pairs of neighbouring words) and the useful words."""
+    """The names (compounds and pairs of neighbouring words) and the useful words.
+
+    Both are ready FTS5 expressions.
+    """
     text = db.fold(db.storable(question))
     sequence = _WORD.findall(text)
     words = [part for word in sequence for part in (word, *word.split("_"))]
     words = [w for w in words if len(w) >= 3]
     useful = [w for w in words if w not in _STOPWORDS] or words
     pairs = [
-        f"{a} {b}"
+        f'NEAR("{_bare(a)}" "{_bare(b)}", {NEAR_GAP})'
         for a, b in itertools.pairwise(sequence)
         if all(len(w) >= 3 and w not in _STOPWORDS for w in (a, b))
     ]
     compounds = [c for c in _COMPOUND.findall(text) if len(c) >= 3]
-    return [*compounds, *pairs], [_stem(w) for w in useful]
+    quoted = [f'"{c}"' for c in compounds]
+    return [*quoted, *pairs], [f'"{_stem(w)}"' for w in useful if len(_stem(w)) >= 3]
+
+
+def _proper_terms(question: str) -> list[str]:
+    """Terms of what looks like a name in the question: capitalized words and words with digits.
+
+    A question typed without any capital letter gives all its terms, since nothing tells them apart.
+    """
+    if question == question.lower():
+        names, words = _terms(question)
+        return [*words, *names]
+    terms: list[str] = []
+    run: list[str] = []
+    for i, word in enumerate(_WORD.findall(db.storable(question))):
+        folded = db.fold(word)
+        named = any(c.isdigit() for c in word) or (word[0].isupper() and i > 0)
+        # The first word is capitalized anyway: it counts only as the start of a longer name.
+        if i == 0 and word[0].isupper():
+            run = [folded] if folded not in _STOPWORDS else []
+            continue
+        if not named or folded in _STOPWORDS or len(folded) < 3:
+            run = []
+            continue
+        if run:
+            terms.append(f'NEAR("{_bare(run[-1])}" "{_bare(folded)}", {NEAR_GAP})')
+            if len(run) == 1 and i == 1:
+                terms.append(f'"{_bare(run[0])}"')
+        run.append(folded)
+        terms.append(f'"{_bare(folded)}"')
+    compounds = _COMPOUND.findall(db.fold(db.storable(question)))
+    return [*terms, *(f'"{c}"' for c in compounds if len(c) >= 3)]
+
+
+def _distinct(terms: list[str]) -> list[str]:
+    return list(dict.fromkeys(terms))[:MAX_TERMS]
 
 
 def _any_of(terms: list[str]) -> str | None:
-    terms = list(dict.fromkeys(t for t in terms if len(t) >= 3))[:MAX_TERMS]
-    return " OR ".join(f'"{t}"' for t in terms) if terms else None
+    return " OR ".join(_distinct(terms)) or None
 
 
 def fts_query(question: str) -> str | None:
@@ -151,6 +206,17 @@ class Searcher:
     def by_names(self, question: str, limit: int = CANDIDATES) -> list[int]:
         return self._match(names_query(question), limit)
 
+    def by_rare(self, question: str, limit: int = CANDIDATES) -> list[int]:
+        rare = [t for t in _distinct(_proper_terms(question)) if self._is_rare(t)]
+        return self._match(_any_of(rare), limit)
+
+    def _is_rare(self, term: str) -> bool:
+        count = self._conn.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM passages_fts WHERE passages_fts MATCH ? LIMIT ?)",
+            (term, RARE_PASSAGES + 1),
+        ).fetchone()[0]
+        return 0 < count <= RARE_PASSAGES
+
     def _match(self, query: str | None, limit: int) -> list[int]:
         if query is None:
             return []
@@ -171,7 +237,10 @@ class Searcher:
     def by_meaning(self, question: str, limit: int = CANDIDATES) -> list[int]:
         if self._embedder is None or self._matrix is None or not question.strip():
             return []
-        scores = self._matrix @ self._embedder.embed([db.storable(question)])[0]
+        text = db.storable(question)
+        if len(text) > 2 * MEANING_CHARS:
+            text = f"{text[:MEANING_CHARS]} {text[-MEANING_CHARS:]}"
+        scores = self._matrix @ self._embedder.embed([text])[0]
         limit = min(limit, len(scores))
         best = np.argpartition(-scores, limit - 1)[:limit]
         best = best[np.lexsort((self._ids[best], -scores[best]))]
@@ -184,19 +253,29 @@ class Searcher:
     def _search(self, question: str, top_k: int) -> list[contracts.Passage]:
         # A scan may have added meetings since this searcher was made.
         self._blocked = self._find_blocked()
-        words = self.by_words(question)
-        names = self.by_names(question)
-        meaning = self.by_meaning(question)
+        # The vector of the question is computed meanwhile: it does not use the database, and
+        # both the model and SQLite run outside the interpreter lock.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            by_meaning = pool.submit(self.by_meaning, question)
+            words = self.by_words(question)
+            names = self.by_names(question)
+            rare = self.by_rare(question)
+            meaning = by_meaning.result()
         boosts = dict(self._boosts)
         if meaning:
             # While vectors are still being computed, a passage without one must not lose to
             # every passage that has one: its words make up for the missing share.
             by_text = WORDS_WEIGHT + NAMES_WEIGHT
             share = (by_text + MEANING_WEIGHT) / by_text
-            for chunk_id in {*words, *names}.difference(self._ids.tolist()):
+            for chunk_id in {*words, *names, *rare}.difference(self._ids.tolist()):
                 boosts[chunk_id] = boosts.get(chunk_id, 1.0) * share
         fused = rank.fuse(
-            [(WORDS_WEIGHT, words), (NAMES_WEIGHT, names), (MEANING_WEIGHT, meaning)],
+            [
+                (WORDS_WEIGHT, words),
+                (NAMES_WEIGHT, names),
+                (RARE_WEIGHT, rare),
+                (MEANING_WEIGHT, meaning),
+            ],
             boosts=boosts,
         )
         return self.passages([chunk_id for chunk_id, _ in fused], top_k)

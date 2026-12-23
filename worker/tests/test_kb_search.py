@@ -84,8 +84,46 @@ def test_a_pair_of_words_finds_the_name_across_a_line_break(tmp_path):
         "target.md",
         "The torque of the Raven\n  Weasel assembly is listed in this longer text",
     )
-    assert '"raven weasel"' in search.fts_query("torque of Raven Weasel")
+    assert 'NEAR("raven" "weasel", 5)' in search.fts_query("torque of Raven Weasel")
     assert _files(search.Searcher(conn).search("torque of Raven Weasel"))[0] == "target.md"
+
+
+def test_an_inflected_pair_of_names_finds_the_passage_that_has_both(tmp_path):
+    conn = open_index(tmp_path)
+    for i in range(12):
+        add(conn, f"falcon{i}.md", "raven falcon pressure")
+        add(conn, f"amber{i}.md", "amber otter pressure")
+    add(conn, "target.md", "The nominal pressure of the Amber Falcon assembly is 512 kPa, checked")
+    found = search.Searcher(conn).search("Pod jakim ciśnieniem pracuje Ambera Falcona?")
+    assert _files(found)[0] == "target.md"
+
+
+def test_a_single_word_name_is_not_outvoted_by_passages_close_in_meaning(tmp_path):
+    embedder = WordEmbedder()
+    conn = open_index(tmp_path)
+    for i in range(30):
+        add(conn, f"other{i}.md", "trzeba dokręcić śruby w zespole z siłą")
+    add(conn, "target.md", "Moment dokręcania dla Vakofe wynosi 95 Nm, w długim opisie części")
+    embed.embed_pending(conn, embedder)
+    question = "Z jaką siłą trzeba dokręcić śruby w zespole Vakofe?"
+    assert "target.md" in _files(search.Searcher(conn, embedder).search(question))
+
+
+def test_a_name_keeps_all_but_its_case_ending(tmp_path):
+    conn = open_index(tmp_path)
+    for i in range(search.RARE_PASSAGES + 4):
+        add(conn, f"a{i}.md", f"zezeka {i} ciśnienie robocze")
+    add(conn, "target.md", "Ciśnienie robocze zespołu Zezemi wynosi 512 kPa, w dłuższym opisie")
+    found = search.Searcher(conn).search("Jakie ciśnienie robocze ma Zezemi?")
+    assert _files(found)[0] == "target.md"
+
+
+def test_names_are_told_apart_by_capitals_and_digits():
+    terms = search._proper_terms("Kto zatwierdza zmiany w Amber Vakofe i KS-204?")
+    assert '"vakof"' in terms and 'NEAR("amber" "vakof", 5)' in terms and '"ks-204"' in terms
+    assert not any("zatwierdz" in t or "kto" in t for t in terms)
+    # Without any capital letter nothing tells a name apart.
+    assert '"vako"' in search._proper_terms("kto zatwierdza zmiany w vakofe")
 
 
 def test_a_shared_name_wins_over_many_common_words_of_another_language(tmp_path):
@@ -94,7 +132,7 @@ def test_a_shared_name_wins_over_many_common_words_of_another_language(tmp_path)
         add(conn, f"pl{i}.md", "po jakim czasie pracy trzeba wymienić ten element")
     add(conn, "en.md", "Service life of the Amber Bison is 633 hours")
     question = "Po jakim czasie pracy trzeba wymienić Amber Bison?"
-    assert search.names_query(question).count('"amber bison"') == 1
+    assert search.names_query(question).count('NEAR("amber" "bison", 5)') == 1
     assert _files(search.Searcher(conn).search(question))[0] == "en.md"
 
 
@@ -111,6 +149,22 @@ def test_a_very_long_question_is_capped_and_keeps_its_words():
     query = search.fts_query(question)
     assert query.count(" OR ") + 1 == search.MAX_TERMS
     assert '"word0x"' in query and " word1x" not in query
+
+
+def test_the_model_reads_only_both_ends_of_a_very_long_question(tmp_path):
+    read = []
+
+    class Spy(WordEmbedder):
+        def embed(self, texts):
+            read.extend(texts)
+            return super().embed(texts)
+
+    embedder = Spy()
+    searcher = search.Searcher(_index(tmp_path, embedder), embedder)
+    read.clear()
+    searcher.search("first " + "filler " * 500 + "last")
+    assert len(read) == 1 and len(read[0]) <= 2 * search.MEANING_CHARS + 1
+    assert read[0].startswith("first ") and read[0].endswith(" last")
 
 
 def test_meaning_finds_what_shares_no_words(tmp_path):
