@@ -30,7 +30,8 @@ use std::time::Duration;
 
 use cycle_store::publish::{
     AddFileRequest, GitAuth, MeetingJson, MeetingJsonUpdate, MeetingUpdated, NewFile,
-    PublishErrorKind, PublishFile, PublishRequest, UpdateMeetingRequest,
+    PublishErrorKind, PublishFile, PublishRequest, Pushing, TopicEdit, TopicEdited,
+    UpdateMeetingRequest,
 };
 use cycle_store::{Correction, Cycle, DiscordMode, Draft, Repo};
 use serde::de::DeserializeOwned;
@@ -47,7 +48,9 @@ use crate::discord::{self, Attachment, OutMessage, Pacing};
 use crate::discord_bot::{self, DiscordBot, EditOutcome};
 use crate::export::{self, Assignee, ExternalTask, TaskKey, TaskRecord, UpsertOutcome};
 use crate::gate::{self, RepoVisibility};
-use crate::github::{CorrectionSpec, Github, IssueSpec, StatusSpec, WRITE_PACING};
+use crate::github::{
+    CorrectionSpec, Github, IssueSpec, StatusChanged, StatusSpec, Withdrawal, WRITE_PACING,
+};
 use crate::http::{HttpClient, HttpError};
 use crate::notion::{self, Notion, NotionTasks};
 use crate::plan::{
@@ -375,6 +378,78 @@ fn token_fingerprint(token: &str) -> u64 {
     hasher.finish()
 }
 
+/// The pushes of an operation that change the status of topics, kept in its result before each
+/// one goes out: whatever becomes of the attempt, what may have arrived stays known.
+struct TopicPushes(Vec<Value>);
+
+impl TopicPushes {
+    fn of(op: &OutboxOp) -> Self {
+        Self(
+            op.result
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                .and_then(|v| v.get("pushes").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn record(&mut self, dispatcher: &Dispatcher, op: &OutboxOp, pushing: &Pushing) {
+        if pushing.topics.is_empty() {
+            return;
+        }
+        let topics: Vec<Value> = pushing
+            .topics
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "open": t.open,
+                    "previous_closed_in": t.previous_closed_in,
+                })
+            })
+            .collect();
+        self.0
+            .push(json!({ "commit": pushing.commit, "topics": topics }));
+        let progress = json!({ "pushes": self.0 }).to_string();
+        let now = dispatcher.env.now_ms();
+        if let Err(e) = lock(&dispatcher.store).set_op_progress(op.id, &progress, now) {
+            tracing::warn!(error = %e, "the record of a push was not stored");
+        }
+    }
+
+    /// The topic changes of the pushes that arrived, and of `earlier` operations' commits
+    /// (`(topic, open, commits)`) that did.
+    fn landed(
+        &self,
+        ctx: &RepoContext,
+        earlier: &[(&str, bool, &[String])],
+    ) -> Result<Vec<Value>, OpError> {
+        let mut out: Vec<Value> = Vec::new();
+        for push in &self.0 {
+            let commit = push
+                .get("commit")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if cycle_store::publish::landed(&ctx.repo, commit).map_err(git_error)? {
+                let topics = push.get("topics").and_then(Value::as_array);
+                out.extend(topics.into_iter().flatten().cloned());
+            }
+        }
+        for (id, open, commits) in earlier {
+            if out.iter().any(|t| t["id"] == *id) {
+                continue;
+            }
+            for commit in *commits {
+                if cycle_store::publish::landed(&ctx.repo, commit).map_err(git_error)? {
+                    out.push(json!({ "id": id, "open": open }));
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Runs the operations of the outbox.
 pub struct Dispatcher {
     store: Arc<Mutex<Store>>,
@@ -658,9 +733,11 @@ impl Dispatcher {
             auth: auth.as_ref(),
             update_folder: existing_folder.as_deref(),
         };
+        let mut pushes = TopicPushes::of(op);
         let published =
-            cycle_store::publish::publish_meeting_observed(&ctx.repo, &request, &mut |attempt| {
-                self.env.before_push(attempt)
+            cycle_store::publish::publish_meeting_tracked(&ctx.repo, &request, &mut |pushing| {
+                pushes.record(self, op, pushing);
+                self.env.before_push(pushing.attempt)
             })
             .map_err(git_error)?;
         if (expects_remote || ctx.has_remote) && !published.pushed {
@@ -697,6 +774,8 @@ impl Dispatcher {
             cycle_store::LocalSync::Updated => ("updated", None),
             cycle_store::LocalSync::Behind(why) => ("behind", Some(why.clone())),
         };
+        // Which topic changes are the application's: those of a push that arrived.
+        let ours = pushes.landed(&ctx, &[])?;
         Ok(json!({
             "folder": published.folder,
             "commit": published.commit,
@@ -707,6 +786,7 @@ impl Dispatcher {
             "local": local,
             "local_note": behind,
             "report_url": report_url,
+            "ours": ours,
             "topics": published.topics.as_ref().map(|t| json!({
                 "added": t.diff.added.len(),
                 "changed": t.diff.changed.len(),
@@ -889,14 +969,54 @@ impl Dispatcher {
             transcript_url,
             transcript_anchor: p.anchor.clone(),
             time_ms: p.time_ms,
+            withdrawal: p.withdrawn.then(|| Withdrawal {
+                expected_closed_at: p.expected_closed_at.clone(),
+            }),
         };
-        let (outcome, issue) =
-            github.set_issue_status_with_issue(&identity.repo, p.number, &spec)?;
+        // What an earlier attempt of this operation changed: kept so that a crash before the
+        // comment neither changes the state twice nor forgets who changed it.
+        let earlier = op
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<Value>(r).ok())
+            .filter(|v| v.get("changed").and_then(Value::as_bool) == Some(true))
+            .map(|v| StatusChanged {
+                closed_at: v.get("closed_at").and_then(Value::as_str).map(String::from),
+            });
+        if p.withdrawn && earlier.is_none() && self.changed_since(&ctx, &p)? {
+            return Ok(json!({
+                "number": p.number,
+                "open": p.open,
+                "changed": false,
+                "commented": false,
+                "skipped": "the issue was changed again after this meeting",
+            }));
+        }
+        let store = &self.store;
+        let env = &self.env;
+        let mut on_changed = |change: &StatusChanged| {
+            let mut progress = json!({ "changed": true });
+            if !p.open {
+                progress["closed_at"] = json!(change.closed_at);
+            }
+            if let Err(e) = lock(store).set_op_progress(op.id, &progress.to_string(), env.now_ms())
+            {
+                tracing::warn!(error = %e, "the change of an issue was not stored");
+            }
+        };
+        let written = github.write_status(
+            &identity.repo,
+            p.number,
+            &spec,
+            earlier.as_ref(),
+            &mut on_changed,
+        )?;
+        let (outcome, issue) = (written.outcome, written.issue);
         if let Ok(cache_path) = ctx.repo.issue_cache_path(&p.cycle) {
             let _guard = ctx.repo.lock();
             let mut cache = cycle_store::IssueCache::load(&cache_path);
             if cache.fetched_unix_ms.is_some() {
-                if !p.open {
+                if !written.open {
                     cache.issues.retain(|i| i.number != p.number);
                     if !cache.closed.contains(&p.number) {
                         cache.closed.push(p.number);
@@ -925,12 +1045,49 @@ impl Dispatcher {
         if outcome.changed || outcome.commented {
             self.env.sleep(WRITE_PACING);
         }
-        Ok(json!({
+        let mut result = json!({
             "number": p.number,
             "open": p.open,
             "changed": outcome.changed,
             "commented": outcome.commented,
-        }))
+        });
+        if outcome.changed && !p.open {
+            result["closed_at"] = json!(written.closed_at);
+        }
+        if written.foreign {
+            result["skipped"] = json!("the issue was closed by somebody else since");
+        }
+        Ok(result)
+    }
+
+    /// Whether a newer status operation of somebody else exists for the issue of `p`, a
+    /// change that takes an earlier one back.
+    fn changed_since(&self, ctx: &RepoContext, p: &StatusPayload) -> Result<bool, OpError> {
+        let Some(since) = p.since_op else {
+            return Ok(false);
+        };
+        let Some(since) = self.with_store(|s| s.get_op(since))? else {
+            return Ok(false);
+        };
+        let repo_key = ctx.repo_key();
+        let ops = self.with_store(|s| {
+            let mut out = Vec::new();
+            for o in s.list_ops(None)? {
+                let same_project = serde_json::from_str::<StatusPayload>(&o.payload)
+                    .is_ok_and(|other| other.cycle == p.cycle);
+                let same_repo = repo_key.is_some()
+                    && s.get_publication(&o.meeting_id)?
+                        .is_some_and(|row| row.repo_key == repo_key);
+                if same_project || same_repo {
+                    out.push(o);
+                }
+            }
+            Ok(out)
+        })?;
+        let proposal = crate::update::status::proposal_of_key(&since.op_key).unwrap_or_default();
+        Ok(crate::update::status::newer_status_op(
+            &ops, &since, proposal, p.number,
+        ))
     }
 
     // ----- corrections ----------------------------------------------------------------------
@@ -1119,7 +1276,19 @@ impl Dispatcher {
         } else {
             None
         };
-        let mut before_push = |attempt| self.env.before_push(attempt);
+        let edits: Vec<TopicEdit> = p
+            .topics
+            .iter()
+            .map(|t| TopicEdit {
+                id: t.id.clone(),
+                open: t.open,
+                only_if_closed_in: t.only_if_closed_in.clone(),
+                closed_in: t.closed_in.clone(),
+                only_if_landed: t.only_if_landed.clone(),
+            })
+            .collect();
+        let mut pushes = TopicPushes::of(op);
+        let mut edited: Vec<TopicEdited> = Vec::new();
         let sent = match &data {
             // Without `meeting.json` this is the addition of one file, as it always was.
             None => {
@@ -1134,8 +1303,10 @@ impl Dispatcher {
                     auth: auth.as_ref(),
                 };
                 let added =
-                    cycle_store::publish::add_file_observed(&ctx.repo, &request, &mut before_push)
-                        .map_err(git_error)?;
+                    cycle_store::publish::add_file_observed(&ctx.repo, &request, &mut |attempt| {
+                        self.env.before_push(attempt)
+                    })
+                    .map_err(git_error)?;
                 MeetingUpdated {
                     file: Some(added.file),
                     repo_path: Some(added.repo_path),
@@ -1163,8 +1334,18 @@ impl Dispatcher {
                     message: &message,
                     auth: auth.as_ref(),
                 };
-                cycle_store::publish::update_meeting_observed(&ctx.repo, &request, &mut before_push)
-                    .map_err(git_error)?
+                let (sent, done) = cycle_store::publish::update_meeting_with_topics(
+                    &ctx.repo,
+                    &request,
+                    &edits,
+                    &mut |pushing| {
+                        pushes.record(self, op, pushing);
+                        self.env.before_push(pushing.attempt)
+                    },
+                )
+                .map_err(git_error)?;
+                edited = done;
+                sent
             }
         };
         if (expects_remote || ctx.has_remote) && !sent.pushed {
@@ -1206,6 +1387,26 @@ impl Dispatcher {
         });
         if let Some(state) = sent.meeting_json {
             result["meeting_json"] = json!(state.as_str());
+        }
+        if !p.topics.is_empty() || !pushes.0.is_empty() {
+            let earlier: Vec<(&str, bool, &[String])> = p
+                .topics
+                .iter()
+                .map(|t| (t.id.as_str(), t.open, t.earlier.as_slice()))
+                .collect();
+            result["ours"] = json!(pushes.landed(&ctx, &earlier)?);
+        }
+        if !edited.is_empty() {
+            result["topic_changes"] = edited
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "outcome": t.outcome.as_str(),
+                        "previous_closed_in": t.previous_closed_in,
+                    })
+                })
+                .collect();
         }
         Ok(result)
     }

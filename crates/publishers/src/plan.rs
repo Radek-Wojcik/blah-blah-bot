@@ -34,9 +34,6 @@ use crate::rules::{GlobalPublishRules, PublishTarget, TargetRules, Trigger};
 
 /// `op_key` of the commit.
 pub const COMMIT_KEY: &str = "commit";
-/// Prefix of the `op_key` of a commit that only changes topics of `topics.yaml`: the approved
-/// topic changes of a meeting that was committed without them.
-pub const TOPICS_KEY_PREFIX: &str = "topics:";
 /// `op_key` of the Discord post.
 pub const DISCORD_KEY: &str = "discord";
 /// `ref_key` of the Discord post in `external_refs`.
@@ -90,6 +87,10 @@ pub struct CommitPayload {
     pub topics_add: Vec<TopicAdd>,
     #[serde(default)]
     pub topics_set: Vec<TopicSet>,
+    /// Changes taken out of `topics_set` because their approval was withdrawn before the
+    /// commit was done. An earlier attempt may have pushed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics_withdrawn: Vec<TopicSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +127,15 @@ pub struct StatusPayload {
     pub quote: Option<String>,
     pub time_ms: Option<u64>,
     pub anchor: Option<String>,
+    /// The change takes back an earlier one whose approval was withdrawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// `closed_at` of GitHub after the change that is taken back closed the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_closed_at: Option<String>,
+    /// Id of the operation that is taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_op: Option<i64>,
 }
 
 /// Bot settings stored in [`DiscordPayload`] when the cycle posts through a bot. Never holds
@@ -404,9 +414,6 @@ pub struct PlanSummary {
     pub notion: Vec<PlannedNotionPage>,
     /// Status changes that were not approved: they are not written back.
     pub proposals_pending: usize,
-    /// Ids of the approved status changes this plan writes back that are not in the outbox yet
-    /// (all of them before the first publication).
-    pub status_unsent: Vec<String>,
 }
 
 /// Why a plan cannot be carried out as it is.
@@ -658,7 +665,7 @@ fn normalized(text: &str) -> String {
 }
 
 /// `#12` -> 12.
-fn issue_number(target: &str) -> Option<u64> {
+pub(crate) fn issue_number(target: &str) -> Option<u64> {
     target
         .strip_prefix('#')?
         .parse::<u64>()
@@ -734,6 +741,11 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 && !(input.repo.has_remote && is_unpushed_local_commit(o))
     });
     let anchor = |id: &str| input.anchors.get(id).cloned();
+    // Once the meeting is in the repository, decisions on status changes go out only with
+    // "Update published...": queueing them here too could send one decision under two keys.
+    let commit_done = input.existing.iter().any(|o| {
+        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
+    });
 
     plan.summary.proposals_pending = draft
         .status_proposals
@@ -763,7 +775,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             }
         }
         let mut topics_set = Vec::new();
-        if explicit {
+        if explicit && !commit_done {
             for p in draft
                 .status_proposals
                 .iter()
@@ -787,30 +799,6 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
         plan.summary.files = input.snapshot.files.clone();
         plan.summary.topics_added = topics_add.iter().map(|t| t.text.clone()).collect();
         plan.summary.topics_set = topics_set.clone();
-        let sent: Vec<String> = input
-            .existing
-            .iter()
-            .filter(|o| {
-                is_live(o)
-                    && ((live_commit && o.op_key == COMMIT_KEY)
-                        || o.op_key.starts_with(TOPICS_KEY_PREFIX))
-            })
-            .filter_map(|o| serde_json::from_str::<CommitPayload>(&o.payload).ok())
-            .flat_map(|p| p.topics_set.into_iter().map(|t| t.id))
-            .collect();
-        let unsent: Vec<TopicSet> = topics_set
-            .iter()
-            .filter(|t| !sent.contains(&t.id))
-            .cloned()
-            .collect();
-        plan.summary.status_unsent.extend(
-            draft
-                .status_proposals
-                .iter()
-                .filter(|p| unsent.iter().any(|t| t.id == p.target))
-                .filter(|p| p.decision == Decision::Approved)
-                .map(|p| p.id.clone()),
-        );
         plan.ops.push(NewOp {
             meeting_id: input.meeting_id.to_string(),
             target: OutboxTarget::Github,
@@ -823,29 +811,10 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 files: input.snapshot.files.clone(),
                 topics_add,
                 topics_set,
+                topics_withdrawn: Vec::new(),
             }),
             after_op_key: None,
         });
-        // A commit that is there already does not run again: what it does not carry goes in
-        // a commit of its own, which touches `topics.yaml` only.
-        if live_commit && !unsent.is_empty() {
-            let ids: Vec<&str> = unsent.iter().map(|t| t.id.as_str()).collect();
-            plan.ops.push(NewOp {
-                meeting_id: input.meeting_id.to_string(),
-                target: OutboxTarget::Github,
-                kind: OutboxKind::CommitMeeting,
-                op_key: format!("{TOPICS_KEY_PREFIX}{}", ids.join(",")),
-                payload: to_json(&CommitPayload {
-                    cycle: cycle_id.clone(),
-                    date: date.clone(),
-                    snapshot: input.snapshot.dir.clone(),
-                    files: Vec::new(),
-                    topics_add: Vec::new(),
-                    topics_set: unsent,
-                }),
-                after_op_key: Some(COMMIT_KEY.to_string()),
-            });
-        }
     }
     let after_commit = (github || live_commit).then(|| COMMIT_KEY.to_string());
 
@@ -901,7 +870,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             let described = plan.summary.issues.iter().filter(|i| i.has_details).count();
             plan.notes
                 .extend(description_note(described, input.repo.visibility));
-            if explicit {
+            if explicit && !commit_done {
                 for p in draft
                     .status_proposals
                     .iter()
@@ -924,11 +893,10 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                             .map(|s| s.quote.clone()),
                         time_ms: p.source.as_ref().map(|s| s.t_start_ms),
                         anchor: anchor(&p.id),
+                        withdrawn: false,
+                        expected_closed_at: None,
+                        since_op: None,
                     };
-                    let key = status_key(&p.id);
-                    if !input.existing.iter().any(|o| o.op_key == key && is_live(o)) {
-                        plan.summary.status_unsent.push(p.id.clone());
-                    }
                     plan.summary.statuses.push(PlannedStatus {
                         proposal_id: p.id.clone(),
                         target: p.target.clone(),

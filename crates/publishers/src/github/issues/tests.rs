@@ -54,6 +54,7 @@ fn spec(item: &str) -> IssueSpec {
 
 fn status(proposal: &str, open: bool) -> StatusSpec {
     StatusSpec {
+        withdrawal: None,
         meeting_id: "20261113-140501".into(),
         proposal_id: proposal.into(),
         open,

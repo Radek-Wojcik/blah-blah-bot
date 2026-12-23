@@ -10,6 +10,8 @@
 //!   |-- issue:<item>                  new task added after publication      (target issues)
 //!   `-- discord-update:<seq>          Discord update message (+ bot edit)   (target discord)
 //! notion:<item>[:rN]                  updated or new Notion task pages      (target notion)
+//! report-update:<seq>                 also carries changed topic statuses
+//!   `-- status-update:<seq>:<id>      a status change decided after publishing (target issues)
 //! ```
 //!
 //! Only targets whose original publication operation is `done` receive updates. Explicit
@@ -26,13 +28,14 @@ use store::{ExternalRef, NewOp, OpState, OutboxKind, OutboxOp, OutboxTarget, Ref
 use crate::correction::{
     discord_update_key, is_discord_update_key, is_issue_update_key, is_report_update_key,
     is_update_key, issue_update_key, next_update_seq, report_update_key, report_update_stem,
-    update_key_seq, ReportUpdatePayload,
+    status_update_key, update_key_seq, ReportUpdatePayload,
 };
+pub(crate) mod status;
+
 use crate::gate;
 use crate::plan::{
     description_note, is_unpushed_local_commit, issue_key, issue_payload, notion_key,
     notion_payload, outside_assignee, to_json, Block, RepoFacts, COMMIT_KEY, DISCORD_KEY,
-    TOPICS_KEY_PREFIX,
 };
 use crate::rules::{GlobalPublishRules, PublishTarget, TargetRules, Trigger};
 
@@ -81,6 +84,9 @@ pub struct UpdateDiff {
     /// not part of [`UpdateDiff::differs`], so it adds no report file and sends no Discord or
     /// Notion operation.
     pub task_details_changed: Vec<String>,
+    /// Status changes (proposal ids) whose decision is not out yet. Like the descriptions they
+    /// send no Discord or Notion operation.
+    pub statuses_changed: Vec<String>,
     /// Operations of an earlier update that never went out (queued or failed) and are carried
     /// into the next update group.
     pub pending_ops: bool,
@@ -92,6 +98,7 @@ impl UpdateDiff {
         self.pending_ops
             || self.people_changed
             || !self.task_details_changed.is_empty()
+            || !self.statuses_changed.is_empty()
             || self.differs()
     }
 
@@ -240,6 +247,7 @@ pub fn diff(
         other_changed,
         people_changed: false,
         task_details_changed,
+        statuses_changed: Vec::new(),
         pending_ops: false,
     }
 }
@@ -311,7 +319,6 @@ pub fn is_original_pub_op(op: &OutboxOp) -> bool {
         || op.op_key == DISCORD_KEY
         || op.op_key.starts_with("issue:")
         || op.op_key.starts_with("status:")
-        || op.op_key.starts_with(TOPICS_KEY_PREFIX)
         || op.op_key.starts_with("notion:")
 }
 
@@ -571,6 +578,8 @@ pub struct UpdatePlanInput<'a> {
     pub discord_bot_token_set: bool,
     pub notion_token_set: bool,
     pub existing: &'a [OutboxOp],
+    /// Operations of other meetings that reach the same repository.
+    pub other_ops: &'a [OutboxOp],
     pub existing_refs: &'a [ExternalRef],
     pub baseline_draft: &'a Draft,
     pub baseline_report: &'a str,
@@ -715,11 +724,40 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
     }
     diff.people_changed = input.people_changed && !input.report_edited && !input.report_only;
     let superseded = superseded_ops(input.existing);
+    let existing = input.existing;
+    let commit_done = existing.iter().any(|o| {
+        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
+    });
+    let any_issue_done = existing
+        .iter()
+        .any(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done);
+    let github_allowed = rules.allows(PublishTarget::Github, Trigger::Explicit);
+    let seq = next_update_seq(input.existing);
+    let status = if input.report_only {
+        status::StatusPlan::default()
+    } else {
+        status::plan(&status::StatusInput {
+            cycle: &input.cycle.id,
+            draft: input.current_draft,
+            baseline: input.baseline_draft,
+            existing,
+            other: input.other_ops,
+            anchors: input.anchors,
+            seq,
+            issues: (commit_done || any_issue_done)
+                && github_allowed
+                && rules.issues
+                && input.repo.github.is_some(),
+            topics: commit_done && github_allowed && input.in_repository,
+        })
+    };
+    diff.statuses_changed = status.changed.clone();
     // A report-only update touches no task.
     let details_changed = !input.report_only && !diff.task_details_changed.is_empty();
     let mut carried = if diff.differs()
         || diff.people_changed
         || details_changed
+        || !diff.statuses_changed.is_empty()
         || superseded.iter().any(|o| o.state == OpState::Failed)
     {
         carried_from(&superseded)
@@ -756,7 +794,6 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
         || !carried.issues_updated.is_empty()
         || !carried.issues_created.is_empty()
         || !carried.notion.is_empty();
-    let seq = next_update_seq(input.existing);
     let title = update_title(
         input.current_draft,
         input
@@ -782,17 +819,11 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
     if !plan.diff.has_changes() {
         return plan;
     }
+    plan.notes.extend(status.notes.clone());
 
-    let existing = input.existing;
-    let commit_done = existing.iter().any(|o| {
-        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
-    });
     let commit_failed = existing
         .iter()
         .any(|o| o.op_key == COMMIT_KEY && o.state == OpState::Failed);
-    let any_issue_done = existing
-        .iter()
-        .any(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done);
     let discord_done = existing
         .iter()
         .any(|o| o.op_key == DISCORD_KEY && o.state == OpState::Done);
@@ -813,7 +844,6 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
 
     // ----- GitHub repository (report update)
     let mut report_op_key: Option<String> = None;
-    let github_allowed = rules.allows(PublishTarget::Github, Trigger::Explicit);
     let write_report = plan.diff.report_changed
         || carried.report
         || plan.diff.people_changed
@@ -825,7 +855,12 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             "GitHub was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)"
                 .into(),
         );
-    } else if commit_done && (write_report || details_changed || carried.meeting_json) {
+    } else if commit_done
+        && (write_report
+            || details_changed
+            || carried.meeting_json
+            || !plan.diff.statuses_changed.is_empty())
+    {
         if !github_allowed {
             plan.notes
                 .push(if rules.is_configured(PublishTarget::Github) {
@@ -868,6 +903,7 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                         .then(|| input.snapshot_dir.to_string()),
                     write_report,
                     meeting_json,
+                    topics: status.topics.clone(),
                 }),
                 after_op_key,
             });
@@ -894,6 +930,16 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     }
                 ),
             });
+            for topic in &status.topics {
+                plan.lines.push(UpdateTargetLine {
+                    target: "github",
+                    line: format!(
+                        "{} topic {}",
+                        if topic.open { "Reopen" } else { "Close" },
+                        topic.id
+                    ),
+                });
+            }
         }
     }
 
@@ -1042,6 +1088,27 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     .push(format!("issue #{number} stays open on GitHub"));
             }
         }
+    }
+
+    // ----- status changes of issues
+    for (proposal_id, payload) in &status.issues {
+        plan.ops.push(NewOp {
+            meeting_id: input.meeting_id.to_string(),
+            target: OutboxTarget::Issues,
+            kind: OutboxKind::SetIssueState,
+            op_key: status_update_key(seq, proposal_id),
+            payload: to_json(payload),
+            after_op_key: report_op_key.clone(),
+        });
+        push_target(&mut plan.targets, "github");
+        plan.lines.push(UpdateTargetLine {
+            target: "issues",
+            line: format!(
+                "{} issue #{}",
+                if payload.open { "Reopen" } else { "Close" },
+                payload.number
+            ),
+        });
     }
 
     // ----- Notion tasks
@@ -1304,7 +1371,8 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             item.as_deref()
                 .is_some_and(|i| planned_item(OutboxTarget::Notion, i))
         } else {
-            false
+            // A status change goes when its decision does.
+            status.cancel.contains(&op.id)
         };
         if moved {
             cancel_ids.push(op.id);
@@ -1318,6 +1386,13 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             "an earlier update was partly posted to Discord: part of it may appear twice".into(),
         );
     }
+    // A failed operation of publishing whose decision changed is not among them.
+    cancel_ids.extend(
+        status
+            .cancel
+            .iter()
+            .filter(|id| !superseded.iter().any(|o| o.id == **id)),
+    );
     plan.cancel_ids = cancel_ids;
 
     plan

@@ -138,6 +138,7 @@ fn build_with(
         discord_bot_token_set: true,
         notion_token_set: true,
         existing,
+        other_ops: &[],
         existing_refs: &[],
         baseline_draft,
         baseline_report,
@@ -359,6 +360,7 @@ fn seq_is_shared_across_prefixes_and_superseded_groups_are_detected() {
         snapshot: Some("20261113-140501/work/publish/2".into()),
         write_report: true,
         meeting_json: false,
+        topics: Vec::new(),
     });
 
     assert_eq!(superseded_update_ops(&existing), [5, 6]);
@@ -801,6 +803,7 @@ fn skipped_tasks_leave_a_note() {
         discord_bot_token_set: true,
         notion_token_set: true,
         existing: &existing,
+        other_ops: &[],
         existing_refs: &[],
         baseline_draft: &base,
         baseline_report: "# Old\n",
@@ -880,6 +883,7 @@ fn plan_with(
         discord_bot_token_set: true,
         notion_token_set: true,
         existing,
+        other_ops: &[],
         existing_refs: &[],
         baseline_draft: baseline,
         baseline_report: "# Old\n",
@@ -1232,6 +1236,7 @@ fn plan_people(existing: &[OutboxOp], report_edited: bool, report_only: bool) ->
         discord_bot_token_set: true,
         notion_token_set: true,
         existing,
+        other_ops: &[],
         existing_refs: &[],
         baseline_draft: &base,
         baseline_report: "# Old\n",

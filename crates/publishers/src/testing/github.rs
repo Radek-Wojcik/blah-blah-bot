@@ -72,6 +72,8 @@ pub struct StoredIssue {
     pub body: String,
     pub open: bool,
     pub state_reason: Option<String>,
+    /// When the issue was closed last; `None` while it is open.
+    pub closed_at: Option<String>,
     pub labels: Vec<String>,
     pub assignees: Vec<String>,
     pub pull_request: bool,
@@ -374,7 +376,7 @@ impl FakeGithub {
             .iter_mut()
             .find(|i| i.number == number)
             .unwrap_or_else(|| panic!("no issue {number}"));
-        apply_state(issue, open, None);
+        apply_state(issue, open, None, at);
         issue.updated = at;
     }
 
@@ -776,6 +778,7 @@ fn new_issue(
         body: body.to_string(),
         open: true,
         state_reason: None,
+        closed_at: None,
         labels: labels.to_vec(),
         assignees: assignees.to_vec(),
         pull_request,
@@ -877,13 +880,13 @@ fn patch_issue(repo: &mut Repo, number: &str, req: &Recorded, base: &str, at: u6
         issue.assignees = assignees;
     }
     if let Some(open) = state_change {
-        apply_state(issue, open, reason);
+        apply_state(issue, open, reason, at);
     }
     issue.updated = at;
     Reply::json(200, &issue_json(repo, &repo.issues[i], base))
 }
 
-fn apply_state(issue: &mut StoredIssue, open: bool, reason: Option<&str>) {
+fn apply_state(issue: &mut StoredIssue, open: bool, reason: Option<&str>, at: u64) {
     if open {
         issue.state_reason = if issue.open {
             issue.state_reason.clone()
@@ -892,6 +895,11 @@ fn apply_state(issue: &mut StoredIssue, open: bool, reason: Option<&str>) {
         };
     } else {
         issue.state_reason = Some(reason.unwrap_or("completed").to_string());
+    }
+    if open {
+        issue.closed_at = None;
+    } else if issue.open {
+        issue.closed_at = Some(format!("2026-11-20T10:{:02}:{:02}Z", at / 60 % 60, at % 60));
     }
     issue.open = open;
 }
@@ -1036,6 +1044,7 @@ fn issue_json(repo: &Repo, issue: &StoredIssue, base: &str) -> Value {
         "body": issue.body,
         "state": if issue.open { "open" } else { "closed" },
         "state_reason": issue.state_reason,
+        "closed_at": issue.closed_at,
         "labels": issue.labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
         "assignee": issue.assignees.first().map(|l| json!({"login": l})),
         "assignees": issue.assignees.iter().map(|l| json!({"login": l})).collect::<Vec<_>>(),

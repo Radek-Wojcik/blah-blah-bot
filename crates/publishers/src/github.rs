@@ -25,7 +25,8 @@ pub use repos::{create_failure_message, CreatedRepo, NewRepo};
 pub use exporter::GithubIssues;
 pub use issues::{
     defuse_mentions, issue_body, CorrectionSpec, DueOutcome, IssueOutcome, IssueSpec,
-    StatusOutcome, StatusSpec, DUE_FIELD_NAME, WRITE_PACING,
+    StatusChanged, StatusOutcome, StatusSpec, StatusWrite, Withdrawal, DUE_FIELD_NAME,
+    WRITE_PACING,
 };
 
 // ----- repository identity -----------------------------------------------------------------
