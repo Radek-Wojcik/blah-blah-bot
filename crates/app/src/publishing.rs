@@ -1512,8 +1512,9 @@ impl Publishing {
         self.with_store(|s| {
             let now = self.env.now_ms();
             // The status changes of an update must not wait forever for its cancelled report.
+            // What tells people about that report (Discord, issue texts) stays held back.
             if publishers::correction::is_report_update_key(&op.op_key) {
-                s.cancel_op_releasing_dependents(id, now)?;
+                s.cancel_op_releasing_kind(id, OutboxKind::SetIssueState, now)?;
             } else {
                 s.cancel_op(id, now)?;
             }

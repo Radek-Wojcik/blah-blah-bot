@@ -649,6 +649,39 @@ fn cancelling_the_report_of_an_update_does_not_strand_its_status_changes() {
 }
 
 #[test]
+fn cancelling_a_report_update_keeps_discord_quiet_and_the_report_on_offer() {
+    let (rig, lab) = gated_with_discord();
+    let posts = || lab.discord.messages().len();
+    rig.save_draft(&draft());
+    rig.publishing
+        .publish(MEETING, &["github".to_string(), "discord".to_string()])
+        .unwrap();
+    rig.tick();
+    rig.tick();
+    let sent = posts();
+    edit_report(&rig, "# Report\n\nA corrected line.\n");
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    let report = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key == "report-update:1")
+        .unwrap();
+    assert!(rig.ops().iter().any(|o| o.op_key == "discord-update:1"));
+
+    rig.publishing.cancel(report.id).unwrap();
+    rig.tick();
+    rig.tick();
+    assert_eq!(posts(), sent, "nothing links to a report that was not sent");
+    let update = rig.publishing.plan(MEETING, &[]).unwrap().update.unwrap();
+    assert!(update.unsent_changes);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    rig.tick();
+    rig.tick();
+    assert!(remote_file(&lab, "report-update-2.md").contains("A corrected line."));
+    assert!(posts() > sent);
+}
+
+#[test]
 fn a_description_added_after_publishing_is_one_issue_change_and_one_commit() {
     let (rig, lab) = published_rig();
     let commits = || git(&lab.remote, &["rev-list", "--count", "main"]);
@@ -1153,11 +1186,27 @@ fn the_environment_scrubs_every_secret_it_holds() {
 
 /// The repository of a publishers lab, registered as the application would, with a token.
 fn gated(visibility: Visibility) -> (Rig, PublishLab) {
-    let lab = PublishLab::new(LabOptions {
+    gated_with(LabOptions {
         visibility,
         discord: None,
         ..LabOptions::default()
-    });
+    })
+}
+
+/// A private repository and a project that also posts to a Discord webhook.
+fn gated_with_discord() -> (Rig, PublishLab) {
+    let (rig, lab) = gated_with(LabOptions::default());
+    rig.secrets
+        .set(
+            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
+            &lab.discord.webhook_url(),
+        )
+        .unwrap();
+    (rig, lab)
+}
+
+fn gated_with(options: LabOptions) -> (Rig, PublishLab) {
+    let lab = PublishLab::new(options);
     let setting = CycleRepoSetting {
         id: "clone".into(),
         path: lab.clone_dir.to_string_lossy().into_owned(),

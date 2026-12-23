@@ -782,8 +782,11 @@ impl Dispatcher {
         let unsent: Vec<&str> = p
             .topics_set
             .iter()
+            .filter(|t| {
+                let landed = ours.iter().rev().find(|o| o["id"] == t.id.as_str());
+                published.already_published && landed.is_none_or(|o| o["open"] != t.open)
+            })
             .map(|t| t.id.as_str())
-            .filter(|id| published.already_published && !ours.iter().any(|o| o["id"] == *id))
             .collect();
         Ok(json!({
             "folder": published.folder,

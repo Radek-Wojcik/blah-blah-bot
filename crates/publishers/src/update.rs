@@ -483,6 +483,17 @@ fn carried_from(superseded: &[&OutboxOp]) -> Carried {
     c
 }
 
+/// Whether `op` waits for an operation the user cancelled: it will not run, so what it
+/// carries did not go out and is not on its way.
+fn held_by_cancelled(existing: &[OutboxOp], op: &OutboxOp) -> bool {
+    op.state == OpState::Queued
+        && op.after_id.is_some_and(|after| {
+            existing
+                .iter()
+                .any(|o| o.id == after && o.state == OpState::Cancelled)
+        })
+}
+
 /// Id and snapshot directory of the newest live (queued, running, or done) update operation
 /// that carries a snapshot, if any. Cancelled and failed operations are ignored so the baseline
 /// moves back cleanly.
@@ -490,7 +501,9 @@ pub fn baseline_snapshot_op(existing: &[OutboxOp]) -> Option<(i64, String)> {
     existing
         .iter()
         .filter(|o| {
-            is_update_op(o) && matches!(o.state, OpState::Queued | OpState::Running | OpState::Done)
+            is_update_op(o)
+                && matches!(o.state, OpState::Queued | OpState::Running | OpState::Done)
+                && !held_by_cancelled(existing, o)
         })
         .filter_map(|o| op_snapshot(o).map(|snap| (o.id, snap)))
         .max_by_key(|(id, _)| *id)

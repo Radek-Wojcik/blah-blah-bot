@@ -1536,6 +1536,31 @@ fn a_topic_approved_after_the_answer_of_the_commit_was_lost_is_sent() {
     assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
 }
 
+#[test]
+fn a_topic_reopened_after_the_answer_of_the_closing_commit_was_lost_is_sent() {
+    let lab = Lab::new(LabOptions::default());
+    let mut draft = topic_draft();
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lose_the_answer_of(&lab, "commit");
+    lab.tick();
+    assert_ne!(lab.op("commit").state, OpState::Done);
+    lab.remote_online();
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+
+    // The waiting commit now asks for the opposite of what arrived.
+    draft.status_proposals[0].status = ProposedStatus::Open;
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    assert_eq!(lab.op("commit").state, OpState::Done);
+
+    let outcome = update(&lab, &draft);
+    lab.run_until_settled(8);
+    assert!(lines(&outcome).contains(&"Reopen topic t-2"));
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Open);
+}
+
 /// Somebody else closes `t-2` with the date of this very meeting.
 fn colleague_closes_the_same_day(lab: &Lab) {
     let yaml = lab.remote_show("meetings/NOMAD/topics.yaml");

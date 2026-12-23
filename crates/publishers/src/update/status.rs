@@ -270,6 +270,9 @@ fn topic_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, topic: &str) -> Vec<S
             } else {
                 return None;
             };
+            // What a commit was asked for and no push of it carried says nothing about the
+            // topic: only what did arrive counts.
+            let asked = asked.filter(|_| !left_unsent(op, topic));
             let result = json_of(op.result.as_deref());
             let done = op.state == OpState::Done && !is_unpushed_local_commit(op);
             let pending = matches!(op.state, OpState::Queued | OpState::Running);
@@ -287,10 +290,6 @@ fn topic_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, topic: &str) -> Vec<S
                 }
             }
             let ours = about(result.get("ours"), topic);
-            // A commit that was asked for a change no push of it carried says nothing about it.
-            if left_unsent(op, topic) {
-                return None;
-            }
             // A commit finished by an earlier version did not say which changes were its own.
             let legacy = done
                 && op.op_key == COMMIT_KEY

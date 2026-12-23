@@ -661,6 +661,25 @@ impl Store {
         Ok(())
     }
 
+    /// Like [`Self::cancel_op`], and only the queued or failed operations of `kind` that waited
+    /// for `id` no longer wait for it. The others stay held back.
+    pub fn cancel_op_releasing_kind(&self, id: i64, kind: OutboxKind, now_ms: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        checked(&tx, id, OpState::Cancelled)?;
+        tx.execute(
+            "UPDATE outbox SET state = 'cancelled', next_attempt_unix_ms = NULL,
+                updated_unix_ms = ?2 WHERE id = ?1",
+            params![id, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE outbox SET after_id = NULL, updated_unix_ms = ?2
+             WHERE after_id = ?1 AND kind = ?3 AND state IN ('queued', 'failed')",
+            params![id, now_ms, kind.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// done -> cancelled, for an operation whose outcome turned out to be a no-op that must
     /// be possible to queue again (a commit that stayed on this computer). Anything but a
     /// done operation is an error.
