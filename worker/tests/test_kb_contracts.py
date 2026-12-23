@@ -56,7 +56,9 @@ def test_events_and_sources_match_their_schemas():
     schema.validate("knowledge-sources", {"version": 1, "sources": [source]})
 
 
-@pytest.mark.parametrize("op", contracts.OPS)
+@pytest.mark.parametrize(
+    "op", [op for op, (module, _) in contracts.HANDLERS.items() if module != "bbb_worker.kb.scan"]
+)
 def test_a_stub_operation_reports_a_code_only(op, tmp_path, events, capsys):
     path = _ask(tmp_path, op=op, sources=[], meetings_path="m.json")
     assert cli.main(["kb", op, "--request", str(path)]) == 1
