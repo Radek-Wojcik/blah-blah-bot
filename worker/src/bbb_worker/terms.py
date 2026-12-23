@@ -65,7 +65,7 @@ _VOWELS = frozenset("aeiouąęó")
 _RELATED_CONSONANTS = frozenset(
     frozenset(pair)
     for pair in (
-        "pb", "td", "kg", "fw", "sz", "SC", "sS", "cs", "ck",
+        "pb", "pf", "td", "kg", "fw", "sz", "SC", "sS", "cs", "ck",
         "gj", "ij", "tf", "ts", "hk", "hC", "hS", "jS",
     )
 )  # fmt: skip

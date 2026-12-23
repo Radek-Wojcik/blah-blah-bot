@@ -579,3 +579,28 @@ def test_failing_correction_keeps_the_uncorrected_transcript(tmp_path, monkeypat
     assert doc["segments"][0]["text"] == "dokera"
     assert not (work / merge_step.AUDIT_FILE).exists()
     assert "term correction failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("Sprawdzamy Zepiron jutro.", "Sprawdzamy Zefiron jutro."),
+        ("Wyniki Zepironu są gotowe.", "Wyniki Zefironu są gotowe."),
+        ("Pracujemy nad Zepironem.", "Pracujemy nad Zefironem."),
+        ("Zepiron kosztuje 1250 zł i 37 części.", "Zefiron kosztuje 1250 zł i 37 części."),
+    ],
+)
+def test_p_heard_for_f_is_corrected(raw, expected):
+    assert terms.Corrector(["Zefiron"]).correct(raw)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "term, sentence",
+    [
+        ("Zefirski", "Zadanie dostał Zepirski."),
+        ("Zefiron 2", "Zepiron 3 jest nowy."),
+        ("Zefiron", "Budżet 1250,37 części."),
+    ],
+)
+def test_p_f_slip_leaves_surnames_and_numbers_alone(term, sentence):
+    assert terms.Corrector([term]).correct(sentence)[0] == sentence
