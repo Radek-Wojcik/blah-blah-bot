@@ -16,6 +16,7 @@ import {
   type IntegrationHooks,
   type NotionTask,
 } from "./mock-integrations";
+import { isInboxCycle } from "../cycles";
 import { fail } from "./mock-util";
 import {
   type SecretKind,
@@ -65,6 +66,8 @@ import type {
   GithubFallbackReason,
   GithubRepoOutcome,
   PublishPlan,
+  ApproveResult,
+  LocalApproval,
   PublishResult,
   PublishedCorrections,
   ReportUpdateResult,
@@ -108,6 +111,7 @@ type PublishMethods = Pick<
   | "publishPlan"
   | "publishMeeting"
   | "confirmPublicRepo"
+  | "approveMeeting"
   | "outboxState"
   | "retryOutboxOp"
   | "cancelOutboxOp"
@@ -204,6 +208,8 @@ export interface RepoChangeGuard {
 }
 
 export interface PublishDeps {
+  /** The local folder the user chose for a project, empty when none. */
+  localFolder?: (cycleId: string) => string;
   cycles: CycleStore;
   /** Without it nothing is ever busy and no ticks exist. */
   repoGuard?: RepoChangeGuard;
@@ -1472,6 +1478,40 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     return { repo, github, api, key, confirmed: isConfirmed, visibility };
   }
 
+  /** Approvals of projects that publish nowhere: when, and what was approved. */
+  const approvals = new Map<string, { at: number; content: string }>();
+  const approvalContent = (view: DraftView) => JSON.stringify([view.draft, view.reportMarkdown]);
+
+  function localApproval(meetingId: string, view: DraftView): LocalApproval | null {
+    const cycleId = view.draft.cycle;
+    const publishes = !isInboxCycle(cycleId) && targetViews(cycleId).some((t) => t.available);
+    if (publishes || opsOfMeeting(meetingId).some((o) => o.state !== "cancelled")) return null;
+    const approved = approvals.get(meetingId);
+    return {
+      approvedUnixMs: approved?.at ?? null,
+      changed: approved !== undefined && approved.content !== approvalContent(view),
+      folder: deps.localFolder?.(cycleId).trim() || null,
+    };
+  }
+
+  async function approveMeeting(meetingId: string): Promise<ApproveResult> {
+    const view = await drafts.methods.getDraft(meetingId);
+    if (view.hasNewDraft)
+      fail(
+        "new_draft_pending",
+        "A newer draft waits for a decision: accept it or keep yours, then publish.",
+      );
+    const approval = localApproval(meetingId, view);
+    if (!approval)
+      fail("publishes", "this project publishes its meetings: publish the meeting instead");
+    approvals.set(meetingId, { at: deps.now(), content: approvalContent(view) });
+    return {
+      plan: await plan(meetingId),
+      copiedTo: approval!.folder ? `${approval!.folder}\\approved\\${meetingId}` : null,
+      folderProblem: null,
+    };
+  }
+
   async function plan(meetingId: string, names: string[] = []): Promise<PublishPlan> {
     const view: DraftView = await drafts.methods.getDraft(meetingId);
     const draft = view.draft;
@@ -1658,6 +1698,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       newDraftPending: view.hasNewDraft,
       ops: structuredClone(mine),
       update,
+      approval: localApproval(meetingId, view),
     };
   }
 
@@ -3432,6 +3473,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
 
     publishPlan: (meetingId, targets) => plan(meetingId, targets ?? []),
     publishMeeting: (meetingId, targets) => publish(meetingId, targets),
+    approveMeeting,
     confirmPublicRepo: async (cycleId): Promise<PublicRepoConfirmation> => {
       const info = repoInfo(cycleId);
       if (info.key) confirmed.add(info.key);

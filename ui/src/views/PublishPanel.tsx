@@ -5,6 +5,8 @@ import { ExternalLink } from "./ExternalLink";
 import { errorMessage, useCycleFacts, useOutbox } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type {
+  ApproveResult,
+  LocalApproval,
   MeetingUpdateResult,
   OutboxOp,
   PublishPlan,
@@ -78,6 +80,7 @@ export function PublishPanel(props: {
   const [confirming, setConfirming] = useState<null | "publish" | "update">(null);
   const [confirmingUpdate, setConfirmingUpdate] = useState(false);
   const [confirmingUndecided, setConfirmingUndecided] = useState(false);
+  const [approveResult, setApproveResult] = useState<ApproveResult | null>(null);
   const [lastUpdateResult, setLastUpdateResult] = useState<MeetingUpdateResult | null>(null);
   // Where this meeting goes follows the project's settings; the boxes only narrow it down when
   // more than one target is still waiting.
@@ -171,6 +174,21 @@ export function PublishPanel(props: {
           setError(errorMessage(e));
         }
       })
+      .finally(() => setBusy(false));
+  };
+
+  const approve = () => {
+    setError(null);
+    setBusy(true);
+    setApproveResult(null);
+    const startedAt = planRequest.current;
+    backend
+      .approveMeeting(meetingId)
+      .then((r) => {
+        setApproveResult(r);
+        applyPlan(r.plan, startedAt);
+      })
+      .catch((e) => setError(errorMessage(e)))
       .finally(() => setBusy(false));
   };
 
@@ -289,6 +307,32 @@ export function PublishPanel(props: {
     !busy &&
     !hasNewDraft &&
     blockers.length === 0;
+
+  if (plan?.approval) {
+    return (
+      <section className="panel quiet publish-panel" aria-label="Approval">
+        <div className="panel-body">
+          {hasNewDraft && (
+            <p className="notice">
+              A newer draft waits for a decision. Accept it or keep yours, then approve.
+            </p>
+          )}
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          <ApprovalSection
+            approval={plan.approval}
+            result={approveResult}
+            disabled={busy || planStale || hasNewDraft}
+            onApprove={approve}
+          />
+          <NotConnectedBlock notConnected={plan.notConnected} />
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="panel quiet publish-panel" aria-label={heading}>
@@ -601,6 +645,56 @@ function OpRow(props: {
         </div>
       )}
     </li>
+  );
+}
+
+/** A project that publishes nowhere: the meeting is approved and kept on this computer. */
+function ApprovalSection(props: {
+  approval: LocalApproval;
+  /** What the last press of Approve did. */
+  result: ApproveResult | null;
+  disabled: boolean;
+  onApprove: () => void;
+}) {
+  const { approvedUnixMs, changed, folder } = props.approval;
+  const approved = approvedUnixMs !== null;
+  return (
+    <>
+      <div className="publish-head">
+        <h3 className="sub-head tight">Approval</h3>
+        {approved && !changed && <span className="chip">Approved</span>}
+        {changed && <span className="badge badge-job-queued">Changed since approval</span>}
+      </div>
+      <p className="section-hint">
+        This project publishes nowhere. Approving saves the report on this computer and adds the
+        meeting to the project knowledge base. Nothing is sent.
+      </p>
+      <p className="section-hint">
+        {folder
+          ? `A copy of the approved files goes to ${folder}. Existing files are never overwritten.`
+          : "To also get a copy in a folder of your own, choose a local export folder in the project settings."}
+      </p>
+      {changed && (
+        <p className="notice notice-warn" role="status">
+          The knowledge base still has the approved version. Approve again to replace it.
+        </p>
+      )}
+      {props.result?.copiedTo && (
+        <p className="notice" role="status">
+          Copied to {props.result.copiedTo}
+        </p>
+      )}
+      {props.result?.folderProblem && (
+        <p className="error" role="alert">
+          Approved, but not copied to the folder: {props.result.folderProblem}
+        </p>
+      )}
+      <div className="actions publish-actions">
+        <button className="btn btn-record" disabled={props.disabled} onClick={props.onApprove}>
+          {approved ? "Approve again" : "Approve"}
+        </button>
+      </div>
+    </>
   );
 }
 

@@ -2218,6 +2218,140 @@ fn meetings_of_the_inbox_are_never_published() {
     assert!(rig.ops().is_empty());
 }
 
+/// Folders a local copy may not go to, as the command finds them.
+fn protected_of(rig: &Rig) -> Protected {
+    Protected {
+        refused: vec![rig.root.parent().unwrap().join("appdata")],
+        left_out: vec![rig.root.clone()],
+    }
+}
+
+fn set_local_folder(rig: &Rig, folder: &std::path::Path) {
+    rig.store
+        .lock()
+        .unwrap()
+        .set_project_prefs(&store::ProjectPrefs {
+            cycle_id: "NOMAD".into(),
+            local_save_dir: folder.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_project_that_publishes_nowhere_approves_locally_and_an_edit_needs_a_new_approval() {
+    let (rig, lab) = Rig::local(None);
+    rig.save_draft(&draft());
+    let before = rig.publishing.plan(MEETING, &[]).unwrap();
+    let approval = before.approval.expect("nothing to publish to");
+    assert_eq!((approval.approved_unix_ms, approval.changed), (None, false));
+
+    let folder = lab.dir.path().join("kept").join("notes");
+    set_local_folder(&rig, &folder);
+    let done = rig
+        .publishing
+        .approve(MEETING, &protected_of(&rig))
+        .unwrap();
+    assert_eq!(done.folder_problem, None);
+    let approval = done.plan.approval.unwrap();
+    assert!(approval.approved_unix_ms.is_some() && !approval.changed);
+    assert!(!done.plan.locked, "the draft stays editable");
+
+    // Nothing leaves the machine: no operation, ever.
+    assert!(rig.ops().is_empty());
+    assert_eq!(rig.tick().done, 0);
+    let row = rig.store.lock().unwrap().get_publication(MEETING).unwrap();
+    assert_eq!(row.as_ref().unwrap().report_url, None);
+
+    // The same files as publishing freezes, and the copy of them.
+    let snapshot = rig.meeting_dir().join("work/publish/1");
+    let copy = folder.join("approved").join(MEETING);
+    for file in ["meeting.json", "report.md"] {
+        assert_eq!(
+            std::fs::read(copy.join(file)).unwrap(),
+            std::fs::read(snapshot.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+
+    let mut d = draft();
+    d.summary = "Changed after the approval".into();
+    rig.save_draft(&d);
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(plan.approval.unwrap().changed);
+    assert!(
+        !std::fs::read_to_string(snapshot.join("meeting.json"))
+            .unwrap()
+            .contains("Changed after"),
+        "the approved version stays until the next approval"
+    );
+
+    // A file edited by hand is kept; the new approval goes next to it.
+    std::fs::write(copy.join("report.md"), "my notes").unwrap();
+    let again = rig
+        .publishing
+        .approve(MEETING, &protected_of(&rig))
+        .unwrap();
+    assert!(!again.plan.approval.unwrap().changed);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("report.md")).unwrap(),
+        "my notes"
+    );
+    let second = folder.join("approved").join(format!("{MEETING}-2"));
+    assert!(std::fs::read_to_string(second.join("meeting.json"))
+        .unwrap()
+        .contains("Changed after"));
+}
+
+#[test]
+fn an_unsafe_local_folder_gets_no_copy() {
+    let (rig, lab) = Rig::local(None);
+    rig.save_draft(&draft());
+    let base = lab.dir.path();
+    for folder in [
+        base.join("appdata").join("notes"),
+        rig.root.join("notes"),
+        base.join("kept").join("..").join("appdata"),
+        PathBuf::from("relative"),
+        PathBuf::from(r"\\server\share"),
+    ] {
+        set_local_folder(&rig, &folder);
+        let done = rig
+            .publishing
+            .approve(MEETING, &protected_of(&rig))
+            .unwrap();
+        assert!(done.folder_problem.is_some(), "{}", folder.display());
+        assert_eq!(done.copied_to, None);
+    }
+    assert!(!base.join("appdata").exists());
+    assert!(!rig.root.join("notes").exists());
+}
+
+#[test]
+fn a_project_that_publishes_is_not_approved_locally() {
+    let (rig, _lab) = Rig::with_local_remote(None);
+    rig.save_draft(&draft());
+    assert!(rig
+        .publishing
+        .plan(MEETING, &[])
+        .unwrap()
+        .approval
+        .is_none());
+    let e = rig
+        .publishing
+        .approve(MEETING, &protected_of(&rig))
+        .unwrap_err();
+    assert_eq!(e.code, "publishes");
+    assert!(!rig.meeting_dir().join("work/publish").exists());
+    assert!(rig
+        .store
+        .lock()
+        .unwrap()
+        .get_publication(MEETING)
+        .unwrap()
+        .is_none());
+}
+
 fn stale_op(kind: OutboxKind, key: &str, after: Option<&str>) -> store::NewOp {
     store::NewOp {
         meeting_id: MEETING.to_string(),

@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use knowledge::sources::{Protected, SourceKind};
 use queue::draft::DraftFiles;
 use queue::transcript::TranscriptFiles;
 use store::Store;
@@ -213,6 +215,132 @@ fn validate_safe_path_segment(label: &str, value: &str) -> IpcResult<String> {
             format!("unsafe {label} path segment"),
         )),
     }
+}
+
+/// Copies the files of an approved snapshot into `<folder>/approved/<meeting id>/`, where
+/// `folder` is the local folder the user chose for the project. Nothing that exists is ever
+/// written over: when a file there differs (edited by hand, or an earlier approval) the copy
+/// goes to `<meeting id>-2`, `-3`, and so on. Returns the folder of the copy.
+pub(crate) fn copy_approved(
+    snapshot: &Path,
+    folder: &str,
+    meeting_id: &str,
+    protected: &Protected,
+) -> IpcResult<PathBuf> {
+    let base = approved_copy_base(Path::new(folder.trim()), protected)?;
+    let id = validate_safe_path_segment("meeting", meeting_id)?;
+    let files = publishers::flow::list_files(snapshot)?;
+    let approved = base.join("approved");
+    real_folder(&approved)?;
+    let mut n = 1u32;
+    let target = loop {
+        let name = if n == 1 {
+            id.clone()
+        } else {
+            format!("{id}-{n}")
+        };
+        let target = approved.join(name);
+        if free_for(snapshot, &target, &files)? {
+            break target;
+        }
+        n += 1;
+    };
+    real_folder(&target)?;
+    for rel in &files {
+        let dest = target.join(rel);
+        if dest.exists() {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            real_folder(parent)?;
+        }
+        let bytes = fs::read(snapshot.join(rel))?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)?
+            .write_all(&bytes)?;
+    }
+    Ok(target)
+}
+
+/// The chosen folder, resolved and created when it is not there yet. Refused: anything that is
+/// not a full path on a local disk, `..`, a link, application and Windows folders (also
+/// through a parent that is a link) and the recordings folder.
+fn approved_copy_base(folder: &Path, protected: &Protected) -> IpcResult<PathBuf> {
+    let refused = |why: String| IpcError::new("invalid", why);
+    let network = folder.to_str().is_none_or(|s| s.starts_with(r"\\"));
+    if !folder.is_absolute() || network || folder.components().any(|c| c == Component::ParentDir) {
+        return Err(refused(
+            "choose a full path on a disk of this computer".into(),
+        ));
+    }
+    // Checked before anything is created: where the folder would really be.
+    let mut existing = folder;
+    while !existing.exists() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| refused("this disk cannot be opened".into()))?;
+    }
+    let would_be = fs::canonicalize(existing)?.join(
+        folder
+            .strip_prefix(existing)
+            .map_err(|_| refused("this folder cannot be used".into()))?,
+    );
+    let lower = |p: &Path| {
+        let p = p.to_string_lossy().to_lowercase();
+        PathBuf::from(p.strip_prefix(r"\\?\").unwrap_or(&p))
+    };
+    let real = lower(&would_be);
+    let around = protected
+        .refused
+        .iter()
+        .chain(&protected.left_out)
+        .map(|p| lower(&fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
+    for folder in around {
+        if real.starts_with(&folder) {
+            return Err(refused(
+                "application, Windows and recordings folders cannot be used".into(),
+            ));
+        }
+    }
+    fs::create_dir_all(folder)?;
+    knowledge::sources::check_path(folder, SourceKind::Folder, protected)
+        .map_err(|e| refused(e.to_string()))
+}
+
+/// Creates `dir` when it is missing; a link or a file in its place is refused.
+fn real_folder(dir: &Path) -> IpcResult<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    if fs::symlink_metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(IpcError::new(
+            "invalid",
+            "links and junctions are not followed in the local folder",
+        ))
+    }
+}
+
+/// Whether `target` can take the files without changing any that are there.
+fn free_for(snapshot: &Path, target: &Path, files: &[String]) -> IpcResult<bool> {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_dir() => return Ok(false),
+        Ok(_) => {}
+    }
+    for rel in files {
+        let dest = target.join(rel);
+        if dest.exists() && fs::read(&dest).ok() != Some(fs::read(snapshot.join(rel))?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Copy `key_screenshots` (or all meeting screenshots when `key_screenshots` is empty)

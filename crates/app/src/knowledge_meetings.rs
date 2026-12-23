@@ -3,7 +3,8 @@
 //! The list of meetings comes from the database, never from the recordings folder: deleting a
 //! meeting removes its rows but not its folder. A meeting is approved once the user (or the
 //! automatic rule of the project) has sent it to a target; an operation that was only
-//! cancelled does not count.
+//! cancelled does not count. In a project that publishes nowhere the user approves it instead
+//! (`publishers::flow::approve_locally`).
 //!
 //! The report is taken from the snapshot that was approved (`work/publish/<n>/meeting.json`),
 //! never from the draft, which stays editable while nothing has been sent. A transcript written
@@ -159,12 +160,14 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
     let mut rows = Vec::new();
     for meeting in store.list_meetings_by_cycle(cycle_id)? {
         let ops = store.list_ops(Some(&meeting.id))?;
-        if ops.iter().all(|op| op.state == OpState::Cancelled) {
-            continue;
-        }
         let Some(publication) = store.get_publication(&meeting.id)? else {
             continue;
         };
+        if ops.iter().all(|op| op.state == OpState::Cancelled)
+            && !publishers::flow::is_local_approval(&publication, &ops)
+        {
+            continue;
+        }
         // A later update of the published report replaces what was approved first.
         let snapshot =
             publishers::update::baseline_snapshot(&ops).unwrap_or(publication.snapshot_dir);
@@ -529,6 +532,22 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.code, block.map_or("internal", Block::code));
         }
+    }
+
+    #[test]
+    fn a_meeting_approved_without_publishing_is_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        add_meeting(&store, &root, "m1", false);
+        approve(&store, "m1", "1");
+        // A publication row alone (nothing sent, no approval time) is not an approval.
+        assert!(collect(&store, &root).meetings.is_empty());
+
+        let mut row = store.get_publication("m1").unwrap().unwrap();
+        row.published_unix_ms = Some(5);
+        store.put_publication(&row).unwrap();
+        assert_eq!(collect(&store, &root).ids(), ["m1"]);
     }
 
     #[test]

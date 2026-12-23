@@ -295,7 +295,7 @@ fn recordings_folders(
         .map_err(source_failure)
 }
 
-fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
+pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
         .into_iter()
