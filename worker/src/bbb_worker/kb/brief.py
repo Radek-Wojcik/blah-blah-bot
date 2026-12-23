@@ -49,6 +49,18 @@ MAX_PICK_FACTS = 80
 # Failed files in a row after which the model is taken to be broken.
 MAX_FAILURES = 3
 
+# Files that say what the project is; their names without the extension, in lower case.
+_OVERVIEW_NAME = re.compile(r"read[ _-]?me.*|overview|about|introduction|opis([ _-]projektu)?")
+_OVERVIEW_TYPES = (".md", ".markdown", ".rst", ".adoc", ".txt", ".pdf", ".docx")
+# Folders below a source within which such a file speaks for the whole project.
+_OVERVIEW_DEPTH = 1
+# Files whose "decisions" are settings or messages of a tool.
+_SETTINGS_TYPES = (".json", ".xml", ".ini", ".cfg")
+_REPORT_TYPES = (".txt", ".html", ".csv", ".tsv")
+_REPORT_WORDS = frozenset(
+    ["report", "reports", "rpt", "raport", "log", "logs", "drc", "erc", "output", "warnings"]
+)
+_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 _THOUSANDS = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))")
 _DIGITS = re.compile(r"\d+")
 
@@ -85,6 +97,27 @@ class Fact:
 def _under(path: str, names: tuple[str, ...]) -> bool:
     parts = path.casefold().split("/")
     return any("/".join(parts[:n]) in names for n in range(1, len(parts) + 1))
+
+
+def _is_overview(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].casefold()
+    stem, suffix = os.path.splitext(name)
+    return suffix in _OVERVIEW_TYPES and bool(_OVERVIEW_NAME.fullmatch(stem))
+
+
+def _is_tool_output(path: str) -> bool:
+    stem, suffix = os.path.splitext(path)
+    suffix = suffix.lower()
+    if suffix in _SETTINGS_TYPES:
+        return True
+    return suffix in _REPORT_TYPES and any(
+        word.lower() in _REPORT_WORDS for word in _WORD.findall(stem)
+    )
+
+
+def _priority(document: Document) -> tuple[int, int]:
+    """README-like files first, the ones nearest to the root of their source before others."""
+    return (0, document.path.count("/")) if _is_overview(document.path) else (1, 0)
 
 
 def _passages(conn: sqlite3.Connection, file_id: int) -> list[tuple[str, str]]:
@@ -361,9 +394,11 @@ def _summarise(
 ) -> None:
     total = len(files) + 1
     facts: list[Fact] = []
+    # Goal facts of README-like files near the root, by their depth.
+    overview: dict[int, list[Fact]] = {}
     failures, complete = 0, True
     _progress(0, total)
-    for done, document in enumerate(files, 1):
+    for done, document in enumerate(sorted(files, key=_priority), 1):
         notes = _load_notes(kb_dir, document.key)
         if notes is None:
             with db.reading():
@@ -383,11 +418,21 @@ def _summarise(
             else:
                 failures = 0
                 _save_notes(kb_dir, document.key, notes)
+        if _is_tool_output(document.path):
+            notes = [f for f in notes if f.section != "decisions"]
+        depth = document.path.count("/")
+        if _is_overview(document.path) and depth <= _OVERVIEW_DEPTH:
+            goals = [f for f in notes if f.section == "goal"]
+            if goals:
+                overview.setdefault(depth, []).extend(goals)
         facts.extend(notes)
         _progress(done, total)
     if not facts and not complete:
         raise contracts.KbError("internal")
-    text = _compose(backend, files, facts)
+    if overview:
+        # What the project says about itself is its goal; other files only add noise there.
+        facts = [f for f in facts if f.section != "goal"] + overview[min(overview)]
+    text = _compose(backend, sorted(files, key=_priority), facts)
     # A summary must never exist without the record of what it holds, so the old one goes first
     # and the new one is written last: a kill in between leaves none, and the next run makes it.
     (kb_dir / BRIEF_FILE).unlink(missing_ok=True)

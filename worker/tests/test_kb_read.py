@@ -382,3 +382,45 @@ def test_a_library_that_cannot_be_loaded_does_not_stop_the_other_readers(monkeyp
 
     monkeypatch.setattr(sandbox.importlib, "import_module", blocked)
     sandbox._preload()
+
+
+def test_only_the_visible_text_of_html_is_read(tmp_path, reader):
+    path = tmp_path / "page.html"
+    path.write_text(
+        "<!DOCTYPE html>\n<html><head><title>Board</title>\n"
+        "<style>.a { color: red }</style></head>\n<body><!-- hidden note -->\n"
+        "<h1>Power</h1>\n"
+        '<p>Uses <a href="file:///C:/Users/someone/board.sch">the schematic</a>\n'
+        "at 3.3&nbsp;V.</p>\n<script>var secretCode = '<p>no</p>';</script>\n"
+        "<table><tr><td>R1</td><td>10k</td></tr></table></body></html>\n",
+        "utf-8",
+    )
+    blocks = _read(reader, path)
+    assert [(b.text, b.section, b.number) for b in blocks] == [
+        ("Board", "", 2),
+        ("Power", "Power", 5),
+        ("Uses the schematic at 3.3 V.", "Power", 6),
+        ("R1 10k", "Power", 9),
+    ]
+
+
+def test_machine_data_and_minified_files_are_refused(tmp_path, reader):
+    holes = "".join(f"X{i:06d}Y{i * 7:06d}\n" for i in range(40))
+    drill = tmp_path / "board.TXT"
+    drill.write_text(f";drill file\nM48\nMETRIC,TZ\nT01C0.300\n%\nT01\n{holes}M30\n", "utf-8")
+    assert _reason(reader, drill) == "unsupported"
+    for name, text in (
+        ("app.js", "var a=1;" * 1000),
+        ("data.xml", "<a>" + "<b/>" * 2000 + "</a>"),
+        ("lib.min.js", "var a = 1;\n"),
+    ):
+        (tmp_path / name).write_text(text, "utf-8")
+        assert _reason(reader, tmp_path / name) == "unsupported"
+    # Prose in long lines, a list of parts and ordinary code are read.
+    for name, text in (
+        ("notes.txt", "The motor turns. " * 1000),
+        ("parts.txt", "R1 C2 U3\n" * 40),
+        ("app2.js", "var a = 1;\n" * 1000),
+    ):
+        (tmp_path / name).write_text(text, "utf-8")
+        assert _read(reader, tmp_path / name)

@@ -203,3 +203,29 @@ def test_without_an_index_the_command_reports_a_code(tmp_path, events, capsys):
     path.write_text(json.dumps(_request(tmp_path, "http://127.0.0.1:1/v1")), encoding="utf-8")
     assert cli.main(["kb", "brief", "--request", str(path)]) == 1
     assert events == [{"event": "error", "step": "kb", "message": "no_knowledge_base"}]
+
+
+def _by_section(body, n):
+    """One goal and one decision per passage, both its first line."""
+    return {
+        "facts": [
+            {"section": section, "text": text.split("\n")[0], "passage": int(number)}
+            for number, text in PASSAGE.findall(body["messages"][1]["content"])
+            for section in ("goal", "decisions")
+        ]
+    }
+
+
+def test_the_goal_comes_from_the_readme_and_tool_reports_decide_nothing(tmp_path, index, events):
+    add(index, "a-steps.md", "Install the tool.")
+    add(index, "vendor/lib/README.md", "A library for buttons.")
+    add(index, "drc_report.txt", "Clearance was set.")
+    add(index, "settings.json", "Strict mode on.")
+    add(index, "docs/README.md", "A weather station for the garden.")
+    with fake(notes=_by_section) as llm:
+        brief.run(_request(tmp_path, llm.url))
+    goal, decisions, documents = _text(tmp_path).split("\n\n")
+    assert goal == "Goal\n- A weather station for the garden. [docs/README.md, line 1]"
+    assert "Install the tool." in decisions
+    assert "Clearance" not in decisions and "Strict mode" not in decisions
+    assert documents.split("\n")[1] == "- docs/README.md"

@@ -179,11 +179,11 @@ def _scan(request: contracts.Request) -> None:
     )
     try:
         progress = _Progress()
-        _remove_gone(conn, request["sources"], listing)
+        removed = _remove_gone(conn, request["sources"], listing, progress)
         # Removed text also leaves the summary: at once, in case the reading is stopped, and
         # again once changed files have been read.
         brief.forget_stale(kb_dir, conn, request)
-        _read_changed(conn, listing, tokenizer, progress)
+        _read_changed(conn, listing, tokenizer, progress, removed)
         brief.forget_stale(kb_dir, conn, request)
         db.mark_scanned(conn)
         _embed(conn, progress)
@@ -224,9 +224,13 @@ def _under(path: str, names: set[str]) -> bool:
 
 
 def _remove_gone(
-    conn: sqlite3.Connection, sources: list[contracts.Source], listing: Listing
-) -> None:
-    """Drop the files that are gone or may no longer be read. Meetings are not files."""
+    conn: sqlite3.Connection,
+    sources: list[contracts.Source],
+    listing: Listing,
+    progress: _Progress,
+) -> int:
+    """Drop the files that are gone or may no longer be read, and say how many. Meetings are
+    not files."""
     present = {(f.source_id, db.storable(f.file)) for f in listing.found}
     unreadable: dict[str, set[str]] = {}
     listed: dict[str, set[str]] = {}
@@ -236,6 +240,7 @@ def _remove_gone(
     # What the owner excluded leaves the index even while its source cannot be reached.
     excluded = {s["id"]: set(walk._excluded_names(s)) for s in sources}
     rows = conn.execute("SELECT source_id, path FROM files WHERE kind = 'document'").fetchall()
+    gone = []
     for source_id, path in rows:
         if (source_id, path) in present or _under(path, unreadable.get(source_id, set())):
             continue
@@ -244,7 +249,11 @@ def _remove_gone(
                 continue
         elif source_id in listing.over_limit and not _under(path, listed.get(source_id, set())):
             continue
+        gone.append((source_id, path))
+    for done, (source_id, path) in enumerate(gone, 1):
         db.remove_file(conn, source_id, path)
+        progress("words", done, len(gone))
+    return len(gone)
 
 
 def _changed(
@@ -280,14 +289,20 @@ def _changed(
 
 
 def _read_changed(
-    conn: sqlite3.Connection, listing: Listing, tokenizer: Any, progress: _Progress
+    conn: sqlite3.Connection,
+    listing: Listing,
+    tokenizer: Any,
+    progress: _Progress,
+    removed: int,
 ) -> None:
+    """Read the new and changed files. The `removed` ones count as work already done."""
     todo, failed = _changed(conn, listing)
     listed = [[s.source_id, db.storable(s.file), s.reason, None, None] for s in listing.skipped]
     _save_skipped(conn, failed, listed)
     saved = time.monotonic()
-    progress("words", 0, len(todo))
-    for done, (found, passages, reason) in enumerate(_read(todo, tokenizer), 1):
+    total = removed + len(todo)
+    progress("words", removed, total)
+    for done, (found, passages, reason) in enumerate(_read(todo, tokenizer), removed + 1):
         key = (found.source_id, db.storable(found.file))
         if reason is None:
             db.replace_file(
@@ -308,7 +323,7 @@ def _read_changed(
             if time.monotonic() - saved >= _SKIPPED_SAVE_SECONDS:
                 _save_skipped(conn, failed, listed)
                 saved = time.monotonic()
-        progress("words", done, len(todo))
+        progress("words", done, total)
     _save_skipped(conn, failed, listed)
 
 

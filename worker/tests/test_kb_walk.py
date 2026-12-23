@@ -106,3 +106,50 @@ def test_junctions_are_not_followed_and_cloud_files_not_opened(tmp_path, monkeyp
 
 def test_skip_reasons_are_the_ones_of_the_contract():
     assert {"secret", "link", "too_large", "unsupported"} <= set(contracts.SKIP_REASONS)
+
+
+def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tmp_path):
+    skipped = [
+        "app/bin/Debug/app.txt",
+        "app/obj/project.json",
+        "dist/bundle.js",
+        "build/CMakeCache.txt",
+        "build/version.h",
+        "out/main.js",
+        "out/main.js.map",
+        "target/debug/x.d",
+        "Release/app.exe",
+        "cmake-build-debug/a.txt",
+        ".vs/settings.json",
+    ]
+    kept = [
+        "crate/src/bin/tool.rs",
+        "scripts/build/installer.ps1",
+        "bin/cli.js",
+        "docs/release/notes.md",
+        "a/Artifacts/spec.pdf",
+        "b/Build/assembly.docx",
+        "a/Target/audience.md",
+        "a/out/a.pdf",
+        "a/src/bin/tool/main.rs",
+        "a/build/scripts/x.py",
+        "a/build/firmware.ino",
+        "artifacts/publish/notes.txt",
+    ]
+    _make(tmp_path, *skipped, *kept)
+    found, left = _walk(_source(tmp_path))
+    assert sorted(found) == sorted(kept)
+    assert set(left) == {
+        "app/bin/",
+        "app/obj/",
+        "dist/",
+        "build/",
+        "out/",
+        "target/",
+        "Release/",
+        "cmake-build-debug/",
+        ".vs/",
+    }
+    assert set(left.values()) == {"excluded"}
+    # A folder that the owner selects is read, whatever its name.
+    assert _walk(_source(tmp_path / "dist"))[0] == ["bundle.js"]
