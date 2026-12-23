@@ -1510,10 +1510,15 @@ impl Publishing {
         // A meeting whose draft cannot be read has no tick to take back.
         let draft = self.load(&op.meeting_id).ok().map(|l| l.draft);
         self.with_store(|s| {
-            let before = s.list_ops(Some(&op.meeting_id))?;
-            s.cancel_op(id, self.env.now_ms())?;
+            let now = self.env.now_ms();
+            // The status changes of an update must not wait forever for its cancelled report.
+            if publishers::correction::is_report_update_key(&op.op_key) {
+                s.cancel_op_releasing_dependents(id, now)?;
+            } else {
+                s.cancel_op(id, now)?;
+            }
             match &draft {
-                Some(draft) => forget_cancelled_completions(s, draft, &before),
+                Some(draft) => forget_cancelled_completions(s, draft, &op),
                 None => Ok(()),
             }
         })?;
@@ -1793,20 +1798,40 @@ fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::R
     Ok(())
 }
 
-/// Removes the record this meeting made for a finished change that was on its way in `before`
-/// and no longer is: its operation was cancelled.
+/// Whether `op` is one that carries the status change of `p` out.
+fn carries(op: &OutboxOp, p: &cycle_store::StatusProposal) -> bool {
+    use publishers::correction::ReportUpdatePayload;
+    use publishers::correction::{is_report_update_key, is_status_update_key};
+    use publishers::plan::{status_key, CommitPayload, COMMIT_KEY};
+    if op.kind == OutboxKind::SetIssueState {
+        op.op_key == status_key(&p.id)
+            || (is_status_update_key(&op.op_key)
+                && op.op_key.rsplit(':').next() == Some(p.id.as_str()))
+    } else if op.op_key == COMMIT_KEY {
+        serde_json::from_str::<CommitPayload>(&op.payload)
+            .is_ok_and(|c| c.topics_set.iter().any(|t| t.id == p.target))
+    } else {
+        is_report_update_key(&op.op_key)
+            && serde_json::from_str::<ReportUpdatePayload>(&op.payload)
+                .is_ok_and(|u| u.topics.iter().any(|t| t.proposal_id == p.id))
+    }
+}
+
+/// Removes the record this meeting made for a finished change that `cancelled` carried and no
+/// other operation does.
 fn forget_cancelled_completions(
     store: &Store,
     draft: &Draft,
-    before: &[OutboxOp],
+    cancelled: &OutboxOp,
 ) -> store::Result<()> {
     let done = store.list_task_completions(&draft.cycle)?;
     let ops = store.list_ops(Some(&draft.meeting_id))?;
-    for p in draft
-        .status_proposals
-        .iter()
-        .filter(|p| completion_sent(before, p) && !completion_sent(&ops, p))
-    {
+    for p in draft.status_proposals.iter().filter(|p| {
+        p.decision == Decision::Approved
+            && p.status == ProposedStatus::Done
+            && carries(cancelled, p)
+            && !completion_sent(&ops, p)
+    }) {
         let ours = done.iter().any(|c| {
             c.task_key == p.target && c.done && c.closed_by_meeting.as_deref() == Some(&draft.date)
         });

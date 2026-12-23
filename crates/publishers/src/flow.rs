@@ -1342,7 +1342,7 @@ pub fn status_change_queued(ops: &[OutboxOp], proposal_id: &str, target: &str, o
                 })
             } else if number.is_some() {
                 None
-            } else if op.op_key == COMMIT_KEY {
+            } else if op.op_key == COMMIT_KEY && !update::status::left_unsent(op, target) {
                 let p: plan::CommitPayload = serde_json::from_str(&op.payload).ok()?;
                 let set = p.topics_set.iter().find(|t| t.id == target)?;
                 Some((0, set.open == open))

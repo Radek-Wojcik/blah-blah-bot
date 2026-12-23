@@ -1458,6 +1458,84 @@ fn a_withdrawn_topic_change_of_an_update_is_never_carried_out_by_retry_all() {
     }
 }
 
+/// The next push does not arrive: the remote is away.
+fn refuse_the_next_push(lab: &Lab) {
+    let remote = lab.remote.clone();
+    let mut done = false;
+    *lab.env.push_hook.lock().unwrap() = Some(Box::new(move |_| {
+        if !done {
+            done = true;
+            std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+        }
+    }));
+}
+
+#[test]
+fn a_topic_approved_again_after_a_refused_push_is_sent() {
+    for key in ["commit", "report-update:1"] {
+        let lab = Lab::new(LabOptions::default());
+        let mut draft = topic_draft();
+        if key == "commit" {
+            lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+                .unwrap();
+        } else {
+            draft.status_proposals[0].decision = Decision::Proposed;
+            lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+                .unwrap();
+            lab.run_until_settled(8);
+            draft.status_proposals[0].decision = Decision::Approved;
+            update(&lab, &draft);
+        }
+        refuse_the_next_push(&lab);
+        lab.tick();
+        assert_ne!(lab.op(key).state, OpState::Done);
+        lab.remote_online();
+        withdraw_and_retry(&lab, &mut draft);
+        assert_eq!(lab.op(key).state, OpState::Done, "{key}");
+        assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Open);
+
+        draft.status_proposals[0].decision = Decision::Approved;
+        let outcome = update(&lab, &draft);
+        lab.run_until_settled(8);
+        assert!(lines(&outcome).contains(&"Close topic t-2"), "{key}");
+        assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+    }
+}
+
+#[test]
+fn a_topic_approved_after_the_answer_of_the_commit_was_lost_is_sent() {
+    let lab = Lab::new(LabOptions::default());
+    let mut draft = topic_draft();
+    draft.status_proposals.push(proposal(
+        "s2",
+        "t-1",
+        ProposedStatus::Done,
+        Decision::Proposed,
+    ));
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lose_the_answer_of(&lab, "commit");
+    lab.tick();
+    assert_ne!(lab.op("commit").state, OpState::Done);
+    lab.remote_online();
+
+    // Approved while the commit still waits, and published again.
+    draft.status_proposals[1].decision = Decision::Approved;
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    assert_eq!(lab.op("commit").state, OpState::Done);
+    assert_eq!(remote_topic(&lab, "t-1").status, TopicStatus::Open);
+
+    let outcome = update(&lab, &draft);
+    lab.run_until_settled(8);
+    // Only the change that did not go out is sent.
+    assert!(lines(&outcome).contains(&"Close topic t-1"));
+    assert!(!lines(&outcome).contains(&"Close topic t-2"));
+    assert_eq!(remote_topic(&lab, "t-1").status, TopicStatus::Closed);
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+}
+
 /// Somebody else closes `t-2` with the date of this very meeting.
 fn colleague_closes_the_same_day(lab: &Lab) {
     let yaml = lab.remote_show("meetings/NOMAD/topics.yaml");

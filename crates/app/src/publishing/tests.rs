@@ -10,7 +10,7 @@ use publishers::testing::fixtures::{
     cycle as fixture_cycle, draft as fixture_draft, item, proposal, task,
 };
 use publishers::testing::lab::{git, Lab as PublishLab, LabOptions, REPO, TOKEN};
-use publishers::testing::Visibility;
+use publishers::testing::{Fault, Reply, Visibility};
 use queue::draft::DraftFiles;
 use store::{Meeting, MeetingState, OpState, Store};
 
@@ -598,6 +598,54 @@ fn a_cancelled_status_change_leaves_no_tick_and_is_not_revived_by_itself() {
     rig.tick();
     assert!(!lab.github.issue(REPO, done).unwrap().open);
     assert!(ticked(&rig, &key));
+}
+
+/// The operation of the update that carries proposal `id`.
+fn status_update_op(rig: &Rig, id: &str) -> store::OutboxOp {
+    rig.ops()
+        .into_iter()
+        .find(|o| o.op_key.starts_with("status-update:") && o.op_key.ends_with(id))
+        .unwrap()
+}
+
+#[test]
+fn cancelling_a_failed_status_change_takes_its_tick_back() {
+    let (rig, lab, _gone, done) = auto_published();
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    let key = format!("#{done}");
+    lab.github.inject_for(
+        "PATCH",
+        &format!("/repos/{REPO}/issues/{done}"),
+        Fault::Reply(Reply::json(422, &serde_json::json!({"message": "no"}))),
+        1,
+    );
+    rig.tick();
+    let op = status_update_op(&rig, ":s2");
+    assert_eq!(op.state, OpState::Failed);
+    assert!(ticked(&rig, &key));
+
+    rig.publishing.cancel(op.id).unwrap();
+    assert!(!ticked(&rig, &key));
+    assert!(ticked(&rig, "t-1"), "the other changes stand");
+}
+
+#[test]
+fn cancelling_the_report_of_an_update_does_not_strand_its_status_changes() {
+    let (rig, lab, _gone, done) = auto_published();
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    let report = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key == "report-update:1")
+        .unwrap();
+
+    rig.publishing.cancel(report.id).unwrap();
+    // The topic travelled with the report, the issue has its own operation.
+    assert!(!ticked(&rig, "t-1"));
+    assert!(ticked(&rig, &format!("#{done}")));
+    rig.tick();
+    assert_eq!(status_update_op(&rig, ":s2").state, OpState::Done);
+    assert!(!lab.github.issue(REPO, done).unwrap().open);
 }
 
 #[test]

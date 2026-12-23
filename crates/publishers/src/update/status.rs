@@ -17,6 +17,10 @@ use crate::plan::{
     is_unpushed_local_commit, issue_number, status_key, CommitPayload, StatusPayload, COMMIT_KEY,
 };
 
+/// The field of the result of a commit that lists the topics it was asked to change and
+/// that no push of it carried.
+pub(crate) const UNSENT_TOPICS: &str = "unsent_topics";
+
 /// The proposal a status operation of a published meeting carries out.
 pub(crate) fn proposal_of_key(op_key: &str) -> Option<&str> {
     op_key.strip_prefix("status:").or_else(|| {
@@ -237,6 +241,16 @@ fn about<'v>(list: Option<&'v Value>, topic: &str) -> Option<&'v Value> {
         .find(|v| v.get("id").and_then(Value::as_str) == Some(topic))
 }
 
+/// Whether the finished commit `op` says that it was asked to change `topic` and did not: an
+/// earlier attempt had arrived already, without this change.
+pub(crate) fn left_unsent(op: &OutboxOp, topic: &str) -> bool {
+    op.state == OpState::Done
+        && json_of(op.result.as_deref())
+            .get(UNSENT_TOPICS)
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|id| id == topic))
+}
+
 /// The steps of one topic. A done operation says which changes were its own (`ours`); any
 /// other one may have changed the topic when a push of it that did was tried (`pushes`).
 fn topic_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, topic: &str) -> Vec<Step<'a>> {
@@ -273,6 +287,10 @@ fn topic_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, topic: &str) -> Vec<S
                 }
             }
             let ours = about(result.get("ours"), topic);
+            // A commit that was asked for a change no push of it carried says nothing about it.
+            if left_unsent(op, topic) {
+                return None;
+            }
             // A commit finished by an earlier version did not say which changes were its own.
             let legacy = done
                 && op.op_key == COMMIT_KEY

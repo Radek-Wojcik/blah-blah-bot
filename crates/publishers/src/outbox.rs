@@ -57,6 +57,7 @@ use crate::plan::{
     apply_topics, issue_key, notion_ref_key, CommitPayload, DiscordBotPayload, DiscordPayload,
     GithubIdentity, IssuePayload, NotionPayload, StatusPayload, COMMIT_KEY, DISCORD_POST_REF_KEY,
 };
+use crate::update::status::UNSENT_TOPICS;
 use crate::update::DiscordUpdatePayload;
 use crate::webhook::Webhook;
 
@@ -776,6 +777,14 @@ impl Dispatcher {
         };
         // Which topic changes are the application's: those of a push that arrived.
         let ours = pushes.landed(&ctx, &[])?;
+        // The meeting was there already (a push arrived and its answer was lost): nothing of
+        // this attempt was applied. A topic change asked for since then is still unsent.
+        let unsent: Vec<&str> = p
+            .topics_set
+            .iter()
+            .map(|t| t.id.as_str())
+            .filter(|id| published.already_published && !ours.iter().any(|o| o["id"] == *id))
+            .collect();
         Ok(json!({
             "folder": published.folder,
             "commit": published.commit,
@@ -787,6 +796,7 @@ impl Dispatcher {
             "local_note": behind,
             "report_url": report_url,
             "ours": ours,
+            (UNSENT_TOPICS): unsent,
             "topics": published.topics.as_ref().map(|t| json!({
                 "added": t.diff.added.len(),
                 "changed": t.diff.changed.len(),
