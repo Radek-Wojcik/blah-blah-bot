@@ -8,6 +8,10 @@ pub const ROOT_DIR: &str = "knowledge";
 /// The list of sources of one project.
 pub const SOURCES_FILE: &str = "sources.json";
 
+/// Every recordings folder the application has been seen to use. The dot keeps the name apart
+/// from every project id.
+pub const RECORDINGS_FILE: &str = ".recordings.json";
+
 /// The index of one project, written by the worker alone.
 pub const INDEX_FILE: &str = "kb.sqlite";
 

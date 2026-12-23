@@ -9,12 +9,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use knowledge::paths;
 use knowledge::runner::{watched, Block, Progress, Slot};
 use knowledge::sources::{Protected, Source, SourceError, SourceKind, Sources};
+use knowledge::state::Knowledge;
 use queue::worker::{self, KbOp, WorkerEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,6 +30,10 @@ const EVENT_PROGRESS: &str = "knowledge-progress";
 
 /// How often a running operation looks whether it has to make way.
 const WATCH_EVERY: Duration = Duration::from_millis(500);
+
+/// The longest a whole scan may take: the first one of a large folder computes vectors for
+/// many hours. A worker that stops reporting is still ended by the idle watchdog.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(72 * 3600);
 
 /// The last counts of each index, shown when they cannot be read right now.
 static LAST_INDEX: LazyLock<Mutex<HashMap<PathBuf, Index>>> = LazyLock::new(Mutex::default);
@@ -145,7 +150,7 @@ fn kb_failure(code: &'static str) -> IpcError {
 
 fn source_failure(error: SourceError) -> IpcError {
     let code = match error {
-        SourceError::Invalid(_) => "invalid",
+        SourceError::Invalid(_) | SourceError::Unusable { .. } => "invalid",
         SourceError::Duplicate => "duplicate",
         SourceError::NotFound => "not_found",
         SourceError::Newer => "newer_database",
@@ -159,6 +164,9 @@ fn source_failure(error: SourceError) -> IpcError {
 
 /// What a scan has to make way for. A job that waits for an idle graphics card, is paused or
 /// scheduled for later does not count; the one that runs or is next does.
+///
+/// A scan uses the processor only. An operation that uses the graphics card (summary,
+/// questions) must not take this rule over: a waiting job is still there and wants the card.
 fn block_of(recording: bool, jobs: &[JobView], environment_update: bool) -> Option<Block> {
     let active = jobs.iter().any(|j| {
         j.state == JobState::Running || (j.state == JobState::Queued && j.queue_position == Some(1))
@@ -186,6 +194,17 @@ fn blocked(app: &AppHandle, env_dir: &Path) -> Option<Block> {
     )
 }
 
+/// What a preview or a status has to make way for.
+fn reader_block(removing: bool, recording: bool, environment_update: bool) -> Option<Block> {
+    if removing {
+        Some(Block::Removal)
+    } else if recording {
+        Some(Block::Recording)
+    } else {
+        environment_update.then_some(Block::EnvironmentUpdate)
+    }
+}
+
 // ----- helpers ----------------------------------------------------------------------------------
 
 async fn blocking<T: Send + 'static>(
@@ -203,7 +222,31 @@ fn project_exists(state: &AppState, cycle_id: &str) -> IpcResult<()> {
         .ok_or_else(|| IpcError::new("not_found", "no such project"))
 }
 
-fn protected(state: &AppState) -> Protected {
+/// Where recordings go unless the settings name another folder (as in `AppState::open`).
+fn default_recordings(app: &AppHandle) -> IpcResult<PathBuf> {
+    if let Some(dir) = std::env::var_os("BBB_DATA_DIR") {
+        return Ok(PathBuf::from(dir).join("recordings"));
+    }
+    let documents = app
+        .path()
+        .document_dir()
+        .map_err(|_| IpcError::new("internal", "the documents folder cannot be found"))?;
+    Ok(documents.join("BlahBlahBot").join("recordings"))
+}
+
+/// Every recordings folder to keep out: the current, the default and the earlier ones. Without
+/// knowing the current one nothing is read.
+fn recordings_folders(
+    knowledge: &Knowledge,
+    current: IpcResult<PathBuf>,
+    default: IpcResult<PathBuf>,
+) -> IpcResult<Vec<PathBuf>> {
+    knowledge
+        .remember_recordings(&[current?, default?])
+        .map_err(source_failure)
+}
+
+fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
         .into_iter()
@@ -213,29 +256,41 @@ fn protected(state: &AppState) -> Protected {
     refused.extend(var("LOCALAPPDATA").and_then(|p| p.parent().map(Path::to_path_buf)));
     refused.push(state.data_dir().to_path_buf());
     refused.extend(state.knowledge().root().parent().map(Path::to_path_buf));
-    Protected {
+    Ok(Protected {
         refused,
-        left_out: state.recordings_root().ok().into_iter().collect(),
-    }
+        left_out: recordings_folders(
+            state.knowledge(),
+            state.recordings_root(),
+            default_recordings(app),
+        )?,
+    })
 }
 
-/// One short `kb` operation that only reads; stopped when the environment has to be updated.
+/// One short `kb` operation that only reads; stopped when the knowledge base is deleted, the
+/// environment has to be updated or `recording` says so.
 fn run_reading(
     state: &AppState,
     cycle_id: &str,
     op: KbOp,
     request: &Value,
+    recording: impl Fn() -> bool + Send + Sync,
     on_event: impl FnMut(&str, &Value),
 ) -> IpcResult<()> {
     let knowledge = state.knowledge();
-    let lock = knowledge.project_lock(cycle_id);
-    let _read = RwLock::read(&lock).unwrap_or_else(PoisonError::into_inner);
+    let project = knowledge.project(cycle_id);
+    let _read = project.read();
     let cfg = state.processing().worker_config();
     let cancel = AtomicBool::new(false);
     let mut on_event = on_event;
-    let (result, _) = watched(
+    let (result, block) = watched(
         &cancel,
-        || queue::environment::env_updating(&cfg.env_dir).then_some(Block::EnvironmentUpdate),
+        || {
+            reader_block(
+                project.removing(),
+                recording(),
+                queue::environment::env_updating(&cfg.env_dir),
+            )
+        },
         WATCH_EVERY,
         || {
             worker::run_kb(
@@ -255,7 +310,7 @@ fn run_reading(
     );
     match result {
         Ok(true) => Ok(()),
-        Ok(false) => Err(kb_failure("environment_not_ready")),
+        Ok(false) => Err(kb_failure(block.map_or("internal", Block::code))),
         Err(e) => Err(kb_failure(kb_code(&e.message))),
     }
 }
@@ -273,11 +328,18 @@ fn read_index(state: &AppState, cycle_id: &str, dir: &Path) -> IpcResult<Option<
     }
     let mut found = None;
     let request = json!({ "kb_dir": dir });
-    let run = run_reading(state, cycle_id, KbOp::Status, &request, |kind, data| {
-        if kind == "status" {
-            found = parse::<Index>(data).ok();
-        }
-    });
+    let run = run_reading(
+        state,
+        cycle_id,
+        KbOp::Status,
+        &request,
+        || false,
+        |kind, data| {
+            if kind == "status" {
+                found = parse::<Index>(data).ok();
+            }
+        },
+    );
     match run {
         Err(e) if e.code == "newer_database" => Err(e),
         // The sources are still shown.
@@ -313,12 +375,18 @@ fn overview(state: &AppState, cycle_id: &str, sources: Sources) -> IpcResult<Ove
     })
 }
 
-fn request_sources(state: &AppState, cycle_id: &str) -> IpcResult<Vec<Source>> {
+fn request_sources(app: &AppHandle, state: &AppState, cycle_id: &str) -> IpcResult<Vec<Source>> {
+    let protected = protected(app, state)?;
     state
         .knowledge()
         .sources(cycle_id)
-        .and_then(|s| s.for_request(&protected(state)))
+        .and_then(|s| s.for_request(&protected))
         .map_err(source_failure)
+}
+
+fn scan_config(mut cfg: worker::WorkerConfig) -> worker::WorkerConfig {
+    cfg.step_timeout = SCAN_TIMEOUT;
+    cfg
 }
 
 /// The scan itself, from its first event to its last. The slot is released before the last
@@ -391,11 +459,11 @@ pub async fn knowledge_add_source(
     path: String,
     kind: String,
 ) -> IpcResult<Overview> {
-    blocking(app, move |_, state| {
+    blocking(app, move |app, state| {
         let kind = SourceKind::parse(&kind)
             .ok_or_else(|| IpcError::new("invalid", "unknown kind of source"))?;
         project_exists(state, &cycle_id)?;
-        let protected = protected(state);
+        let protected = protected(app, state)?;
         let sources = state
             .knowledge()
             .edit_sources(&cycle_id, |s| s.add(Path::new(&path), kind, &protected))
@@ -446,8 +514,13 @@ pub async fn knowledge_update_source(
 
 #[tauri::command]
 pub async fn knowledge_preview(app: AppHandle, cycle_id: String) -> IpcResult<Preview> {
-    blocking(app, move |_, state| {
-        let sources = request_sources(state, &cycle_id)?;
+    blocking(app, move |app, state| {
+        let slot = state
+            .knowledge()
+            .previews()
+            .begin(&cycle_id)
+            .ok_or_else(|| IpcError::new("busy", "a preview is already running"))?;
+        let sources = request_sources(app, state, &cycle_id)?;
         if sources.is_empty() {
             return Ok(Preview::default());
         }
@@ -457,11 +530,19 @@ pub async fn knowledge_preview(app: AppHandle, cycle_id: String) -> IpcResult<Pr
             .map_err(source_failure)?;
         let request = json!({ "kb_dir": dir, "sources": sources });
         let mut preview = None;
-        run_reading(state, &cycle_id, KbOp::Preview, &request, |kind, data| {
-            if kind == "preview" {
-                preview = Some(parse::<Preview>(data));
-            }
-        })?;
+        run_reading(
+            state,
+            &cycle_id,
+            KbOp::Preview,
+            &request,
+            || state.recorder.is_recording(),
+            |kind, data| {
+                if kind == "preview" {
+                    preview = Some(parse::<Preview>(data));
+                }
+            },
+        )?;
+        drop(slot);
         preview.unwrap_or_else(|| Err(kb_failure("internal")))
     })
     .await
@@ -472,7 +553,7 @@ pub async fn knowledge_preview(app: AppHandle, cycle_id: String) -> IpcResult<Pr
 pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult<()> {
     blocking(app, move |app, state| {
         project_exists(state, &cycle_id)?;
-        let cfg = state.processing().worker_config();
+        let cfg = scan_config(state.processing().worker_config());
         if let Some(block) = blocked(app, &cfg.env_dir) {
             return Err(kb_failure(block.code()));
         }
@@ -482,7 +563,7 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
             .scans()
             .begin(&cycle_id)
             .ok_or_else(|| IpcError::new("busy", "a scan is already running"))?;
-        let sources = request_sources(state, &cycle_id)?;
+        let sources = request_sources(app, state, &cycle_id)?;
         if sources.is_empty() {
             return Err(IpcError::new("invalid", "add a folder or a file first"));
         }
@@ -547,13 +628,20 @@ pub async fn knowledge_skipped_files(
         }
         let mut files = Vec::new();
         let request = json!({ "kb_dir": dir });
-        run_reading(state, &cycle_id, KbOp::Status, &request, |kind, data| {
-            if kind == "skipped" {
-                if let Ok(batch) = parse::<Batch>(data) {
-                    files.extend(batch.files);
+        run_reading(
+            state,
+            &cycle_id,
+            KbOp::Status,
+            &request,
+            || false,
+            |kind, data| {
+                if kind == "skipped" {
+                    if let Ok(batch) = parse::<Batch>(data) {
+                        files.extend(batch.files);
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         Ok(files)
     })
     .await
@@ -631,6 +719,34 @@ mod tests {
         ];
         assert_eq!(block_of(false, &idle, false), None);
         assert_eq!(block_of(false, &idle, true), Some(Block::EnvironmentUpdate));
+    }
+
+    #[test]
+    fn a_preview_makes_way_for_a_removal_and_a_recording() {
+        assert_eq!(reader_block(true, true, true), Some(Block::Removal));
+        assert_eq!(reader_block(false, true, true), Some(Block::Recording));
+        assert_eq!(
+            reader_block(false, false, true),
+            Some(Block::EnvironmentUpdate)
+        );
+        assert_eq!(reader_block(false, false, false), None);
+    }
+
+    #[test]
+    fn earlier_and_default_recordings_stay_out_and_unread_settings_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        let path = |p: &str| Ok(PathBuf::from(p));
+        recordings_folders(&kb, path("first"), path("default")).unwrap();
+        let all = recordings_folders(&kb, path("second"), path("default")).unwrap();
+        assert_eq!(all, ["first", "default", "second"].map(PathBuf::from));
+        let unread = Err(IpcError::new("internal", "settings lock poisoned"));
+        assert!(recordings_folders(&kb, unread, path("default")).is_err());
+    }
+
+    #[test]
+    fn a_scan_may_take_longer_than_a_processing_step() {
+        const { assert!(SCAN_TIMEOUT.as_secs() > 6 * 3600) };
     }
 
     fn scan(

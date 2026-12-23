@@ -32,6 +32,8 @@ pub enum Block {
     Recording,
     Processing,
     EnvironmentUpdate,
+    /// The knowledge base is being deleted.
+    Removal,
 }
 
 impl Block {
@@ -40,6 +42,7 @@ impl Block {
         match self {
             Self::Recording | Self::Processing => "gpu_busy",
             Self::EnvironmentUpdate => "environment_not_ready",
+            Self::Removal => "no_knowledge_base",
         }
     }
 }
@@ -61,7 +64,12 @@ impl Shared {
     }
 }
 
-/// The running scans.
+/// Project folders differ only by case on Windows, so their keys must not.
+pub(crate) fn key(cycle_id: &str) -> String {
+    cycle_id.to_ascii_lowercase()
+}
+
+/// The running scans (and, in a second registry, the previews): one per project.
 #[derive(Default)]
 pub struct Scans(Arc<Shared>);
 
@@ -101,7 +109,7 @@ impl Scans {
     fn claim(&self, running: &mut HashMap<String, Running>, cycle_id: &str) -> Slot {
         let cancel = Arc::new(AtomicBool::new(false));
         running.insert(
-            cycle_id.to_string(),
+            key(cycle_id),
             Running {
                 cancel: cancel.clone(),
                 progress: None,
@@ -109,7 +117,7 @@ impl Scans {
         );
         Slot {
             shared: self.0.clone(),
-            cycle_id: cycle_id.to_string(),
+            cycle_id: key(cycle_id),
             cancel,
         }
     }
@@ -117,7 +125,7 @@ impl Scans {
     /// `None` while the project already has a scan.
     pub fn begin(&self, cycle_id: &str) -> Option<Slot> {
         let mut running = self.0.running();
-        if running.contains_key(cycle_id) {
+        if running.contains_key(&key(cycle_id)) {
             return None;
         }
         Some(self.claim(&mut running, cycle_id))
@@ -127,7 +135,7 @@ impl Scans {
     /// for as long as the slot is held.
     pub fn stop_and_claim(&self, cycle_id: &str) -> Slot {
         let mut running = self.0.running();
-        while let Some(r) = running.get(cycle_id) {
+        while let Some(r) = running.get(&key(cycle_id)) {
             r.cancel.store(true, Ordering::SeqCst);
             running = self
                 .0
@@ -139,13 +147,16 @@ impl Scans {
     }
 
     pub fn cancel(&self, cycle_id: &str) {
-        if let Some(r) = self.0.running().get(cycle_id) {
+        if let Some(r) = self.0.running().get(&key(cycle_id)) {
             r.cancel.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn progress(&self, cycle_id: &str) -> Option<Progress> {
-        self.0.running().get(cycle_id).and_then(|r| r.progress)
+        self.0
+            .running()
+            .get(&key(cycle_id))
+            .and_then(|r| r.progress)
     }
 }
 
@@ -191,6 +202,7 @@ mod tests {
         let scans = Scans::default();
         let slot = scans.begin("a").unwrap();
         assert!(scans.begin("a").is_none());
+        assert!(scans.begin("A").is_none());
         assert!(scans.begin("b").is_some());
         assert_eq!(scans.progress("a"), None);
         let progress = Progress {

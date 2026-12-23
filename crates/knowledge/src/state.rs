@@ -4,20 +4,40 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use crate::paths;
-use crate::runner::Scans;
+use crate::runner::{key, Scans};
 use crate::sources::{SourceError, Sources};
+
+/// What the processes that open one index share with its removal.
+#[derive(Debug, Default)]
+pub struct Project {
+    files: RwLock<()>,
+    removing: AtomicBool,
+}
+
+impl Project {
+    /// Held by a process while it works with the index.
+    pub fn read(&self) -> RwLockReadGuard<'_, ()> {
+        self.files.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Set while the removal waits: a process holding [`Project::read`] has to stop.
+    pub fn removing(&self) -> bool {
+        self.removing.load(Ordering::SeqCst)
+    }
+}
 
 #[derive(Debug)]
 pub struct Knowledge {
     root: PathBuf,
     scans: Scans,
+    previews: Scans,
     /// One change of a source list at a time.
     edits: Mutex<()>,
-    /// Read by every process that opens an index, written by its removal.
-    projects: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    projects: Mutex<HashMap<String, Arc<Project>>>,
 }
 
 impl Knowledge {
@@ -26,6 +46,7 @@ impl Knowledge {
         Self {
             root: local_data_dir.join(paths::ROOT_DIR),
             scans: Scans::default(),
+            previews: Scans::default(),
             edits: Mutex::default(),
             projects: Mutex::default(),
         }
@@ -39,19 +60,48 @@ impl Knowledge {
         &self.scans
     }
 
+    pub fn previews(&self) -> &Scans {
+        &self.previews
+    }
+
     pub fn project_dir(&self, cycle_id: &str) -> Result<PathBuf, SourceError> {
         paths::project_dir(&self.root, cycle_id)
             .ok_or(SourceError::Invalid("this is not a project"))
     }
 
-    /// Held for reading while a process works with the index of the project.
-    pub fn project_lock(&self, cycle_id: &str) -> Arc<RwLock<()>> {
+    pub fn project(&self, cycle_id: &str) -> Arc<Project> {
         self.projects
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(cycle_id.to_string())
+            .entry(key(cycle_id))
             .or_default()
             .clone()
+    }
+
+    /// Adds `current` to the recordings folders used so far and returns all of them, so that
+    /// old recordings stay out of every knowledge base after the folder has been changed.
+    pub fn remember_recordings(&self, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
+        let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = self.root.join(paths::RECORDINGS_FILE);
+        let mut known: Vec<PathBuf> = match fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text).map_err(|_| SourceError::Corrupt)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let before = known.len();
+        for folder in current {
+            if !known.contains(folder) {
+                known.push(folder.clone());
+            }
+        }
+        if known.len() != before {
+            fs::create_dir_all(&self.root)?;
+            let text = serde_json::to_vec(&known).map_err(|_| SourceError::Corrupt)?;
+            let temporary = file.with_extension("tmp");
+            fs::write(&temporary, text)?;
+            fs::rename(&temporary, &file)?;
+        }
+        Ok(known)
     }
 
     pub fn sources(&self, cycle_id: &str) -> Result<Sources, SourceError> {
@@ -81,8 +131,14 @@ impl Knowledge {
     pub fn delete(&self, cycle_id: &str) -> Result<(), SourceError> {
         let dir = self.project_dir(cycle_id)?;
         let _slot = self.scans.stop_and_claim(cycle_id);
-        let lock = self.project_lock(cycle_id);
-        let _write = lock.write().unwrap_or_else(PoisonError::into_inner);
+        let project = self.project(cycle_id);
+        project.removing.store(true, Ordering::SeqCst);
+        let _write = project
+            .files
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Those that waited for the lock find nothing left to open.
+        project.removing.store(false, Ordering::SeqCst);
         let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
         if fs::symlink_metadata(&self.root).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(SourceError::Invalid(
@@ -167,6 +223,43 @@ mod tests {
         assert!(fs::symlink_metadata(kb.root().join("linked")).is_err());
         assert!(kb.root().join("b").join(paths::INDEX_FILE).is_file());
         assert!(originals.join("report.txt").is_file());
+    }
+
+    #[test]
+    fn deleting_tells_a_reader_to_stop_instead_of_waiting_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        let project = kb.project("Nomad");
+        assert!(Arc::ptr_eq(&project, &kb.project("nomad")));
+        let reading = project.read();
+        std::thread::scope(|scope| {
+            let delete = scope.spawn(|| kb.delete("nomad"));
+            let started = std::time::Instant::now();
+            while !project.removing() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(reading);
+            delete.join().unwrap().unwrap();
+        });
+        assert!(!project.removing());
+    }
+
+    #[test]
+    fn earlier_recordings_folders_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        let (old, new) = (PathBuf::from("old"), PathBuf::from("new"));
+        kb.remember_recordings(std::slice::from_ref(&old)).unwrap();
+        let again = Knowledge::new(dir.path());
+        assert_eq!(
+            again
+                .remember_recordings(std::slice::from_ref(&new))
+                .unwrap(),
+            [old, new]
+        );
+        fs::write(kb.root().join(paths::RECORDINGS_FILE), "{").unwrap();
+        assert_eq!(kb.remember_recordings(&[]), Err(SourceError::Corrupt));
     }
 
     #[test]

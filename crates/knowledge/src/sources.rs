@@ -49,6 +49,11 @@ pub struct Source {
 pub enum SourceError {
     /// The path or the exclusion is not acceptable; the text says why.
     Invalid(&'static str),
+    /// A stored source that a worker must not be given any more.
+    Unusable {
+        id: String,
+        why: &'static str,
+    },
     Duplicate,
     NotFound,
     /// `sources.json` was written by a newer application.
@@ -67,6 +72,7 @@ impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(why) => f.write_str(why),
+            Self::Unusable { id, why } => write!(f, "source {id} cannot be used any more: {why}"),
             Self::Duplicate => f.write_str("this source is already added"),
             Self::NotFound => f.write_str("no such source"),
             Self::Newer => f.write_str("the source list was written by a newer version"),
@@ -323,10 +329,17 @@ impl Sources {
             let path = PathBuf::from(&source.path);
             // A disconnected drive fails in more ways than "not found".
             if fs::symlink_metadata(&path).is_ok() {
-                let real = check_path(&path, source.kind, protected)?;
+                let unusable = |why| SourceError::Unusable {
+                    id: source.id.clone(),
+                    why,
+                };
+                let real = check_path(&path, source.kind, protected).map_err(|e| match e {
+                    SourceError::Invalid(why) => unusable(why),
+                    other => other,
+                })?;
                 if parts(&real) != parts(&path) {
-                    return Err(SourceError::Invalid(
-                        "a source now leads elsewhere; remove it and add it again",
+                    return Err(unusable(
+                        "it now leads elsewhere; remove it and add it again",
                     ));
                 }
             }
@@ -338,8 +351,9 @@ impl Sources {
                         .skip(parts(&path).len())
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
                         .collect();
-                    if !relative.is_empty() {
-                        source.exclude.push(relative.join("/"));
+                    let relative = relative.join("/");
+                    if !relative.is_empty() && !source.exclude.contains(&relative) {
+                        source.exclude.push(relative);
                     }
                 }
             }
@@ -505,6 +519,10 @@ mod tests {
         // Not reachable: it stays in the request, so its index is kept.
         assert_eq!(list.for_request(&none).unwrap().len(), 1);
         link_dir(&other, &docs);
-        assert!(list.for_request(&none).is_err());
+        let id = list.sources[0].id.clone();
+        assert!(matches!(
+            list.for_request(&none),
+            Err(SourceError::Unusable { id: failed, .. }) if failed == id
+        ));
     }
 }
