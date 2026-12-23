@@ -1036,13 +1036,15 @@ export function decisionLabel(p: StatusProposal): string {
 export type StatusSendState = "unsent" | "sending" | "sent" | null;
 
 /**
- * `statusesChanged` (from the update preview) says what differs from what was sent; the outbox
- * says whether anything was sent at all.
+ * `statusesChanged` (from the update preview) lists what an update would send. A decision that
+ * is not listed counts as sent only when the outbox (issues) or the project's topics agree with
+ * it: a change can also be left out because it cannot be sent.
  */
 export function statusSendState(
   p: StatusProposal,
   statusesChanged: string[],
   ops: OutboxOp[],
+  topics: Topic[],
 ): StatusSendState {
   if (statusesChanged.includes(p.id)) return "unsent";
   if (targetKind(p.target) === "issue") {
@@ -1056,13 +1058,20 @@ export function statusSendState(
       )
       .sort((a, b) => b.id - a.id)[0];
     if (!newest || newest.state === "failed") return null;
+    // The label says which way the operation goes ("Close issue #12", "Reopen issue #12").
+    const applied = newest.label.startsWith("Reopen") === (p.status === "open");
+    if (applied !== (p.decision === "approved")) return null;
     return newest.state === "done" ? "sent" : "sending";
   }
   // A topic change has no operation of its own: it travels with a commit.
   const commits = ops.filter((o) => o.opKey === "commit" || o.opKey.startsWith("report-update:"));
-  const done = commits.some((o) => o.opKey === "commit" && o.state === "done");
-  if (p.decision !== "approved" || !done) return null;
-  return commits.some((o) => o.state === "queued" || o.state === "running") ? "sending" : "sent";
+  const pushed = commits.some(
+    (o) => o.opKey === "commit" && o.state === "done" && o.result?.pushed !== false,
+  );
+  if (p.decision !== "approved" || !pushed) return null;
+  if (commits.some((o) => o.state === "queued" || o.state === "running")) return "sending";
+  const wanted = p.status === "done" ? "closed" : "open";
+  return topics.some((t) => t.id === p.target && t.status === wanted) ? "sent" : null;
 }
 
 /** Targets a status change may still be added for: not already in the list, open ones only. */

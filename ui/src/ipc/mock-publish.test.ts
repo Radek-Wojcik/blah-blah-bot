@@ -1611,4 +1611,63 @@ describe("status changes after publication", () => {
     await send(b);
     expect(status()).toBe("open");
   });
+
+  it("sends a status change added after a Discord-only publication", async () => {
+    const b = fresh();
+    await b.setTargetSecret("cred:discord/nomad", WEBHOOK);
+    await b.setGithubToken(TOKEN);
+    await b.confirmPublicRepo("NOMAD");
+    await b.publishMeeting("m5", ["discord"]);
+    await settled(b);
+    const added = await b.addStatusProposal("m5", "#10", "done", "Finished");
+    await b.setStatusDecision("m5", added.draft.statusProposals!.at(-1)!.id, "approved");
+    await b.setStatusDecision("m5", "s3", "approved");
+    await b.publishMeeting("m5", ["github"]);
+    const state = await settled(b);
+    expect(state.ops.map((o) => o.opKey)).toContain("status:s4");
+    expect(
+      hooks()
+        .remoteTopics()
+        .find((t) => t.id === "t-1")?.status,
+    ).toBe("closed");
+  });
+
+  it("takes a withdrawn topic change out of a queued update", async () => {
+    const b = await published();
+    hooks().setOffline(true);
+    await b.setStatusDecision("m5", "s3", "approved");
+    await b.publishMeetingUpdate("m5");
+    await until(
+      () => b.outboxState(),
+      (s) => s.ops.every((o) => o.state !== "running"),
+    );
+    await b.setStatusDecision("m5", "s3", "proposed");
+    expect((await preview(b)).diff.statusesChanged).toEqual([]);
+    hooks().setOffline(false);
+    await settled(b);
+    expect(
+      hooks()
+        .remoteTopics()
+        .find((t) => t.id === "t-1")?.status,
+    ).toBe("open");
+  });
+
+  it("does not reopen a topic that was closed before the meeting", async () => {
+    const b = await published();
+    const t2 = () =>
+      hooks()
+        .remoteTopics()
+        .find((t) => t.id === "t-2")!;
+    const before = t2();
+    expect(before.status).toBe("closed");
+    const added = await b.addStatusProposal("m5", "t-2", "done");
+    const id = added.draft.statusProposals!.at(-1)!.id;
+    await b.setStatusDecision("m5", id, "approved");
+    await send(b);
+    expect(t2()).toEqual(before);
+    await b.setStatusDecision("m5", id, "rejected");
+    const update = await preview(b);
+    expect(update.diff.statusesChanged).toEqual([]);
+    expect(update.notes).toContain("topic t-2: it was already closed before this meeting");
+  });
 });

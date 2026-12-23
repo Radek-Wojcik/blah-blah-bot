@@ -427,6 +427,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
   const snapshots = new Map<string, Snapshot>();
   const updateSnapshots = new Map<string, Snapshot>();
   const offlineGroups = new Set<OfflineGroup>();
+  /** `<meeting>:<proposal>` of topic changes that found the topic in the wanted state. */
+  const topicUnchanged = new Set<string>();
   let nextId = 1;
   let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -555,11 +557,24 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
   drafts.onStatusDecision((meetingId, proposalId, decision) => {
     for (const o of opsOfMeeting(meetingId)) {
       const p = payloads.get(o.id);
-      if (p?.kind !== "status" || p.proposalId !== proposalId) continue;
-      const stale =
-        o.state === "queued" || (o.state === "failed" && o.opKey.startsWith("status-update:"));
-      if (stale && !p.reverse !== (decision === "approved"))
-        settle(o, { state: "cancelled", nextAttemptUnixMs: null });
+      const approved = decision === "approved";
+      if (p?.kind === "status" && p.proposalId === proposalId) {
+        const stale =
+          o.state === "queued" || (o.state === "failed" && o.opKey.startsWith("status-update:"));
+        if (stale && !p.reverse !== approved)
+          settle(o, { state: "cancelled", nextAttemptUnixMs: null });
+      } else if (p?.kind === "report-update" && (o.state === "queued" || o.state === "failed")) {
+        // A waiting commit loses the topic change the decision no longer asks for.
+        const topics = p.topics?.filter(
+          (t) => t.proposalId !== proposalId || !t.reverse === approved,
+        );
+        payloads.set(o.id, { ...p, topics });
+      } else if (p?.kind === "commit" && o.state === "queued" && o.attempts === 0 && !approved) {
+        const frozen = snapshots
+          .get(meetingId)
+          ?.draft.statusProposals?.find((s) => s.id === proposalId && !s.target.startsWith("#"));
+        if (frozen) frozen.decision = "proposed";
+      }
     }
   });
 
@@ -614,6 +629,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     const base = `${path}/${snap.cycleId}/${snap.draft.date}`;
     let folder = base;
     for (let n = 2; taken.has(folder); n += 1) folder = `${base}-${n}`;
+    for (const p of snap.draft.statusProposals ?? []) {
+      const wanted = p.status === "done" ? "closed" : "open";
+      if (
+        p.decision === "approved" &&
+        cycles.topics(snap.cycleId).some((t) => t.id === p.target && t.status === wanted)
+      )
+        topicUnchanged.add(`${op.meetingId}:${p.id}`);
+    }
     const merge = mergeTopics(snap);
     cycles.setTopics(snap.cycleId, merge.topics);
     const pushed = repo.remote !== null;
@@ -652,7 +675,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     for (const p of draft.statusProposals ?? []) {
       if (p.decision !== "approved" || p.target.startsWith("#")) continue;
       const base = local.find((t) => t.id === p.target);
-      if (!base) continue;
+      // A topic already in that state keeps who closed it.
+      if (!base || base.status === (p.status === "done" ? "closed" : "open")) continue;
       const rest: Topic = { ...base };
       delete rest.closedIn;
       ours.set(p.target, {
@@ -1287,6 +1311,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         const change = p.topics!.find((c) => c.target === t.id);
         if (!change) return t;
         const open = change.reverse === (change.status === "done");
+        if (!change.reverse) {
+          const key = `${op.meetingId}:${change.proposalId}`;
+          if ((t.status === "open") === open) {
+            topicUnchanged.add(key);
+            return t;
+          }
+          topicUnchanged.delete(key);
+        }
         // A topic is reopened only when this meeting is still the one that closed it.
         if (open && change.reverse && t.closedIn !== published) return t;
         const rest: Topic = { ...t };
@@ -1297,6 +1329,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       });
       cycles.setTopics(snap.cycleId, topics);
       world.remoteTopics = structuredClone(topics);
+      deps.onCyclesChanged?.();
     }
     const pushed = cycles.repoOf(snap.cycleId).remote !== null;
     return {
@@ -1807,10 +1840,16 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         // Topics travel with the commit of the publication, frozen at Publish.
         for (const s of snapshots.get(meetingId)?.draft.statusProposals ?? [])
           if (s.decision === "approved" && !s.target.startsWith("#"))
-            sent.set(s.id, { applied: true, changed: true });
+            sent.set(s.id, {
+              applied: true,
+              changed: !topicUnchanged.has(`${meetingId}:${s.id}`),
+            });
       } else if (p?.kind === "report-update") {
         for (const t of p.topics ?? [])
-          sent.set(t.proposalId, { applied: !t.reverse, changed: true });
+          sent.set(t.proposalId, {
+            applied: !t.reverse,
+            changed: !topicUnchanged.has(`${meetingId}:${t.proposalId}`),
+          });
       } else if (p?.kind === "status") {
         const id = STATUS_KEY.exec(o.opKey)![1];
         sent.set(id, { applied: !p.reverse, changed: o.result?.changed !== false });
@@ -2961,6 +3000,11 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       });
     }
     const snap = snapshots.get(meetingId)!;
+    // Until a commit is queued, decisions made since an earlier Publish (Discord only) count.
+    if (
+      !opsOfMeeting(meetingId).some((o) => o.kind === "commit_meeting" && o.state !== "cancelled")
+    )
+      snap.draft.statusProposals = structuredClone(view.draft.statusProposals);
     let queued = 0;
     const count = (r: { created: boolean }) => void (r.created && (queued += 1));
     let commitId: number | null =
@@ -3000,7 +3044,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         ),
       );
     }
-    const proposals = snap.draft.statusProposals ?? [];
+    const proposals = view.draft.statusProposals ?? [];
     for (const s of preview.summary.statuses) {
       const p = proposals.find((x) => x.id === s.proposalId)!;
       const number = Number(s.target.slice(1));

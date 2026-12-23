@@ -88,7 +88,7 @@ export function StatusProposals(props: {
               proposal={p}
               sendState={
                 published && statusesChanged
-                  ? statusSendState(p, statusesChanged, props.ops ?? [])
+                  ? statusSendState(p, statusesChanged, props.ops ?? [], topics)
                   : null
               }
             />

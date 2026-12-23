@@ -1351,15 +1351,36 @@ describe("descriptions and confidence", () => {
   });
 });
 
-describe("statusSendState of a topic", () => {
-  const topic = { id: "s3", target: "t-1", decision: "approved" } as StatusProposal;
-  const op = (opKey: string, state: OutboxOp["state"]) => ({ opKey, state }) as OutboxOp;
+describe("statusSendState", () => {
+  const proposal = (target: string, decision: StatusProposal["decision"]) =>
+    ({ id: "s1", target, status: "done", decision }) as StatusProposal;
+  const op = (opKey: string, state: OutboxOp["state"], more: Partial<OutboxOp> = {}) =>
+    ({ id: 1, opKey, state, result: null, ...more }) as OutboxOp;
   const commit = op("commit", "done");
+  const topics = (status: Topic["status"]) => [{ id: "t-1", status }] as Topic[];
 
-  it("follows the commit that carries it", () => {
-    expect(statusSendState(topic, ["s3"], [commit])).toBe("unsent");
-    expect(statusSendState(topic, [], [])).toBeNull();
-    expect(statusSendState(topic, [], [commit, op("report-update:1", "queued")])).toBe("sending");
-    expect(statusSendState(topic, [], [commit, op("report-update:1", "done")])).toBe("sent");
+  it("follows the commit and the topic for a topic change", () => {
+    const p = proposal("t-1", "approved");
+    const update = (state: OutboxOp["state"]) => [commit, op("report-update:1", state)];
+    expect(statusSendState(p, ["s1"], [commit], topics("open"))).toBe("unsent");
+    expect(statusSendState(p, [], [], topics("closed"))).toBeNull();
+    expect(statusSendState(p, [], update("queued"), topics("open"))).toBe("sending");
+    expect(statusSendState(p, [], update("done"), topics("closed"))).toBe("sent");
+    // Left out of the update (GitHub switched off): the topic is still open.
+    expect(statusSendState(p, [], [commit], topics("open"))).toBeNull();
+    const local = op("commit", "done", { result: { pushed: false } as OutboxOp["result"] });
+    expect(statusSendState(p, [], [local], topics("closed"))).toBeNull();
+  });
+
+  it("does not call a withdrawal sent when the last operation applied the change", () => {
+    const close = op("status-update:1:s1", "done", {
+      kind: "set_issue_state",
+      label: "Close issue #12",
+    });
+    expect(statusSendState(proposal("#12", "approved"), [], [close], [])).toBe("sent");
+    expect(statusSendState(proposal("#12", "rejected"), [], [close], [])).toBeNull();
+    const reopen = { ...close, id: 2, label: "Reopen issue #12" };
+    expect(statusSendState(proposal("#12", "rejected"), [], [close, reopen], [])).toBe("sent");
+    expect(statusSendState(proposal("#12", "approved"), [], [close, reopen], [])).toBeNull();
   });
 });
