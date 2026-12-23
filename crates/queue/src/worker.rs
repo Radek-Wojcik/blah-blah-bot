@@ -144,6 +144,13 @@ pub enum WorkerEvent {
     Done {
         step: String,
     },
+    /// A duration or a resource reading of a step, for the application log. `name` is a
+    /// fixed identifier of the worker, never meeting content.
+    Metric {
+        step: String,
+        name: String,
+        value: f64,
+    },
     Error {
         step: String,
         message: String,
@@ -636,6 +643,9 @@ fn run_process_watched(
                 if let Some(ev) = parse_event(&line) {
                     if let WorkerEvent::Error { message, .. } = &ev {
                         reported_error = Some(message.clone());
+                    }
+                    if let WorkerEvent::Metric { step, name, value } = &ev {
+                        tracing::info!(step, name, value, "worker metric");
                     }
                     on_event(&ev);
                 }
@@ -1903,6 +1913,19 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.message, "environment_not_ready");
+    }
+
+    #[test]
+    fn metric_events_are_part_of_the_protocol() {
+        let line = r#"{"event":"metric","step":"diarize","name":"embeddings_s","value":12.5}"#;
+        assert_eq!(
+            parse_event(line),
+            Some(WorkerEvent::Metric {
+                step: "diarize".into(),
+                name: "embeddings_s".into(),
+                value: 12.5,
+            })
+        );
     }
 
     #[test]
