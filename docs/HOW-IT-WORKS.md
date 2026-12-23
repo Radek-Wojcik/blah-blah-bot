@@ -23,7 +23,7 @@ Each processing job runs up to nine resumable stages in order (`crates/queue/src
 |---|---|---|
 | `asr` | Yes | Transcribe each audio track with word timestamps (`faster-whisper-large-v3-turbo`) |
 | `diarize` | Yes | Separate speakers on tracks that mix multiple voices (`pyannote/speaker-diarization-community-1`) |
-| `merge` | No | Combine tracks and speaker segments into one timeline |
+| `merge` | No | Combine tracks and speaker segments into one timeline and apply offline glossary term correction when the project has a glossary (`work/term_corrections.json`; `BBB_TERM_CORRECT=off` disables it) |
 | `speaker_id` | No | Match detected voice embeddings against local voice profiles |
 | `clips` | No | Cut short sample clips of detected voices for manual naming or confirmation |
 | `vision` | Yes | Describe captured or slide-detected screenshots in transcript context (`Qwen3-VL-8B`, optional) |
