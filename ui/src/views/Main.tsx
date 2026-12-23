@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
+import { BackButton } from "../components/BackButton";
 import { type StepId } from "../first-run";
 import { formatDuration } from "../format";
 import { useQueue, useRecordingState } from "../hooks";
@@ -281,6 +282,14 @@ export function Main() {
     (cycleId: string) => navigate({ page: "project", meetingId: null, cycleId }),
     [navigate],
   );
+  const openKnowledge = useCallback(
+    (cycleId: string) => navigate({ page: "knowledge", meetingId: null, cycleId }),
+    [navigate],
+  );
+  const openAsk = useCallback(
+    (cycleId: string) => navigate({ page: "ask", meetingId: null, cycleId }),
+    [navigate],
+  );
   const openMeetingFromProjects = useCallback(
     (meetingId: string) =>
       navigate({
@@ -416,9 +425,16 @@ export function Main() {
               cycleId={route.cycleId}
               onBack={openProjectsPage}
               onOpenMeeting={openMeetingFromProject}
+              onOpenKnowledge={openKnowledge}
+              onOpenAsk={openAsk}
               onContinueMeeting={continueMeeting}
               onOpenSetup={openSetup}
             />
+          )}
+          {(page === "knowledge" || page === "ask") && route.cycleId && (
+            <div>
+              <BackButton label="Back to project" onClick={() => openProject(route.cycleId!)} />
+            </div>
           )}
           {page === "knowledge" && route.cycleId && (
             <KnowledgeView key={route.cycleId} cycleId={route.cycleId} />

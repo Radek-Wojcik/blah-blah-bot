@@ -129,6 +129,8 @@ pub async fn delete_project(
     .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
+/// The knowledge base of the project goes first, see [`cycles::delete_with_knowledge`].
+///
 /// Lock order of the application is store, then settings (the publishing code takes them in
 /// that order), and the recorder's own lock before the store. So: the recorder is asked first,
 /// with nothing locked; then, in ONE store critical section, the project must be idle, the
@@ -144,18 +146,41 @@ fn delete_project_blocking(
     let root = state.recordings_root()?;
     let data_dir = state.data_dir().to_path_buf();
     let active_meeting_id = state.recorder.meeting_id();
-    let (folder, finished) = state.with_store_ipc(|store| {
-        // Meetings being recorded, jobs and outbox operations are read from the locked store.
+    // Meetings being recorded, jobs and outbox operations are read from the locked store.
+    let idle = |store: &store::Store| {
         let recording_this_project =
             cycles::is_recording_project(store, active_meeting_id.as_deref(), cycle_id)?;
-        cycles::ensure_project_idle(store, cycle_id, recording_this_project)?;
-        let folder = state.update_settings(|s| {
-            cycles::plan_project_deletion(s, &data_dir, cycle_id, delete_folder)
-        })?;
-        let finished =
-            cycles::finish_project_deletion(store, Some(root.as_path()), cycle_id, delete_meetings);
-        Ok((folder, finished))
-    })?;
+        cycles::ensure_project_idle(store, cycle_id, recording_this_project)
+    };
+    let ((folder, finished), knowledge_gone) = cycles::delete_with_knowledge(
+        state.knowledge(),
+        cycle_id,
+        || {
+            state.with_store_ipc(|store| {
+                idle(store)?;
+                // On a copy: only whether the deletion would be refused.
+                let mut settings = state.settings()?;
+                cycles::plan_project_deletion(&mut settings, &data_dir, cycle_id, delete_folder)
+                    .map(|_| ())
+            })
+        },
+        || {
+            state.with_store_ipc(|store| {
+                // Again: something may have started since the check.
+                idle(store)?;
+                let folder = state.update_settings(|s| {
+                    cycles::plan_project_deletion(s, &data_dir, cycle_id, delete_folder)
+                })?;
+                let finished = cycles::finish_project_deletion(
+                    store,
+                    Some(root.as_path()),
+                    cycle_id,
+                    delete_meetings,
+                );
+                Ok((folder, finished))
+            })
+        },
+    )?;
     changed(app);
     crate::commands::emit_meetings_changed(app);
     finished.map_err(|e| {
@@ -180,7 +205,7 @@ fn delete_project_blocking(
             )
         })?;
     }
-    Ok(())
+    knowledge_gone
 }
 
 #[tauri::command]

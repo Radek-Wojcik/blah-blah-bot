@@ -72,7 +72,8 @@ export function DeleteProjectSection({
         <div className="form" aria-label="Confirm project deletion">
           <p className="section-hint">
             This removes <strong>{expectedName}</strong> from the app database and project list. Any
-            GitHub repository stays untouched.
+            GitHub repository stays untouched. Its knowledge base (index, summary and list of
+            sources) is deleted permanently; the files you added as sources are not touched.
           </p>
           <label className="check">
             <input
