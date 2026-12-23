@@ -90,7 +90,7 @@ First-run downloads of `llama-server` (`llama.cpp` `b12774` + CUDA 12.4 `cudart`
 | Message | What to do |
 |---|---|
 | "The processing environment has to be updated first." / "Environment not ready" | The environment is still the one of the previous version. With a network connection, press the update button in the setup or process a meeting, then try again. |
-| "The graphics card is busy..." / "Graphics card busy" | A recording or a processing job has priority. Try again when it has finished. |
+| "The graphics card is busy..." / "Graphics card busy" | A recording or a processing job has priority. Ask still shows the passages found; try again for an answer when it has finished. |
 | "The knowledge base is busy..." | A scan is writing the index. Try again in a moment. |
 | "A model is not downloaded..." / "Model missing" | Download the search model on the Knowledge screen, and check the report model in **Settings > AI Models**. |
 | "The knowledge base needs a language model that runs on this computer." / "Local model required" | The chosen model is in the cloud or on another machine. Use the managed server or an external server on `localhost`. |
@@ -100,7 +100,7 @@ First-run downloads of `llama-server` (`llama.cpp` `b12774` + CUDA 12.4 `cudart`
 
 **A file is not found by search.** Open **Skipped files** on the Knowledge screen for the reason. Scanned PDFs have no text to find (no OCR). A file changed after the last scan needs **Scan again**. A question in another language than the document is less likely to find it.
 
-**A removed or excluded file still shows up.** Press **Scan again**; changes to sources take effect with the next scan. **Delete knowledge base** removes everything at once.
+**A changed or deleted file still shows up.** Press **Scan again**; changes on disk reach the index with the next scan. Sources you remove and files you exclude are not quoted any more even before that. **Delete knowledge base** removes everything at once.
 
 **The summary is missing or old.** A scan writes it with the report model; if "The summary was not updated" appears, fix the reason shown and scan again.
 

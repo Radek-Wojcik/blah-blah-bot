@@ -172,15 +172,14 @@ Reviewed on 2026-12-23 by reading the code and its tests (`crates/knowledge`, `c
 | Text in logs, command lines and temporary files | The question and the folders are only in a request file, removed after the run and at start; failures are reported as one code; SQLite keeps temporary data in memory |
 | Instructions hidden in files | Passages are fenced as data, the model has no tools, answers are plain text (no HTML or links), and code, not the model, sets the trust mark |
 | Removed text staying in the index | Secure delete for the tables and the word index, and the write-ahead log is emptied after removals |
-| Deleting the wrong folder | Deletion works only on `knowledge/<project id>` with a validated id and does not follow links |
+| Deleting the wrong folder | Deletion works only on the project's own folder under `knowledge/`, named from a validated id (ids that differ only in case get separate folders), and does not follow links |
 
 Limits of these controls, accepted for 1.1:
 
 - The child process that reads files is not a security sandbox. A flaw in a parser library (PDFium, lxml) triggered by a crafted file would run with the user's rights. Index only files you would open.
 - The index and summary are stored unencrypted under the user's account.
 - The secret list is by name; a secret inside an ordinary document is indexed.
-- Removing or excluding a source takes effect with the next scan.
-- Project ids that differ only in case (possible across two connected repositories) share one knowledge folder.
+- A removed or excluded source is no longer quoted and the summary is removed, but its text stays in the index until the next scan.
 - Resistance to instructions hidden in files was tested with a stand-in model, not measured with the real one.
 
 The search model is pinned like the other models: `ibm-granite/granite-embedding-311m-multilingual-r2`, commit `44399559930365213510b1ee2eb15ded83374f0e`, an explicit file list, downloaded only from the Knowledge screen.

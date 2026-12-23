@@ -57,12 +57,12 @@ These targets are missed in the Stage 8 regression run ([stage8-regression.md](.
 - **The quality of the summary is not measured.** It may miss what matters or give weight to minor things. Every fact names its file; check what you rely on.
 - **The quality of answers is not measured on real projects.** The **From your project** mark means that numbers, dates, codes and names of the answer are in the cited passage, not that the passage says what the answer says about them. Ordinary words, and a name that only starts a sentence, are not checked.
 - Text in your files can try to steer the model. It is fenced off and the model has no tools, but a misleading file can still produce a misleading answer or summary.
-- Only meetings that were sent to a publishing target are included.
-- Removing a source or excluding a file takes effect with the next scan.
+- Only approved meetings are included: published ones, or in a project that publishes nowhere, those you approved.
+- A removed or excluded file is no longer quoted and the summary made with it is removed, but its text leaves the index only with the next scan. Files changed or deleted on disk are noticed by the next scan.
+- The summary reads README-like files most fully; other long files are sampled.
 - Reading very large folders and computing meaning takes hours on the processor. Speed and search quality on very large knowledge bases are not measured on real data. Tables in PDFs can be read wrongly.
 - At most 50,000 files per source and 2,000 pages per PDF.
 - The list of secret file names cannot be complete. The index holds the text of your files, unencrypted, under your Windows account.
-- Two connected repositories whose project ids differ only in upper and lower case share one knowledge base folder, and deleting one deletes it for both.
 
 ## Scale
 
