@@ -13,6 +13,7 @@ pub fn item(id: &str, item_type: ItemType, text: &str) -> Item {
         id: id.into(),
         item_type,
         text: text.into(),
+        details: None,
         assignee: None,
         assignees: Vec::new(),
         assign_everyone: false,
@@ -66,6 +67,8 @@ pub fn proposal(
         source: Some(source(true, 900_000)),
         decision,
         edited: false,
+        confidence: None,
+        auto_approved: false,
     }
 }
 

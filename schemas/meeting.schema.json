@@ -52,6 +52,7 @@
           "id": { "type": "string", "minLength": 1 },
           "type": { "enum": ["task", "decision", "topic", "note", "idea", "budget"] },
           "text": { "type": "string", "minLength": 1 },
+          "details": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "Description of a task; absent when there is none" },
           "assignee": { "type": ["string", "null"] },
           "assignees": {
             "type": "array",
@@ -123,6 +124,8 @@
             }
           },
           "decision": { "enum": ["proposed", "approved", "rejected"] },
+          "confidence": { "type": "integer", "minimum": 0, "maximum": 100, "description": "How sure the model is; absent when unknown" },
+          "auto_approved": { "type": "boolean", "description": "The approval came from the confidence rule, not from the user; absent when false" },
           "edited": { "type": "boolean" }
         }
       }

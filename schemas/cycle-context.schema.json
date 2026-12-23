@@ -86,6 +86,7 @@
           "meeting": { "type": "string", "description": "Date of the earlier meeting" },
           "type": { "enum": ["task", "decision", "topic", "note", "idea", "budget"] },
           "text": { "type": "string" },
+          "details": { "type": "string", "description": "Description of the task, clipped to 300 characters" },
           "assignee": { "type": ["string", "null"] },
           "assignee_name": { "type": ["string", "null"] },
           "due": { "type": ["string", "null"] },

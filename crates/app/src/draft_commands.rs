@@ -83,6 +83,7 @@ pub struct ItemDto {
     #[serde(rename = "type")]
     pub item_type: ItemType,
     pub text: String,
+    pub details: Option<String>,
     pub assignee: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignees: Vec<String>,
@@ -103,6 +104,7 @@ impl From<&Item> for ItemDto {
             id: i.id.clone(),
             item_type: i.item_type,
             text: i.text.clone(),
+            details: i.details.clone(),
             assignee: i.assignee.clone(),
             assignees: i
                 .effective_assignees()
@@ -154,6 +156,8 @@ pub struct StatusProposalDto {
     pub source: Option<SourceDto>,
     pub decision: Decision,
     pub edited: bool,
+    pub confidence: Option<u8>,
+    pub auto_approved: bool,
 }
 
 impl From<&StatusProposal> for StatusProposalDto {
@@ -167,6 +171,8 @@ impl From<&StatusProposal> for StatusProposalDto {
             source: p.source.as_ref().map(Into::into),
             decision: p.decision,
             edited: p.edited,
+            confidence: p.confidence,
+            auto_approved: p.auto_approved,
         }
     }
 }
@@ -253,13 +259,15 @@ where
     Ok(Some(Option::deserialize(d)?))
 }
 
-/// Changes of one item. A field that is absent stays as it is; `null` clears `assignee` or
-/// `due`.
+/// Changes of one item. A field that is absent stays as it is; `null` clears `details`,
+/// `assignee` or `due`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemPatchDto {
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub details: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub assignee: Option<Option<String>>,
     #[serde(default)]
@@ -1103,6 +1111,7 @@ pub fn update_item_with_participants(
 ) -> IpcResult<DraftView> {
     let patch = ItemPatch {
         text: patch.text,
+        details: patch.details,
         assignee: patch.assignee,
         assignees: patch.assignees,
         assign_everyone: patch.assign_everyone,
@@ -2055,8 +2064,9 @@ pub fn discard_new_draft(
 }
 
 /// Approves or rejects a status change of an open issue or topic, with the text to post
-/// (`None` keeps it, an empty text clears it). Nothing is written back before approval, and
-/// nothing approves one by itself.
+/// (`None` keeps it, an empty text clears it). Nothing is written back before approval and
+/// publishing; a confident change arrives pre-approved, and a click here makes the decision
+/// the user's.
 #[tauri::command]
 pub fn set_status_decision(
     app: AppHandle,
@@ -2211,6 +2221,42 @@ mod tests {
     use std::fs;
 
     const FIXTURE: &str = include_str!("../../../worker/tests/fixtures/meeting.valid.json");
+
+    #[test]
+    fn descriptions_and_confidence_cross_ipc() {
+        let mut d = Draft::from_json_str(FIXTURE).unwrap();
+        let item = serde_json::to_value(ItemDto::from(&d.items[0])).unwrap();
+        assert!(item["details"].is_null());
+        d.items[0].details = Some("Two pieces.".into());
+        let item = serde_json::to_value(ItemDto::from(&d.items[0])).unwrap();
+        assert_eq!(item["details"], "Two pieces.");
+
+        let mut proposal = StatusProposal {
+            id: "s1".into(),
+            target: "#12".into(),
+            status: ProposedStatus::Done,
+            reason: "done".into(),
+            comment: None,
+            source: None,
+            decision: Decision::Proposed,
+            edited: false,
+            confidence: None,
+            auto_approved: false,
+        };
+        let dto = serde_json::to_value(StatusProposalDto::from(&proposal)).unwrap();
+        assert!(dto["confidence"].is_null());
+        assert_eq!(dto["autoApproved"], false);
+        proposal.confidence = Some(94);
+        proposal.auto_approved = true;
+        let dto = serde_json::to_value(StatusProposalDto::from(&proposal)).unwrap();
+        assert_eq!(dto["confidence"], 94);
+        assert_eq!(dto["autoApproved"], true);
+
+        let patch: ItemPatchDto = serde_json::from_str(r#"{"details":null}"#).unwrap();
+        assert_eq!(patch.details, Some(None));
+        let patch: ItemPatchDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(patch.details, None);
+    }
 
     /// A lab whose cycle is TEAM (as in the fixture) with participant `alex` and a template.
     fn lab_with_draft() -> (Lab, std::path::PathBuf) {
@@ -3532,6 +3578,8 @@ mod tests {
                     }),
                     decision: Decision::Proposed,
                     edited: false,
+                    confidence: None,
+                    auto_approved: false,
                 });
                 Ok(())
             })
@@ -3661,6 +3709,8 @@ mod tests {
                     }),
                     decision: Decision::Proposed,
                     edited: false,
+                    confidence: None,
+                    auto_approved: false,
                 });
                 Ok(())
             })

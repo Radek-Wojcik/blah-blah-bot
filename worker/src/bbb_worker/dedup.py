@@ -8,7 +8,8 @@ extracted twice; items of one window are never merged with each other, not even 
 third item, because a window can legitimately contain two similar items.
 
 Items are the raw dictionaries of `windows.json`: `type`, `text`, `assignee`, `due`,
-`certainty`, `window` and `source` (`t_start_ms`, `t_end_ms`, `verified`, `match`).
+`certainty`, `window` and `source` (`t_start_ms`, `t_end_ms`, `verified`, `match`), and for
+tasks sometimes `details`.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ SIMILARITY = 0.8
 MAX_GAP_MS = 3 * 60_000
 # Containment only counts for a phrase of at least this many words ("fix it" is in many items).
 MIN_CONTAINED_WORDS = 3
+# Longest task description, in characters (`meeting` allows 2000, the user may write more).
+MAX_DETAILS_CHARS = 1200
 
 _RANK = {"stated": 2, "inferred": 1, "unknown": 0}
 
@@ -101,6 +104,24 @@ def _merge_field(winner: dict[str, Any], other: dict[str, Any], field: str) -> N
         )
 
 
+def clip_details(text: str) -> str:
+    text = text.strip()
+    if len(text) <= MAX_DETAILS_CHARS:
+        return text
+    return text[: MAX_DETAILS_CHARS - 1].rstrip() + "…"
+
+
+def _merge_details(winner: dict[str, Any], group: list[dict[str, Any]]) -> None:
+    """The distinct descriptions of the duplicates, in time order."""
+    parts: dict[str, str] = {}
+    for item in sorted(group, key=lambda it: it["source"]["t_start_ms"]):
+        text = (item.get("details") or "").strip()
+        if text:
+            parts.setdefault(normalize(text), text)
+    if parts:
+        winner["details"] = clip_details(" ".join(parts.values()))
+
+
 def merge_group(group: list[dict[str, Any]]) -> dict[str, Any]:
     """One item out of duplicates: the verified, more complete one wins and takes over what
     it lacks (assignee, due date) from the others."""
@@ -155,6 +176,7 @@ def merge_group(group: list[dict[str, Any]]) -> dict[str, Any]:
             winner["relates_to"] = other["relates_to"]
         if winner["section"] is None:
             winner["section"] = other["section"]
+    _merge_details(winner, group)
     return winner
 
 
@@ -259,6 +281,7 @@ def _combine_joint_tasks(group: list[dict[str, Any]]) -> dict[str, Any]:
             winner["relates_to"] = other["relates_to"]
         if winner["section"] is None:
             winner["section"] = other["section"]
+    _merge_details(winner, group)
     return winner
 
 

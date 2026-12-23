@@ -1,0 +1,44 @@
+[
+  {
+    "decision": "proposed",
+    "edited": false,
+    "auto_approved": false,
+    "touched": false
+  },
+  {
+    "decision": "proposed",
+    "edited": true,
+    "auto_approved": false,
+    "touched": true
+  },
+  {
+    "decision": "approved",
+    "edited": false,
+    "auto_approved": true,
+    "touched": false
+  },
+  {
+    "decision": "approved",
+    "edited": true,
+    "auto_approved": true,
+    "touched": true
+  },
+  {
+    "decision": "approved",
+    "edited": false,
+    "auto_approved": false,
+    "touched": true
+  },
+  {
+    "decision": "rejected",
+    "edited": false,
+    "auto_approved": false,
+    "touched": true
+  },
+  {
+    "decision": "rejected",
+    "edited": false,
+    "auto_approved": true,
+    "touched": true
+  }
+]
