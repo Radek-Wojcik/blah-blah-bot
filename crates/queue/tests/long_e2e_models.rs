@@ -393,6 +393,7 @@ fn a_long_synthetic_meeting_goes_through_the_whole_pipeline() {
                 env_dir: env_dir.clone(),
                 models_dir: None,
                 llama_server: Some(llama_for_runner.clone()),
+                llama_draft: None,
                 hf_token: None,
                 // One stage over ten hours of audio may run long.
                 step_timeout: Duration::from_secs(4 * 3600),

@@ -291,21 +291,39 @@ pub fn get_transcript(state: State<'_, AppState>, id: String) -> IpcResult<Trans
 
 #[tauri::command]
 pub fn edit_segment(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     segment_id: u32,
     edit: EditPayload,
 ) -> IpcResult<()> {
     let dir = meeting_dir(&state, &id)?;
-    TranscriptFiles::new(&dir)
-        .set_edit(
-            segment_id,
-            SegmentEdit {
-                text: edit.text,
-                excluded: edit.excluded,
-            },
-        )
-        .map_err(transcript_error)
+    let edit = SegmentEdit {
+        text: edit.text,
+        excluded: edit.excluded,
+    };
+    if set_segment_edit(&TranscriptFiles::new(&dir), segment_id, edit)? {
+        // Who spoke in published passages decides the report header.
+        crate::speaker_commands::refresh_meetings(&app, &state, std::slice::from_ref(&id));
+    }
+    Ok(())
+}
+
+/// Saves the edit; `true` when the segment was excluded or taken back in.
+fn set_segment_edit(
+    files: &TranscriptFiles,
+    segment_id: u32,
+    edit: SegmentEdit,
+) -> IpcResult<bool> {
+    let was_excluded = files
+        .load_edits()
+        .map_err(transcript_error)?
+        .segments
+        .get(&segment_id)
+        .is_some_and(|e| e.excluded);
+    let changed = was_excluded != edit.excluded;
+    files.set_edit(segment_id, edit).map_err(transcript_error)?;
+    Ok(changed)
 }
 
 /// A file of the meeting (a screenshot) as bytes. Only paths inside the meeting folder are
@@ -337,9 +355,14 @@ pub fn save_processing_settings(
         .settings()
         .map(|s| s.speaker_recognition_threshold)
         .unwrap_or(crate::settings::DEFAULT_SPEAKER_RECOGNITION_THRESHOLD);
-    state
-        .processing()
-        .save_settings_with_threshold(settings, threshold)
+    let processing = state.processing();
+    let wanted_before = crate::processing::draft_wanted(&processing.settings_snapshot());
+    processing.save_settings_with_threshold(settings, threshold)?;
+    // Choosing the default model fetches its draft.
+    if !wanted_before {
+        processing.auto_download_draft();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -443,4 +466,39 @@ pub async fn model_status(state: State<'_, AppState>) -> IpcResult<Vec<ModelStat
 #[tauri::command]
 pub fn download_models(state: State<'_, AppState>, keys: Vec<String>) -> IpcResult<()> {
     state.processing().download_models(keys)
+}
+
+/// Stops the background download of the draft model and keeps it from starting by itself.
+#[tauri::command]
+pub fn cancel_draft_download(state: State<'_, AppState>) -> IpcResult<()> {
+    state.processing().cancel_draft_download()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_change_of_exclusion_changes_who_is_in_the_report() {
+        let dir = test_tmp::TestDir::new("segment-edit");
+        std::fs::create_dir_all(dir.path().join("work")).unwrap();
+        std::fs::write(
+            dir.path().join("work").join("transcript.json"),
+            include_str!("../../../worker/tests/fixtures/transcript.json"),
+        )
+        .unwrap();
+        let files = TranscriptFiles::new(dir.path());
+        let edit = |text: Option<&str>, excluded| {
+            let edit = SegmentEdit {
+                text: text.map(String::from),
+                excluded,
+            };
+            set_segment_edit(&files, 0, edit).unwrap()
+        };
+
+        assert!(!edit(Some("Hello all"), false));
+        assert!(edit(Some("Hello all"), true));
+        assert!(!edit(None, true));
+        assert!(edit(None, false));
+    }
 }

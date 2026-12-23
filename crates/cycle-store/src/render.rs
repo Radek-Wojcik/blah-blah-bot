@@ -52,6 +52,9 @@ pub struct RenderOptions {
     /// Optional project style applied in Auto mode to preserve section order and explicit
     /// empty-section rendering rules (`render_empty`).
     pub project_style: Option<ProjectStyle>,
+    /// The names `{participants}` lists, instead of every participant passed to [`render`]: the
+    /// people detected in the meeting. `None` keeps the participants.
+    pub header_people: Option<Vec<String>>,
 }
 
 impl Default for RenderOptions {
@@ -63,6 +66,7 @@ impl Default for RenderOptions {
             report_link: "report.md".to_string(),
             discord_mentions: false,
             project_style: None,
+            header_people: None,
         }
     }
 }
@@ -302,7 +306,7 @@ fn spelling_rank(name: &str) -> (u8, bool) {
 
 /// Deduplicates display names case-insensitively (and across Polish diacritics), keeping
 /// first-seen order and the best spelling seen.
-fn dedupe_participant_names(names: Vec<String>) -> Vec<String> {
+pub fn dedupe_participant_names(names: Vec<String>) -> Vec<String> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<String> = Vec::new();
     for name in names {
@@ -509,13 +513,17 @@ impl Renderer<'_> {
         match p {
             Placeholder::Title => self.plain(&self.opts.title),
             Placeholder::Date => self.draft.date.clone(),
-            Placeholder::Participants => dedupe_participant_names(
-                self.participants
-                    .iter()
-                    .map(|p| self.plain(&p.name))
-                    .collect(),
-            )
-            .join(", "),
+            Placeholder::Participants => {
+                let names = match &self.opts.header_people {
+                    Some(people) => people.iter().map(|n| self.plain(n)).collect(),
+                    None => self
+                        .participants
+                        .iter()
+                        .map(|p| self.plain(&p.name))
+                        .collect(),
+                };
+                dedupe_participant_names(names).join(", ")
+            }
             Placeholder::Summary => self.plain(self.draft.summary.trim()),
             Placeholder::SummarySection => self.summary_section(),
             Placeholder::Sections => self.sections_block(),

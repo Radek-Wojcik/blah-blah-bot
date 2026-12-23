@@ -94,6 +94,8 @@ A job starts a stage only when the GPU is idle enough and enough video memory is
 - "Waiting for the GPU to stay idle (N of 10 s)": the GPU must stay below the limit for 10 seconds.
 - "No NVIDIA GPU readings are available": the NVIDIA driver is missing or does not answer. Processing without an NVIDIA GPU is not supported, so the job waits.
 
+The speed-up for the default language model is used only with at least 10,300 MiB of free video memory; with less, reports are written as before, only slower. If starting with it fails, the server is started once more without it. To turn it off, set the environment variable `BBB_LLAMA_DRAFT=off`.
+
 Close other programs that use the GPU (games, video editors, browsers with hardware acceleration under load, other model servers). The measured peak is 8.5 GB for a 2 hour recording and 9.7 GB (absolute) during extraction of a 10 hour transcript, which leaves little room on a 12 GB card. With a smaller card, use a smaller model or an external server for reports.
 
 ## Installer

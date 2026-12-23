@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Faster report writing with the default Gemma 4 12B: when a small MTP draft model (444 MB) is downloaded, the managed `llama-server` is started with it. In a benchmark on an RTX 3080 12 GB it generated text about twice as fast and used about 520 MiB more video memory. It is used only with one slot, a context of at most 16384 and at least 10,300 MiB of free video memory; otherwise, or if that start fails, the server starts as before. `BBB_LLAMA_DRAFT=off` turns it off.
+- The draft model downloads automatically in the background for the default model, including on existing installations, on a graphics card with at least 10,300 MiB of video memory. It never blocks processing or other downloads. It can be cancelled in Settings > AI Models or in the setup, a cancel is remembered, and **Download** starts it again.
+
+### Changed
+
+- Draft model files (`mtp-*.gguf`) are never offered or accepted as a language model.
+- The report header (`{participants}`) lists the people detected in the meeting instead of the project's participants: named or numbered voices with speech that was not excluded, and the owner profile for the microphone. It falls back to the project's participants when nobody is detected.
+
+### Fixed
+
+- **Download note (.md)** uses the project's report template, the meeting title and the current speaker names.
+- Renaming or deleting a participant, changing which voice profile is the owner and excluding a transcript passage, saving a project's participants and deleting voice data update the local Markdown export and open reports. Such an update never writes over the export of a newer meeting of the same day.
+- A report that lists the project's participants no longer picks up a person of another project.
+- A repeated or too long glossary term no longer cuts off the terms after it, and a broken topics file no longer drops the glossary from transcription.
+- The project glossary now reaches speech recognition. Only about the first 200 characters of its terms are used, so put the most important ones first.
+
 ## [1.0.0] - 2026-12-23
 
 First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, published-meeting updates, and the fixes and improvements from stabilization.

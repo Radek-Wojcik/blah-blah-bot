@@ -100,6 +100,7 @@ fn lab(name: &str) -> Lab {
                 env_dir: worker_dir.join(".venv"),
                 models_dir: None,
                 llama_server: None,
+                llama_draft: None,
                 hf_token: None,
                 step_timeout: Duration::from_secs(3600),
                 llm_api_key: None,

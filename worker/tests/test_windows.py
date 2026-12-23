@@ -201,3 +201,15 @@ def test_split_in_two_halves_with_one_minute_overlap():
 
 def test_a_window_with_one_line_cannot_be_split():
     assert windows.split_in_two(window_of([(0, 1000)])) is None
+
+
+def test_the_overlap_of_a_short_dense_window_stays_small():
+    # 80 long lines, 2 s apart: a whole minute before the cut would be 30 of them
+    whole = window_of([(i * 2_000, i * 2_000 + 1_500) for i in range(80)])
+    parts = [whole]
+    for _ in range(2):
+        parts = [half for part in parts for half in windows.split_in_two(part)]
+    assert max(len(part.lines) for part in parts) <= 32
+    assert {ln.segment_id for part in parts for ln in part.lines} == {
+        ln.segment_id for ln in whole.lines
+    }

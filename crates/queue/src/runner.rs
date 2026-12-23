@@ -114,6 +114,37 @@ impl PipelineRunner {
         context::load_cycle(source, &cycle_id).map(Some)
     }
 
+    /// The terms of the glossary of the meeting's project, for the speech model. They are read
+    /// when transcription starts, not stored with the job, so every way a job is made and a
+    /// project assigned or edited afterwards give the current list. `None` when there is no
+    /// project, or it cannot be read: transcription never fails over its glossary.
+    fn load_glossary_for(&self, meeting_id: &str) -> Option<Vec<String>> {
+        let read = || -> Result<Option<Vec<String>>, RunError> {
+            let cycle_id = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| RunError::new("store lock poisoned"))?;
+                context::cycle_id_of(&store, meeting_id)?
+            };
+            match (cycle_id, self.cycles.as_deref()) {
+                (Some(cycle_id), Some(source)) => source.glossary(&cycle_id),
+                _ => Ok(None),
+            }
+        };
+        match read() {
+            Ok(terms) => terms,
+            Err(e) => {
+                tracing::warn!(
+                    meeting = meeting_id,
+                    error = %e,
+                    "transcribing without the project glossary"
+                );
+                None
+            }
+        }
+    }
+
     /// The step before `extract`: context and named transcript, from the cycle loaded by
     /// [`Self::load_cycle_for`]. Returns the progress message to report once the caller has
     /// released the store: the progress callback may lock the store itself (the application
@@ -178,6 +209,11 @@ impl PipelineRunner {
         } else {
             None
         };
+        let glossary = if stage == Stage::Asr {
+            self.load_glossary_for(meeting_id)
+        } else {
+            None
+        };
         let (job, details, continuations, choice, context_ready) = {
             let store = self
                 .store
@@ -218,6 +254,9 @@ impl PipelineRunner {
         match worker::step_name(stage) {
             Some(step) => {
                 let mut options = JobOptions::from_json(&job.options);
+                if let Some(terms) = glossary {
+                    options.glossary = terms;
+                }
                 if stage.uses_llm() {
                     if options.llm.is_none() {
                         return Ok(());

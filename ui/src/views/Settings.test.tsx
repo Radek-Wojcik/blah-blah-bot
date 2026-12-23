@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendProvider } from "../backend-context";
 import type { Backend } from "../ipc/backend";
+import type { ModelsProgress } from "../ipc/types";
 import { createMockBackend } from "../ipc/mock";
 import { Main } from "./Main";
 import { SettingsView, type SettingsTab } from "./Settings";
@@ -1074,11 +1075,132 @@ describe("Settings cards and compact Detection panel", () => {
     await mount(backend, "models");
 
     const items = Array.from(host.querySelectorAll<HTMLLIElement>('ul[aria-label="Models"] li'));
-    expect(items).toHaveLength(3);
+    expect(items).toHaveLength(4);
     const text = items.map((li) => li.textContent ?? "").join("\n");
     expect(text).toContain("Whisper turbo");
     expect(text).toContain("Speaker separation");
     expect(text).toContain("Screenshot descriptions");
     expect(text).not.toMatch(/large[- ]v3(?!-turbo)/i);
+  });
+
+  it("downloads the speed-up model on request", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const download = vi.spyOn(backend, "downloadModels").mockResolvedValue(undefined);
+    await mount(backend, "models");
+
+    const button = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Download Faster summaries for Gemma 4 12B"]',
+    );
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    await flush();
+    expect(download).toHaveBeenCalledWith(["gemma-mtp"]);
+  });
+
+  it("keeps the bars of the other downloads apart from the speed-up model's", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    let progress: (p: ModelsProgress) => void = () => {};
+    let changed: () => void = () => {};
+    vi.spyOn(backend, "onModelsProgress").mockImplementation(async (cb) => {
+      progress = cb;
+      return () => {};
+    });
+    vi.spyOn(backend, "onModelsChanged").mockImplementation(async (cb) => {
+      changed = cb;
+      return () => {};
+    });
+    await mount(backend, "models");
+    const bar = (name: string) =>
+      host.querySelector(`[role="progressbar"][aria-label^="Download of ${name}"]`);
+
+    await act(async () => {
+      progress({ key: "vision", fraction: 0.5, message: "Downloading" });
+      progress({ key: "gemma-mtp", fraction: 0.5, message: "Downloading" });
+    });
+    await act(async () => progress({ key: "gemma-mtp", fraction: 1, message: "Finished" }));
+    await flush();
+    expect(bar("Screenshot descriptions")).not.toBeNull();
+    expect(bar("Faster summaries")).toBeNull();
+
+    await act(async () => progress({ key: "gemma-mtp", fraction: 0.5, message: "Downloading" }));
+    await act(async () => changed());
+    await flush();
+    expect(bar("Screenshot descriptions")).toBeNull();
+    expect(bar("Faster summaries")).not.toBeNull();
+  });
+
+  it("shows an automatic download of the speed-up model and can cancel it", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const list = await backend.modelStatus();
+    vi.spyOn(backend, "modelStatus").mockResolvedValue(
+      list.map((m) => (m.key === "gemma-mtp" ? { ...m, downloading: true } : m)),
+    );
+    const cancel = vi.spyOn(backend, "cancelDraftDownload").mockResolvedValue(undefined);
+    await mount(backend, "models");
+
+    const button = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Cancel download of Faster summaries for Gemma 4 12B"]',
+    );
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    await flush();
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  it("ignores an outdated status answer about the speed-up model", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const list = await backend.modelStatus();
+    const withDraft = (downloading: boolean) =>
+      list.map((m) => (m.key === "gemma-mtp" ? { ...m, downloading } : m));
+    let answerFirst: () => void = () => {};
+    vi.spyOn(backend, "modelStatus")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerFirst = () => resolve(withDraft(true));
+          }),
+      )
+      .mockResolvedValue(withDraft(false));
+    let progress: (p: ModelsProgress) => void = () => {};
+    vi.spyOn(backend, "onModelsProgress").mockImplementation(async (cb) => {
+      progress = cb;
+      return () => {};
+    });
+    await mount(backend, "models");
+
+    await act(async () => progress({ key: "gemma-mtp", fraction: 0, message: "Cancelled." }));
+    await flush();
+    await act(async () => answerFirst());
+    await flush();
+
+    expect(host.querySelector('button[aria-label^="Cancel download of Faster"]')).toBeNull();
+    expect(host.querySelector('button[aria-label^="Download Faster"]')).not.toBeNull();
+  });
+
+  it("shows the running download when the speed-up model is busy", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const list = await backend.modelStatus();
+    const status = vi.spyOn(backend, "modelStatus").mockResolvedValue(list);
+    vi.spyOn(backend, "downloadModels").mockImplementation(async () => {
+      status.mockResolvedValue(
+        list.map((m) => (m.key === "gemma-mtp" ? { ...m, downloading: true } : m)),
+      );
+      throw { code: "busy", message: "a download is already running" };
+    });
+    await mount(backend, "models");
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label^="Download Faster"]')!.click();
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("already running");
+    expect(
+      host.querySelector('[role="progressbar"][aria-label^="Download of Faster"]'),
+    ).not.toBeNull();
   });
 });

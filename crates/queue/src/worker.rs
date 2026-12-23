@@ -64,6 +64,9 @@ pub struct WorkerConfig {
     pub models_dir: Option<PathBuf>,
     /// `llama-server` executable for the managed vision model.
     pub llama_server: Option<PathBuf>,
+    /// The draft model that speeds up the default language model. The worker uses it only when
+    /// the file is complete and the GPU has room.
+    pub llama_draft: Option<PathBuf>,
     /// Hugging Face access token for gated models; passed only through the environment.
     pub hf_token: Option<String>,
     /// A stage that runs longer than this is killed and marked failed.
@@ -86,6 +89,7 @@ impl fmt::Debug for WorkerConfig {
             .field("managed_python", &self.managed_python)
             .field("models_dir", &self.models_dir)
             .field("llama_server", &self.llama_server)
+            .field("llama_draft", &self.llama_draft)
             .field(
                 "hf_token",
                 &format_args!("{}", redact(self.hf_token.is_some())),
@@ -401,6 +405,9 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
     }
     if let Some(p) = &cfg.llama_server {
         cmd.env("BBB_LLAMA_SERVER", p);
+    }
+    if let Some(p) = &cfg.llama_draft {
+        cmd.env("BBB_LLAMA_DRAFT_FILE", p);
     }
     #[cfg(windows)]
     {
@@ -1892,6 +1899,18 @@ mod tests {
             .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
     }
 
+    #[test]
+    fn the_draft_model_reaches_the_worker_through_its_environment() {
+        let mut cfg = python_cfg(PathBuf::from("env"));
+        cfg.llama_draft = Some(PathBuf::from("models/mtp-draft.gguf"));
+        let cmd = command(&cfg, &["run"]);
+        let value = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "BBB_LLAMA_DRAFT_FILE")
+            .and_then(|(_, v)| v);
+        assert_eq!(value, Some(std::ffi::OsStr::new("models/mtp-draft.gguf")));
+    }
+
     fn python_cfg(env_dir: PathBuf) -> WorkerConfig {
         WorkerConfig {
             uv: "uv".into(),
@@ -1902,6 +1921,7 @@ mod tests {
             managed_python: true,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             llm_api_key: None,
             step_timeout: Duration::from_secs(10),
@@ -2165,6 +2185,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             llm_api_key: None,
             step_timeout: Duration::from_secs(10),
@@ -2190,6 +2211,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             llm_api_key: None,
             step_timeout: Duration::from_secs(10),
@@ -2469,6 +2491,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: Some("hf_SECRETTOKEN".into()),
             step_timeout: Duration::from_secs(1),
             llm_api_key: Some(Secret::new(key)),
@@ -2518,6 +2541,7 @@ mod tests {
             env_dir: "env".into(),
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: Some("hf_SECRETTOKEN".into()),
             step_timeout: Duration::from_secs(1),
             llm_api_key: None,
@@ -2634,6 +2658,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             step_timeout: Duration::from_secs(1),
             llm_api_key: None,
@@ -2745,6 +2770,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             step_timeout: Duration::from_secs(60),
             llm_api_key: None,

@@ -542,7 +542,7 @@ export interface ProcessingSettings {
   skipScreenshotAnalysis?: boolean;
 }
 
-export type ModelKey = "whisper-turbo" | "diarization" | "vision";
+export type ModelKey = "whisper-turbo" | "diarization" | "vision" | "gemma-mtp";
 
 export type ModelCacheStatus = "ready" | "older" | "missing";
 
@@ -553,6 +553,8 @@ export interface ModelStatus {
   status?: ModelCacheStatus;
   gated: boolean;
   sizeMb: number | null;
+  /** A background download of this model is running (the optional speed-up model only). */
+  downloading?: boolean;
 }
 
 export interface ModelsProgress {
@@ -1150,6 +1152,13 @@ export interface DraftView {
   hasNewDraft: boolean;
   /** The participants of the cycle, to pick assignees from. */
   participants: { id: string; name: string }[];
+  /**
+   * The people detected in the meeting, as the report header lists them; empty when nobody was
+   * detected and the header keeps the project's participants.
+   */
+  headerPeople: string[];
+  /** The microphone recorded speech but no voice profile is marked as the owner's. */
+  recorderUnnamed: boolean;
   transcriptPresent: boolean;
   /** Set when the template could not be used and the built-in layout was rendered instead. */
   reportWarning: string | null;

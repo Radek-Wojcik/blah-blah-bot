@@ -2061,6 +2061,16 @@ impl CycleSource for RepoCycleSource {
         // this runs while the store is locked.
         load_cycle_data(&(self.repos)(), cycle_id, false)
     }
+
+    /// Reads `cycle.yaml` only.
+    fn glossary(&self, cycle_id: &str) -> Result<Option<Vec<String>>, RunError> {
+        let err = |e: &dyn std::fmt::Display| RunError::new(e.to_string());
+        let Some(located) = locate(&(self.repos)(), cycle_id).map_err(|e| err(&e))? else {
+            return Ok(None);
+        };
+        let cycle = located.repo.load_cycle(cycle_id).map_err(|e| err(&e))?;
+        Ok(Some(cycle.glossary.into_iter().map(|g| g.term).collect()))
+    }
 }
 
 // ----- adding repositories -----------------------------------------------------------------
@@ -5063,7 +5073,8 @@ targets:
         let located = locate(lab.repos(), "NOMAD").unwrap().unwrap();
         let (report, _) = crate::draft_commands::render(
             Some(&located),
-            &[],
+            &Default::default(),
+            None,
             &draft,
             cycle_store::Variant::Markdown,
         )

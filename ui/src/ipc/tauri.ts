@@ -65,6 +65,7 @@ export function createTauriBackend(): Backend {
     clearHfToken: () => invoke("clear_hf_token"),
     modelStatus: () => invoke("model_status"),
     downloadModels: (keys) => invoke("download_models", { keys }),
+    cancelDraftDownload: () => invoke("cancel_draft_download"),
     setupStatus: () => invoke("setup_status"),
     detectLlamaServer: () => invoke("detect_llama_server"),
     findGgufModels: (dir) => invoke("find_gguf_models", { dir: dir ?? null }),

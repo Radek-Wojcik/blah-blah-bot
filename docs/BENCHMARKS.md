@@ -14,6 +14,20 @@ Measurements were collected on the reference machine (NVIDIA RTX 3080 12 GB, Win
 | Stage 6 · Tab stream & detection (`stage6-tab-30min-synthetic.json`, `stage6-detection-balanced.json`) | 5,978 frames over 120 s (0 lost, 46.3 ms max gap); 6/6 synthetic calls prompted, 0 false prompts on 4 min real idle trace | Reduced 2 min continuity run (`full_run: false`); 30 min real tab, real calls, and 8 h day unverified |
 | Stage 8 · Regression & 10 h E2E (`stage8-regression.md`) | Mixed-set term recall 35.1%, worst-meeting DER (2–4 speakers) 29.4%, worst-meeting translation rate 5.0%; 10 h full pipeline E2E 1.86 h (peak 9,490 MiB VRAM); highest peak of any regression step 9,813 MiB | Missed and accepted for 1.0: term recall (target >=85%), DER 2–4 speakers (target <=15%); translation rate 5.0% (target <=1%) is missed with no recorded acceptance; 10 h E2E within <=4 h target (above both the 0.97 h Stage 0 estimate and the ~86 min sum of separately measured stages) |
 
+## Summary speed-up (MTP draft model)
+
+Extraction with Gemma 4 12B Q4 on the RTX 3080 12 GB: 10 synthetic sets, context 16384, one slot, `llama.cpp` `b12774` for all three columns. `ngram-mod` is shown for comparison and is not used by the application.
+
+| | Without speculation | `ngram-mod` | MTP draft |
+|---|---|---|---|
+| Seconds per 1000 words | 57.3 | 35.4 | 33.9 |
+| Generation, tokens/s (range over sets) | 65-68 | 84-128 | 133-143 |
+| Task recall / precision | 85.6 / 88.3 % | 83.1 / 88.9 % | 86.9 / 88.9 % |
+| Assignee / due date accuracy | 89.6 / 86.9 % | 90.4 / 88.0 % | 93.0 / 88.5 % |
+| Peak VRAM above baseline, MiB | 9,385 | 9,559 | 9,905 |
+
+Answer length varies between runs, so tokens/s (about 2x) is the reliable speed figure. The quality figures come from one run each: read them as no loss, not as an improvement. No meeting failed. Long transcripts have not been run with the draft.
+
 ## Unmet targets & caveats
 
 Targets are listed in [Testing strategy](TESTING.md#5-thresholds). The list below covers those missed in version 1.0.0 and other weak results. See [Limitations](LIMITATIONS.md) for the full list of open gaps (G1–G13) and [Roadmap](ROADMAP.md) for post-1.0 improvement plans:

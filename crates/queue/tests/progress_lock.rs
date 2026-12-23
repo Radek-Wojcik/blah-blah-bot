@@ -90,6 +90,7 @@ fn the_context_is_reported_without_holding_the_store() {
                 env_dir: PathBuf::from("env"),
                 models_dir: None,
                 llama_server: None,
+                llama_draft: None,
                 hf_token: None,
                 step_timeout: Duration::from_secs(60),
                 llm_api_key: None,

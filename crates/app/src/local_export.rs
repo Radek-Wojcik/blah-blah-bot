@@ -535,6 +535,8 @@ pub struct ExportSnapshot {
     pub participants: Vec<store::ParticipantInfo>,
     pub skip_tasks: bool,
     pub fallback_cycle: String,
+    /// Current speaker names for the draft of the report note; see [`collect_note_snapshot`].
+    speaker_sync: Option<crate::speaker_commands::MeetingSyncBundle>,
 }
 
 /// Collects all database state needed for exporting a meeting so callers can release the `Store`
@@ -557,7 +559,23 @@ pub fn collect_export_snapshot(store: &Store, meeting_id: &str) -> IpcResult<Exp
         participants,
         skip_tasks,
         fallback_cycle,
+        speaker_sync: None,
     })
+}
+
+/// [`collect_export_snapshot`] for the report note, which also needs the speaker names that the
+/// draft editor applies to the draft.
+pub fn collect_note_snapshot(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> IpcResult<ExportSnapshot> {
+    let mut snap = collect_export_snapshot(store, meeting_id)?;
+    snap.speaker_sync = draft_commands::store_meeting_root(store, meeting_id, meeting_dir)
+        .and_then(|root| {
+            crate::speaker_commands::collect_meeting_sync_bundle(store, meeting_id, &root)
+        });
+    Ok(snap)
 }
 
 fn flatten_inline(text: &str) -> String {
@@ -2039,16 +2057,28 @@ pub fn save_meeting_note_as_from_snapshot(
         custom
     } else if files.exists() {
         let mut draft = files.load().map_err(draft_commands::draft_error)?;
+        if let Some(bundle) = snap.speaker_sync.as_ref() {
+            crate::speaker_commands::refresh_draft_from_bundle(bundle, &mut draft);
+        }
         if snap.skip_tasks {
             queue::draft::filter_tasks_from_draft(&mut draft);
         }
         let located = crate::cycles::locate(repos, &draft.cycle)?;
-        let base = draft_commands::participants_of(located.as_ref());
-        let render_people = draft_commands::render_participants(&base, &snap.participants, &draft);
-        let body = cycle_store::Template::builtin_default().body;
-        let opts = cycle_store::RenderOptions::default();
-        queue::draft::render_report_with(&draft, &render_people, &body, draft.language, &opts)
-            .map_err(draft_commands::draft_error)?
+        let people = draft_commands::ReportPeople {
+            profiles: snap.participants.clone(),
+            voices: snap.voices.clone(),
+        };
+        let transcript = queue::transcript::TranscriptFiles::new(meeting_dir)
+            .view()
+            .ok();
+        draft_commands::render(
+            located.as_ref(),
+            &people,
+            transcript.as_ref(),
+            &draft,
+            cycle_store::Variant::Markdown,
+        )?
+        .0
     } else {
         let date = format_iso_date(snap.started_unix_ms);
         let title = if snap.title.trim().is_empty() {
@@ -2082,6 +2112,20 @@ pub fn auto_export_if_enabled_with(
     meeting_id: &str,
     meeting_dir: &Path,
 ) -> IpcResult<Option<PathBuf>> {
+    let Some(base_dir) = auto_export_base_dir(store, settings, data_dir, meeting_id)? else {
+        return Ok(None);
+    };
+    let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)?;
+    Ok(Some(report_path))
+}
+
+/// Where the automatic export of the meeting goes; `None` when it is switched off.
+fn auto_export_base_dir(
+    store: &Store,
+    settings: &Settings,
+    data_dir: &Path,
+    meeting_id: &str,
+) -> IpcResult<Option<PathBuf>> {
     let cycle_id = store
         .get_report_settings(meeting_id)?
         .and_then(|r| r.cycle_id);
@@ -2109,8 +2153,88 @@ pub fn auto_export_if_enabled_with(
         default_local_save_dir(data_dir)
     };
 
-    let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)?;
-    Ok(Some(report_path))
+    Ok(Some(base_dir))
+}
+
+/// The `<project>/<date>` folder of a meeting's export, as [`render_report_markdown`] names it.
+fn export_folder(
+    store: &Store,
+    meeting: &store::Meeting,
+    meeting_dir: &Path,
+) -> IpcResult<(String, String)> {
+    let draft: Option<serde_json::Value> = fs::read(meeting_dir.join("work").join("draft.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let field = |key: &str| {
+        draft
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let cycle = match field("cycle") {
+        Some(cycle) => cycle,
+        None => store
+            .get_report_settings(&meeting.id)?
+            .and_then(|s| s.cycle_id)
+            .unwrap_or_else(|| "general".to_string()),
+    };
+    let date = field("date").unwrap_or_else(|| format_iso_date(meeting.started_unix_ms));
+    Ok((cycle, date))
+}
+
+/// The automatic export of a meeting whose names changed. A refresh never takes anything away:
+/// a meeting without a report is not exported (that would write a stub), nor is one whose
+/// export folder a newer meeting with a report or a transcript shares.
+pub fn refresh_export_with(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    settings: &Settings,
+    data_dir: &Path,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> IpcResult<Option<PathBuf>> {
+    if !DraftFiles::new(meeting_dir).exists() {
+        return Ok(None);
+    }
+    let Some(base_dir) = auto_export_base_dir(store, settings, data_dir, meeting_id)? else {
+        return Ok(None);
+    };
+    let meeting = store
+        .get_meeting(meeting_id)?
+        .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?
+        .meeting;
+    let Some(root) = draft_commands::store_meeting_root(store, meeting_id, meeting_dir) else {
+        return Ok(None);
+    };
+    let folder = export_folder(store, &meeting, meeting_dir)?;
+    for other in store.list_summaries()? {
+        let other = other.meeting;
+        if other.started_unix_ms <= meeting.started_unix_ms {
+            continue;
+        }
+        let dir = root.join(&other.dir);
+        let exports =
+            DraftFiles::new(&dir).exists() || dir.join("work").join("transcript.json").is_file();
+        if exports
+            && export_folder(store, &other, &dir)? == folder
+            && auto_export_base_dir(store, settings, data_dir, &other.id)?.as_ref()
+                == Some(&base_dir)
+        {
+            return Ok(None);
+        }
+    }
+    export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir).map(Some)
+}
+
+/// Tauri state wrapper for [`refresh_export_with`].
+pub fn refresh_export(state: &AppState, meeting_id: &str) -> IpcResult<Option<PathBuf>> {
+    let dir = meeting_dir(state, meeting_id)?;
+    let repos = state.cycle_repos();
+    let settings = state.settings()?;
+    let data_dir = state.data_dir().to_path_buf();
+    state.with_store_ipc(|s| refresh_export_with(&repos, s, &settings, &data_dir, meeting_id, &dir))
 }
 
 /// Tauri state wrapper for [`auto_export_if_enabled_with`].
@@ -2311,6 +2435,70 @@ mod tests {
             .unwrap();
         let prefs = store.get_project_prefs("NOMAD").unwrap();
         assert_eq!(prefs.local_save_dir, "D:/CustomNotes");
+    }
+
+    #[test]
+    fn a_refresh_writes_no_stub_and_keeps_the_newer_export_of_the_same_day() {
+        let dir = test_tmp::TestDir::new("refresh-export");
+        let store = Store::open_in_memory().unwrap();
+        let out = dir.path().join("out");
+        let settings = Settings {
+            local_save_enabled: true,
+            local_save_dir: out.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        for (id, started, draft) in [
+            ("m-old", 1_700_000_000_000_i64, Some("Older")),
+            ("m-new", 1_700_000_100_000, Some("Newer")),
+            ("m-bare", 1_700_000_200_000, None),
+        ] {
+            store
+                .create_meeting(&Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: started,
+                    duration_ms: None,
+                    state: MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            let work = dir.path().join(id).join("work");
+            fs::create_dir_all(&work).unwrap();
+            if let Some(summary) = draft {
+                fs::write(
+                    work.join("draft.json"),
+                    serde_json::json!({
+                        "version": 1,
+                        "meeting_id": id,
+                        "meeting_type": null,
+                        "template": null,
+                        "cycle": "general",
+                        "date": "2026-11-16",
+                        "language": "en",
+                        "mode": "fixed",
+                        "summary": summary,
+                        "sections": [],
+                        "items": [],
+                        "status_proposals": [],
+                        "warnings": []
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+        }
+        let refresh = |id: &str| {
+            refresh_export_with(&[], &store, &settings, dir.path(), id, &dir.path().join(id))
+                .unwrap()
+        };
+
+        assert_eq!(refresh("m-old"), None);
+        // No report: a stub would be written over whatever the folder holds.
+        assert_eq!(refresh("m-bare"), None);
+        let report = refresh("m-new").unwrap();
+        assert_eq!(refresh("m-old"), None);
+        let text = fs::read_to_string(report).unwrap();
+        assert!(text.contains("Newer"), "{text}");
     }
 
     #[test]
@@ -3170,6 +3358,89 @@ mod tests {
         let written = fs::read_to_string(&target).unwrap();
         assert!(written.contains("Elena Guest"), "{written}");
         assert!(!written.contains("p-guest"), "{written}");
+        assert!(!written.contains("ddddd"), "{written}");
+    }
+
+    #[test]
+    fn save_meeting_note_as_lists_the_detected_people_under_the_meeting_title() {
+        let dir = test_tmp::TestDir::new("save-note-detected");
+        let store = Store::open_in_memory().unwrap();
+        seed_meeting(&store, "m-dp", None);
+        store
+            .create_participant("p-test", "ddddd", 1_700_000_000_000)
+            .unwrap();
+        store
+            .create_participant("p-ola", "Ola", 1_700_000_000_000)
+            .unwrap();
+        store
+            .put_meeting_voices(
+                "m-dp",
+                &[store::VoiceRow {
+                    voice_id: "sys:SPEAKER_00".into(),
+                    track: "sys".into(),
+                    label: "SPEAKER_00".into(),
+                    embedding: Vec::new(),
+                    speech_ms: 5_000,
+                    decision: store::VoiceDecision::Unknown,
+                    score: None,
+                    matched_participant: None,
+                    assigned_participant: Some("p-ola".into()),
+                    confirmed: true,
+                    auto_confirmed: false,
+                    merged_into: None,
+                }],
+            )
+            .unwrap();
+        let meeting_dir = dir.path().join("m-dp");
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+        fs::write(
+            meeting_dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m-dp",
+                "language": "en",
+                "speakers": [
+                    { "id": "sys:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "sys" }
+                ],
+                "segments": [
+                    { "id": 0, "track": "sys", "speaker": "sys:SPEAKER_00", "start_ms": 0, "end_ms": 900, "text": "Hi", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": "m-dp",
+                "meeting_type": null,
+                "template": null,
+                "cycle": "general",
+                "date": "2026-11-16",
+                "language": "en",
+                "mode": "fixed",
+                "short_title": "Sync",
+                "summary": "Quick sync.",
+                "sections": [],
+                "items": [],
+                "status_proposals": [],
+                "warnings": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let target = dir.path().join("note.md");
+        let snap = collect_note_snapshot(&store, "m-dp", &meeting_dir).unwrap();
+        save_meeting_note_as_from_snapshot(&[], &snap, &meeting_dir, &target.to_string_lossy())
+            .unwrap();
+        let written = fs::read_to_string(&target).unwrap();
+        assert!(
+            written.starts_with("# Meeting general 2026-11-16\n"),
+            "{written}"
+        );
+        assert!(written.contains("2026-11-16 \u{b7} Ola\n"), "{written}");
         assert!(!written.contains("ddddd"), "{written}");
     }
 }

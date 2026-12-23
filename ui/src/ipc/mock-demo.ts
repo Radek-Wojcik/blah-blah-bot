@@ -297,6 +297,13 @@ export function demoModels(): ModelStatus[] {
       gated: false,
       sizeMb: 4800,
     },
+    {
+      key: "gemma-mtp",
+      label: "Faster summaries for Gemma 4 12B",
+      cached: false,
+      gated: false,
+      sizeMb: 444,
+    },
   ];
 }
 

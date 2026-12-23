@@ -26,6 +26,7 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -73,6 +74,54 @@ class InvalidOutputError(LlmError):
 class TruncatedOutputError(InvalidOutputError):
     """The answer hit the token limit. Asking again with the same prompt gives the same
     result, so the caller must ask for less (a smaller window) instead of retrying."""
+
+
+class ContextSizeError(InvalidOutputError):
+    """The server refused the prompt as too large for its context. As with a truncated
+    answer, the caller must send less instead of retrying. `prompt_only` says the server
+    counted the prompt alone, so asking for a shorter answer cannot help."""
+
+    def __init__(
+        self,
+        message: str,
+        attempts: int,
+        usage: dict[str, int],
+        seconds: float,
+        prompt_only: bool = False,
+    ):
+        super().__init__(message, attempts, usage, seconds)
+        self.prompt_only = prompt_only
+
+
+# llama-server rejects a prompt that alone is too large and names the error type. Other
+# OpenAI-compatible servers also count `max_tokens` and use the code or the wording.
+_PROMPT_MARKERS = ("exceed_context_size_error", "exceeds the available context size")
+_CONTEXT_MARKERS = (*_PROMPT_MARKERS, "context_length_exceeded", "maximum context length")
+_ERROR_BODY_BYTES = 65536
+
+
+def _context_size_error(e: urllib.error.HTTPError) -> ContextSizeError | None:
+    """The error for an HTTP 400 that says the prompt does not fit, else None. The body can
+    echo the request, so only the two token counts are taken from it."""
+    try:
+        body = e.read(_ERROR_BODY_BYTES).decode("utf-8", "replace")
+    except (OSError, ValueError, HTTPException):
+        return None
+    lowered = body.lower()
+    if not any(marker in lowered for marker in _CONTEXT_MARKERS):
+        return None
+    message = "the prompt does not fit the context of the model"
+    try:
+        error = json.loads(body)["error"]
+        prompt_tokens, ctx = error["n_prompt_tokens"], error["n_ctx"]
+    except (ValueError, KeyError, TypeError):
+        pass
+    else:
+        if isinstance(prompt_tokens, int) and isinstance(ctx, int):
+            message += f" ({prompt_tokens} tokens, context {ctx})"
+    prompt_only = any(marker in lowered for marker in _PROMPT_MARKERS)
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    return ContextSizeError(message, 1, usage, 0.0, prompt_only)
 
 
 class _Transient(Exception):
@@ -182,6 +231,9 @@ class Backend:
         except urllib.error.HTTPError as e:
             if e.code >= 500 or e.code == 429:
                 raise _Transient(f"HTTP {e.code}", _retry_after(e.headers)) from None
+            too_large = _context_size_error(e) if e.code == 400 else None
+            if too_large is not None:
+                raise too_large from None
             raise LlmError(f"the model server rejected the request: HTTP {e.code}") from None
         except TimeoutError:
             raise _Transient("timeout") from None
@@ -315,7 +367,8 @@ def complete_json(
     (`BACKOFF_S`, with jitter) or follows `Retry-After`. `sleep` replaces the pause in tests.
 
     Raises `InvalidOutputError` after `max_retries` retries of invalid output (or the retries
-    of transient failures) and `LlmError` for a failure that another attempt cannot fix
+    of transient failures), `TruncatedOutputError` for a cut off answer, `ContextSizeError`
+    for a prompt the server cannot take, and `LlmError` for a failure that another attempt cannot fix
     (unreachable server, rejected request).
     """
     pause = sleep or _sleep
@@ -346,6 +399,9 @@ def complete_json(
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         try:
             resp = backend.post(payload, timeout)
+        except ContextSizeError as e:
+            seconds = round(time.monotonic() - started, 3)
+            raise ContextSizeError(str(e), attempt, usage, seconds, e.prompt_only) from None
         except _Transient as e:
             last_error = str(e)
             if transient_retries >= len(BACKOFF_S):

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cycle_store::{Cycle, Draft, Participant as CycleParticipant, Template};
+use cycle_store::{Cycle, Draft, GlossaryEntry, Participant as CycleParticipant, Template};
 use queue::cleanup::AudioRetention;
 use queue::context::{CycleData, CycleSource};
 use queue::draft::DraftFiles;
@@ -18,7 +18,7 @@ use queue::runner::{PipelineRunner, RunnerSettings};
 use queue::voices::VoiceSettings;
 use queue::worker::{JobOptions, Launcher, LlmOptions, Secret, WorkerConfig};
 use queue::{GateDecision, GpuGate, RunError, Stage, StageRunner, StepOutcome, Supervisor, STAGES};
-use serde_json::Value;
+use serde_json::{json, Value};
 use store::{LlmKind, Meeting, MeetingState, ReportSettings, Segment, StageStatus, Store, Track};
 
 const TRANSCRIPT: &str = include_str!("../../../worker/tests/fixtures/transcript.json");
@@ -163,6 +163,12 @@ fn cycle_source() -> Arc<dyn CycleSource> {
             github: None,
             discord: None,
         });
+        cycle.glossary = ["CAN bus", "GNSS"]
+            .map(|term| GlossaryEntry {
+                term: term.into(),
+                hint: None,
+            })
+            .to_vec();
         Ok(Some(CycleData {
             cycle,
             templates: vec![Template::builtin_default()],
@@ -298,6 +304,7 @@ fn lab_inner(
                 env_dir: PathBuf::from("env"),
                 models_dir: None,
                 llama_server: None,
+                llama_draft: None,
                 hf_token: None,
                 step_timeout: Duration::from_secs(60),
                 llm_api_key: key.clone(),
@@ -825,4 +832,39 @@ fn force_process_preempts_running_job_preserves_progress_and_resumes_later() {
     fs::remove_file(m1_dir.join("slow-extract")).unwrap();
     assert_eq!(sup.drive("m1").unwrap(), StepOutcome::Finished);
     assert!(m1_dir.join("work/draft.json").is_file());
+}
+
+/// Runs `asr` alone and returns the glossary the worker was given.
+fn glossary_sent_to_asr(lab: &Lab) -> Value {
+    lab.runner.run("m1", Stage::Asr).unwrap();
+    lab.manifest()["options"]["glossary"].clone()
+}
+
+#[test]
+fn asr_gets_the_glossary_of_the_meetings_project() {
+    let lab = lab(&JobOptions::default(), Some("TEAM"), Arc::new(Allow), None);
+    assert_eq!(glossary_sent_to_asr(&lab), json!(["CAN bus", "GNSS"]));
+}
+
+#[test]
+fn a_project_assigned_after_the_job_was_created_still_gives_its_glossary() {
+    let lab = lab(&JobOptions::default(), None, Arc::new(Allow), None);
+    assert_eq!(glossary_sent_to_asr(&lab), json!([]));
+    lab.with_store(|s| {
+        s.set_report_settings(
+            "m1",
+            &ReportSettings {
+                cycle_id: Some("TEAM".into()),
+                ..ReportSettings::default()
+            },
+        )
+        .unwrap();
+    });
+    assert_eq!(glossary_sent_to_asr(&lab), json!(["CAN bus", "GNSS"]));
+}
+
+#[test]
+fn an_unavailable_project_does_not_stop_asr() {
+    let lab = lab(&JobOptions::default(), Some("GONE"), Arc::new(Allow), None);
+    assert_eq!(glossary_sent_to_asr(&lab), json!([]));
 }

@@ -13,6 +13,7 @@ use cycle_store::{
     WarningCode,
 };
 use queue::draft::{self as ops, DraftError, DraftFiles, ItemPatch, NewItem};
+use queue::transcript::{TranscriptFiles, TranscriptView};
 use serde::{Deserialize, Deserializer, Serialize};
 use store::{ParticipantInfo, Store};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -226,6 +227,12 @@ pub struct DraftView {
     pub has_new_draft: bool,
     /// The participants of the cycle, to pick assignees from.
     pub participants: Vec<DraftParticipant>,
+    /// The people detected in the meeting, as `{participants}` of the report header lists them.
+    /// Empty when nobody was detected and the header keeps the project's participants.
+    pub header_people: Vec<String>,
+    /// The microphone recorded speech but no voice profile is marked as the owner's, so the
+    /// person recording is missing from the header.
+    pub recorder_unnamed: bool,
     pub transcript_present: bool,
     /// Set when the template could not be used and the built-in layout was rendered instead.
     pub report_warning: Option<String>,
@@ -561,34 +568,21 @@ fn apply_source_speakers_from_voices(
     }
 }
 
-fn resolve_view_source_speakers_with_store(
-    store: &Store,
-    meeting_id: &str,
-    meeting_dir: Option<&Path>,
-    store_people: &[ParticipantInfo],
-    view: &mut DraftView,
-) -> IpcResult<()> {
-    let voices = store.list_meeting_voices(meeting_id)?;
-    apply_source_speakers_from_voices(view, &voices, store_people, meeting_dir);
-    Ok(())
-}
-
 /// The view with its `locked` (sending) and `published` flags, `skip_tasks` filtering, and
 /// resolved source speaker names.
 fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResult<DraftView> {
     let dir = meeting_dir(state, meeting_id).ok();
     let root = state.recordings_root().ok();
-    let (locked, published, skip_tasks, voices, participants, bundle) = state.with_store(|s| {
+    let (locked, published, skip_tasks, people, bundle) = state.with_store(|s| {
         let ops = s.list_ops(Some(meeting_id))?;
         let locked = publishers::flow::ops_are_sending(&ops);
         let published = publishers::flow::ops_lock_draft(&ops);
         let skip_tasks = s.meeting_skip_tasks(meeting_id)?;
-        let voices = s.list_meeting_voices(meeting_id)?;
-        let participants = s.list_participants()?;
+        let people = ReportPeople::load(s, meeting_id)?;
         let bundle = root
             .as_deref()
             .and_then(|r| crate::speaker_commands::collect_meeting_sync_bundle(s, meeting_id, r));
-        Ok::<_, store::StoreError>((locked, published, skip_tasks, voices, participants, bundle))
+        Ok::<_, store::StoreError>((locked, published, skip_tasks, people, bundle))
     })?;
     // Names are applied in memory here; while nothing is sending they are also persisted to
     // `work/draft.json` by the speaker sync, and what was sent stays in `work/publish/<n>`. During
@@ -600,13 +594,7 @@ fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResu
                 if skip_tasks {
                     queue::draft::filter_tasks_from_draft(&mut draft);
                 }
-                view = view_of_with_participants(
-                    &state.cycle_repos(),
-                    &participants,
-                    d,
-                    &draft,
-                    &files,
-                )?;
+                view = view_of_with_participants(&state.cycle_repos(), &people, d, &draft, &files)?;
             }
         }
     }
@@ -621,13 +609,7 @@ fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResu
             let files = DraftFiles::new(d);
             if let Ok(mut draft) = files.load() {
                 queue::draft::filter_tasks_from_draft(&mut draft);
-                view = view_of_with_participants(
-                    &state.cycle_repos(),
-                    &participants,
-                    d,
-                    &draft,
-                    &files,
-                )?;
+                view = view_of_with_participants(&state.cycle_repos(), &people, d, &draft, &files)?;
             }
         } else {
             view.draft.items.retain(|i| i.item_type != ItemType::Task);
@@ -638,7 +620,7 @@ fn with_lock(state: &AppState, meeting_id: &str, mut view: DraftView) -> IpcResu
     }
     view.locked = locked;
     view.published = published;
-    apply_source_speakers_from_voices(&mut view, &voices, &participants, dir.as_deref());
+    apply_source_speakers_from_voices(&mut view, &people.voices, &people.profiles, dir.as_deref());
     Ok(view)
 }
 
@@ -673,6 +655,91 @@ pub fn template_name(cycle: &Cycle, draft: &Draft) -> String {
     }
 }
 
+/// The local data the report names people from, read in one store call.
+#[derive(Debug, Clone, Default)]
+pub struct ReportPeople {
+    /// Every voice profile.
+    pub profiles: Vec<ParticipantInfo>,
+    /// The voices detected in the meeting.
+    pub voices: Vec<store::VoiceRow>,
+}
+
+impl ReportPeople {
+    pub fn load(store: &Store, meeting_id: &str) -> Result<Self, store::StoreError> {
+        Ok(Self {
+            profiles: store.list_participants()?,
+            voices: store.list_meeting_voices(meeting_id)?,
+        })
+    }
+}
+
+/// The names for `{participants}`, or `None` to keep the project's participants.
+fn header_people(
+    transcript: Option<&TranscriptView>,
+    people: &ReportPeople,
+) -> Option<Vec<String>> {
+    let names = queue::voices::meeting_people(transcript, &people.voices, &people.profiles);
+    (!names.is_empty()).then_some(names)
+}
+
+/// The profile is tied to a project, and not to `cycle`.
+fn of_another_project(person: &ParticipantInfo, cycle: &str) -> bool {
+    let here =
+        person.cycle_id.as_deref() == Some(cycle) || person.projects.iter().any(|p| p == cycle);
+    !here && (person.cycle_id.is_some() || !person.projects.is_empty())
+}
+
+/// The person's slug in `cycle`. The store's list carries the slug of the profile's own cycle
+/// only, so a person shared with `cycle` must not be looked up by it.
+fn slug_in<'a>(person: &'a ParticipantInfo, cycle: &str) -> Option<&'a str> {
+    person
+        .cycle_participant_id
+        .as_deref()
+        .filter(|_| person.cycle_id.as_deref() == Some(cycle))
+}
+
+/// The draft without the assignees who belong to another project only: the report would print
+/// the id of somebody it does not know as it is.
+fn without_outsiders(draft: &Draft, known: &[Participant], profiles: &[ParticipantInfo]) -> Draft {
+    let outsiders: HashSet<&str> = profiles
+        .iter()
+        .filter(|p| of_another_project(p, &draft.cycle))
+        .map(|p| p.id.as_str())
+        .filter(|id| !known.iter().any(|k| k.id == *id))
+        .collect();
+    let mut out = draft.clone();
+    for item in &mut out.items {
+        item.assignees.retain(|a| !outsiders.contains(a.trim()));
+        if item
+            .assignee
+            .as_deref()
+            .is_some_and(|a| outsiders.contains(a.trim()))
+        {
+            item.assignee = None;
+        }
+    }
+    out
+}
+
+/// What `{participants}` lists: the detected people, else the project's participants.
+fn report_header(
+    base: &[Participant],
+    people: &ReportPeople,
+    detected: Option<Vec<String>>,
+    draft: &Draft,
+) -> Vec<String> {
+    detected.unwrap_or_else(|| {
+        render_participants(base, &people.profiles, draft)
+            .into_iter()
+            .map(|p| p.name)
+            .collect()
+    })
+}
+
+fn read_transcript(meeting_dir: &Path) -> Option<TranscriptView> {
+    TranscriptFiles::new(meeting_dir).view().ok()
+}
+
 pub(crate) fn participants_of(located: Option<&Located>) -> Vec<Participant> {
     located
         .and_then(|l| l.entry.cycle.as_ref())
@@ -698,7 +765,7 @@ fn in_draft_cycle(base: &[Participant], person: &ParticipantInfo, draft: &Draft)
 }
 
 /// The people the report knows: the project participants plus the voice profiles the draft
-/// needs. Profiles of other people stay out: `{participants}` is published.
+/// needs. Profiles of other people and of other projects stay out: the report is published.
 pub(crate) fn render_participants(
     base: &[Participant],
     store_people: &[ParticipantInfo],
@@ -707,22 +774,21 @@ pub(crate) fn render_participants(
     let mut out = base.to_vec();
     let referenced = referenced_people(draft);
     for p in store_people {
+        if of_another_project(p, &draft.cycle) {
+            continue;
+        }
+        let slug = slug_in(p, &draft.cycle);
         let needed = referenced.contains(p.id.as_str())
-            || p.cycle_participant_id
-                .as_deref()
-                .is_some_and(|cid| referenced.contains(cid))
+            || slug.is_some_and(|cid| referenced.contains(cid))
             || in_draft_cycle(base, p, draft);
         if !needed {
             continue;
         }
-        let linked_cycle = p
-            .cycle_participant_id
-            .as_deref()
-            .and_then(|cid| base.iter().find(|existing| existing.id == cid));
-        if let Some(cid) = &p.cycle_participant_id {
-            if !out.iter().any(|existing| existing.id == *cid) {
+        let linked_cycle = slug.and_then(|cid| base.iter().find(|existing| existing.id == cid));
+        if let Some(cid) = slug {
+            if !out.iter().any(|existing| existing.id == cid) {
                 out.push(Participant {
-                    id: cid.clone(),
+                    id: cid.to_string(),
                     name: p.name.clone(),
                     github: None,
                     discord: None,
@@ -766,18 +832,19 @@ fn view_participants(
     let referenced = referenced_people(draft);
 
     for p in store_people {
-        let linked_cycle = p
-            .cycle_participant_id
-            .as_deref()
-            .and_then(|cid| base.iter().find(|existing| existing.id == cid));
+        if of_another_project(p, &draft.cycle) {
+            continue;
+        }
+        let slug = slug_in(p, &draft.cycle);
+        let linked_cycle = slug.and_then(|cid| base.iter().find(|existing| existing.id == cid));
         let display_name = linked_cycle
             .map(|c| c.name.as_str())
             .unwrap_or(p.name.as_str());
 
-        if let Some(cid) = &p.cycle_participant_id {
-            if referenced.contains(cid.as_str()) && seen.insert(cid.clone()) {
+        if let Some(cid) = slug {
+            if referenced.contains(cid) && seen.insert(cid.to_string()) {
                 out.push(DraftParticipant {
-                    id: cid.clone(),
+                    id: cid.to_string(),
                     name: display_name.to_string(),
                 });
             }
@@ -806,24 +873,37 @@ fn view_participants(
 }
 
 /// Renders the draft with its template. A template that is missing or cannot render falls
-/// back to the built-in layout; the second value then says why.
+/// back to the built-in layout; the second value then says why. `transcript` is the meeting's
+/// transcript, which says who the header lists.
 pub(crate) fn render(
     located: Option<&Located>,
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
+    transcript: Option<&TranscriptView>,
     draft: &Draft,
     variant: Variant,
 ) -> IpcResult<(String, Option<String>)> {
     let base = participants_of(located);
-    let participants = render_participants(&base, store_people, draft);
-    render_with_participants(located, &participants, draft, variant)
+    let participants = render_participants(&base, &people.profiles, draft);
+    let header = report_header(&base, people, header_people(transcript, people), draft);
+    render_with_participants(
+        located,
+        &participants,
+        &people.profiles,
+        header,
+        draft,
+        variant,
+    )
 }
 
 fn render_with_participants(
     located: Option<&Located>,
     participants: &[Participant],
+    profiles: &[ParticipantInfo],
+    header_people: Vec<String>,
     draft: &Draft,
     variant: Variant,
 ) -> IpcResult<(String, Option<String>)> {
+    let draft = &without_outsiders(draft, participants, profiles);
     let project_style = located
         .and_then(|l| l.entry.cycle.as_ref())
         .filter(|c| c.report.follow_style && draft.mode == ReportMode::Auto)
@@ -832,6 +912,7 @@ fn render_with_participants(
         title: ops::default_title(draft, draft.language),
         variant,
         project_style,
+        header_people: Some(header_people),
         ..RenderOptions::default()
     };
     let wanted = located.and_then(|l| {
@@ -922,21 +1003,31 @@ pub fn clear_report_override(meeting_dir: &Path) -> IpcResult<()> {
 
 fn view_of_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     draft: &Draft,
     files: &DraftFiles,
 ) -> IpcResult<DraftView> {
     let located = cycles::locate(repos, &draft.cycle)?;
     let base = participants_of(located.as_ref());
-    let render_people = render_participants(&base, store_people, draft);
-    let participants = view_participants(&base, store_people, draft);
+    let render_people = render_participants(&base, &people.profiles, draft);
+    let participants = view_participants(&base, &people.profiles, draft);
+    let transcript = read_transcript(meeting_dir);
+    let header = header_people(transcript.as_ref(), people);
+    let recorder_unnamed = queue::voices::recorder_unnamed(transcript.as_ref(), &people.profiles);
     let custom = load_report_override(meeting_dir)?;
     let report_edited = custom.is_some();
     let (report_markdown, report_warning) = if let Some(custom) = custom {
         (custom, None)
     } else {
-        render_with_participants(located.as_ref(), &render_people, draft, Variant::Markdown)?
+        render_with_participants(
+            located.as_ref(),
+            &render_people,
+            &people.profiles,
+            report_header(&base, people, header.clone(), draft),
+            draft,
+            Variant::Markdown,
+        )?
     };
     Ok(DraftView {
         draft: draft.into(),
@@ -944,6 +1035,8 @@ fn view_of_with_participants(
         report_edited,
         has_new_draft: files.has_new_draft(),
         participants,
+        header_people: header.unwrap_or_default(),
+        recorder_unnamed,
         transcript_present: meeting_dir.join("work").join("transcript.json").is_file(),
         report_warning,
         locked: false,
@@ -955,24 +1048,28 @@ fn view_of_with_participants(
 /// has written one.
 #[cfg(test)]
 pub fn load_view(repos: &[CycleRepoSetting], meeting_dir: &Path) -> IpcResult<DraftView> {
-    load_view_with_participants(repos, &[], meeting_dir)
+    load_view_with_participants(repos, &ReportPeople::default(), meeting_dir)
 }
 
 /// Loads the draft view using a pre-fetched slice of store participants (so callers do not need
 /// to hold the `Store` lock across file I/O and template rendering).
 pub fn load_view_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.load().map_err(draft_error)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
 }
 
 /// The recordings root a meeting directory lives under (the directory minus the meeting's
 /// relative `dir`).
-fn store_meeting_root(store: &Store, meeting_id: &str, meeting_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn store_meeting_root(
+    store: &Store,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> Option<PathBuf> {
     let details = store.get_meeting(meeting_id).ok().flatten()?;
     let depth = Path::new(&details.meeting.dir).components().count();
     meeting_dir.ancestors().nth(depth).map(Path::to_path_buf)
@@ -985,10 +1082,10 @@ pub fn load_view_with_store(
     store: &Store,
     meeting_dir: &Path,
 ) -> IpcResult<DraftView> {
-    let store_people = store.list_participants()?;
     let files = DraftFiles::new(meeting_dir);
     let mut draft = files.load().map_err(draft_error)?;
     let meeting_id = draft.meeting_id.clone();
+    let people = ReportPeople::load(store, &meeting_id)?;
     // Speaker names are applied in memory only: a locked (published) draft stays untouched on
     // disk, yet the view and the exported report show the current names.
     if let Some(root) = store_meeting_root(store, &meeting_id, meeting_dir) {
@@ -1001,17 +1098,16 @@ pub fn load_view_with_store(
     if store.meeting_skip_tasks(&meeting_id)? {
         queue::draft::filter_tasks_from_draft(&mut draft);
     }
-    let mut view = view_of_with_participants(repos, &store_people, meeting_dir, &draft, &files)?;
+    let mut view = view_of_with_participants(repos, &people, meeting_dir, &draft, &files)?;
     let ops = store.list_ops(Some(&meeting_id))?;
     view.locked = publishers::flow::ops_are_sending(&ops);
     view.published = publishers::flow::ops_lock_draft(&ops);
-    resolve_view_source_speakers_with_store(
-        store,
-        &meeting_id,
-        Some(meeting_dir),
-        &store_people,
+    apply_source_speakers_from_voices(
         &mut view,
-    )?;
+        &people.voices,
+        &people.profiles,
+        Some(meeting_dir),
+    );
     Ok(view)
 }
 
@@ -1019,21 +1115,21 @@ pub fn load_view_with_store(
 /// when `change` fails.
 fn edit_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     change: impl FnOnce(&mut Draft) -> Result<(), DraftError>,
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     files.edit(change).map_err(draft_error)?;
     let draft = files.load().map_err(draft_error)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
 }
 
 // ----- operations --------------------------------------------------------------------------
 
 pub fn update_item_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     item_id: &str,
     patch: ItemPatchDto,
@@ -1045,7 +1141,7 @@ pub fn update_item_with_participants(
         assign_everyone: patch.assign_everyone,
         due: patch.due,
     };
-    edit_with_participants(repos, store_people, meeting_dir, |d| {
+    edit_with_participants(repos, people, meeting_dir, |d| {
         ops::update_item(d, item_id, &patch)
     })
 }
@@ -1057,7 +1153,7 @@ pub fn update_item(
     item_id: &str,
     patch: ItemPatchDto,
 ) -> IpcResult<DraftView> {
-    update_item_with_participants(repos, &[], meeting_dir, item_id, patch)
+    update_item_with_participants(repos, &ReportPeople::default(), meeting_dir, item_id, patch)
 }
 
 /// An assignee must be a participant of the cycle (or none).
@@ -1086,7 +1182,7 @@ fn check_assignee(
 /// [`update_item_with_participants`] that also refuses an assignee who is not in the cycle.
 pub fn update_item_checked_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     item_id: &str,
     patch: ItemPatchDto,
@@ -1099,7 +1195,7 @@ pub fn update_item_checked_with_participants(
             check_assignee(repos, meeting_dir, Some(who))?;
         }
     }
-    update_item_with_participants(repos, store_people, meeting_dir, item_id, patch)
+    update_item_with_participants(repos, people, meeting_dir, item_id, patch)
 }
 
 #[cfg(test)]
@@ -1109,18 +1205,24 @@ pub fn update_item_checked(
     item_id: &str,
     patch: ItemPatchDto,
 ) -> IpcResult<DraftView> {
-    update_item_checked_with_participants(repos, &[], meeting_dir, item_id, patch)
+    update_item_checked_with_participants(
+        repos,
+        &ReportPeople::default(),
+        meeting_dir,
+        item_id,
+        patch,
+    )
 }
 
 pub fn move_item_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     item_id: &str,
     section_id: Option<&str>,
     before_item_id: Option<&str>,
 ) -> IpcResult<DraftView> {
-    edit_with_participants(repos, store_people, meeting_dir, |d| {
+    edit_with_participants(repos, people, meeting_dir, |d| {
         ops::move_item(d, item_id, section_id, before_item_id)
     })
 }
@@ -1133,16 +1235,23 @@ pub fn move_item(
     section_id: Option<&str>,
     before_item_id: Option<&str>,
 ) -> IpcResult<DraftView> {
-    move_item_with_participants(repos, &[], meeting_dir, item_id, section_id, before_item_id)
+    move_item_with_participants(
+        repos,
+        &ReportPeople::default(),
+        meeting_dir,
+        item_id,
+        section_id,
+        before_item_id,
+    )
 }
 
 pub fn delete_item_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     item_id: &str,
 ) -> IpcResult<DraftView> {
-    edit_with_participants(repos, store_people, meeting_dir, |d| {
+    edit_with_participants(repos, people, meeting_dir, |d| {
         ops::delete_item(d, item_id).map(|_| ())
     })
 }
@@ -1153,7 +1262,7 @@ pub fn delete_item(
     meeting_dir: &Path,
     item_id: &str,
 ) -> IpcResult<DraftView> {
-    delete_item_with_participants(repos, &[], meeting_dir, item_id)
+    delete_item_with_participants(repos, &ReportPeople::default(), meeting_dir, item_id)
 }
 
 /// The part of `work/publish/<n>/meeting.json` that matters for id reservation. Strict on
@@ -1270,10 +1379,10 @@ pub(crate) fn reserved_item_ids(
 pub(crate) fn guarded<T>(
     store: &Store,
     meeting_id: &str,
-    edit: impl FnOnce(&Store, &[ParticipantInfo]) -> IpcResult<T>,
+    edit: impl FnOnce(&Store, &ReportPeople) -> IpcResult<T>,
 ) -> IpcResult<T> {
     ensure_draft_editable(store, meeting_id)?;
-    let people = store.list_participants()?;
+    let people = ReportPeople::load(store, meeting_id)?;
     edit(store, &people)
 }
 
@@ -1293,7 +1402,7 @@ pub fn add_item_in_store(
 
 pub fn add_item_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     item: NewItemDto,
     reserved: &HashSet<String>,
@@ -1302,7 +1411,7 @@ pub fn add_item_with_participants(
     for who in &item.assignees {
         check_assignee(repos, meeting_dir, Some(who))?;
     }
-    edit_with_participants(repos, store_people, meeting_dir, |d| {
+    edit_with_participants(repos, people, meeting_dir, |d| {
         ops::add_item_reserving(
             d,
             NewItem {
@@ -1327,20 +1436,26 @@ pub fn add_item(
     item: NewItemDto,
 ) -> IpcResult<DraftView> {
     let reserved = snapshot_item_ids(meeting_dir)?;
-    add_item_with_participants(repos, &[], meeting_dir, item, &reserved)
+    add_item_with_participants(
+        repos,
+        &ReportPeople::default(),
+        meeting_dir,
+        item,
+        &reserved,
+    )
 }
 
 /// Decides a status change. `comment` is the text posted with it: `None` leaves it as it is
 /// and an empty text clears it.
 pub fn set_decision_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     proposal_id: &str,
     decision: Decision,
     comment: Option<String>,
 ) -> IpcResult<DraftView> {
-    edit_with_participants(repos, store_people, meeting_dir, |d| {
+    edit_with_participants(repos, people, meeting_dir, |d| {
         ops::set_status_decision(d, proposal_id, decision, comment.map(Some))
     })
 }
@@ -1353,13 +1468,20 @@ pub fn set_decision(
     decision: Decision,
     comment: Option<String>,
 ) -> IpcResult<DraftView> {
-    set_decision_with_participants(repos, &[], meeting_dir, proposal_id, decision, comment)
+    set_decision_with_participants(
+        repos,
+        &ReportPeople::default(),
+        meeting_dir,
+        proposal_id,
+        decision,
+        comment,
+    )
 }
 
 /// Adds a status change by hand. A topic must exist in the cycle; an issue is written `#12`.
 pub fn add_proposal_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     target: &str,
     status: ProposedStatus,
@@ -1378,7 +1500,7 @@ pub fn add_proposal_with_participants(
             }
         }
     }
-    edit_with_participants(repos, store_people, meeting_dir, |d| {
+    edit_with_participants(repos, people, meeting_dir, |d| {
         ops::add_status_proposal(d, target, status, comment).map(|_| ())
     })
 }
@@ -1391,7 +1513,14 @@ pub fn add_proposal(
     status: ProposedStatus,
     comment: Option<String>,
 ) -> IpcResult<DraftView> {
-    add_proposal_with_participants(repos, &[], meeting_dir, target, status, comment)
+    add_proposal_with_participants(
+        repos,
+        &ReportPeople::default(),
+        meeting_dir,
+        target,
+        status,
+        comment,
+    )
 }
 
 /// Replaces the sections (rename, add, remove, reorder). A section without an id gets one
@@ -1399,7 +1528,7 @@ pub fn add_proposal(
 /// `cycle.yaml` so they persist to later meetings of the project.
 pub fn set_sections_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     sections: Vec<SectionDto>,
 ) -> IpcResult<DraftView> {
@@ -1437,7 +1566,7 @@ pub fn set_sections_with_participants(
         }
     }
     let draft = files.load().map_err(draft_error)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
 }
 
 #[cfg(test)]
@@ -1446,7 +1575,7 @@ pub fn set_sections(
     meeting_dir: &Path,
     sections: Vec<SectionDto>,
 ) -> IpcResult<DraftView> {
-    set_sections_with_participants(repos, &[], meeting_dir, sections)
+    set_sections_with_participants(repos, &ReportPeople::default(), meeting_dir, sections)
 }
 
 fn to_section(s: &SectionDto) -> Section {
@@ -1504,8 +1633,8 @@ pub fn change_report_mode(
         "by-type" => ReportMode::ByType,
         _ => ReportMode::Fixed,
     };
-    let store_people = store.list_participants()?;
-    let result = edit_with_participants(repos, &store_people, meeting_dir, |d| {
+    let people = ReportPeople::load(store, meeting_id)?;
+    let result = edit_with_participants(repos, &people, meeting_dir, |d| {
         ops::set_mode_and_template(d, new_mode, layout, checked.meeting_type.clone());
         Ok(())
     })?;
@@ -1516,7 +1645,7 @@ pub fn change_report_mode(
 /// Replaces the edited draft by the newer one a re-run of `reduce` left.
 pub fn accept_new_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
@@ -1524,7 +1653,7 @@ pub fn accept_new_with_participants(
     // The new draft replaces the hand-edited report. A file that cannot be removed (locked by
     // another program) is said in the view, not hidden: it would still override the new draft.
     let cleared = clear_report_override(meeting_dir);
-    let mut view = view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)?;
+    let mut view = view_of_with_participants(repos, people, meeting_dir, &draft, &files)?;
     if let Err(e) = cleared {
         view.report_warning = Some(format!(
             "The edited report could not be reset ({}): it still replaces the new draft. Use Reset to generated report.",
@@ -1536,7 +1665,7 @@ pub fn accept_new_with_participants(
 
 #[cfg(test)]
 pub fn accept_new(repos: &[CycleRepoSetting], meeting_dir: &Path) -> IpcResult<DraftView> {
-    accept_new_with_participants(repos, &[], meeting_dir)
+    accept_new_with_participants(repos, &ReportPeople::default(), meeting_dir)
 }
 
 fn is_meeting_published_in_repo(
@@ -1622,18 +1751,18 @@ fn forget_deleted_item_tick(
 /// Keeps the edited draft and throws the newer one away.
 pub fn discard_new_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     files.discard_new_draft().map_err(draft_error)?;
     let draft = files.load().map_err(draft_error)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
 }
 
 #[cfg(test)]
 pub fn discard_new(repos: &[CycleRepoSetting], meeting_dir: &Path) -> IpcResult<DraftView> {
-    discard_new_with_participants(repos, &[], meeting_dir)
+    discard_new_with_participants(repos, &ReportPeople::default(), meeting_dir)
 }
 
 /// The report as Markdown for a target: `markdown` (GitHub, with task checkboxes) or `chat`
@@ -1644,7 +1773,7 @@ pub fn render_variant(
     meeting_dir: &Path,
     variant: &str,
 ) -> IpcResult<String> {
-    render_variant_with_participants(repos, &[], meeting_dir, variant, false)
+    render_variant_with_participants(repos, &ReportPeople::default(), meeting_dir, variant, false)
 }
 
 /// Same as [`render_variant_with_participants`], fetching store participants from `store`.
@@ -1655,19 +1784,21 @@ pub fn render_variant_with_store(
     meeting_dir: &Path,
     variant: &str,
 ) -> IpcResult<String> {
-    let store_people = store.list_participants()?;
-    let skip_tasks = match DraftFiles::new(meeting_dir).load() {
-        Ok(d) => store.meeting_skip_tasks(&d.meeting_id)?,
-        Err(_) => false,
+    let (people, skip_tasks) = match DraftFiles::new(meeting_dir).load() {
+        Ok(d) => (
+            ReportPeople::load(store, &d.meeting_id)?,
+            store.meeting_skip_tasks(&d.meeting_id)?,
+        ),
+        Err(_) => (ReportPeople::default(), false),
     };
-    render_variant_with_participants(repos, &store_people, meeting_dir, variant, skip_tasks)
+    render_variant_with_participants(repos, &people, meeting_dir, variant, skip_tasks)
 }
 
 /// Renders the report variant using pre-fetched store participants (so callers do not hold
 /// the `Store` lock across file I/O and template rendering).
 pub fn render_variant_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     variant: &str,
     skip_tasks: bool,
@@ -1695,14 +1826,24 @@ pub fn render_variant_with_participants(
     }
     let located = cycles::locate(repos, &draft.cycle)?;
     let base = participants_of(located.as_ref());
-    let participants = render_participants(&base, store_people, &draft);
-    Ok(render_with_participants(located.as_ref(), &participants, &draft, variant)?.0)
+    let participants = render_participants(&base, &people.profiles, &draft);
+    let detected = header_people(read_transcript(meeting_dir).as_ref(), people);
+    let header = report_header(&base, people, detected, &draft);
+    let (text, _) = render_with_participants(
+        located.as_ref(),
+        &participants,
+        &people.profiles,
+        header,
+        &draft,
+        variant,
+    )?;
+    Ok(text)
 }
 
 /// Saves a user-edited rendered report Markdown override and returns the updated draft view.
 pub fn save_report_markdown_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
     markdown: &str,
 ) -> IpcResult<DraftView> {
@@ -1715,10 +1856,14 @@ pub fn save_report_markdown_with_participants(
         match cycles::locate(repos, &draft.cycle) {
             Ok(located) => {
                 let base = participants_of(located.as_ref());
-                let participants = render_participants(&base, store_people, &draft);
+                let participants = render_participants(&base, &people.profiles, &draft);
+                let detected = header_people(read_transcript(meeting_dir).as_ref(), people);
+                let header = report_header(&base, people, detected, &draft);
                 match render_with_participants(
                     located.as_ref(),
                     &participants,
+                    &people.profiles,
+                    header,
                     &draft,
                     Variant::Markdown,
                 ) {
@@ -1738,19 +1883,19 @@ pub fn save_report_markdown_with_participants(
         }
     }
     save_report_override(meeting_dir, markdown)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
 }
 
 /// Drops the hand-edited report and returns the view with the report generated from the draft.
 pub fn reset_report_markdown_with_participants(
     repos: &[CycleRepoSetting],
-    store_people: &[ParticipantInfo],
+    people: &ReportPeople,
     meeting_dir: &Path,
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.load().map_err(draft_error)?;
     clear_report_override(meeting_dir)?;
-    view_of_with_participants(repos, store_people, meeting_dir, &draft, &files)
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
 }
 
 // ----- commands ----------------------------------------------------------------------------
@@ -1781,8 +1926,8 @@ fn after(app: &AppHandle, meeting_id: &str, view: IpcResult<DraftView>) -> IpcRe
 pub fn get_draft(state: State<'_, AppState>, meeting_id: String) -> IpcResult<DraftView> {
     let repos = state.cycle_repos();
     let dir = meeting_dir(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = load_view_with_participants(&repos, &store_people, &dir)?;
+    let people = state.with_store(|s| ReportPeople::load(s, &meeting_id))?;
+    let view = load_view_with_participants(&repos, &people, &dir)?;
     with_lock(&state, &meeting_id, view)
 }
 
@@ -1913,12 +2058,12 @@ pub fn accept_new_draft(
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
     let repos = state.cycle_repos();
-    let store_people = state.with_store(|s| s.list_participants())?;
+    let people = state.with_store(|s| ReportPeople::load(s, &meeting_id))?;
     // The draft that is about to be replaced: the new one numbers its items from `i001` again,
     // so the ticks of the old items have to follow their tasks to the new ids. A draft that
     // exists but cannot be read leaves the ticks alone.
     let old_draft = DraftFiles::new(&dir).load_if_present();
-    let view = accept_new_with_participants(&repos, &store_people, &dir);
+    let view = accept_new_with_participants(&repos, &people, &dir);
     if view.is_ok() {
         match (old_draft, DraftFiles::new(&dir).load()) {
             (Ok(old), Ok(new_draft)) => {
@@ -1946,8 +2091,8 @@ pub fn discard_new_draft(
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
-    let view = discard_new_with_participants(&state.cycle_repos(), &store_people, &dir);
+    let people = state.with_store(|s| ReportPeople::load(s, &meeting_id))?;
+    let view = discard_new_with_participants(&state.cycle_repos(), &people, &dir);
     after(&app, &meeting_id, view)
 }
 
@@ -1965,10 +2110,10 @@ pub fn set_status_decision(
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
+    let people = state.with_store(|s| ReportPeople::load(s, &meeting_id))?;
     let view = set_decision_with_participants(
         &state.cycle_repos(),
-        &store_people,
+        &people,
         &dir,
         &proposal_id,
         decision,
@@ -2023,10 +2168,10 @@ pub fn add_status_proposal(
 ) -> IpcResult<DraftView> {
     let dir = meeting_dir(&state, &meeting_id)?;
     idle(&state, &meeting_id)?;
-    let store_people = state.with_store(|s| s.list_participants())?;
+    let people = state.with_store(|s| ReportPeople::load(s, &meeting_id))?;
     let view = add_proposal_with_participants(
         &state.cycle_repos(),
-        &store_people,
+        &people,
         &dir,
         &target,
         status,
@@ -2048,9 +2193,9 @@ pub fn render_report(
         return crate::local_export::render_neutral_summary_markdown_from_snapshot(&snap, &dir);
     }
     let repos = state.cycle_repos();
-    let store_people = state.with_store(|s| s.list_participants())?;
+    let people = state.with_store(|s| ReportPeople::load(s, &meeting_id))?;
     let skip_tasks = state.with_store(|s| s.meeting_skip_tasks(&meeting_id))?;
-    render_variant_with_participants(&repos, &store_people, &dir, &variant, skip_tasks)
+    render_variant_with_participants(&repos, &people, &dir, &variant, skip_tasks)
 }
 
 #[tauri::command]
@@ -2997,7 +3142,7 @@ mod tests {
             })
             .unwrap();
 
-        let store_people = lab.store.list_participants().unwrap();
+        let people = ReportPeople::load(&lab.store, "20261116-100000").unwrap();
         let view = load_view_with_store(&[], &lab.store, &dir).unwrap();
         assert!(
             view.report_markdown.contains("Elena Guest"),
@@ -3025,7 +3170,7 @@ mod tests {
         // Mutating via update_item_with_participants must preserve resolved names.
         let edited = update_item_with_participants(
             &[],
-            &store_people,
+            &people,
             &dir,
             &view.draft.items[0].id,
             ItemPatchDto {
@@ -3039,7 +3184,7 @@ mod tests {
 
         // Discarding a new draft must also preserve resolved names.
         fs::write(dir.join("work").join("draft.new.json"), FIXTURE).unwrap();
-        let discarded = discard_new_with_participants(&[], &store_people, &dir).unwrap();
+        let discarded = discard_new_with_participants(&[], &people, &dir).unwrap();
         assert!(discarded.report_markdown.contains("Elena Guest"));
         assert!(!discarded.report_markdown.contains(&assigned_store_p.id));
     }
@@ -3074,14 +3219,14 @@ mod tests {
             })
             .unwrap();
 
-        let store_people = lab.store.list_participants().unwrap();
+        let people = ReportPeople::load(&lab.store, "20261116-100000").unwrap();
         let draft = DraftFiles::new(&dir).load().unwrap();
         let located = cycles::locate(lab.repos(), "TEAM").unwrap();
-        let preview = load_view_with_participants(lab.repos(), &store_people, &dir)
+        let preview = load_view_with_participants(lab.repos(), &people, &dir)
             .unwrap()
             .report_markdown;
         let export = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
-        let publish = render(located.as_ref(), &store_people, &draft, Variant::Markdown)
+        let publish = render(located.as_ref(), &people, None, &draft, Variant::Markdown)
             .unwrap()
             .0;
         for text in [preview, export, publish] {
@@ -3091,6 +3236,251 @@ mod tests {
             assert!(!text.contains("ddddd"), "{text}");
             assert!(!text.contains("Elsewhere Person"), "{text}");
         }
+    }
+
+    fn detected_voice(id: &str) -> store::VoiceRow {
+        let (track, label) = id.split_once(':').unwrap();
+        store::VoiceRow {
+            voice_id: id.into(),
+            track: track.into(),
+            label: label.into(),
+            embedding: Vec::new(),
+            speech_ms: 5_000,
+            decision: store::VoiceDecision::Unknown,
+            score: None,
+            matched_participant: None,
+            assigned_participant: None,
+            confirmed: false,
+            auto_confirmed: false,
+            merged_into: None,
+        }
+    }
+
+    #[test]
+    fn report_header_lists_the_people_detected_in_the_meeting() {
+        const MEETING: &str = "20261116-100000";
+        let (lab, dir) = lab_with_draft();
+        save_template(
+            lab.repos(),
+            "TEAM",
+            &TemplateDto {
+                name: "weekly".into(),
+                sections: Vec::new(),
+                body: "{participants}\n\n{tasks}\n".into(),
+            },
+        )
+        .unwrap();
+        for (i, (id, name)) in [("p-ola", "Ola"), ("p-me", "Radek"), ("p-test", "ddddd")]
+            .into_iter()
+            .enumerate()
+        {
+            lab.store.create_participant(id, name, i as i64).unwrap();
+        }
+        // `alex` has a task and says nothing.
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.template = Some("weekly".into());
+                d.items[0].item_type = ItemType::Task;
+                d.items[0].assignee = Some("alex".into());
+                d.items[0].assignees = vec!["alex".into()];
+                Ok(())
+            })
+            .unwrap();
+        fs::write(
+            dir.join("work").join("transcript.json"),
+            serde_json::json!({
+                "version": 1,
+                "meeting_id": MEETING,
+                "language": "en",
+                "speakers": [
+                    { "id": "user", "label": "You", "kind": "user" },
+                    { "id": "sys:SPEAKER_00", "label": "Speaker 1", "kind": "voice", "track": "sys" }
+                ],
+                "segments": [
+                    { "id": 0, "track": "sys", "speaker": "sys:SPEAKER_00", "start_ms": 0, "end_ms": 900, "text": "Hi", "words": [] },
+                    { "id": 1, "track": "mic", "speaker": "user", "start_ms": 1000, "end_ms": 1900, "text": "Hello", "words": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let located = cycles::locate(lab.repos(), "TEAM").unwrap();
+        // The header of the view, the chat variant and the publish render.
+        let headers = || {
+            let people = ReportPeople::load(&lab.store, MEETING).unwrap();
+            let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+            let chat = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+            let publish = render(
+                located.as_ref(),
+                &people,
+                read_transcript(&dir).as_ref(),
+                &DraftFiles::new(&dir).load().unwrap(),
+                Variant::Markdown,
+            )
+            .unwrap()
+            .0;
+            let texts = [view.report_markdown.clone(), chat, publish];
+            let first: Vec<String> = texts
+                .iter()
+                .map(|t| t.lines().next().unwrap_or_default().to_string())
+                .collect();
+            for text in &texts {
+                assert!(text.contains("@Alex Example"), "{text}");
+            }
+            assert!(first.iter().all(|h| h == &first[0]), "{first:?}");
+            (view, first[0].clone())
+        };
+        lab.store
+            .put_meeting_voices(MEETING, &[detected_voice("sys:SPEAKER_00")])
+            .unwrap();
+        let set_voice = |assigned: Option<&str>| {
+            queue::voices::assign_voice(&lab.store, MEETING, "sys:SPEAKER_00", assigned, 1)
+                .unwrap();
+        };
+
+        let (view, header) = headers();
+        assert_eq!(header, "Speaker 1");
+        assert_eq!(view.header_people, ["Speaker 1"]);
+        assert!(view.recorder_unnamed);
+
+        assert!(lab.store.set_owner_participant(Some("p-me")).unwrap());
+        set_voice(Some("p-ola"));
+        let (view, header) = headers();
+        assert_eq!(header, "Ola, Radek");
+        assert_eq!(view.header_people, ["Ola", "Radek"]);
+        assert!(!view.recorder_unnamed);
+
+        assert!(lab.store.rename_participant("p-ola", "Ola Nowak").unwrap());
+        assert_eq!(headers().1, "Ola Nowak, Radek");
+
+        // Undo of the naming.
+        set_voice(None);
+        assert_eq!(headers().1, "Speaker 1, Radek");
+
+        // The base of a hand edit has the same header, so it does not look like the user's.
+        let mine = "# Mine\n\nSomebody else\n";
+        let people = ReportPeople::load(&lab.store, MEETING).unwrap();
+        save_report_markdown_with_participants(lab.repos(), &people, &dir, mine).unwrap();
+        let base = fs::read_to_string(dir.join("work").join(REPORT_GENERATED_FILE)).unwrap();
+        assert_eq!(base.lines().next(), Some("Speaker 1, Radek"));
+
+        // The hand-edited report stays as written; the current people are beside it.
+        set_voice(Some("p-ola"));
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        assert_eq!(view.report_markdown, mine);
+        assert_eq!(view.header_people, ["Ola Nowak", "Radek"]);
+    }
+
+    #[test]
+    fn a_fallback_header_never_names_another_projects_participant() {
+        let (lab, dir) = lab_with_draft();
+        save_template(
+            lab.repos(),
+            "TEAM",
+            &TemplateDto {
+                name: "weekly".into(),
+                sections: Vec::new(),
+                body: "{participants}\n\n{tasks}\n".into(),
+            },
+        )
+        .unwrap();
+        // Another project has its own `kim`, and somebody a task points to by store id.
+        for (id, name) in [("OTHER:kim", "Kim Secret"), ("OTHER:lee", "Lee Elsewhere")] {
+            lab.store
+                .create_participant_in(Some("OTHER"), id, name, 100)
+                .unwrap();
+        }
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.template = Some("weekly".into());
+                d.items[0].item_type = ItemType::Task;
+                d.items[0].assignee = Some("kim".into());
+                d.items[0].assignees = vec!["kim".into(), "OTHER:lee".into()];
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        let chat = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        let publish = render(
+            cycles::locate(lab.repos(), "TEAM").unwrap().as_ref(),
+            &ReportPeople::load(&lab.store, "20261116-100000").unwrap(),
+            None,
+            &DraftFiles::new(&dir).load().unwrap(),
+            Variant::Markdown,
+        )
+        .unwrap()
+        .0;
+        for text in [&view.report_markdown, &chat, &publish] {
+            assert_eq!(
+                text.lines().next(),
+                Some("Alex Example, Sam Sample"),
+                "{text}"
+            );
+            // The task keeps the assignee of this project and loses the other one.
+            assert!(text.contains("@kim"), "{text}");
+            for leak in ["Kim Secret", "Lee Elsewhere", "OTHER:"] {
+                assert!(!text.contains(leak), "{leak}: {text}");
+            }
+        }
+        assert!(
+            !view
+                .participants
+                .iter()
+                .any(|p| p.name == "Kim Secret" || p.name == "Lee Elsewhere"),
+            "{:?}",
+            view.participants
+        );
+    }
+
+    #[test]
+    fn a_shared_person_is_not_looked_up_by_the_slug_of_their_own_project() {
+        let (lab, dir) = lab_with_draft();
+        // `alex` of another project, shared with TEAM, where `alex` is somebody else.
+        lab.store
+            .create_participant_in(Some("OTHER"), "OTHER:alex", "Alex Other", 100)
+            .unwrap();
+        lab.store
+            .add_participant_to_project("OTHER:alex", "TEAM", Some("alex-other"), 101)
+            .unwrap();
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.items[0].item_type = ItemType::Task;
+                d.items[0].assignee = Some("OTHER:alex".into());
+                d.items[0].assignees = vec!["OTHER:alex".into()];
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        let chat = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        for text in [&view.report_markdown, &chat] {
+            assert!(text.contains("@Alex Other"), "{text}");
+        }
+        assert!(
+            view.participants
+                .iter()
+                .any(|p| p.id == "OTHER:alex" && p.name == "Alex Other"),
+            "{:?}",
+            view.participants
+        );
+
+        // Where the project has no `alex` of its own, the shared person does not become one.
+        let mut draft = DraftFiles::new(&dir).load().unwrap();
+        draft.items[0].assignee = Some("alex".into());
+        draft.items[0].assignees = vec!["alex".into()];
+        let shared = lab.store.list_participants().unwrap();
+        let shared: Vec<ParticipantInfo> = shared
+            .into_iter()
+            .filter(|p| p.id == "OTHER:alex")
+            .collect();
+        assert!(!render_participants(&[], &shared, &draft)
+            .iter()
+            .any(|p| p.id == "alex"));
+        assert!(!view_participants(&[], &shared, &draft)
+            .iter()
+            .any(|p| p.id == "alex"));
     }
 
     #[test]
@@ -3117,7 +3507,8 @@ mod tests {
             })
             .unwrap();
 
-        let view = load_view_with_participants(lab.repos(), &store_people, &dir).unwrap();
+        let people = ReportPeople::load(&lab.store, "20261116-100000").unwrap();
+        let view = load_view_with_participants(lab.repos(), &people, &dir).unwrap();
         assert!(
             view.report_markdown.contains("Alex Example"),
             "legacy store id must still resolve to cycle participant name: {}",
@@ -3147,7 +3538,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let clean_view = load_view_with_participants(lab.repos(), &store_people, &dir).unwrap();
+        let clean_view = load_view_with_participants(lab.repos(), &people, &dir).unwrap();
         let alex_entries: Vec<_> = clean_view
             .participants
             .iter()
@@ -3531,14 +3922,26 @@ mod tests {
     fn save_report_markdown_persists_override_and_is_returned_by_render_variant() {
         let (lab, dir) = lab_with_draft();
         let edited = "# Edited Report\n\n- Custom line\n";
-        let view = save_report_markdown_with_participants(lab.repos(), &[], &dir, edited).unwrap();
+        let view = save_report_markdown_with_participants(
+            lab.repos(),
+            &ReportPeople::default(),
+            &dir,
+            edited,
+        )
+        .unwrap();
         assert_eq!(view.report_markdown, edited);
 
         let reloaded = load_view(lab.repos(), &dir).unwrap();
         assert_eq!(reloaded.report_markdown, edited);
 
-        let rendered =
-            render_variant_with_participants(lab.repos(), &[], &dir, "markdown", false).unwrap();
+        let rendered = render_variant_with_participants(
+            lab.repos(),
+            &ReportPeople::default(),
+            &dir,
+            "markdown",
+            false,
+        )
+        .unwrap();
         assert_eq!(rendered, edited);
         assert!(reloaded.report_edited);
     }
@@ -3549,10 +3952,18 @@ mod tests {
         let generated = load_view(lab.repos(), &dir).unwrap();
         assert!(!generated.report_edited);
         let edits_before = DraftFiles::new(&dir).has_user_edits().unwrap();
-        save_report_markdown_with_participants(lab.repos(), &[], &dir, "# Mine\n").unwrap();
+        save_report_markdown_with_participants(
+            lab.repos(),
+            &ReportPeople::default(),
+            &dir,
+            "# Mine\n",
+        )
+        .unwrap();
         // A hand-edited report protects the draft from a re-run of reduce.
         assert!(DraftFiles::new(&dir).has_user_edits().unwrap());
-        let reset = reset_report_markdown_with_participants(lab.repos(), &[], &dir).unwrap();
+        let reset =
+            reset_report_markdown_with_participants(lab.repos(), &ReportPeople::default(), &dir)
+                .unwrap();
         assert!(!reset.report_edited);
         assert_eq!(reset.report_markdown, generated.report_markdown);
         assert_eq!(
@@ -3570,16 +3981,29 @@ mod tests {
         let shown = load_view(lab.repos(), &dir).unwrap().report_markdown;
         assert!(!generated.exists());
 
-        save_report_markdown_with_participants(lab.repos(), &[], &dir, "# Mine\n").unwrap();
+        save_report_markdown_with_participants(
+            lab.repos(),
+            &ReportPeople::default(),
+            &dir,
+            "# Mine\n",
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&generated).unwrap(), shown);
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "# Mine\n");
 
         // A second save does not replace the base, even when the draft changed meanwhile.
         std::fs::write(&generated, "first base").unwrap();
-        save_report_markdown_with_participants(lab.repos(), &[], &dir, "# Mine again\n").unwrap();
+        save_report_markdown_with_participants(
+            lab.repos(),
+            &ReportPeople::default(),
+            &dir,
+            "# Mine again\n",
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&generated).unwrap(), "first base");
 
-        reset_report_markdown_with_participants(lab.repos(), &[], &dir).unwrap();
+        reset_report_markdown_with_participants(lab.repos(), &ReportPeople::default(), &dir)
+            .unwrap();
         assert!(!generated.exists());
         assert!(!edited.exists());
     }

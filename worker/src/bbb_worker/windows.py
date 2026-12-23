@@ -249,9 +249,11 @@ def split_windows(speech: list[Line], screenshots: list[Line] | None = None) -> 
 
 
 def split_in_two(window: Window) -> tuple[Window, Window] | None:
-    """Halve a window by lines. The second half starts one minute before the cut, like
-    windows do, so a statement at the cut is seen whole by one of them. None when the window
-    has too little speech to split."""
+    """Halve a window by lines. The second half starts up to one minute before the cut, like
+    windows do, so a statement at the cut is seen whole by one of them. The repeated lines
+    hold at most one eighth of the window's text: in a short or dense window a whole minute
+    would leave the second half almost as long as the window. None when the window has too
+    little speech to split."""
     lines = window.lines
     if len(window.speech) < 2:
         return None
@@ -259,6 +261,9 @@ def split_in_two(window: Window) -> tuple[Window, Window] | None:
     cut = lines[mid].start_ms
     starts = [ln.start_ms for ln in lines]
     second_from = min(max(bisect.bisect_left(starts, cut - OVERLAP_MS), 1), mid)
+    sizes = [len(render_line(ln)) for ln in lines]
+    while sum(sizes[second_from:mid]) > sum(sizes) // 8:
+        second_from += 1
     first = Window(window.index, window.span_start_ms, cut, lines[:mid], window.part + "0")
     second = Window(
         window.index,

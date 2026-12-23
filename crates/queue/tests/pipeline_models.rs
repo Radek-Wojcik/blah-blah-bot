@@ -171,6 +171,7 @@ fn supervisor(
                 env_dir: worker_dir.join(".venv"),
                 models_dir: None,
                 llama_server: std::env::var_os("BBB_LLAMA_SERVER").map(PathBuf::from),
+                llama_draft: None,
                 hf_token: None,
                 step_timeout: Duration::from_secs(timeout_secs.load(Ordering::SeqCst)),
                 llm_api_key: None,
