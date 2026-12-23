@@ -1,0 +1,34 @@
+.knowledge {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+.knowledge-sources {
+  list-style: none;
+  margin: 0 0 var(--gap);
+  padding: 0;
+}
+.knowledge-sources > li {
+  border-bottom: 1px solid var(--line);
+  padding: 8px 0;
+}
+.knowledge-source-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.knowledge-path {
+  overflow-wrap: anywhere;
+  margin-right: auto;
+}
+.check.knowledge-check {
+  margin: 8px 0;
+}
+.knowledge-bar-label {
+  min-width: 5em;
+}
+.knowledge-brief {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
