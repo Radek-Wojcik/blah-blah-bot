@@ -2112,6 +2112,20 @@ pub fn auto_export_if_enabled_with(
     meeting_id: &str,
     meeting_dir: &Path,
 ) -> IpcResult<Option<PathBuf>> {
+    let Some(base_dir) = auto_export_base_dir(store, settings, data_dir, meeting_id)? else {
+        return Ok(None);
+    };
+    let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)?;
+    Ok(Some(report_path))
+}
+
+/// Where the automatic export of the meeting goes; `None` when it is switched off.
+fn auto_export_base_dir(
+    store: &Store,
+    settings: &Settings,
+    data_dir: &Path,
+    meeting_id: &str,
+) -> IpcResult<Option<PathBuf>> {
     let cycle_id = store
         .get_report_settings(meeting_id)?
         .and_then(|r| r.cycle_id);
@@ -2139,8 +2153,88 @@ pub fn auto_export_if_enabled_with(
         default_local_save_dir(data_dir)
     };
 
-    let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)?;
-    Ok(Some(report_path))
+    Ok(Some(base_dir))
+}
+
+/// The `<project>/<date>` folder of a meeting's export, as [`render_report_markdown`] names it.
+fn export_folder(
+    store: &Store,
+    meeting: &store::Meeting,
+    meeting_dir: &Path,
+) -> IpcResult<(String, String)> {
+    let draft: Option<serde_json::Value> = fs::read(meeting_dir.join("work").join("draft.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let field = |key: &str| {
+        draft
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let cycle = match field("cycle") {
+        Some(cycle) => cycle,
+        None => store
+            .get_report_settings(&meeting.id)?
+            .and_then(|s| s.cycle_id)
+            .unwrap_or_else(|| "general".to_string()),
+    };
+    let date = field("date").unwrap_or_else(|| format_iso_date(meeting.started_unix_ms));
+    Ok((cycle, date))
+}
+
+/// The automatic export of a meeting whose names changed. A refresh never takes anything away:
+/// a meeting without a report is not exported (that would write a stub), nor is one whose
+/// export folder a newer meeting with a report or a transcript shares.
+pub fn refresh_export_with(
+    repos: &[CycleRepoSetting],
+    store: &Store,
+    settings: &Settings,
+    data_dir: &Path,
+    meeting_id: &str,
+    meeting_dir: &Path,
+) -> IpcResult<Option<PathBuf>> {
+    if !DraftFiles::new(meeting_dir).exists() {
+        return Ok(None);
+    }
+    let Some(base_dir) = auto_export_base_dir(store, settings, data_dir, meeting_id)? else {
+        return Ok(None);
+    };
+    let meeting = store
+        .get_meeting(meeting_id)?
+        .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?
+        .meeting;
+    let Some(root) = draft_commands::store_meeting_root(store, meeting_id, meeting_dir) else {
+        return Ok(None);
+    };
+    let folder = export_folder(store, &meeting, meeting_dir)?;
+    for other in store.list_summaries()? {
+        let other = other.meeting;
+        if other.started_unix_ms <= meeting.started_unix_ms {
+            continue;
+        }
+        let dir = root.join(&other.dir);
+        let exports =
+            DraftFiles::new(&dir).exists() || dir.join("work").join("transcript.json").is_file();
+        if exports
+            && export_folder(store, &other, &dir)? == folder
+            && auto_export_base_dir(store, settings, data_dir, &other.id)?.as_ref()
+                == Some(&base_dir)
+        {
+            return Ok(None);
+        }
+    }
+    export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir).map(Some)
+}
+
+/// Tauri state wrapper for [`refresh_export_with`].
+pub fn refresh_export(state: &AppState, meeting_id: &str) -> IpcResult<Option<PathBuf>> {
+    let dir = meeting_dir(state, meeting_id)?;
+    let repos = state.cycle_repos();
+    let settings = state.settings()?;
+    let data_dir = state.data_dir().to_path_buf();
+    state.with_store_ipc(|s| refresh_export_with(&repos, s, &settings, &data_dir, meeting_id, &dir))
 }
 
 /// Tauri state wrapper for [`auto_export_if_enabled_with`].
@@ -2341,6 +2435,70 @@ mod tests {
             .unwrap();
         let prefs = store.get_project_prefs("NOMAD").unwrap();
         assert_eq!(prefs.local_save_dir, "D:/CustomNotes");
+    }
+
+    #[test]
+    fn a_refresh_writes_no_stub_and_keeps_the_newer_export_of_the_same_day() {
+        let dir = test_tmp::TestDir::new("refresh-export");
+        let store = Store::open_in_memory().unwrap();
+        let out = dir.path().join("out");
+        let settings = Settings {
+            local_save_enabled: true,
+            local_save_dir: out.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        for (id, started, draft) in [
+            ("m-old", 1_700_000_000_000_i64, Some("Older")),
+            ("m-new", 1_700_000_100_000, Some("Newer")),
+            ("m-bare", 1_700_000_200_000, None),
+        ] {
+            store
+                .create_meeting(&Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: started,
+                    duration_ms: None,
+                    state: MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+            let work = dir.path().join(id).join("work");
+            fs::create_dir_all(&work).unwrap();
+            if let Some(summary) = draft {
+                fs::write(
+                    work.join("draft.json"),
+                    serde_json::json!({
+                        "version": 1,
+                        "meeting_id": id,
+                        "meeting_type": null,
+                        "template": null,
+                        "cycle": "general",
+                        "date": "2026-11-16",
+                        "language": "en",
+                        "mode": "fixed",
+                        "summary": summary,
+                        "sections": [],
+                        "items": [],
+                        "status_proposals": [],
+                        "warnings": []
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+        }
+        let refresh = |id: &str| {
+            refresh_export_with(&[], &store, &settings, dir.path(), id, &dir.path().join(id))
+                .unwrap()
+        };
+
+        assert_eq!(refresh("m-old"), None);
+        // No report: a stub would be written over whatever the folder holds.
+        assert_eq!(refresh("m-bare"), None);
+        let report = refresh("m-new").unwrap();
+        assert_eq!(refresh("m-old"), None);
+        let text = fs::read_to_string(report).unwrap();
+        assert!(text.contains("Newer"), "{text}");
     }
 
     #[test]

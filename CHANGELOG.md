@@ -19,7 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Download note (.md)** uses the project's report template, the meeting title and the current speaker names.
-- Renaming or deleting a participant, changing which voice profile is the owner and excluding a transcript passage update the local Markdown export and open reports.
+- Renaming or deleting a participant, changing which voice profile is the owner and excluding a transcript passage, saving a project's participants and deleting voice data update the local Markdown export and open reports. Such an update never writes over the export of a newer meeting of the same day.
+- A report that lists the project's participants no longer picks up a person of another project.
+- A repeated or too long glossary term no longer cuts off the terms after it, and a broken topics file no longer drops the glossary from transcription.
 - The project glossary now reaches speech recognition. Only about the first 200 characters of its terms are used, so put the most important ones first.
 
 ## [1.0.0] - 2026-12-23

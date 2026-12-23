@@ -682,6 +682,35 @@ fn header_people(
     (!names.is_empty()).then_some(names)
 }
 
+/// The profile is tied to a project, and not to `cycle`.
+fn of_another_project(person: &ParticipantInfo, cycle: &str) -> bool {
+    let here =
+        person.cycle_id.as_deref() == Some(cycle) || person.projects.iter().any(|p| p == cycle);
+    !here && (person.cycle_id.is_some() || !person.projects.is_empty())
+}
+
+/// What `{participants}` lists: the detected people, else the project's participants. The
+/// fallback never names a profile of another project, even one that a task is assigned to.
+fn report_header(
+    base: &[Participant],
+    people: &ReportPeople,
+    detected: Option<Vec<String>>,
+    draft: &Draft,
+) -> Vec<String> {
+    detected.unwrap_or_else(|| {
+        let own: Vec<ParticipantInfo> = people
+            .profiles
+            .iter()
+            .filter(|p| !of_another_project(p, &draft.cycle))
+            .cloned()
+            .collect();
+        render_participants(base, &own, draft)
+            .into_iter()
+            .map(|p| p.name)
+            .collect()
+    })
+}
+
 fn read_transcript(meeting_dir: &Path) -> Option<TranscriptView> {
     TranscriptFiles::new(meeting_dir).view().ok()
 }
@@ -720,22 +749,23 @@ pub(crate) fn render_participants(
     let mut out = base.to_vec();
     let referenced = referenced_people(draft);
     for p in store_people {
+        // A slug such as `alex` means the person of this project only: another project's
+        // profile is taken when a task holds its own id, and never stands in for the slug.
+        let slug = p
+            .cycle_participant_id
+            .as_deref()
+            .filter(|_| !of_another_project(p, &draft.cycle));
         let needed = referenced.contains(p.id.as_str())
-            || p.cycle_participant_id
-                .as_deref()
-                .is_some_and(|cid| referenced.contains(cid))
+            || slug.is_some_and(|cid| referenced.contains(cid))
             || in_draft_cycle(base, p, draft);
         if !needed {
             continue;
         }
-        let linked_cycle = p
-            .cycle_participant_id
-            .as_deref()
-            .and_then(|cid| base.iter().find(|existing| existing.id == cid));
-        if let Some(cid) = &p.cycle_participant_id {
-            if !out.iter().any(|existing| existing.id == *cid) {
+        let linked_cycle = slug.and_then(|cid| base.iter().find(|existing| existing.id == cid));
+        if let Some(cid) = slug {
+            if !out.iter().any(|existing| existing.id == cid) {
                 out.push(Participant {
-                    id: cid.clone(),
+                    id: cid.to_string(),
                     name: p.name.clone(),
                     github: None,
                     discord: None,
@@ -779,18 +809,19 @@ fn view_participants(
     let referenced = referenced_people(draft);
 
     for p in store_people {
-        let linked_cycle = p
+        let slug = p
             .cycle_participant_id
             .as_deref()
-            .and_then(|cid| base.iter().find(|existing| existing.id == cid));
+            .filter(|_| !of_another_project(p, &draft.cycle));
+        let linked_cycle = slug.and_then(|cid| base.iter().find(|existing| existing.id == cid));
         let display_name = linked_cycle
             .map(|c| c.name.as_str())
             .unwrap_or(p.name.as_str());
 
-        if let Some(cid) = &p.cycle_participant_id {
-            if referenced.contains(cid.as_str()) && seen.insert(cid.clone()) {
+        if let Some(cid) = slug {
+            if referenced.contains(cid) && seen.insert(cid.to_string()) {
                 out.push(DraftParticipant {
-                    id: cid.clone(),
+                    id: cid.to_string(),
                     name: display_name.to_string(),
                 });
             }
@@ -830,14 +861,14 @@ pub(crate) fn render(
 ) -> IpcResult<(String, Option<String>)> {
     let base = participants_of(located);
     let participants = render_participants(&base, &people.profiles, draft);
-    let header = header_people(transcript, people);
+    let header = report_header(&base, people, header_people(transcript, people), draft);
     render_with_participants(located, &participants, header, draft, variant)
 }
 
 fn render_with_participants(
     located: Option<&Located>,
     participants: &[Participant],
-    header_people: Option<Vec<String>>,
+    header_people: Vec<String>,
     draft: &Draft,
     variant: Variant,
 ) -> IpcResult<(String, Option<String>)> {
@@ -849,7 +880,7 @@ fn render_with_participants(
         title: ops::default_title(draft, draft.language),
         variant,
         project_style,
-        header_people,
+        header_people: Some(header_people),
         ..RenderOptions::default()
     };
     let wanted = located.and_then(|l| {
@@ -960,7 +991,7 @@ fn view_of_with_participants(
         render_with_participants(
             located.as_ref(),
             &render_people,
-            header.clone(),
+            report_header(&base, people, header.clone(), draft),
             draft,
             Variant::Markdown,
         )?
@@ -1763,7 +1794,8 @@ pub fn render_variant_with_participants(
     let located = cycles::locate(repos, &draft.cycle)?;
     let base = participants_of(located.as_ref());
     let participants = render_participants(&base, &people.profiles, &draft);
-    let header = header_people(read_transcript(meeting_dir).as_ref(), people);
+    let detected = header_people(read_transcript(meeting_dir).as_ref(), people);
+    let header = report_header(&base, people, detected, &draft);
     Ok(render_with_participants(located.as_ref(), &participants, header, &draft, variant)?.0)
 }
 
@@ -1784,7 +1816,8 @@ pub fn save_report_markdown_with_participants(
             Ok(located) => {
                 let base = participants_of(located.as_ref());
                 let participants = render_participants(&base, &people.profiles, &draft);
-                let header = header_people(read_transcript(meeting_dir).as_ref(), people);
+                let detected = header_people(read_transcript(meeting_dir).as_ref(), people);
+                let header = report_header(&base, people, detected, &draft);
                 match render_with_participants(
                     located.as_ref(),
                     &participants,
@@ -3204,6 +3237,7 @@ mod tests {
         // `alex` has a task and says nothing.
         DraftFiles::new(&dir)
             .edit(|d| {
+                d.template = Some("weekly".into());
                 d.items[0].item_type = ItemType::Task;
                 d.items[0].assignee = Some("alex".into());
                 d.items[0].assignees = vec!["alex".into()];
@@ -3294,6 +3328,52 @@ mod tests {
         let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
         assert_eq!(view.report_markdown, mine);
         assert_eq!(view.header_people, ["Ola Nowak", "Radek"]);
+    }
+
+    #[test]
+    fn a_fallback_header_never_names_another_projects_participant() {
+        let (lab, dir) = lab_with_draft();
+        save_template(
+            lab.repos(),
+            "TEAM",
+            &TemplateDto {
+                name: "weekly".into(),
+                sections: Vec::new(),
+                body: "{participants}\n\n{tasks}\n".into(),
+            },
+        )
+        .unwrap();
+        // Another project has its own `kim`, and somebody a task points to by store id.
+        for (id, name) in [("OTHER:kim", "Kim Secret"), ("OTHER:lee", "Lee Elsewhere")] {
+            lab.store
+                .create_participant_in(Some("OTHER"), id, name, 100)
+                .unwrap();
+        }
+        DraftFiles::new(&dir)
+            .edit(|d| {
+                d.template = Some("weekly".into());
+                d.items[0].item_type = ItemType::Task;
+                d.items[0].assignee = Some("kim".into());
+                d.items[0].assignees = vec!["kim".into(), "OTHER:lee".into()];
+                Ok(())
+            })
+            .unwrap();
+
+        let view = load_view_with_store(lab.repos(), &lab.store, &dir).unwrap();
+        let chat = render_variant_with_store(lab.repos(), &lab.store, &dir, "chat").unwrap();
+        for text in [&view.report_markdown, &chat] {
+            assert_eq!(
+                text.lines().next(),
+                Some("Alex Example, Sam Sample"),
+                "{text}"
+            );
+            assert!(!text.contains("Kim Secret"), "{text}");
+        }
+        assert!(
+            !view.participants.iter().any(|p| p.name == "Kim Secret"),
+            "{:?}",
+            view.participants
+        );
     }
 
     #[test]

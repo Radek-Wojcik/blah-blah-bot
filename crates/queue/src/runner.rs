@@ -119,8 +119,21 @@ impl PipelineRunner {
     /// project assigned or edited afterwards give the current list. `None` when there is no
     /// project, or it cannot be read: transcription never fails over its glossary.
     fn load_glossary_for(&self, meeting_id: &str) -> Option<Vec<String>> {
-        match self.load_cycle_for(meeting_id) {
-            Ok(data) => data.map(|d| d.cycle.glossary.into_iter().map(|g| g.term).collect()),
+        let read = || -> Result<Option<Vec<String>>, RunError> {
+            let cycle_id = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| RunError::new("store lock poisoned"))?;
+                context::cycle_id_of(&store, meeting_id)?
+            };
+            match (cycle_id, self.cycles.as_deref()) {
+                (Some(cycle_id), Some(source)) => source.glossary(&cycle_id),
+                _ => Ok(None),
+            }
+        };
+        match read() {
+            Ok(terms) => terms,
             Err(e) => {
                 tracing::warn!(
                     meeting = meeting_id,

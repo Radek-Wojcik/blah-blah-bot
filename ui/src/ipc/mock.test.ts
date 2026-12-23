@@ -348,7 +348,9 @@ describe("report rendering", () => {
     ]);
 
     await b.undoVoiceDecision("m5", "v1");
-    expect(await header()).toBe("2026-11-13 · Jan Demo, Alex Demo, Speaker 2, Speaker 3, Speaker 4");
+    expect(await header()).toBe(
+      "2026-11-13 · Jan Demo, Alex Demo, Speaker 2, Speaker 3, Speaker 4",
+    );
   });
 
   it("uses the built-in sections, in the report language, in fixed mode", () => {

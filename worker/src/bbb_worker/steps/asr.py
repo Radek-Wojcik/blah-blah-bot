@@ -45,15 +45,20 @@ HOTWORDS_MAX_CHARS = 200
 
 
 def _hotwords(glossary: list[str]) -> str:
-    """The first whole terms of the glossary that fit in `HOTWORDS_MAX_CHARS`, comma separated."""
+    """Whole terms of the glossary, comma separated, in order and each once.
+
+    A term that no longer fits in `HOTWORDS_MAX_CHARS` is skipped; shorter ones after it still go in.
+    """
     joined = ""
+    seen: set[str] = set()
     for raw in glossary:
         term = " ".join(raw.split())
-        if not term or len(term) > HOTWORDS_MAX_CHARS:
+        if not term or term.casefold() in seen:
             continue
         longer = f"{joined}, {term}" if joined else term
         if len(longer) > HOTWORDS_MAX_CHARS:
-            break
+            continue
+        seen.add(term.casefold())
         joined = longer
     return joined
 

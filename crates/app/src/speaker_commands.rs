@@ -1600,11 +1600,12 @@ pub fn rename_participant(
 ) -> IpcResult<()> {
     let repos = state.cycle_repos();
     let root = state.recordings_root()?;
-    let (old_name, owner) = state.with_store_ipc(|s| {
+    let (old_name, owner, projects) = state.with_store_ipc(|s| {
         let old = cycles::find_participant(s, &participant_id)?.map(|p| p.name);
+        let projects = projects_of(s, &participant_id)?;
         let owner = is_owner_profile(s, &participant_id)?;
         rename_participant_in(&repos, s, &participant_id, &name)?;
-        Ok((old, owner))
+        Ok((old, owner, projects))
     })?;
     let new_name = name.trim().to_string();
     let extra = match old_name {
@@ -1641,7 +1642,8 @@ pub fn rename_participant(
     }
     // The report header names people, so exports and open reports follow a rename.
     let listed = state.with_store_ipc(|s| listed_meetings(s, Some(&participant_id)))?;
-    refresh_meetings(&app, &state, &affected_meetings(listed, &root, owner));
+    let meetings = affected_meetings(listed, &root, owner, &projects);
+    refresh_meetings(&app, &state, &meetings);
     let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
     Ok(())
 }
@@ -1656,14 +1658,16 @@ pub fn delete_participant(
 ) -> IpcResult<()> {
     let repos = state.cycle_repos();
     let root = state.recordings_root()?;
-    let (listed, owner) = state.with_store_ipc(|s| {
+    let (listed, owner, projects) = state.with_store_ipc(|s| {
         // Read first: the voices are unnamed once the participant is gone.
         let listed = listed_meetings(s, Some(&participant_id))?;
         let owner = is_owner_profile(s, &participant_id)?;
+        let projects = projects_of(s, &participant_id)?;
         delete_participant_in(&repos, s, &root, &participant_id)?;
-        Ok((listed, owner))
+        Ok((listed, owner, projects))
     })?;
-    refresh_meetings(&app, &state, &affected_meetings(listed, &root, owner));
+    let meetings = affected_meetings(listed, &root, owner, &projects);
+    refresh_meetings(&app, &state, &meetings);
     Ok(())
 }
 
@@ -1671,6 +1675,33 @@ fn is_owner_profile(store: &Store, participant_id: &str) -> IpcResult<bool> {
     Ok(store
         .get_participant(participant_id)?
         .is_some_and(|p| p.is_owner))
+}
+
+/// The projects a participant belongs to: a report there can list them without a voice.
+fn projects_of(store: &Store, participant_id: &str) -> IpcResult<Vec<String>> {
+    Ok(cycles::find_participant(store, participant_id)?
+        .map(|p| p.projects.into_iter().chain(p.cycle_id).collect())
+        .unwrap_or_default())
+}
+
+/// The meetings with a detected voice, oldest first.
+fn meetings_with_voices(store: &Store) -> IpcResult<Vec<String>> {
+    let mut meetings = Vec::new();
+    for m in listed_meetings(store, None)? {
+        if !store.list_meeting_voices(&m.id)?.is_empty() {
+            meetings.push(m.id);
+        }
+    }
+    Ok(meetings)
+}
+
+/// After the participants of a project were saved: its reports list them again.
+pub(crate) fn refresh_project(app: &AppHandle, state: &AppState, cycle_id: &str) -> IpcResult<()> {
+    let root = state.recordings_root()?;
+    let listed = state.with_store_ipc(|s| listed_meetings(s, None))?;
+    let meetings = affected_meetings(listed, &root, false, &[cycle_id.to_string()]);
+    refresh_meetings(app, state, &meetings);
+    Ok(())
 }
 
 /// A meeting whose report header may name a participant.
@@ -1702,21 +1733,31 @@ fn listed_meetings(store: &Store, participant_id: Option<&str>) -> IpcResult<Vec
     Ok(listed)
 }
 
-/// The meetings with a voice named after the participant and, for the owner profile, those with
-/// a report where the microphone recorded speech (it has no voice). Reads files, so call it
+/// The meetings with a voice named after the participant, those with a report of one of
+/// `projects` (its header may list the project's participants) and, for the owner profile, those
+/// with a report where the microphone recorded speech (it has no voice). Reads files, so call it
 /// without the store lock.
-fn affected_meetings(listed: Vec<ListedMeeting>, root: &Path, owner: bool) -> Vec<String> {
+fn affected_meetings(
+    listed: Vec<ListedMeeting>,
+    root: &Path,
+    owner: bool,
+    projects: &[String],
+) -> Vec<String> {
     listed
         .into_iter()
         .filter(|m| {
-            m.named
-                || owner && {
-                    let dir = root.join(&m.dir);
-                    queue::draft::DraftFiles::new(&dir).exists()
-                        && queue::transcript::TranscriptFiles::new(&dir)
-                            .view()
-                            .is_ok_and(|view| voices::microphone_spoke(&view))
-                }
+            if m.named {
+                return true;
+            }
+            let dir = root.join(&m.dir);
+            let Ok(draft) = queue::draft::DraftFiles::new(&dir).load() else {
+                return false;
+            };
+            projects.contains(&draft.cycle)
+                || owner
+                    && queue::transcript::TranscriptFiles::new(&dir)
+                        .view()
+                        .is_ok_and(|view| voices::microphone_spoke(&view))
         })
         .map(|m| m.id)
         .collect()
@@ -1725,7 +1766,7 @@ fn affected_meetings(listed: Vec<ListedMeeting>, root: &Path, owner: bool) -> Ve
 /// After the names in reports changed: writes the local exports again and tells open views.
 pub(crate) fn refresh_meetings(app: &AppHandle, state: &AppState, meetings: &[String]) {
     for meeting_id in meetings {
-        if let Err(e) = crate::local_export::auto_export_if_enabled(state, meeting_id) {
+        if let Err(e) = crate::local_export::refresh_export(state, meeting_id) {
             tracing::warn!(
                 meeting = %meeting_id,
                 error = %e,
@@ -1738,9 +1779,16 @@ pub(crate) fn refresh_meetings(app: &AppHandle, state: &AppState, meetings: &[St
 
 /// Delete every voice profile, stored voice embedding and sample clip.
 #[tauri::command]
-pub fn delete_voice_data(state: State<'_, AppState>) -> IpcResult<()> {
+pub fn delete_voice_data(app: AppHandle, state: State<'_, AppState>) -> IpcResult<()> {
     let root = state.recordings_root()?;
-    state.with_store_ipc(|s| delete_voice_data_in(s, &root))
+    let meetings = state.with_store_ipc(|s| {
+        // Read first: the voices are gone afterwards.
+        let meetings = meetings_with_voices(s)?;
+        delete_voice_data_in(s, &root)?;
+        Ok(meetings)
+    })?;
+    refresh_meetings(&app, &state, &meetings);
+    Ok(())
 }
 
 /// One person affected by "Trim now".
@@ -2100,7 +2148,7 @@ pub fn set_owner_voice_profile(
     })?;
     if changed {
         let listed = state.with_store_ipc(|s| listed_meetings(s, None))?;
-        refresh_meetings(&app, &state, &affected_meetings(listed, &root, true));
+        refresh_meetings(&app, &state, &affected_meetings(listed, &root, true, &[]));
     }
     Ok(())
 }
@@ -3428,7 +3476,12 @@ mod tests {
                 .unwrap();
             let work = root.path().join(id).join("work");
             std::fs::create_dir_all(&work).unwrap();
-            std::fs::write(work.join("draft.json"), "{}").unwrap();
+            let mut draft: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../worker/tests/fixtures/meeting.valid.json"
+            ))
+            .unwrap();
+            draft["meeting_id"] = id.into();
+            std::fs::write(work.join("draft.json"), draft.to_string()).unwrap();
             std::fs::write(
                 work.join("transcript.json"),
                 serde_json::json!({
@@ -3455,14 +3508,27 @@ mod tests {
         store.put_meeting_voices("m-named", &[named]).unwrap();
 
         let listed = || listed_meetings(&store, Some("p-ola")).unwrap();
-        assert_eq!(affected_meetings(listed(), root.path(), false), ["m-named"]);
+        assert_eq!(
+            affected_meetings(listed(), root.path(), false, &[]),
+            ["m-named"]
+        );
         // The owner also speaks through the microphone, which has no voice. Oldest first.
         assert_eq!(
-            affected_meetings(listed(), root.path(), true),
+            affected_meetings(listed(), root.path(), true, &[]),
             ["m-named", "m-mic"]
         );
         let everyone = listed_meetings(&store, None).unwrap();
-        assert_eq!(affected_meetings(everyone, root.path(), true), ["m-mic"]);
+        assert_eq!(
+            affected_meetings(everyone, root.path(), true, &[]),
+            ["m-mic"]
+        );
+        // A report of the participant's project may list them with no voice at all.
+        let everyone = listed_meetings(&store, None).unwrap();
+        assert_eq!(
+            affected_meetings(everyone, root.path(), false, &["TEAM".to_string()]),
+            ["m-named", "m-mic", "m-excluded"]
+        );
+        assert_eq!(meetings_with_voices(&store).unwrap(), ["m-named"]);
     }
 
     #[test]

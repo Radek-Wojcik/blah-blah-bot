@@ -74,6 +74,14 @@ pub struct CycleData {
 /// (its repository is not registered or was removed).
 pub trait CycleSource: Send + Sync {
     fn load(&self, cycle_id: &str) -> Result<Option<CycleData>, RunError>;
+
+    /// The glossary terms of a cycle alone, for speech recognition. A source that reads files
+    /// overrides this, so that a broken file elsewhere in the project does not lose them.
+    fn glossary(&self, cycle_id: &str) -> Result<Option<Vec<String>>, RunError> {
+        Ok(self
+            .load(cycle_id)?
+            .map(|d| d.cycle.glossary.into_iter().map(|g| g.term).collect()))
+    }
 }
 
 impl<F> CycleSource for F

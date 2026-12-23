@@ -606,9 +606,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     );
     const owner = recorded ? participantDisplayName(ownerProfileId) : null;
     const names = voicesOf(id).flatMap((v, i) =>
-      v.mergedInto
-        ? []
-        : [participantDisplayName(v.assignedParticipantId) ?? `Speaker ${i + 1}`],
+      v.mergedInto ? [] : [participantDisplayName(v.assignedParticipantId) ?? `Speaker ${i + 1}`],
     );
     return {
       headerPeople: [...new Set(owner ? [owner, ...names] : names)],

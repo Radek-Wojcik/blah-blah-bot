@@ -87,8 +87,7 @@ export function createMockDrafts(
     const name = templateName(d);
     const template = cycles.template(d.cycle, name);
     const { headerPeople } = detected(d.meetingId);
-    const run = (body: string) =>
-      renderReport(d, people, body, d.language, variant, headerPeople);
+    const run = (body: string) => renderReport(d, people, body, d.language, variant, headerPeople);
     let warning: string | null = null;
     if (template) {
       try {

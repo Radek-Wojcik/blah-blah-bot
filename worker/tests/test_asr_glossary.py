@@ -76,11 +76,15 @@ def test_a_long_glossary_is_cut_at_whole_terms_in_list_order(tmp_path, monkeypat
 
 def test_the_cap_counts_the_separators():
     assert asr._hotwords(["a" * 100, "b" * 98]) == "a" * 100 + ", " + "b" * 98
-    assert asr._hotwords(["a" * 100, "b" * 99, "c"]) == "a" * 100
+    assert asr._hotwords(["a" * 100, "b" * 99, "c"]) == "a" * 100 + ", c"
 
 
 def test_one_term_longer_than_the_cap_is_left_out():
     assert asr._hotwords(["x" * 201, "CAN  bus\n"]) == "CAN bus"
+
+
+def test_a_repeated_term_goes_in_once():
+    assert asr._hotwords(["CAN bus", "GNSS", "can  BUS", "GNSS"]) == "CAN bus, GNSS"
 
 
 def test_the_installed_faster_whisper_accepts_hotwords():

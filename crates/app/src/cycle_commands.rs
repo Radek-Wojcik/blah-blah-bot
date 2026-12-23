@@ -92,11 +92,23 @@ pub fn save_cycle(
     cycle: CycleDto,
 ) -> IpcResult<SaveCycleResult> {
     let repos = state.cycle_repos();
+    let id = cycle.id.clone();
+    let participants = || {
+        let located = cycles::locate(&repos, &id).ok().flatten();
+        crate::draft_commands::participants_of(located.as_ref())
+    };
+    let before = participants();
     // Writing `cycle.yaml` may wait for a pull of the repository: the database is locked
     // only for the participant sync inside.
     let result = cycles::save_cycle(&repos, state.inner(), cycle)?;
     if result.saved {
         changed(&app);
+        // A report without detected speakers lists the project's participants.
+        if participants() != before {
+            if let Err(e) = crate::speaker_commands::refresh_project(&app, &state, &id) {
+                tracing::warn!(project = %id, error = %e, "the reports of the project were not refreshed");
+            }
+        }
     }
     Ok(result)
 }
