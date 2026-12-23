@@ -8,7 +8,7 @@ import pytest
 from bbb_worker import models
 from bbb_worker.kb import db, embed, rank, search
 
-from .kb_index_support import WordEmbedder, add, open_index
+from .kb_index_support import REVISION, WordEmbedder, add, open_index
 
 
 def _files(found):
@@ -288,3 +288,40 @@ def test_a_missing_model_means_search_by_words(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(models, "local_path", missing)
     assert embed.load_embedder() is None
     assert str(tmp_path) not in capsys.readouterr().err
+
+
+class _Ordered:
+    """Vectors that put the passages by meaning in a set order: answer, fillers, then the rest."""
+
+    revision = REVISION
+
+    def embed(self, texts):
+        def angle(text):
+            if text.endswith("?") or "36 kg" in text:
+                return 0.0
+            return 0.3 if "filler" in text else 1.2
+
+        return np.array([[np.cos(angle(t)), np.sin(angle(t))] for t in texts], dtype=np.float32)
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "rival"),
+    [
+        ("Ile waży cały pojazd?", "The curb mass is 36 kg", "Pojazd stoi w garażu"),
+        ("How heavy is the whole vehicle?", "Całkowita masa: 36 kg", "The vehicle is in the shed"),
+    ],
+)
+def test_the_closest_passage_in_the_other_language_comes_first(tmp_path, question, answer, rival):
+    conn = open_index(tmp_path)
+    add(conn, "rival.md", rival)
+    add(conn, "answer.md", answer)
+    for i in range(8):
+        add(conn, f"filler{i}.md", f"filler {i}")
+    embed.embed_pending(conn, _Ordered())
+    assert _files(search.Searcher(conn, _Ordered()).search(question))[0] == "answer.md"
+
+
+def test_the_language_of_a_text_is_told_only_when_it_shows():
+    assert search._language("Jaka jest masa łazika?") == "pl"
+    assert search._language("What is the mass of the rover?") == "en"
+    assert search._language("BLDC-480K 46 Nm") is None

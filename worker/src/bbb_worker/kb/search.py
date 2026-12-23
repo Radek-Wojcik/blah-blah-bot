@@ -24,6 +24,9 @@ MEANING_WEIGHT = 1.0
 # The terms that few passages hold (a name, a part number) are ranked once more on their own.
 RARE_WEIGHT = 2.0
 RARE_PASSAGES = 8
+# A question in another language than the passage shares almost no word with it, so the closest
+# passage by meaning is ranked once more when its language differs.
+OTHER_LANGUAGE_WEIGHT = 0.5
 # How far apart the two words of a pair may be, in trigrams: enough for the cut endings.
 NEAR_GAP = 5
 # These two cap the time of a long question; an ordinary one has about 14 terms and fewer than
@@ -52,6 +55,25 @@ _STOPWORDS = frozenset(
         "zostala", "zostaly", "ile",
     }
 )  # fmt: skip
+
+
+# Frequent words of one language only, folded, to tell the two apart.
+_ENGLISH = frozenset("the and of is are to in for what how which who does with on".split())  # noqa: SIM905
+_POLISH = frozenset(
+    "w z na nie sie jest czy jak jaki jaka jakie ktory ktora ktore gdzie kiedy ile co po dla "  # noqa: SIM905
+    "przez przy oraz".split()
+)
+_POLISH_LETTERS = re.compile("[ąćęłńóśźż]")
+
+
+def _language(text: str) -> str | None:
+    """`pl` or `en`, or `None` when the text does not tell."""
+    words = _WORD.findall(db.fold(text))
+    english = sum(w in _ENGLISH for w in words)
+    polish = sum(w in _POLISH for w in words) + 2 * len(_POLISH_LETTERS.findall(text.lower()))
+    if polish == english:
+        return None
+    return "pl" if polish > english else "en"
 
 
 def _stem(word: str) -> str:
@@ -290,10 +312,23 @@ class Searcher:
                 (NAMES_WEIGHT, names),
                 (RARE_WEIGHT, rare),
                 (MEANING_WEIGHT, meaning),
+                (OTHER_LANGUAGE_WEIGHT, self._other_language(question, meaning[:1])),
             ],
             boosts=boosts,
         )
         return self.passages([chunk_id for chunk_id, _ in fused], top_k)
+
+    def _other_language(self, question: str, chunk_ids: list[int]) -> list[int]:
+        """Those of these passages that are in another language than the question."""
+        asked = _language(question)
+        if asked is None:
+            return []
+        other: list[int] = []
+        for chunk_id in chunk_ids:
+            row = self._conn.execute("SELECT text FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
+            if row and _language(row[0]) not in (asked, None):
+                other.append(chunk_id)
+        return other
 
     def passages(self, chunk_ids: list[int], limit: int = TOP_K) -> list[contracts.Passage]:
         """The first `limit` of these passages that exist and may be shown."""
