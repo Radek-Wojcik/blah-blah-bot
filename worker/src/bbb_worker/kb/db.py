@@ -189,7 +189,7 @@ def _open_writer(path: Path, wanted: dict[str, str], check: bool) -> sqlite3.Con
     existed = path.is_file()
     conn = _connect(path)
     try:
-        version = _version(conn)
+        _version(conn)  # a newer database is refused before anything is changed
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         if check and existed and conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
@@ -197,7 +197,10 @@ def _open_writer(path: Path, wanted: dict[str, str], check: bool) -> sqlite3.Con
             error.sqlite_errorname = "SQLITE_CORRUPT"
             raise error
         with transaction(conn):
-            fits = version == SCHEMA_VERSION and all(meta(conn, k) == v for k, v in wanted.items())
+            # Read again under the write lock: another process may have written meanwhile.
+            fits = _version(conn) == SCHEMA_VERSION and all(
+                meta(conn, k) == v for k, v in wanted.items()
+            )
             if not fits:
                 _create(conn, wanted)
         purge(conn)

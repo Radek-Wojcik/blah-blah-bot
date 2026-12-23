@@ -301,3 +301,22 @@ def test_vectors_of_another_model_commit_are_not_stored(tmp_path):
     ((chunk_id, _),) = db.pending_chunks(conn, 10)
     assert not db.store_vectors(conn, [(chunk_id, b"\x01")], revision=REVISION)
     assert db.counts(conn)["embedded_chunks"] == 0
+
+
+def test_a_newer_index_written_while_opening_is_left_alone(tmp_path, monkeypatch):
+    open_index(tmp_path).close()
+    locked = db.transaction
+
+    def newer_app_first(conn):
+        other = sqlite3.connect(tmp_path / db.DB_NAME)
+        other.execute("PRAGMA user_version = 2")
+        other.commit()
+        other.close()
+        return locked(conn)
+
+    monkeypatch.setattr(db, "transaction", newer_app_first)
+    with pytest.raises(contracts.KbError):
+        open_index(tmp_path)
+    check = sqlite3.connect(tmp_path / db.DB_NAME)
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 2
+    check.close()
