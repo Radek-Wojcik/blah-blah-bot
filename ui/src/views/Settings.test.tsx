@@ -1074,11 +1074,47 @@ describe("Settings cards and compact Detection panel", () => {
     await mount(backend, "models");
 
     const items = Array.from(host.querySelectorAll<HTMLLIElement>('ul[aria-label="Models"] li'));
-    expect(items).toHaveLength(3);
+    expect(items).toHaveLength(4);
     const text = items.map((li) => li.textContent ?? "").join("\n");
     expect(text).toContain("Whisper turbo");
     expect(text).toContain("Speaker separation");
     expect(text).toContain("Screenshot descriptions");
     expect(text).not.toMatch(/large[- ]v3(?!-turbo)/i);
+  });
+
+  it("downloads the speed-up model on request", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const download = vi.spyOn(backend, "downloadModels").mockResolvedValue(undefined);
+    await mount(backend, "models");
+
+    const button = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Download Faster summaries for Gemma 4 12B"]',
+    );
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    await flush();
+    expect(download).toHaveBeenCalledWith(["gemma-mtp"]);
+  });
+
+  it("shows an automatic download of the speed-up model and can cancel it", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const list = await backend.modelStatus();
+    vi.spyOn(backend, "modelStatus").mockResolvedValue(
+      list.map((m) => (m.key === "gemma-mtp" ? { ...m, downloading: true } : m)),
+    );
+    const cancel = vi.spyOn(backend, "cancelDraftDownload").mockResolvedValue(undefined);
+    await mount(backend, "models");
+
+    const button = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Cancel download of Faster summaries for Gemma 4 12B"]',
+    );
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    await flush();
+    expect(cancel).toHaveBeenCalled();
   });
 });

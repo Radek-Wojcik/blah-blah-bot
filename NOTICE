@@ -148,6 +148,12 @@ Gemma 4 12B instruction-tuned (google/gemma-4-12B-it), default language model, u
     Google; see docs/DEPENDENCY-AUDIT.md. GGUF conversions are third-party files with their
     own repository metadata.
     https://huggingface.co/google/gemma-4-12B-it
+Gemma 4 12B MTP draft model (mtp-gemma-4-12B-it-Q8_0.gguf), optional speed-up of the
+    default language model, downloaded automatically for it from
+    ggml-org/gemma-4-12B-it-GGUF at revision 501d13dba70e3c02b1b12c78fd9e6b08ad413960
+    Apache-2.0, Copyright Google (base model google/gemma-4-12B-it); GGUF conversion by
+    ggml-org, whose model card states Apache-2.0 (checked on 2026-12-23).
+    https://huggingface.co/ggml-org/gemma-4-12B-it-GGUF
 Qwen3-14B, optional language model
     Apache-2.0, Copyright Alibaba Cloud. https://huggingface.co/Qwen/Qwen3-14B
 NVIDIA Parakeet-TDT-0.6B-v3, optional speech recognition (benchmarks only)

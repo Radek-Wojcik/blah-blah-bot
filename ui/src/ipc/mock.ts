@@ -414,6 +414,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
   const setupMs = world.active ? Math.max(stepMs / 4, 60) : stepMs / 4;
   let activeSetupTask: { task: SetupTask; timers: ReturnType<typeof setTimeout>[] } | null = null;
   let activeModelDownloads: Array<{ key: string; stop: () => void }> = [];
+  // The user cancelled the speed-up model: it no longer starts by itself.
+  let draftDeclined = false;
   const activeSetupItemKey = (): string | null => {
     if (!activeSetupTask) return null;
     if (activeSetupTask.task === "uv-sync") return "workerEnv";
@@ -1681,6 +1683,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       structuredClone(models).map((m) => ({
         ...m,
         status: m.status ?? (m.cached ? "ready" : "missing"),
+        downloading: activeModelDownloads.some((d) => d.key === "gemma-mtp" && d.key === m.key),
       })),
     setupStatus: async () => readiness(),
     detectLlamaServer: async () => [...world.llamaCandidates],
@@ -1804,6 +1807,11 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
             processing.llm.managed.modelPath = DEMO_LLM;
           }
           world.knownFiles.add(DEMO_LLM);
+          // Like the real application: the speed-up model follows the default model.
+          const draft = models.find((m) => m.key === "gemma-mtp");
+          if (world.workerEnv && !draftDeclined && draft && !draft.cached) {
+            void backend.downloadModels(["gemma-mtp"]);
+          }
         },
         doneMessage: "The language model is ready.",
       });
@@ -1824,9 +1832,9 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           }),
         );
       }
-      if (activeModelDownloads.length > 0) {
-        const running = activeModelDownloads;
-        activeModelDownloads = [];
+      const running = activeModelDownloads.filter((d) => d.key !== "gemma-mtp");
+      if (running.length > 0) {
+        activeModelDownloads = activeModelDownloads.filter((d) => d.key === "gemma-mtp");
         running.forEach((entry) => entry.stop());
         const keys = running.map((entry) => entry.key);
         keys.forEach((key) => {
@@ -1847,6 +1855,17 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         modelsListeners.forEach((l) => l.cb());
       }
     },
+    cancelDraftDownload: async () => {
+      const entry = activeModelDownloads.find((d) => d.key === "gemma-mtp");
+      if (!entry) return;
+      draftDeclined = true;
+      entry.stop();
+      activeModelDownloads = activeModelDownloads.filter((d) => d !== entry);
+      progressListeners.forEach((l) =>
+        l.cb({ key: "gemma-mtp", fraction: 0, message: "Cancelled." }),
+      );
+      modelsListeners.forEach((l) => l.cb());
+    },
     setFirstRunDone: async (done = true) => void (processing.firstRunDone = done),
     dismissLegacyVenvNotice: async () => void (world.legacyVenvNotice = null),
     downloadModels: async (keys) => {
@@ -1859,6 +1878,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
             "This model needs a Hugging Face token and accepted model terms. Store a token first.",
           );
       }
+      if (keys.includes("gemma-mtp")) draftDeclined = false;
       for (const key of keys) {
         if ((world.downloadFailures[key] ?? 0) > 0) {
           // Like the real application: the failure arrives as an event, not as a rejection.

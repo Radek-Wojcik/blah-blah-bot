@@ -680,13 +680,20 @@ function ModelRow(props: { ctx: Ctx; modelKey: string; blockedBy?: string }) {
   const failure = ctx.downloads.failed[modelKey];
   const cancelledMsg = ctx.downloads.cancelled[modelKey];
   const item = itemOf(ctx.status, modelKey === "vision" ? "vision" : `model:${modelKey}`);
-  const working = item?.state === "working";
+  // The optional speed-up downloads on its own, next to the other models: it neither waits for
+  // them nor holds them back, and it has its own cancel.
+  const isDraft = modelKey === "gemma-mtp";
+  const working = item?.state === "working" || Boolean(model?.downloading);
   // `working` is true only for the model the backend is downloading; any other model waits.
   const otherModelWorking =
     ctx.status?.items.some(
       (i) => (i.key.startsWith("model:") || i.key === "vision") && i.state === "working",
     ) ?? false;
-  const anyBusy = Object.keys(ctx.downloads.progress).length > 0 || working || otherModelWorking;
+  const anyBusy = isDraft
+    ? Boolean(progress) || working
+    : Object.keys(ctx.downloads.progress).some((k) => k !== "gemma-mtp") ||
+      working ||
+      otherModelWorking;
   const hintId = useId();
   if (!model) return null;
   const retry = Boolean(failure || cancelledMsg);
@@ -729,7 +736,11 @@ function ModelRow(props: { ctx: Ctx; modelKey: string; blockedBy?: string }) {
                 type="button"
                 className="btn btn-ghost btn-small"
                 aria-label={`Cancel download of ${model.label}`}
-                onClick={ctx.setupTasks.cancel}
+                onClick={
+                  isDraft
+                    ? () => void ctx.act(ctx.backend.cancelDraftDownload())
+                    : ctx.setupTasks.cancel
+                }
               >
                 Cancel
               </button>
@@ -1146,6 +1157,18 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
         }}
         onCancel={setupTasks.cancel}
       />
+      {ctx.models.some((m) => m.key === "gemma-mtp") && (
+        <>
+          <p className="setup-help">
+            Optional: about twice as fast at writing, only for the default model, and it needs a 12
+            GB graphics card. It downloads by itself once the default model is in use; you can
+            cancel it.
+          </p>
+          <ul className="models" aria-label="Summary speed-up">
+            <ModelRow ctx={ctx} modelKey="gemma-mtp" />
+          </ul>
+        </>
+      )}
       <form
         className="form"
         onSubmit={(e) => {

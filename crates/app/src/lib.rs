@@ -189,6 +189,11 @@ pub fn run() {
             handle.state::<AppState>().start_detection(handle.clone());
             // Jobs interrupted by a crash continue; nothing else starts on its own.
             handle.state::<AppState>().processing().resume_interrupted();
+            // Users of the default language model get its small speed-up model in the background.
+            handle
+                .state::<AppState>()
+                .processing()
+                .auto_download_draft();
             // Publishing operations interrupted by a crash or by a lost network are taken up
             // again by their own thread; the UI is told after every change.
             {
@@ -285,6 +290,7 @@ pub fn run() {
             processing_commands::clear_hf_token,
             processing_commands::model_status,
             processing_commands::download_models,
+            processing_commands::cancel_draft_download,
             setup_commands::setup_status,
             setup_commands::detect_llama_server,
             setup_commands::find_gguf_models,

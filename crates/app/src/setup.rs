@@ -349,6 +349,11 @@ fn check_kind(kind: PathKind, path: &Path, raw: &str) -> Result<(), PathProblem>
                     "this is a vision projector (mmproj), not a language model: {raw}"
                 ));
             }
+            if is_draft_model_path(path) {
+                return wrong(format!(
+                    "this is a helper file for faster summaries, not a language model: {raw}"
+                ));
+            }
         }
         PathKind::WorkerDir => {
             for file in ["pyproject.toml", "uv.lock"] {
@@ -365,6 +370,17 @@ fn check_kind(kind: PathKind, path: &Path, raw: &str) -> Result<(), PathProblem>
 fn is_projector_name(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mmproj"))
+}
+
+/// True for the draft model of speculative decoding (`mtp-*`): it only speeds up another model,
+/// so it is never offered or accepted as a language model.
+pub fn is_draft_model_name(name_lower: &str) -> bool {
+    name_lower.starts_with("mtp-")
+}
+
+fn is_draft_model_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| is_draft_model_name(&n.to_string_lossy().to_ascii_lowercase()))
 }
 
 /// True when `vl` appears as a token, as in `Qwen3-VL-8B`, `Qwen3VL-8B`, `Qwen3VL2B`, `qwen2.5vl-7b`, `vl-8b`.
@@ -1066,6 +1082,7 @@ fn scan_one(root: &Path, visited: &mut usize, state: &mut ScanState<'_>) {
                     next_seq += 1;
                 }
             } else if !item.ft.is_dir()
+                && !is_draft_model_name(&item.name_lower)
                 && item
                     .path
                     .extension()
@@ -3780,6 +3797,27 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_model_is_not_a_language_model() {
+        let d = scratch("draft");
+        let draft = fake_gguf(d.path(), "mtp-gemma-4-12B-it-Q8_0.gguf");
+        let upper = fake_gguf(&d.path().join("sub"), "MTP-other.gguf");
+        fake_gguf(d.path(), "gemma-4-12b-it-Q4_K_M.gguf");
+        for p in [&draft, &upper] {
+            let problem =
+                validate_path_in(PathKind::LlmModel, &p.to_string_lossy(), None).unwrap_err();
+            assert_eq!(problem.code, "path_wrong_kind", "{}", p.display());
+            assert!(
+                problem.message.contains("helper file for faster summaries"),
+                "{}",
+                problem.message
+            );
+        }
+        let found = find_gguf(&[d.path().to_path_buf()]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path.ends_with("gemma-4-12b-it-Q4_K_M.gguf"));
+    }
+
+    #[test]
     fn gguf_files_are_found_classified_and_checked() {
         let d = scratch("scan");
         fake_gguf(d.path(), "gemma-4-12b-it-Q4_K_M.gguf");
@@ -4066,6 +4104,21 @@ mod tests {
             llama_version: Some(Ok("version: 4000".into())),
             llm_model: Some(Ok(PathBuf::from("D:/models/gemma.gguf"))),
             ..Probe::empty()
+        }
+    }
+
+    #[test]
+    fn the_draft_model_never_changes_the_report() {
+        let settings = ProcessingSettings::default();
+        let without = build_status(&settings, &ready_probe());
+        for cached in [false, true] {
+            let mut probe = ready_probe();
+            probe
+                .models
+                .as_mut()
+                .unwrap()
+                .insert("gemma-mtp".into(), cached);
+            assert_eq!(build_status(&settings, &probe), without, "cached: {cached}");
         }
     }
 

@@ -597,7 +597,7 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
                 </HelpPopover>
               </div>
               <p className="person-meta settings-card-sub">
-                Speech, speaker and vision models: download status &amp; cache
+                Speech, speaker, vision and summary speed-up models: download status &amp; cache
               </p>
             </div>
           </div>
@@ -608,7 +608,10 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
           )}
           <ul className="models" aria-label="Models">
             {models.map((m) => {
-              const p = progress[m.key];
+              // The speed-up model starts by itself, possibly before this tab was opened.
+              const p =
+                progress[m.key] ??
+                (m.downloading ? { fraction: 0, message: "Downloading" } : undefined);
               const status = m.status ?? (m.cached ? "ready" : "missing");
               return (
                 <li key={m.key} className="model">
@@ -618,6 +621,11 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
                       {m.sizeMb !== null && `${m.sizeMb} MB`}
                       {m.gated && " · gated"}
                     </span>
+                    {m.key === "gemma-mtp" && status !== "ready" && (
+                      <small className="model-note">
+                        Downloads by itself when the default Gemma 4 12B model is in use.
+                      </small>
+                    )}
                     {m.gated && status !== "ready" && (
                       <small className="model-note">
                         Requires a Hugging Face Token in Connectors after accepting the model terms.
@@ -642,6 +650,20 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
                         />
                       </div>
                       <small>{p.message}</small>
+                      {m.key === "gemma-mtp" && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-small"
+                          aria-label={`Cancel download of ${m.label}`}
+                          onClick={() =>
+                            void backend
+                              .cancelDraftDownload()
+                              .catch((e) => setDownloadError(errorMessage(e)))
+                          }
+                        >
+                          Cancel
+                        </button>
+                      )}
                     </div>
                   ) : status === "older" ? (
                     <span className="person-actions">

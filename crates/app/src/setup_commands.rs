@@ -405,6 +405,8 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
         ));
     }
     let busy_guard = BusyGuard::new(processing.env_busy());
+    // The sync needs the environment to itself; the draft is fetched again when it is done.
+    processing.stop_draft_download();
     let cancel = processing.env_cancel().clone();
     cancel.store(false, Ordering::SeqCst);
     let env_dir = processing.env_dir().to_path_buf();
@@ -464,6 +466,7 @@ pub fn prepare_worker_env(state: State<'_, AppState>) -> IpcResult<()> {
                         message: "The processing environment is ready".to_string(),
                         ..Default::default()
                     });
+                    processing.auto_download_draft();
                 }
                 Ok(UvSyncOutcome::Cancelled) => {
                     processing.emit_setup_event(SetupProgressEvent {
@@ -765,6 +768,7 @@ pub fn download_language_model(state: State<'_, AppState>) -> IpcResult<()> {
                         message: "Language model downloaded and configured".to_string(),
                         ..Default::default()
                     });
+                    processing.auto_download_draft();
                 }
                 Err(DownloadError::Cancelled) => {
                     processing.emit_setup_event(SetupProgressEvent {
