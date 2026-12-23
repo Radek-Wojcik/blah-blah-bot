@@ -415,9 +415,27 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
         pushes: true,
         files: ["meeting.json", "report.md", "transcript.md", "img/0001.png", "img/0002.png"],
         issues: [
-          { itemId: "i1", title: "Order spare thruster valves", assignee: "kasia", due: null },
-          { itemId: "i2", title: "Verify antenna mount", assignee: null, due: "2026-12-01" },
-          { itemId: "i3", title: "Update ground schedule", assignee: "jan", due: null },
+          {
+            itemId: "i1",
+            title: "Order spare thruster valves",
+            assignee: "kasia",
+            due: null,
+            hasDetails: false,
+          },
+          {
+            itemId: "i2",
+            title: "Verify antenna mount",
+            assignee: null,
+            due: "2026-12-01",
+            hasDetails: false,
+          },
+          {
+            itemId: "i3",
+            title: "Update ground schedule",
+            assignee: "jan",
+            due: null,
+            hasDetails: false,
+          },
         ],
         statuses: [
           { proposalId: "s1", target: "#12", open: false },

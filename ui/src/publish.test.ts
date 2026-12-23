@@ -38,6 +38,7 @@ import {
   correctionStatusLine,
   countOps,
   countProposals,
+  confidenceText,
   decisionLabel,
   discordChannelUrl,
   isDiscordConfigured,
@@ -127,7 +128,13 @@ const plan = (patch: Partial<PublishPlan> = {}): PublishPlan => ({
     pushes: true,
     files: ["meeting.json", "report.md", "img/0001.png", "img/0002.png"],
     issues: [
-      { itemId: "i03", title: "Update the schedule", assignee: "jan-demo", due: "2026-11-19" },
+      {
+        itemId: "i03",
+        title: "Update the schedule",
+        assignee: "jan-demo",
+        due: "2026-11-19",
+        hasDetails: false,
+      },
     ],
     statuses: [{ proposalId: "s1", target: "#12", open: false }],
     topicsAdded: ["m5-i07"],
@@ -544,6 +551,8 @@ describe("status proposals", () => {
     source: null,
     decision,
     edited: false,
+    confidence: null,
+    autoApproved: false,
   });
 
   it("counts decisions", () => {
@@ -1304,5 +1313,39 @@ describe("N-14 and N-15 update and preview helpers", () => {
         notes: ["GitHub is off in project settings."],
       }),
     ).toBe("GitHub is off in project settings.");
+  });
+});
+
+describe("descriptions and confidence", () => {
+  const rated = (confidence: number | null, autoApproved: boolean): StatusProposal => ({
+    id: "s1",
+    target: "#12",
+    status: "done",
+    reason: "",
+    comment: null,
+    source: null,
+    decision: autoApproved ? "approved" : "proposed",
+    edited: false,
+    confidence,
+    autoApproved,
+  });
+
+  it("words the confidence and an automatic approval", () => {
+    expect(confidenceText(rated(94, false))).toBe("Confidence 94%");
+    expect(confidenceText(rated(null, false))).toBe("Confidence not rated");
+    expect(decisionLabel(rated(94, true))).toBe("Approved automatically (94%)");
+  });
+
+  it("counts the issues with a description in the publish plan", () => {
+    const issue = (itemId: string, hasDetails: boolean) => ({
+      itemId,
+      title: itemId,
+      assignee: null,
+      due: null,
+      hasDetails,
+    });
+    const p = plan();
+    p.summary.issues = [issue("i1", true), issue("i2", false), issue("i3", true)];
+    expect(planTargetBlocks(p)[0].details).toContain("2 issues with a description");
   });
 });

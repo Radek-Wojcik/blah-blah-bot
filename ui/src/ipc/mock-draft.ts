@@ -50,6 +50,7 @@ function item(
     id,
     type,
     text,
+    details: null,
     assignee: null,
     assigneeName: null,
     due: null,
@@ -68,8 +69,31 @@ function proposal(
   status: ProposedStatus,
   reason: string,
   source: DraftSource | null,
+  confidence: number | null = null,
 ): StatusProposal {
-  return { id, target, status, reason, comment: null, source, decision: "proposed", edited: false };
+  return rateProposal({
+    id,
+    target,
+    status,
+    reason,
+    comment: null,
+    source,
+    decision: "proposed",
+    edited: false,
+    confidence,
+    autoApproved: false,
+  });
+}
+
+/** A change rated this high, with a verified quote, arrives pre-approved (`reduce.py`). */
+export const AUTO_APPROVE_MIN = 90;
+
+/** The longest description of a task, in characters. */
+const MAX_DETAILS_CHARS = 2000;
+
+export function rateProposal(p: StatusProposal): StatusProposal {
+  if ((p.confidence ?? 0) < AUTO_APPROVE_MIN || !p.source?.verified) return p;
+  return { ...p, decision: "approved", autoApproved: true };
 }
 
 const level = (assignee: CertaintyLevel, due: CertaintyLevel) => ({ assignee, due });
@@ -138,7 +162,12 @@ export function demoDraft(meetingId: string, cycle = "NOMAD"): Draft {
           true,
           0.99,
         ),
-        { assignee: "jan", due: "2026-11-19", certainty: level("stated", "inferred") },
+        {
+          details: "Move the pass on Thursday to the new slot and tell the radio operators.",
+          assignee: "jan",
+          due: "2026-11-19",
+          certainty: level("stated", "inferred"),
+        },
       ),
       item(
         "i04",
@@ -265,6 +294,7 @@ export function demoDraft(meetingId: string, cycle = "NOMAD"): Draft {
           true,
           0.97,
         ),
+        85,
       ),
       proposal(
         "s2",
@@ -279,6 +309,7 @@ export function demoDraft(meetingId: string, cycle = "NOMAD"): Draft {
           false,
           0.43,
         ),
+        96,
       ),
       proposal(
         "s3",
@@ -339,6 +370,10 @@ export function updateItem(draft: Draft, id: string, patch: DraftItemPatch): voi
   const at = find(draft, id);
   if (patch.text !== undefined && patch.text.trim() === "")
     fail("invalid", "the text of an item cannot be empty");
+  const details = patch.details === undefined ? undefined : patch.details?.trim() || null;
+  if (details && draft.items[at].type !== "task") fail("invalid", "only a task has a description");
+  if (details && [...details].length > MAX_DETAILS_CHARS)
+    fail("invalid", `the description is longer than ${MAX_DETAILS_CHARS} characters`);
   if (patch.due && !isIsoDate(patch.due))
     fail("invalid", `the due date "${patch.due}" is not YYYY-MM-DD`);
   if (patch.assignee !== undefined && patch.assignee !== null && patch.assignee.trim() === "")
@@ -347,6 +382,10 @@ export function updateItem(draft: Draft, id: string, patch: DraftItemPatch): voi
   let touched = false;
   if (patch.text !== undefined) {
     it.text = patch.text.trim();
+    touched = true;
+  }
+  if (details !== undefined) {
+    it.details = details;
     touched = true;
   }
   if (patch.assignEveryone === true) {
@@ -428,6 +467,7 @@ export function addItem(draft: Draft, n: NewDraftItem, reserved?: ReadonlySet<st
     id,
     type: n.type,
     text: n.text.trim(),
+    details: null,
     assignee,
     assignees: assignees.length > 0 ? assignees : undefined,
     assignEveryone: assignEveryone || undefined,
@@ -513,7 +553,10 @@ export function setModeAndTemplate(
 export function hasUserEdits(draft: Draft): boolean {
   return (
     draft.items.some((i) => i.edited) ||
-    (draft.statusProposals ?? []).some((p) => p.edited || p.decision !== "proposed")
+    (draft.statusProposals ?? []).some(
+      (p) =>
+        p.edited || (p.decision !== "proposed" && !(p.decision === "approved" && p.autoApproved)),
+    )
   );
 }
 
@@ -543,6 +586,11 @@ export function setStatusDecision(
     }
   }
   p.decision = decision;
+  // Any action of the user ends an automatic approval, and is remembered.
+  if (p.autoApproved) {
+    p.autoApproved = false;
+    p.edited = true;
+  }
 }
 
 const ISSUE_TARGET = /^#[0-9]+$/;
@@ -579,6 +627,8 @@ export function addStatusProposal(
     source: null,
     decision: "proposed",
     edited: false,
+    confidence: null,
+    autoApproved: false,
   });
   return id;
 }

@@ -131,6 +131,8 @@ export interface FakeIssue {
   meeting: string | null;
   item: string | null;
   due: string | null;
+  /** The description in the issue body. */
+  details?: string | null;
 }
 
 /** A message the fake Discord received. */
@@ -291,6 +293,8 @@ type Payload =
       title?: string;
       meetingLine?: string;
       snapshot?: string;
+      /** False: only `meeting.json` changes. */
+      writeReport?: boolean;
     }
   | {
       kind: "issue";
@@ -298,6 +302,7 @@ type Payload =
       title: string;
       assignee: string | null;
       due: string | null;
+      details?: string | null;
       snapshot?: string;
     }
   | { kind: "status"; proposalId: string; number: number; open: boolean; comment: string | null }
@@ -716,6 +721,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         existing.title = p.title;
         existing.assignee = p.assignee;
         existing.due = p.due;
+        existing.details = p.details ?? null;
       }
       return { number: existing.number, url: issueUrl(snap.github!, existing.number, snap.api) };
     }
@@ -727,6 +733,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       meeting: op.meetingId,
       item: p.itemId,
       due: p.due,
+      details: p.details ?? null,
     };
     world.issues.push(issue);
     return { number: issue.number, url: issueUrl(snap.github!, issue.number, snap.api) };
@@ -1224,9 +1231,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     const folder = commitOp?.result?.folder;
     if (!folder)
       return refuse("The meeting is not in the repository yet: publish it first, then retry.");
-    const file = p.seq === 1 ? "report-update.md" : `report-update-${p.seq}.md`;
+    const writeReport = p.writeReport !== false;
+    const file = !writeReport
+      ? "meeting.json"
+      : p.seq === 1
+        ? "report-update.md"
+        : `report-update-${p.seq}.md`;
     const path = `${folder}/${file}`;
-    world.correctionFiles.push({ meeting: op.meetingId, path, text: p.markdown });
+    if (writeReport) world.correctionFiles.push({ meeting: op.meetingId, path, text: p.markdown });
     const pushed = cycles.repoOf(snap.cycleId).remote !== null;
     return {
       file,
@@ -1239,6 +1251,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       local_note: null,
       url:
         pushed && snap.github ? `${webBase(snap.api)}/${snap.github}/blob/main/${path}` : undefined,
+      // An update without a snapshot (the report only) does not touch `meeting.json`.
+      ...(p.snapshot ? { meeting_json: "updated" as const } : {}),
     };
   }
 
@@ -1419,8 +1433,16 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
             title: item.text,
             assignee: login,
             due: item.due,
+            hasDetails: Boolean(item.details),
           });
         }
+        const described = summary.issues.filter((i) => i.hasDetails).length;
+        if (described > 0 && info.visibility !== "private")
+          notes.push(
+            described === 1
+              ? "1 issue includes a description from the meeting"
+              : `${described} issues include a description from the meeting`,
+          );
         for (const p of draft.statusProposals ?? []) {
           if (p.decision === "approved" && p.target.startsWith("#"))
             summary.statuses.push({
@@ -1771,6 +1793,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       if (prev === undefined) tasksAdded.push(item.id);
       else if (prev !== currTasks.get(item.id)) tasksChanged.push(item.id);
     }
+    // Outside `itemSignature`: a description is not shown in Discord, Notion or the report.
+    const baseDetails = new Map(baseDraft.items.map((i) => [i.id, i.details ?? null]));
+    const taskDetailsChanged = currentDraft.items
+      .filter(
+        (i) =>
+          i.type === "task" && baseTasks.has(i.id) && baseDetails.get(i.id) !== (i.details ?? null),
+      )
+      .map((i) => i.id);
     const tasksRemoved: string[] = [];
     for (const item of baseDraft.items.filter((i) => i.type === "task")) {
       if (!currTasks.has(item.id)) tasksRemoved.push(item.id);
@@ -1789,12 +1819,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       JSON.stringify(baseOther) !== JSON.stringify(currOther);
     const reportChanged = view.reportEdited && baselineReport !== view.reportMarkdown;
 
-    const differs =
+    /** Something a reader of the report, Discord or Notion can see. */
+    const visiblyDiffers =
       reportChanged ||
       tasksChanged.length > 0 ||
       tasksAdded.length > 0 ||
       tasksRemoved.length > 0 ||
       otherChanged;
+    const differs = visiblyDiffers || taskDetailsChanged.length > 0;
 
     const superseded = mine.filter(
       (o) => isUpdateOpRecord(o) && (o.state === "queued" || o.state === "failed"),
@@ -1814,8 +1846,11 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     };
     if (carry) {
       for (const o of superseded) {
-        if (o.opKey.startsWith("report-update:")) carried.report = true;
-        else if (o.opKey.startsWith("discord-update:")) carried.discord = true;
+        if (o.opKey.startsWith("report-update:")) {
+          const sp = payloads.get(o.id);
+          // A failed update of `meeting.json` alone must not add a report file later.
+          if (sp?.kind === "report-update" && sp.writeReport !== false) carried.report = true;
+        } else if (o.opKey.startsWith("discord-update:")) carried.discord = true;
         else if (o.opKey.startsWith("issue-update:")) {
           const itemId = o.opKey.split(":")[2];
           if (itemId && currTasks.has(itemId) && !carried.issuesUpdated.includes(itemId))
@@ -1840,6 +1875,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     const diff: UpdateDiff = {
       reportChanged,
       tasksChanged,
+      taskDetailsChanged,
       tasksAdded,
       tasksRemoved,
       otherChanged,
@@ -1919,7 +1955,18 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       notes.push(
         "GitHub was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
       );
-    } else if (commitDone && (reportChanged || tasksAffected || otherChanged || peopleChanged || carried.report)) {
+    } else if (
+      commitDone &&
+      (reportChanged ||
+        tasksAffected ||
+        otherChanged ||
+        peopleChanged ||
+        carried.report ||
+        taskDetailsChanged.length > 0 ||
+        superseded.some((o) => o.state === "failed" && o.opKey.startsWith("report-update:")))
+    ) {
+      const writeReport =
+        reportChanged || tasksAffected || otherChanged || peopleChanged || carried.report;
       if (!ghView.available) {
         notes.push(
           ghView.configured
@@ -1932,7 +1979,9 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
           kind: "commit_correction",
           target: "github",
           opKey: `report-update:${seq}`,
-          label: "Add the updated report to the repository",
+          label: writeReport
+            ? "Add the updated report to the repository"
+            : "Update meeting.json in the repository",
           payload: {
             kind: "report-update",
             seq,
@@ -1940,12 +1989,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
             title,
             meetingLine: mline,
             snapshot: snapKey,
+            writeReport,
           },
         });
         pushTarget("github");
+        const what = writeReport ? `Add ${stem}.md and update` : "Update";
         lines.push({
           target: "github",
-          line: `Add ${stem}.md and update meeting.json in the repository${info.repo.remote !== null ? " and push" : ""}`,
+          line: `${what} meeting.json in the repository${info.repo.remote !== null ? " and push" : ""}`,
         });
       }
     }
@@ -1956,13 +2007,19 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       (commitDone || anyIssueDone) && ghView.available && issuesOn && Boolean(info.github);
     if (
       issuesEligible &&
-      (tasksAffected || carried.issuesUpdated.length > 0 || carried.issuesCreated.length > 0)
+      (tasksAffected ||
+        taskDetailsChanged.length > 0 ||
+        carried.issuesUpdated.length > 0 ||
+        carried.issuesCreated.length > 0)
     ) {
       const updatedTitles: string[] = [];
       const createdTitles: string[] = [];
       const people = cycle?.participants ?? [];
       for (const item of currentDraft.items.filter((i) => i.type === "task")) {
-        const isChanged = tasksChanged.includes(item.id) || carried.issuesUpdated.includes(item.id);
+        const isChanged =
+          tasksChanged.includes(item.id) ||
+          taskDetailsChanged.includes(item.id) ||
+          carried.issuesUpdated.includes(item.id);
         const isAdded = tasksAdded.includes(item.id) || carried.issuesCreated.includes(item.id);
         if (!isChanged && !isAdded) continue;
         const origKey = `issue:${item.id}`;
@@ -1982,6 +2039,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
               title: item.text,
               assignee: login,
               due: item.due,
+              details: item.details,
               snapshot: snapKey,
             },
             afterReport: true,
@@ -2003,6 +2061,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
               title: item.text,
               assignee: login,
               due: item.due,
+              details: item.details,
               snapshot: snapKey,
             },
             afterReport: true,
@@ -2118,7 +2177,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       notes.push(
         "Discord was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
       );
-    } else if (discordDone && (differs || carried.discord)) {
+    } else if (discordDone && (visiblyDiffers || carried.discord)) {
       // The newest really delivered update that has a snapshot: an operation that did nothing
       // (`skipped`, Discord was not configured when it ran) delivered nothing.
       const discordBaselineSnapshot =
@@ -2756,7 +2815,14 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
           "issues",
           `issue:${i.itemId}`,
           `Create the issue: ${i.title}`,
-          { kind: "issue", itemId: i.itemId, title: i.title, assignee: i.assignee, due: i.due },
+          {
+            kind: "issue",
+            itemId: i.itemId,
+            title: i.title,
+            assignee: i.assignee,
+            due: i.due,
+            details: snap.draft.items.find((x) => x.id === i.itemId)?.details,
+          },
           commitId,
         ),
       );

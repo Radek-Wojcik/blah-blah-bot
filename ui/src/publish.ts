@@ -790,6 +790,12 @@ export function planTargetBlocks(plan: PublishPlan): PlanTargetBlock[] {
       }
     }
     const detailParts: string[] = [];
+    const described = s.issues.filter((i) => i.hasDetails).length;
+    if (described > 0) {
+      detailParts.push(
+        described === 1 ? "1 issue with a description" : `${described} issues with a description`,
+      );
+    }
     if (s.statuses.length > 0) {
       detailParts.push(
         s.statuses.length === 1 ? "1 status change" : `${s.statuses.length} status changes`,
@@ -1007,8 +1013,17 @@ export function proposalEffect(p: StatusProposal): string {
     : `${verb} ${what} in topics.yaml.`;
 }
 
-/** `Approved`, `Rejected` or `Waiting for your decision`. */
+/** How sure the model is, which is not how well the quote matches. */
+export function confidenceText(p: StatusProposal): string {
+  return p.confidence === null ? "Confidence not rated" : `Confidence ${p.confidence}%`;
+}
+
+/** `Approved`, `Rejected`, `Waiting for your decision` or how an automatic approval reads. */
 export function decisionLabel(p: StatusProposal): string {
+  if (p.decision === "approved" && p.autoApproved)
+    return p.confidence === null
+      ? "Approved automatically"
+      : `Approved automatically (${p.confidence}%)`;
   return p.decision === "approved"
     ? "Approved"
     : p.decision === "rejected"
