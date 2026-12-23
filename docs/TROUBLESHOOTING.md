@@ -85,6 +85,25 @@ First-run downloads of `llama-server` (`llama.cpp` `b12774` + CUDA 12.4 `cudart`
 - `"2 data sources..."` (or multiple data sources): choose the target data source in **Project Settings > Integrations > Notion**.
 - `"Notion refused the values: ..."` (HTTP 400 validation error): click **Inspect database & auto-map** in **Project Settings > Integrations** to align property names and types. Notion `people` properties are not supported for Assignee (map Assignee to `select`, `multi_select`, or `rich_text` instead).
 
+## Knowledge base and Ask
+
+| Message | What to do |
+|---|---|
+| "The processing environment has to be updated first." / "Environment not ready" | The environment is still the one of the previous version. With a network connection, press the update button in the setup or process a meeting, then try again. |
+| "The graphics card is busy..." / "Graphics card busy" | A recording or a processing job has priority. Try again when it has finished. |
+| "The knowledge base is busy..." | A scan is writing the index. Try again in a moment. |
+| "A model is not downloaded..." / "Model missing" | Download the search model on the Knowledge screen, and check the report model in **Settings > AI Models**. |
+| "The knowledge base needs a language model that runs on this computer." / "Local model required" | The chosen model is in the cloud or on another machine. Use the managed server or an external server on `localhost`. |
+| "This knowledge base was made by a newer version..." | Update the application, or delete the knowledge base and scan again. |
+| "No knowledge base" | Add folders or files on the Knowledge screen and scan them first. |
+| "It took too long and was stopped." / "No answer in time" | Try again with less load on the computer. |
+
+**A file is not found by search.** Open **Skipped files** on the Knowledge screen for the reason. Scanned PDFs have no text to find (no OCR). A file changed after the last scan needs **Scan again**. A question in another language than the document is less likely to find it.
+
+**A removed or excluded file still shows up.** Press **Scan again**; changes to sources take effect with the next scan. **Delete knowledge base** removes everything at once.
+
+**The summary is missing or old.** A scan writes it with the report model; if "The summary was not updated" appears, fix the reason shown and scan again.
+
 ## GPU waiting or out of memory
 
 A job starts a stage only when the GPU is idle enough and enough video memory is free. Otherwise it waits and the queue shows the reason:
@@ -110,7 +129,7 @@ The installer does not download or bundle the Microsoft Edge WebView2 runtime (`
 
 ## Offline use
 
-Processing needs no network once the environment and the models are in place. Project repositories work offline too; the application shows the state of the last pull. Creating the environment, downloading models, cloning or pulling a project, and using an external or cloud language model need a connection (an external server may be on your own machine or network).
+Processing needs no network once the environment and the models are in place. After an application update that changes the environment, processing keeps using the previous environment without a network; each step first tries the update, which can add about half a minute to it. The knowledge base waits for the update. Project repositories work offline too; the application shows the state of the last pull. Creating the environment, downloading models, cloning or pulling a project, and using an external or cloud language model need a connection (an external server may be on your own machine or network).
 
 ## Logs and bug reports
 

@@ -1,6 +1,6 @@
 # User guide
 
-This guide covers installing Blah Blah Bot on Windows, completing the first-run setup, organizing meetings into Projects, recording or importing media, managing the processing queue, naming speakers, editing drafts, publishing to GitHub, Discord, and Notion, and configuring the 6-tab Settings screen. Problems are covered in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), known limits in [LIMITATIONS.md](LIMITATIONS.md).
+This guide covers installing Blah Blah Bot on Windows, completing the first-run setup, organizing meetings into Projects, recording or importing media, managing the processing queue, naming speakers, editing drafts, publishing to GitHub, Discord, and Notion, using the project knowledge base, and configuring the 6-tab Settings screen. Problems are covered in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), known limits in [LIMITATIONS.md](LIMITATIONS.md).
 
 ## Requirements
 
@@ -8,7 +8,7 @@ This guide covers installing Blah Blah Bot on Windows, completing the first-run 
 |---|---|
 | OS | Windows 10 version 2004 or newer (verified on build 19045). Windows 11 has not been tested. |
 | GPU | NVIDIA with 12 GB of video memory (reference machine: RTX 3080). A job waits while the driver gives no readings. |
-| Disk | About 7.4 GB for the Python environment, the models on top of that, and about 115 MB per track per recorded hour. |
+| Disk | About 7.4 GB for the Python environment, the models on top of that, and about 115 MB per track per recorded hour. A knowledge base holds a copy of the text of your files and takes space for it. |
 | Network | Needed once to create the Python environment and download models, and when pulling/publishing Git remotes. Processing itself works offline. |
 | Git | The `git` command line on the `PATH` if you use Git-backed project repositories. |
 | Browser | Chrome 116 or newer (tested on 136) for browser tab capture and Google Meet detection. |
@@ -18,6 +18,10 @@ This guide covers installing Blah Blah Bot on Windows, completing the first-run 
 Download `Blah-Blah-Bot_<version>_x64-setup.exe` and `SHA256SUMS.txt` from the same release, compare the checksum, and run the installer. It installs for the current user and needs no administrator rights. Windows SmartScreen warns about the unsigned installer; see [INSTALL.md](INSTALL.md) for the checksum command and SmartScreen details.
 
 You can also build from source using the commands in [README.md](../README.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+### Updating from 1.0.0
+
+Run the new installer over the old one; projects, meetings, settings and downloaded models stay. The processing environment then needs one update, which downloads the libraries that read PDF and Office files: press the update button in the setup, or process a meeting. Without a network connection meetings are still processed with the previous environment. Until the update succeeds, each processing step tries it again first (which can add about half a minute to the step), and the knowledge base cannot be used.
 
 ## First run
 
@@ -44,6 +48,7 @@ The **Projects** view is the home screen of the application. Each project repres
   2. **Language & Saving:** Set report language, default report mode (defaults to `Auto`), and optional **Local folder auto-save** for `.md` notes. Discord (webhook or bot) and Notion are connected later in **Project settings > Integrations**.
 - **Project workspace (`ProjectDetail`):**
   - **What to discuss next:** Numbered open discussion topics (first 5 visible with **Show more**) and briefing status (`Refresh` pulls the remote repository).
+  - **Knowledge and Ask:** Buttons that open the [knowledge base](#knowledge-base-and-ask) of the project and questions to it.
   - **Tasks:** Single numbered task panel with checkboxes, colour-coded **Open** / **Done** badges, issue numbers, a limit of 5 visible tasks with **Show more**, removable rows, automatically collapsed **Done** list (limit 10, scrollable), plus **All tasks** and **Sync GitHub issues** to inspect open and closed GitHub issues.
   - **Meetings list:** Single-column list of recordings and imported meetings belonging to the project, newest first (10 visible initially with **Show more**).
 - **Import existing media (`+ Add meeting`):** Opens `ImportMeetingModal` to ingest an external audio or video file (`.wav`, `.mp3`, `.m4a`, `.mp4`, `.mkv`, `.webm`, etc.):
@@ -87,9 +92,35 @@ Opening any meeting opens a tabbed workspace:
   - Switch report mode (`fixed`, `template`, `auto`, `by-type`) while unpublished; a re-run never overwrites your manual edits unless you accept the new draft.
   - **Report header:** the names under the report title are the people detected in the meeting. Name the voices in **Speakers**, and mark your own voice profile as **This is me (owner)** in **Settings > Voice Profiles** to be listed yourself. A report edited by hand keeps its text; the detected people are shown beside it.
   - **Download note (.md):** Exports a clean standalone Markdown report with relative screenshot references to a chosen path or your local notes folder.
-  - **Status changes & Publishing:** Review AI-proposed issue/topic closures (`Approve` / `Reject`), preview rendered GitHub Markdown or Discord Chat formatting, review the operation plan and `topics.yaml` diff, and press **Publish** (public repositories require explicit confirmation). Failed or offline operations stay in the persistent **Outbox** for retry. After publishing, the draft locks and later updates are added under **Corrections** (`corrections.md` + optional issue comment).
+  - **Task descriptions:** a task may carry a description, opened with its details button.
+  - **Neutral summary:** a second view of the report that you can edit too. Edits are saved as you type, used by Copy and **Download summary (.md)**, and kept through reprocessing until you accept the new draft; **Reset to generated summary** drops them.
+  - **Status changes & Publishing:** Review AI-proposed issue/topic closures (`Approve` / `Reject`; changes the model is at least 90% sure of, with a verified quote, arrive pre-approved, and nothing is sent until **Publish**), preview rendered GitHub Markdown or Discord Chat formatting, review the operation plan and `topics.yaml` diff, and press **Publish** (public repositories require explicit confirmation). Failed or offline operations stay in the persistent **Outbox** for retry. After publishing, the draft locks and later updates go through **Update published...** and **Corrections** (`corrections.md` + optional issue comment).
 - **Transcript:** View speaker-attributed segments and timestamped screenshot descriptions. Click any segment to correct its text or exclude it from report extraction (edits survive re-processing).
 - **Speakers:** Play short audio clips for detected voices in application tracks, assign them to participants, create new participants, merge duplicate voices, and confirm automatic matches.
+
+## Knowledge base and Ask
+
+Open a project and press **Knowledge**. A knowledge base is made of folders and files you choose, plus the approved meetings and tasks of the project. It stays on this computer.
+
+1. **Add folder** or **Add file**. Sources must be on a local drive; a whole drive, Windows folders, application data and the recordings folder are refused. For a folder you can list excluded files and folders, and **Search only, leave out of the summary** keeps a source out of the summary.
+2. **Preview scan** shows how many files, megabytes and pages there are, a time estimate and what is left out. Then **Start scan**. **Cancel scan** stops it; **Resume scan** continues.
+3. **Words** become searchable first. **Meaning** needs the optional search model (**Download search model**, 348 MB) and is computed afterwards with the processor; a large folder can take hours.
+4. The **Summary** is written at the end of a scan by your report model. Write your own additions under **Your corrections**; a scan never overwrites them.
+5. **Delete knowledge base** removes the index, the summary, your corrections and the list of sources. Your files and meetings are not touched. Deleting the project does the same.
+
+**What is read:** text, Markdown, HTML, source code and settings files, CSV and TSV, PDF, Word (`.docx`, `.docm`), PowerPoint (`.pptx`, `.pptm`) and Excel (`.xlsx`, `.xlsm`). Text files up to 10 MB, tables up to 20 MB and documents up to 100 MB. There is no OCR. Links and junctions, files that are only in the cloud, password-protected or damaged files, tool and build folders and files that look like secrets (`.env`, keys, certificates, credential and token files) are left out; **Skipped files** lists them with the reason. The list of secret names cannot be complete, so do not add folders whose content must not be indexed.
+
+**Meetings** are included once they were sent to a publishing target. A meeting that was never published is not in the knowledge base. Transcript passages you excluded are left out.
+
+**Changes** to your files, sources and exclusions reach the index with the next scan (**Scan again**). Until then, removed or excluded files can still be found, so scan again after removing something that should not be searchable.
+
+**Ask:** on the project screen open Ask, type a question and press **Ask**. The passages found appear first, then the answer:
+
+- **From your project:** every number, date, code and name in the answer was found in the passage it names. This is not a proof that the answer is right, so read the passage.
+- **General knowledge:** not confirmed by your files.
+- **Not in your files:** the files do not answer it.
+
+Asking and writing the summary need a language model on this computer (the managed `llama-server`, or an external server on a loopback address); a cloud or remote model is refused. Each question loads the models again, so an answer takes a while. A scan makes way for a recording and a processing job; questions and the summary also wait while any job wants the graphics card.
 
 ## Settings (6 tabs)
 
@@ -98,7 +129,7 @@ Settings uses left-hand section navigation and prompts via `UnsavedDialog` if yo
 1. **AI Models:** Click **Auto-detect models on disk** to locate `llama-server.exe`, local LLM `.gguf` files, and vision `.gguf` models. Configure the default backend (`Managed local server` or `External local server`; `Cloud` is per-meeting only), context size (default `16384`), models folder, vision model path / **Skip screenshot analysis**, and download or check cached speech/vision models. **Faster summaries for Gemma 4 12B** shows the optional speed-up model: it downloads by itself for the default model, **Cancel** stops it and keeps it from starting again, and **Download** starts it by hand.
 2. **Connectors:** Connect your GitHub account via **Connect account** (OAuth device flow, when configured) or store and test write-only credentials in the Windows Credential Manager: **GitHub Token** (per host), **Hugging Face Token** (for gated diarization weights), **External / Cloud LLM API Keys**, **Discord Bot Token** (per project, when the Discord target is in Bot mode), and **Notion Integration Token** (per project). Per-project Discord webhooks are configured in **Project Settings > Integrations**.
    - **Discord Bot setup (optional):** In the Discord Developer Portal, leave all privileged intents (**Presence**, **Server Members**, **Message Content**) switched off. If you keep the bot private (recommended), set **Installation → Install Link** to **None** so the portal does not reject changes with `"Private application cannot have a default authorization link"`. Use the invite-link generator in **Settings > Connectors** (or **Project Settings > Integrations**) with permissions integer `309237746688`, which grants the 6 required permissions: `VIEW_CHANNEL`, `SEND_MESSAGES`, `ATTACH_FILES`, `READ_MESSAGE_HISTORY`, `CREATE_PUBLIC_THREADS` (threads only), and `SEND_MESSAGES_IN_THREADS` (threads only).
-3. **When to publish:** Set the global default publishing rule (`Off`, `On approval`, or `Automatic`) for **GitHub**, **Discord**, and **Notion**, plus expand **Per-project publishing rules** to view or override rules per project. AI-proposed status changes always require manual approval regardless of rule.
+3. **When to publish:** Set the global default publishing rule (`Off`, `On approval`, or `Automatic`) for **GitHub**, **Discord**, and **Notion**, plus expand **Per-project publishing rules** to view or override rules per project. Proposed status changes are sent only by your click on **Publish** or **Update published...**, regardless of rule; those rated 90% or higher arrive pre-approved.
 4. **Preferences:** Configure **Local folder auto-save** for meeting notes & transcripts, **Chrome extension bridge** (enable, port, auto-add tabs), **Recordings & hotkeys** (default recordings directory, global hotkeys, mouse side buttons), **Speaker recognition** (**Auto-confirm threshold**, default `75%` / `0.75`), **Connected project repositories** (add/pull), **Call detection** sensitivity (`low`, `balanced`, `high`) and watched apps, and **Browser extension** pairing.
 5. **Processing:** Configure post-recording prompt behavior (`Ask me`, `Process immediately`, `Do nothing`), global **GPU guard thresholds**, **Keep audio after processing** (off by default: the audio of a meeting is deleted once it was processed successfully and its report is ready; the transcript, the report, key screenshots and voice sample clips stay; keeping audio uses a lot of disk space, a 10 hour meeting takes several GB; use the **?** next to it for details), **Voice recognition thresholds** (`0.60` suggest score, `0.10` margin over second best match, `30` days clip retention; the `75%` / `0.75` auto-confirm threshold lives under **Settings > Preferences > Speaker recognition**), worker Python environment (`uv` and `worker/` paths), and **Run setup again**.
 6. **Voice Profiles:** View all enrolled profiles across projects with project badges, sample counts, and sample clip playback. Configure **Voice samples per person** (`3`, `4`, or `5`; default `5`) as the most samples kept per person. The limit only stops profiles from growing: when a person is at the limit, a new automatic sample replaces their weakest automatic sample only if it is stronger. Lowering the limit deletes nothing; people who already have more samples keep them until you press **Trim now**, which asks for confirmation and shows how many samples and clips are removed and for whom. Manually enrolled samples are never removed. Use **Add voice profile manually** to enroll a speaker ahead of time from a 15–30 s audio/video sample, or rename, reset, and delete individual profiles or all biometric voice data.

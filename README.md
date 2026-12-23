@@ -3,7 +3,7 @@
 Local meeting recorder and notes assistant for Windows that turns calls and media files into structured drafts, GitHub issues, Discord summaries, Notion tasks, and local Markdown notes using on-device models.
 
 [![CI](https://github.com/Radek-Wojcik/blah-blah-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Radek-Wojcik/blah-blah-bot/actions/workflows/ci.yml)
-[![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-green)](https://github.com/Radek-Wojcik/blah-blah-bot/releases)
+[![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-green)](https://github.com/Radek-Wojcik/blah-blah-bot/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue)
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](Cargo.toml)
@@ -39,9 +39,9 @@ Captured in demo mode (`BBB_DEMO=1`) with fictional data and mock servers. See t
 
 | Platform | Artifact | Size | SHA-256 |
 |---|---|---|---|
-| Windows 10 x64 | [`Blah-Blah-Bot_1.0.0_x64-setup.exe`](https://github.com/Radek-Wojcik/blah-blah-bot/releases) (per-user NSIS; no MSI) | Published on release (no models bundled) | See [`SHA256SUMS.txt`](https://github.com/Radek-Wojcik/blah-blah-bot/releases) ([verify](docs/INSTALL.md#verify-the-download)) |
+| Windows 10 x64 | [`Blah-Blah-Bot_1.1.0_x64-setup.exe`](https://github.com/Radek-Wojcik/blah-blah-bot/releases) (per-user NSIS; no MSI) | Published on release (no models bundled) | See [`SHA256SUMS.txt`](https://github.com/Radek-Wojcik/blah-blah-bot/releases) ([verify](docs/INSTALL.md#verify-the-download)) |
 
-> **Windows SmartScreen:** The installer is **not signed** by default. After verifying its SHA-256 hash against `SHA256SUMS.txt`, choose **More info** then **Run anyway** ([SmartScreen & Defender guide](docs/INSTALL.md#smartscreen)). Clean-machine installation and a Defender scan of the 1.0.0 build are still pending manual verification.
+> **Windows SmartScreen:** The installer is **not signed** by default. After verifying its SHA-256 hash against `SHA256SUMS.txt`, choose **More info** then **Run anyway** ([SmartScreen & Defender guide](docs/INSTALL.md#smartscreen)). Clean-machine installation and a Defender scan of the 1.1.0 build are still pending manual verification.
 
 ### Requirements
 

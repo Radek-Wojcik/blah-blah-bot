@@ -181,7 +181,7 @@ Rust modules are crates in one Cargo workspace. Licenses of third-party parts ar
 
 ### 4.7 `ai-worker` (Python sidecar)
 
-Runs only while a job is processing. The environment is created with `uv` on first use and is not part of the installer; the installer ships the worker sources, the lock file, the schemas and a pinned `uv`. Every downloaded model is pinned to one commit of its repository ([ADR 0025](decisions/0025-model-revision-pinning.md)).
+Runs only while a job is processing or a knowledge base operation runs (section 4.12). The environment is created with `uv` on first use and is not part of the installer; the installer ships the worker sources, the lock file, the schemas and a pinned `uv`. Every downloaded model is pinned to one commit of its repository ([ADR 0025](decisions/0025-model-revision-pinning.md)). When a new version changes the lock file and the update cannot be downloaded, a ready environment whose installed files are unchanged stays in use for processing; knowledge base operations need the updated one.
 
 | Step | Function | Technology |
 |---|---|---|
@@ -242,6 +242,10 @@ A project can have a knowledge base: an index of folders and files the owner cho
 
 - **Storage:** `<local data>/knowledge/<cycle_id>/`: `sources.json`, written by the application, and `kb.sqlite`, written by the worker alone. Never in the recordings folder, which a cloud client may synchronise. The main database is not changed.
 - **Processes:** `python -m bbb_worker kb <op> --request FILE`. The question and the folders are only in the request file, which is removed when the process ends; leftovers are removed at start. No `kb` process gets a Hugging Face token. A scan makes way for a recording, for the job that runs or is next, and for an environment update; a project has one scan at a time.
+- **Reading:** files are read by a child process with a time limit (120 s per file) and a memory limit (1.5 GB); it is restarted after either. It is a resource limit, not a security sandbox: it runs with the user's rights. PDF with `pypdfium2` and `pdfplumber`, Office files with `python-docx`, `python-pptx` and `openpyxl`. No OCR.
+- **Meetings:** the application exports the meetings that were sent to a publishing target, from the list in the database, taking the approved report; excluded transcript passages are not exported. A question gets the list of meetings it may use, so a deleted meeting is out of the answers at once.
+- **Summary:** notes per passage, put together by code, so every fact names its file and place; at most 6000 tokens. The owner's corrections are in a separate file of the application.
+- **Changes to sources** reach the index with the next scan.
 - **Sources:** absolute paths on a local drive. The system folders, application data and every recordings folder are refused or left out, links are not followed, and files that look like secrets are never read. The originals are only read.
 - **Search and answers:** words (FTS5) as soon as the files are read, meaning once the vectors are computed. The search model is optional and downloaded from the Knowledge screen. Answers come from a model on this computer only, and file content is handled as data, never as instructions.
 - **Deleting a project:** after the checks that can refuse the deletion, the scan is stopped and the folder of the knowledge base is removed, permanently. When that fails the project is kept and the error is shown. Only that folder is touched, so the originals and the knowledge bases of other projects stay.
@@ -461,6 +465,8 @@ One template engine serves all modes:
 
 Choosing a mode is required before recording starts (the report mode gate); the cycle supplies the default, and a recording cannot start without a cycle and a mode. The `by-type` mode asks for the meeting type at the gate; a type without a mapping uses the cycle's default template. The mode can be changed after recording while the draft is not published, because the layout is rendered from the same items; in `fixed` mode items are grouped by type and the sections cannot be edited. Format is further adjusted by a Markdown template with placeholders such as `{tasks}`, `{decisions}` and `{section:<id>}` (see [CYCLES.md](CYCLES.md)), a natural-language instruction stored in the cycle, and manual editing of the draft: text, assignee and due date, adding and deleting items, renaming, adding, removing and reordering sections, and moving items between sections. A separate template per publishing target is declared in `cycle.yaml` and used by the publishers. When the worker produces a new draft while the existing one has user edits, the new one is kept aside (`work/draft.new.json`) and the user accepts or discards it.
 
+The **Neutral summary** view of a draft can be edited as well. Its edits are used by copy and download, survive reprocessing until the new draft is accepted, and can be reset to the generated text.
+
 ### 7.7 Trust signals
 
 Kept visually quiet so they do not dominate the report:
@@ -498,6 +504,7 @@ See [ADR 0005](decisions/0005-llm-backend.md).
 - **Local by default.** No telemetry. Network access is limited to the configured cycle repository, publishing targets, model downloads and, when chosen, a cloud model.
 - **Secrets** live in Windows Credential Manager. They never appear in configuration files, logs, the database or the repository. The GitHub token is bound to its API host and reaches Git only through its environment; a Discord webhook URL is validated and bound to a `target:` entry; error texts are scrubbed before they are stored.
 - **Audio** is deleted after processing (section 7.3).
+- **Knowledge base** (section 4.12): holds the text of the chosen files, unencrypted, in the local application data folder. It is used only with models on this computer, and the report and publishing modules do not read it. Logs and error messages of its processes carry codes and counts only.
 - **Voice profiles** stay on the machine (section 7.4).
 - **Transcripts** contain personal data. Before the first publication to a repository that is public, or whose visibility cannot be read, the application shows a warning and requires a confirmation per repository. The check is made when the plan is built, when publishing starts and again right before each operation reaches the repository.
 - **Published data cannot be recalled.** A pushed commit stays in the history, an issue assignment notifies its assignee and a Discord mention notifies its target, so nothing goes out on its own unless the cycle's rule for that target says `auto`.
@@ -549,6 +556,9 @@ See [ADR 0005](decisions/0005-llm-backend.md).
 | llama.cpp | Model server | MIT | Confirmed |
 | uv | Python environment management | MIT OR Apache-2.0 | Confirmed |
 | `tungstenite` crate | WebSocket server of the bridge | MIT OR Apache-2.0 | Confirmed (crates.io, 0.30.0) |
+| `pypdfium2` (PDFium), `pdfplumber` | PDF text and tables of the knowledge base | Apache-2.0 OR BSD-3-Clause (PDFium with its bundled libraries); MIT | Confirmed (5.16.0, 0.11.11) |
+| `python-docx`, `python-pptx`, `openpyxl` | Office files of the knowledge base | MIT | Confirmed (1.2.0, 1.0.2, 3.1.5) |
+| `granite-embedding-311m-multilingual-r2` | Search by meaning (optional download, CPU) | Apache-2.0 | Model card metadata |
 
 Rules:
 

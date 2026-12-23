@@ -50,6 +50,20 @@ These targets are missed in the Stage 8 regression run ([stage8-regression.md](.
 - Open issues of a project are read from a cache; the application cannot yet configure the GitHub token that fetching them needs.
 - Screenshots are described and placed in the transcript by time. The report text does not embed images (G8).
 
+## Knowledge base and Ask
+
+- **Search across languages is weaker.** A question in a different language than the document (Polish question, English file, or the reverse) finds the right passage about 70% of the time in our tests with invented questions. Ask in the language of the documents when you can.
+- **No OCR.** Scanned PDFs, photos and text inside images are not read. Such a file is counted as read but has nothing to search, and it is not listed under **Skipped files**.
+- **The quality of the summary is not measured.** It may miss what matters or give weight to minor things. Every fact names its file; check what you rely on.
+- **The quality of answers is not measured on real projects.** The **From your project** mark means that numbers, dates, codes and names of the answer are in the cited passage, not that the passage says what the answer says about them. Ordinary words, and a name that only starts a sentence, are not checked.
+- Text in your files can try to steer the model. It is fenced off and the model has no tools, but a misleading file can still produce a misleading answer or summary.
+- Only meetings that were sent to a publishing target are included.
+- Removing a source or excluding a file takes effect with the next scan.
+- Reading very large folders and computing meaning takes hours on the processor. Speed and search quality on very large knowledge bases are not measured on real data. Tables in PDFs can be read wrongly.
+- At most 50,000 files per source and 2,000 pages per PDF.
+- The list of secret file names cannot be complete. The index holds the text of your files, unencrypted, under your Windows account.
+- Two connected repositories whose project ids differ only in upper and lower case share one knowledge base folder, and deleting one deletes it for both.
+
 ## Scale
 
 - Measured: a 2 hour recording processed in 6.1 minutes, and a 10 hour transcript extracted in 51.4 minutes. The 10 hour estimate for transcription, speaker separation and extraction together, about 86 minutes, is a sum of separately measured stages. The 10 hour end-to-end run (synthetic audio) took 1.86 hours with a peak of 9.5 GB, above the 0.97 hour estimate because the extraction found more items than in the Stage 4 sample; that run is now the baseline. Running three extraction requests at once on the GPU was measured on 2026-11-27: 15 % less time per 1000 words, but decision recall and precision fell by about 6 points, so it stays off by default. Vision, publishing and model loading are not included (G11).

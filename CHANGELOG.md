@@ -6,8 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+A project can now have a knowledge base built from the owner's folders and files and from approved meetings, with a summary and questions answered with their sources.
+
 ### Added
 
+- **Project knowledge base** ([ADR 0029](docs/decisions/0029-project-knowledge-base.md)), opened with **Knowledge** on the project screen: add folders or files, preview the scan, scan, cancel and resume, see skipped files and why, and delete the knowledge base. It reads text, Markdown, HTML and source code, CSV and TSV, PDF, Word, PowerPoint and Excel files on a local drive. The originals are only read, files that look like secrets are never read, and links are not followed. It is stored under the local application data folder and is removed with its project.
+- Approved meetings and tasks of a project are indexed with its files; transcript passages you excluded are left out.
+- **Search by words and by meaning.** Words work as soon as the files are read. Meaning needs an optional search model (348 MB, Apache-2.0) downloaded from the Knowledge screen; meeting processing never depends on it.
+- **Project summary** written by the report model from the files, with the file and place of every fact, plus your own corrections that a scan never overwrites.
+- **Ask**: a question about the project shows the passages found first, then an answer marked **From your project**, **General knowledge** or **Not in your files**. The mark is set by code, which checks numbers, dates, codes and names against the passages; it does not check that a passage says what the answer says about them. Answers and the summary use a language model on this computer only.
+- Task descriptions: a task can carry a description, shown in the draft, in **Browse all items** and after publishing, and published with the task.
+- Status changes show the model's confidence; one rated 90% or higher with a verified quote arrives pre-approved. Nothing is sent before **Publish**, and decisions can be changed after publishing with **Update published...**.
 - Offline phonetic glossary term correction in the worker (`worker/src/bbb_worker/terms.py`): during `merge`, the full project glossary (passed in the manifest or persisted by `asr` in `work/glossary.json`) corrects phonetically misrecognized technical terms and their Polish declensions while keeping word timestamps and segment structure valid. Nothing changes without a glossary, user edits in `work/edits.json` are never touched, every replacement (original and corrected) is recorded in `work/term_corrections.json`, and `BBB_TERM_CORRECT=off` disables it. It favours precision over recall: numbers and Polish surname endings are never changed, and short or everyday-looking words are mostly left as heard.
 - Faster report writing with the default Gemma 4 12B: when a small MTP draft model (444 MB) is downloaded, the managed `llama-server` is started with it. In a benchmark on an RTX 3080 12 GB it generated text about twice as fast and used about 520 MiB more video memory. It is used only with one slot, a context of at most 16384 and at least 10,300 MiB of free video memory; otherwise, or if that start fails, the server starts as before. `BBB_LLAMA_DRAFT=off` turns it off.
 - The **Neutral summary** can be edited like the classic report: edits are saved as you type, used by Copy and **Download summary (.md)**, survive reprocessing until you accept the new draft, and **Reset to generated summary** drops them.
@@ -15,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The processing environment is updated once, to add the libraries that read PDF and Office files. Without a network connection the previous environment stays in use and meetings are still processed; each processing step first tries the update again, which can add about half a minute to the step, until the update succeeds. The knowledge base needs the updated environment.
 - **Browse all items** sits at the far right of its toolbar.
 - Draft model files (`mtp-*.gguf`) are never offered or accepted as a language model.
 - The report header (`{participants}`) lists the people detected in the meeting instead of the project's participants: named or numbered voices with speech that was not excluded, and the owner profile for the microphone. It falls back to the project's participants when nobody is detected.
@@ -27,6 +39,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A report that lists the project's participants no longer picks up a person of another project.
 - A repeated or too long glossary term no longer cuts off the terms after it, and a broken topics file no longer drops the glossary from transcription.
 - The project glossary now reaches speech recognition. Only about the first 200 characters of its terms are used, so put the most important ones first.
+- A glossary term heard with "p" instead of "f" is corrected.
+- The project task list shows the due date of the GitHub issue, also when an edited `meeting.json` kept an older one.
+- The progress of speaker separation no longer jumps to 98% and stays there.
+
+### Known limitations
+
+- Search for a question asked in a different language than the document finds the right passage about 70% of the time.
+- There is no OCR: scanned PDFs and text in images are not searchable.
+- The quality of the generated project summary has not been measured.
 
 ## [1.0.0] - 2026-12-23
 

@@ -1,6 +1,6 @@
 # Dependency audit
 
-Date: 2026-12-22 (initial full audit 2026-11-24; Finding 9 and 1.0.0 inventory updated 2026-12-22). Scope: release 1.0.0 (Stages 5, 6 and 7 merged). Windows 10 x64 is the only supported target.
+Date: 2026-12-23 (initial full audit 2026-11-24; repeated for 1.1.0). Scope: release 1.1.0. Windows 10 x64 is the only supported target.
 
 ## How to run
 
@@ -28,6 +28,31 @@ Tool versions from the 2026-11-24 local audit: cargo 1.100.0, npm 11.20.0, node 
 - **Pinned first-run downloads (`crates/app/src/downloads.rs`):** adds `zip 9.8.2` (`default-features = false`, `features = ["deflate-flate2"]`, MIT) and its permissive transitive crates for extracting the pinned `llama.cpp` archives, bringing the Windows normal-dependency third-party crate count from `309` to `316` (verified via `cargo metadata --filter-platform x86_64-pc-windows-msvc`).
 - **CI `audit` job:** `.github/workflows/ci.yml` installs `cargo-deny` and runs `scripts/audit-deps.ps1` (without `continue-on-error`), exercising `cargo deny check advisories bans licenses sources` against `deny.toml` (`[graph] targets = ["x86_64-pc-windows-msvc"]`) alongside `npm audit` and `pip-audit`. Unused `"Apache-2.0 WITH LLVM-exception"` was removed from `deny.toml`.
 
+## 1.1.0 additions
+
+Rust: the only new crate is the workspace crate `knowledge`; no third-party crate was added (316 as before). UI and extension: no new packages.
+
+Worker: the knowledge base adds these packages to the user's environment (versions from `worker/uv.lock`; licences read from the metadata and licence files of the installed wheels). `tokenizers` and `onnxruntime` are now direct dependencies and were already installed.
+
+| Package | Version | Licence | Why it is there |
+|---|---|---|---|
+| pypdfium2 | 5.16.0 | Apache-2.0 OR BSD-3-Clause; the wheel carries PDFium and its libraries (FreeType, ICU, libjpeg-turbo, libpng, OpenJPEG, zlib and others) under their own permissive licences | direct, PDF text |
+| pdfplumber | 0.11.11 | MIT | direct, PDF tables |
+| python-docx | 1.2.0 | MIT | direct |
+| python-pptx | 1.0.2 | MIT | direct |
+| openpyxl | 3.1.5 | MIT | direct |
+| pdfminer.six | 20260107 | MIT | pdfplumber |
+| lxml | 6.2.1 | BSD-3-Clause; the wheel links libxml2 and libxslt (MIT), zlib and iconv (LGPL-2.1) | python-docx, python-pptx |
+| XlsxWriter | 3.3.7 | BSD-2-Clause | python-pptx |
+| et-xmlfile | 2.0.0 | MIT (parts PSF) | openpyxl |
+| cryptography | 51.0.1 | Apache-2.0 OR BSD-3-Clause; the wheel links OpenSSL (Apache-2.0) | pdfminer.six |
+| cffi | 2.1.1 | MIT-0 | cryptography |
+| pycparser | 3.12 | BSD-3-Clause | cffi |
+
+All are installed by the user's own `uv sync` and are not redistributed. The iconv inside the lxml wheel is LGPL-2.1; like the FFmpeg inside PyAV it would matter only if the installer shipped the environment. PyMuPDF was rejected because it is AGPL.
+
+`pip-audit` of the worker lock file on 2026-12-23, including the packages above: no known vulnerabilities apart from the accepted ones (findings 5, 6 and 9).
+
 ## Findings
 
 | # | Area | Finding | Severity | Disposition |
@@ -36,12 +61,14 @@ Tool versions from the 2026-11-24 local audit: cargo 1.100.0, npm 11.20.0, node 
 | 1b | Rust | `cookie 0.18.2`: RUSTSEC-2026-0594, private cookie nonces can repeat in processes that fork (pulled in by Tauri) | Medium (forking Unix processes only; Windows does not fork) | Fixed: `cargo update -p cookie` -> `0.18.3` (`osv.dev` clean). |
 | 2 | Rust | `chrono 0.4.45`: RUSTSEC-2026-0543, unmaintained notice (informational, no vulnerability). Pulled in by `serde_with` inside the Tauri stack | Informational | Accepted. Not a direct dependency, nothing to bump; revisit when Tauri drops it. |
 | 3 | Rust | `glib`, `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive` have notices in `Cargo.lock` (RUSTSEC-2024-0429, -2024-0370, -2026-0371, -0370, -0372) | Low | Not applicable: Linux-only crates of Tauri, not in the Windows build (`cargo metadata --filter-platform`). `deny.toml` restricts the graph to the Windows target. |
-| 4 | UI | `minimatch` 7.0.0 - 11.0.0 via `typescript-eslint` 8.72.2: GHSA-g3hv-75wg-m249, ReDoS in glob matching. Seven moderate advisories, all one chain | Moderate, dev tooling only | Fixed: `typescript-eslint` 8.73.0 (`package.json` and lock file). `npm audit` reports 0 for all dependencies. Lint was not re-run. |
+| 4 | UI | `minimatch` 7.0.0 - 11.0.0 via `typescript-eslint` 8.72.2: GHSA-g3hv-75wg-m249, ReDoS in glob matching. Seven moderate advisories, all one chain | Moderate, dev tooling only | Fixed: `typescript-eslint` 8.73.0 (`package.json` and lock file). `npm audit` reported 0 for all dependencies at the time (see finding 10). Lint was not re-run. |
 | 5 | Worker | `torch 2.11.0`: PYSEC-2025-194 (CVE-2025-3000), memory corruption in `torch.jit.script`; fix in 2.13.0 | Medium (local attack surface) | Accepted. The worker never calls `torch.jit.script`; no newer torch exists on the pinned `cu128` index (`uv lock --upgrade-package torch --dry-run` finds nothing). Revisit when a newer cu128 build is published. |
 | 6 | Worker | `setuptools 81.0.0`: PYSEC-2026-3447 (CVE-2026-59890, sdist glob on macOS) and GHSA-xmj3-9gf7-h52w (legacy wheel install path on Windows); fixes in 83.0.0 and 84.1.0 | Low | Accepted. setuptools is a dependency of torch and is not imported at run time. Raising it makes uv downgrade torch to 2.10.0 (`uv lock --upgrade-package "setuptools>=84.1.0" --dry-run`), so torch's pin holds it back. Both paths need building a source distribution or installing an attacker-made legacy wheel, which the application never does. |
 | 7 | Benchmarks | `benchmarks/uv.lock`: no advisories | None | - |
 | 8 | TTS tool (`benchmarks/tools/tts`) | 82 advisories in 7 packages (torch 2.6.0, pillow, transformers 5.2.0, starlette, gradio, diffusers, setuptools) | Not rated | Accepted. Development tooling in a separate environment, pinned by Chatterbox (it needs torch 2.6). It generates synthetic audio from our own text; it is not shipped and processes no untrusted input. Not part of the script. |
 | 9 | Worker | `pillow 13.0.0`: GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940), `ImageMath` integer divide or modulo can trigger a hardware exception; no patched release yet (published 2026-12-22) | Medium (crash only) | Accepted by the owner. The worker never imports `ImageMath`; pillow only resizes and saves slide frames decoded by the worker itself. Remove the entry and upgrade as soon as a patched pillow is released. |
+
+| 10 | UI | New advisories found on 2026-12-23: `cross-spawn` (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, critical) and `minimatch` (GHSA-3924-r96c-gp9w, low), both in dev tooling | Critical by rating, dev tooling only | Open. Not shipped (`npm audit --omit=dev` reports 0) and not run on untrusted input. `npm audit fix` is offered; not applied as part of the release preparation. |
 
 The ignore list for the worker (findings 5, 6 and 9) lives in `$AcceptedPython` at the top of `scripts/audit-deps.ps1`.
 
@@ -70,6 +97,7 @@ Source: Hugging Face model metadata and model cards. ADR 0012 expected permissiv
 | Gemma 4 12B MTP draft (`ggml-org/gemma-4-12B-it-GGUF`, checked 2026-12-23) | Apache-2.0 | Model card metadata at the pinned commit: `apache-2.0` | Match, with the same caveat as the base model. Optional, downloaded automatically for the default model. |
 | Parakeet-TDT-0.6B-v3 | CC-BY-4.0 | CC-BY-4.0, "governing terms" in the card | Match. Used for benchmarks only. |
 | Mistral-Nemo-Instruct-2407 | Apache-2.0 | Apache-2.0 | Match. Not a candidate. |
+| granite-embedding-311m-multilingual-r2 (search model, pinned commit `44399559930365213510b1ee2eb15ded83374f0e`) | Apache-2.0 (ADR 0029) | Apache-2.0 per the model registry and ADR 0029 | Match. Optional download. The model card was not re-read on 2026-12-23. |
 | Chatterbox (test tooling) | MIT | MIT | Match. |
 | llama.cpp | MIT | MIT (GitHub) | Match. Downloaded on first run or supplied by the user; the installer does not carry it. |
 | uv | MIT OR Apache-2.0 | GitHub reports Apache-2.0 for the repository; the project is dual-licensed | Match. |

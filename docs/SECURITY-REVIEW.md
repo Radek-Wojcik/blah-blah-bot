@@ -1,6 +1,6 @@
 # Security review
 
-Review date: 2026-11-22 (updated 2026-12-22 for 1.0.0 after Stages 5, 6 and 7 merged). This
+Review date: 2026-11-22 (updated 2026-12-22 for 1.0.0 and 2026-12-23 for 1.1.0). This
 page records what was reviewed, how, what was found and what was done about it. To report a
 vulnerability, see `SECURITY.md`.
 
@@ -101,7 +101,7 @@ check the repository history between the old and the new commit, then update the
 
 ## Threat model
 
-Assets: recordings, transcripts and voice profiles on the user's disk; the Hugging Face,
+Assets: recordings, transcripts and voice profiles on the user's disk; the text of files indexed into a knowledge base; the Hugging Face,
 GitHub, Discord and language-model credentials; the user's Windows account.
 
 Trust boundaries and what is assumed:
@@ -159,6 +159,33 @@ user chooses to connect.
   `MAX_UNPACKED_BYTES` (8 GiB). Open risk: the pinned sizes and SHA-256 hashes for `llama.cpp`
   `b12774`, `cudart`, and `gemma-4-12B-it-Q4_K_M.gguf` have not yet been verified against live
   upstream downloads (`docs/INSTALL.md`).
+
+## Additions reviewed for 1.1.0 (project knowledge base)
+
+Reviewed on 2026-12-23 by reading the code and its tests (`crates/knowledge`, `crates/app/src/knowledge_*.rs`, `worker/src/bbb_worker/kb`, `worker/src/bbb_worker/answer`, the Knowledge and Ask screens). The new input is the content of files and meetings, which may hold secrets and may try to instruct a model.
+
+| Risk | Control |
+|---|---|
+| Indexing secrets or system data | A list of secret file and folder names wins over the file type and the owner's choice; whole drives, Windows, application data and recordings folders are refused or left out; links and junctions are not followed; files only in the cloud are not downloaded |
+| Malicious or broken files | Reading in a child process with time and memory limits; size limits per type; limits on the entries, unpacked size and compression ratio of Office files; a failed file is listed and the scan goes on |
+| Text leaving the computer | Summary and answers only with the managed server or a loopback external server; no `kb` process gets a Hugging Face token; the report and publishing modules do not depend on the knowledge base |
+| Text in logs, command lines and temporary files | The question and the folders are only in a request file, removed after the run and at start; failures are reported as one code; SQLite keeps temporary data in memory |
+| Instructions hidden in files | Passages are fenced as data, the model has no tools, answers are plain text (no HTML or links), and code, not the model, sets the trust mark |
+| Removed text staying in the index | Secure delete for the tables and the word index, and the write-ahead log is emptied after removals |
+| Deleting the wrong folder | Deletion works only on `knowledge/<project id>` with a validated id and does not follow links |
+
+Limits of these controls, accepted for 1.1:
+
+- The child process that reads files is not a security sandbox. A flaw in a parser library (PDFium, lxml) triggered by a crafted file would run with the user's rights. Index only files you would open.
+- The index and summary are stored unencrypted under the user's account.
+- The secret list is by name; a secret inside an ordinary document is indexed.
+- Removing or excluding a source takes effect with the next scan.
+- Project ids that differ only in case (possible across two connected repositories) share one knowledge folder.
+- Resistance to instructions hidden in files was tested with a stand-in model, not measured with the real one.
+
+The search model is pinned like the other models: `ibm-granite/granite-embedding-311m-multilingual-r2`, commit `44399559930365213510b1ee2eb15ded83374f0e`, an explicit file list, downloaded only from the Knowledge screen.
+
+The GitHub OAuth client id is not part of the repository; it is supplied to a build or at run time through `BBB_GITHUB_CLIENT_ID`.
 
 ## Remaining open items
 
