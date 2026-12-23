@@ -56,7 +56,9 @@ _TERM_SOUNDS = (
     ("ce", "se"), ("ci", "si"), ("cy", "si"), ("c", "k"),
     ("q", "k"), ("v", "w"), ("ł", "w"), ("y", "i"),
 )  # fmt: skip
-_DOUBLES = re.compile(r"(.)\1+")
+# Digits are never collapsed: "33" and "3" are different numbers.
+_DOUBLES = re.compile(r"([^\d])\1+")
+_DIGITS = re.compile(r"\d+")
 _PL_DIACRITICS = frozenset("ąćęłńóśźż")
 _VOWELS = frozenset("aeiouąęó")
 # Plausible phonetic consonant confusions; unrelated consonant swaps (p/m, c/l, t/z) cost 2.
@@ -120,6 +122,40 @@ _PL_FUNCTION_WORDS = frozenset(
     ).split()
 )
 
+# English closed-class words, treated like the Polish ones inside multi-word candidates.
+_EN_FUNCTION_WORDS = frozenset(
+    (  # noqa: SIM905
+        "a an and are as at be but by can do for from had has have he her his i if in is it its "
+        "may me my no not of off on or our out she so than that the their them then there these "
+        "they this to up us was we were will with would you your"
+    ).split()
+)
+
+# Polish surnames by ending. A heard word with an adjectival or patronymic ending is never
+# rewritten; a capitalised glossary word with any of these endings gets no sound matching.
+_HEARD_SURNAME = re.compile(
+    r"(?:(?:sk|ck|dzk)(?:i|a|ie|ą|iego|iej|iemu|im|imi|ich|ę)|(?:icz|czyk)(?:a|owi|em|u|ów|om)?)$"
+)
+_TERM_SURNAME = re.compile(r"(?:ski|ska|cki|cka|dzki|dzka|icz|czyk|ak|ik|yk|uk)$")
+
+# Sound-only matching of one heard word needs keys at least this long; shorter words collide
+# with ordinary words ("white"/"Vite", "kady"/"Caddy").
+_MIN_SINGLE_KEY = 5
+# An inexact (fuzzy) match needs keys at least this long ("rather" is not "router").
+_MIN_FUZZY_KEY = 7
+
+# How Polish and English spell a shared word differently. A heard word that equals the term
+# after these rules is most likely a word of its own ("wektor", "konsul", "piton").
+_LOAN_SPELLING = (
+    (re.compile("qu"), "kw"),
+    (re.compile("x"), "ks"),
+    (re.compile("ph"), "f"),
+    (re.compile("th"), "t"),
+    (re.compile("c(?![khzeiy])"), "k"),
+    (re.compile("v"), "w"),
+    (re.compile("y"), "i"),
+)
+
 # Everyday Polish words, names, numerals, calendar terms and stems prone to colliding with
 # glossary entries. Checked against both the full lowercase word and its declined stem.
 _PL_COMMON_STEMS = frozenset(
@@ -161,7 +197,7 @@ _PL_COMMON_STEMS = frozenset(
         "flot folder format funkcj głow głos główn godzin gotow gór grup gwarancj "
         "hal hamowni harmonogram hasł hełm homologacj host ilośc informacj instrukcj "
         "inżynier jakośc jasn jednostk język kaban kabel kalendarz kalibracj kamer kanał "
-        "kart katalog kaw kierownik klas klatk klawisz klient klucz kod kolej kolejn koł "
+        "kart katalog kaw kierownik klas klaster klastr kontener klatk klawisz klient klucz kod kolej kolejn koł "
         "kolor komend komentarz komunikat końc koniec konfiguracj konsol kontakt kont "
         "kontrahent kontrol kopi korek koszt kosztorys kraj krzesł krótk kształt kwadrant "
         "kwartał kwesti kwot lamp las lekk lew liczb licencj lider limit lini linia list "
@@ -290,6 +326,45 @@ def _term_sound_key(text: str) -> str:
 
 def _is_polish_function_word(word: str) -> bool:
     return word.lower() in _PL_FUNCTION_WORDS
+
+
+def _is_function_word(word: str) -> bool:
+    return word.lower() in _EN_FUNCTION_WORDS or _is_polish_function_word(word)
+
+
+def _digits(text: str) -> list[str]:
+    return _DIGITS.findall(text)
+
+
+def _loan_spelling(text: str) -> str:
+    key = fold(text)
+    for pattern, replacement in _LOAN_SPELLING:
+        key = pattern.sub(replacement, key)
+    return _DOUBLES.sub(r"\1", key)
+
+
+def _is_name_like_term(term: str) -> bool:
+    """True for a glossary entry holding a surname: only exact and inflected forms count."""
+    return any(
+        w[0].isupper() and not w.isupper() and _TERM_SURNAME.search(w.lower())
+        for w in _TOKEN.findall(term)
+    )
+
+
+def _acronym_initial_slip(words: Sequence[str], term: str) -> bool:
+    """True for "San bus" heard for "CAN bus": one acronym C heard as S, other words exact."""
+    term_words = _TOKEN.findall(term)
+    if len(words) < 2 or len(words) != len(term_words):
+        return False
+    slips = 0
+    for heard, expected in zip(words, term_words, strict=True):
+        if fold(heard) == fold(expected):
+            continue
+        acronym = len(expected) >= 3 and expected.isupper() and expected.startswith("C")
+        if not acronym or heard.lower() != "s" + expected[1:].lower():
+            return False
+        slips += 1
+    return slips == 1
 
 
 def _is_polish_word(word: str) -> bool:
@@ -465,7 +540,7 @@ class Corrector:
                 form_folded = fold(form)
                 if form_folded:
                     self.exact.setdefault(form_folded, term)
-            if not _is_native_polish_term(term):
+            if not _is_native_polish_term(term) and not _is_name_like_term(term):
                 term_key = _term_sound_key(term)
                 if len(term_key) >= 3:
                     self.keys.append((term_key, folded, term, False))
@@ -477,7 +552,7 @@ class Corrector:
             for inflected in _exact_inflections(term):
                 self.exact.setdefault(inflected, term)
         self.max_words = max(self.words.values(), default=1)
-        self._cache: dict[str, tuple[float, str, str] | None] = {}
+        self._cache: dict[tuple[str, bool], tuple[float, str, str] | None] = {}
 
     def _candidate_stems(self, candidate: str) -> list[tuple[str, str, str]]:
         """Yield (stem, ending, required_term_suffix) candidates from a folded token."""
@@ -497,16 +572,25 @@ class Corrector:
                 stems.append((candidate[: -len(ending)], ending, ""))
         return stems
 
-    def _match(self, candidate: str) -> tuple[float, str, str] | None:
-        """Best (score, term, replacement) for a folded candidate, or None."""
-        if candidate in self._cache:
-            return self._cache[candidate]
+    def _match(self, candidate: str, single: bool) -> tuple[float, str, str] | None:
+        """Best (score, term, replacement) for a folded candidate, or None.
+
+        `single` says the candidate was heard as one word.
+        """
+        if (candidate, single) in self._cache:
+            return self._cache[candidate, single]
         best: tuple[float, str, str] | None = None
-        for stem, ending, req_suffix in self._candidate_stems(candidate):
+        digits = _digits(candidate)
+        stems = self._candidate_stems(candidate)
+        loans = {_loan_spelling(stem) for stem, _, _ in stems}
+        for stem, ending, req_suffix in stems:
             key = sound_key(stem)
             if len(key) < 3:
                 continue
             for term_key, term_folded, term, needs_ending in self.keys:
+                # A number is never added, dropped or changed.
+                if digits != _digits(term_folded):
+                    continue
                 if needs_ending and not ending:
                     continue
                 if req_suffix and not term_folded.endswith(req_suffix):
@@ -516,12 +600,23 @@ class Corrector:
                 if stem == term_folded:
                     score = 1.0
                 else:
-                    # Short keys collide with ordinary words too easily for a fuzzy match.
-                    floor = 1.0 if min(len(key), len(term_key)) < 4 else self.threshold
+                    shortest = min(len(key), len(term_key))
+                    if single and shortest < _MIN_SINGLE_KEY:
+                        continue
+                    if (
+                        single
+                        and len(_TOKEN.findall(term)) == 1
+                        and _loan_spelling(term_folded) in loans
+                        and (len(term_key) < _MIN_FUZZY_KEY or not re.search("th|ph", term_folded))
+                    ):
+                        continue
+                    # Both words of a two-word term together are more telling than one word.
+                    fuzzy_min = _MIN_FUZZY_KEY - (len(_TOKEN.findall(term)) > 1)
+                    floor = 1.0 if shortest < fuzzy_min else self.threshold
                     score = similarity(key, term_key, floor)
                 if score and (best is None or score > best[0]):
                     best = (score, term, _declined(term, ending, self._forms.get(term)))
-        self._cache[candidate] = best
+        self._cache[candidate, single] = best
         return best
 
     def _spans(self, text: str, max_words: int) -> Iterator[tuple[int, int, list[str]]]:
@@ -555,23 +650,34 @@ class Corrector:
         for start, end, words in self._spans(text, self.max_words + 1):
             if any(start < e and s < end for s, e in taken):
                 continue
-            if len(words) == 1:
+            if any(_HEARD_SURNAME.search(w.lower()) for w in words):
+                continue
+            slip = next((t for t in self.words if _acronym_initial_slip(words, t)), None)
+            if slip is not None:
+                match = (0.9, slip, slip)
+            elif len(words) == 1:
                 if _is_polish_word(words[0]):
                     continue
+                match = self._match(fold(words[0]), single=True)
             elif all(_is_polish_word(w) for w in words):
                 continue
-            match = self._match(fold("".join(words)))
+            else:
+                match = self._match(fold("".join(words)), single=False)
             if match is None:
                 continue
             score, term, replacement = match
             extra = len(words) - self.words[term]
-            # A split word must sound exactly right and must not swallow Polish function words.
+            # A split word must sound exactly right and must not swallow function words. With
+            # as many words as the term, a function word must be the term's own word.
             if extra > 1:
                 continue
             if extra == 1 and (
-                score < 1.0
-                or len(fold(term)) < 4
-                or any(_is_polish_function_word(w) for w in words)
+                score < 1.0 or len(fold(term)) < 4 or any(_is_function_word(w) for w in words)
+            ):
+                continue
+            term_words = {fold(w) for w in _TOKEN.findall(term)}
+            if len(words) > 1 and any(
+                _is_function_word(w) and fold(w) not in term_words for w in words
             ):
                 continue
             original = text[start:end]

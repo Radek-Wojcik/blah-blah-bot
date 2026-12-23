@@ -500,3 +500,82 @@ def test_corrupt_edits_and_glossary_files_do_not_break_merge(tmp_path, monkeypat
     _assert_valid_word_timestamps(doc)
     assert doc["segments"][0]["text"] == "dokera"
     assert (work / "edits.json").read_text(encoding="utf-8") == "{not valid json"
+
+
+_REVIEW_GLOSSARY = [
+    "Docker", "Certbot", "firmware", "bootloader", "WireGuard", "Jetson", "Ethernet", "CAN bus",
+    "Lidar", "router", "Vite", "Stripe", "Thread", "Power BI", "Influx", "Vector", "Consul",
+    "Celery", "Python", "Canna", "Caddy", "Matter", "Raspberry Pi 5", "ESP32", "STM32",
+    "Kowalski", "Nowicki", "Component", "Container", "Controller", "Cluster",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "I would rather wait.",
+        "Use a white background here.",
+        "Please strip the prefix.",
+        "Do not tread there.",
+        "It is power by design.",
+        "The plan is in flux.",
+        "Ten wektor jest długi.",
+        "Nowy konsul przyjechał.",
+        "Kupiłem seler na targu.",
+        "To jest duży piton.",
+        "Weź kana z półki.",
+        "Stare kady stoją w rogu.",
+        "Nie ma takiej materii.",
+        "We bought a raspberry pi yesterday.",
+        "We bought a raspberry pi 4 yesterday.",
+        "Flash the stm 23 board.",
+        "Version esp 3 is out.",
+        "Pani Kowalska prowadzi spotkanie.",
+        "Pan Nowacki prowadzi spotkanie.",
+        "Raport od Kowalskiej i Nowackiego.",
+        "Ten komponent i kontroler są w kontenerze na klaster.",
+    ],
+)
+def test_correction_does_not_rewrite_facts_or_ordinary_words(sentence):
+    assert terms.Corrector(_REVIEW_GLOSSARY).correct(sentence) == (sentence, [])
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("The new firmwar is out.", "The new firmware is out."),
+        ("The boatloader is locked.", "The bootloader is locked."),
+        ("The San Bus is silent.", "The CAN bus is silent."),
+        ("A raspbery pi 5 is enough.", "A Raspberry Pi 5 is enough."),
+        ("Flash the esp 32 board.", "Flash the ESP32 board."),
+    ],
+)
+def test_correction_keeps_safe_fixes(raw, expected):
+    assert terms.Corrector(_REVIEW_GLOSSARY).correct(raw)[0] == expected
+
+
+def test_digits_are_never_collapsed_in_sound_keys():
+    assert terms.sound_key("v33") != terms.sound_key("v3")
+    assert terms.Corrector(["Modul X100"]).correct("modul x10")[1] == []
+
+
+def test_failing_correction_keeps_the_uncorrected_transcript(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv(terms.TERM_CORRECT_VARIABLE, raising=False)
+    meeting_dir = tmp_path / "meeting"
+    work = meeting_dir / "work"
+    _write_json(
+        work / "asr" / "mic.json",
+        {"language": "pl", "segments": [{"words": [_word(" dokera", 0, 500)]}]},
+    )
+    _write_json(work / merge_step.AUDIT_FILE, {"stale": True})
+
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(terms, "correct_transcript", boom)
+    merge_step.run(_make_manifest(meeting_dir, glossary=["Docker"]))
+
+    doc = json.loads((work / "transcript.json").read_text(encoding="utf-8"))
+    assert doc["segments"][0]["text"] == "dokera"
+    assert not (work / merge_step.AUDIT_FILE).exists()
+    assert "term correction failed" in capsys.readouterr().err
