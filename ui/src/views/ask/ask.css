@@ -1,0 +1,41 @@
+.ask-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.ask-input {
+  flex: 1 1 16em;
+}
+.ask-answer {
+  --mark: var(--green);
+  border-left: 2px solid var(--mark);
+  padding: 0.2em 0.9em;
+  margin-bottom: 12px;
+}
+.ask-general {
+  --mark: var(--cyan);
+}
+.ask-not_in_files {
+  --mark: #ff9f1c;
+}
+.ask-mark {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mark);
+  font-weight: 700;
+}
+.ask-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ask-meta,
+.ask-note {
+  color: var(--muted);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+.ask-passages {
+  padding-left: 1.4em;
+}
