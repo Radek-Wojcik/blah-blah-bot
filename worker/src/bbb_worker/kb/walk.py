@@ -7,6 +7,7 @@ exists only in a cloud is never downloaded.
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -143,6 +144,14 @@ _BUILT = frozenset(
 )
 _BUILT_NAMES = frozenset(("cmakecache.txt", "cachedir.tag", "asset-manifest.json"))
 _BUILT_FOLDERS = frozenset(("debug", "release", "cmakefiles", "intermediates"))
+# What a .NET publish writes next to the binaries.
+_PUBLISHED_ENDINGS = (".deps.json", ".runtimeconfig.json")
+
+# Files that say what the project is; their names without the extension, in lower case.
+_OVERVIEW_NAME = re.compile(r"read[ _-]?me.*|overview|about|introduction|opis([ _-]projektu)?")
+_OVERVIEW_TYPES = (".md", ".markdown", ".rst", ".adoc", ".txt", ".pdf", ".docx")
+# Folders below a source within which such a file speaks for the whole project.
+OVERVIEW_DEPTH = 1
 
 MAX_TEXT_BYTES = 10 * 1024 * 1024
 MAX_TABLE_BYTES = 20 * 1024 * 1024
@@ -239,13 +248,23 @@ def file_reason(name: str, info: os.stat_result, folder: str = "") -> str | None
     return None
 
 
-def is_build_output(name: str, path: Path) -> bool:
+def is_overview(path: str) -> bool:
+    """Whether a file is a README or the like, by its name."""
+    name = path.rsplit("/", 1)[-1].casefold()
+    stem, suffix = os.path.splitext(name)
+    return suffix in _OVERVIEW_TYPES and bool(_OVERVIEW_NAME.fullmatch(stem))
+
+
+def is_build_output(name: str, path: Path, *, below_artifacts: bool = False) -> bool:
     """Whether a folder with an ambiguous name holds build output. Looks at names only.
 
     A folder such as `bin`, `build` or `release` is skipped only when it directly holds something
     that only a build makes: without that proof it may hold documents or code of the project.
+    Build tools nest their output under `artifacts` in folders of any name, so every folder below
+    it is looked at in the same way, as is a `publish` folder anywhere.
     """
-    if name not in BUILD_FOLDERS and name not in CONFIGURATION_FOLDERS:
+    ambiguous = name in BUILD_FOLDERS or name in CONFIGURATION_FOLDERS
+    if not (ambiguous or below_artifacts or name == "publish"):
         return False
     built = False
     try:
@@ -257,6 +276,7 @@ def is_build_output(name: str, path: Path) -> bool:
                     continue
                 suffix = os.path.splitext(lower)[1]
                 built = built or suffix in _BUILT or lower in _BUILT_NAMES
+                built = built or lower.endswith(_PUBLISHED_ENDINGS)
     except OSError:
         # Listed like any folder, so that it is reported as unreadable and its index is kept.
         return False
@@ -397,7 +417,9 @@ def walk(
                     or lower.startswith("cmake-build-")
                     or depth >= MAX_DEPTH
                     or _inside(_key(path), refused)
-                    or is_build_output(lower, path)
+                    or is_build_output(
+                        lower, path, below_artifacts="artifacts" in prefix.lower().split("/")
+                    )
                 ):
                     yield Skipped(source_id, shown, "ignored")
                 else:

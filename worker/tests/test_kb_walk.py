@@ -168,3 +168,24 @@ def test_prefixed_secrets_and_secret_roots_are_not_read(tmp_path):
     assert _walk(config) == ([], {"config.json": "secret"})
     _make(tmp_path, "secrets.d/a.txt")
     assert _walk(_source(tmp_path / "secrets.d")) == ([], {".": "secret"})
+
+
+def test_publish_output_nested_under_artifacts_is_left_out(tmp_path):
+    skipped = [
+        "artifacts/publish/App.deps.json",
+        "artifacts/publish/wwwroot/app.js",
+        "src/artifacts/win-x64/stage/lib/native.dll",
+        "src/artifacts/win-x64/stage/lib/native.xml",
+        "tool/publish/Tool.runtimeconfig.json",
+    ]
+    kept = [
+        "artifacts/design/notes.md",
+        "artifacts/design/deep/er/plan.txt",
+        "docs/publish/checklist.md",
+        "lib/vendor/readme.md",
+        "lib/vendor/driver.dll.md",
+    ]
+    _make(tmp_path, *skipped, *kept)
+    found, left = _walk(_source(tmp_path))
+    assert sorted(found) == sorted(kept)
+    assert set(left) == {"artifacts/publish/", "src/artifacts/win-x64/stage/lib/", "tool/publish/"}
