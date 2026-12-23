@@ -193,4 +193,21 @@ describe("the Ask screen", () => {
     expect(text()).toContain("Could not ask. the project knowledge base is not available yet");
     expect(button("Ask")!.disabled).toBe(false);
   });
+
+  it("says something went wrong for a failure it does not know", async () => {
+    const backend = mock();
+    let send: (event: KnowledgeAskEvent) => void = () => {};
+    backend.onKnowledgeAsk = async (cb) => {
+      send = cb;
+      return () => {};
+    };
+    const asked = vi.spyOn(backend, "knowledgeAsk").mockResolvedValue();
+    await show(backend);
+    await ask("What is the budget?");
+    const [cycleId, askId] = asked.mock.calls[0];
+    await act(async () =>
+      send({ cycleId, askId, stage: "failed", error: "not_implemented" as "internal" }),
+    );
+    expect(text()).toContain("Something went wrong");
+  });
 });

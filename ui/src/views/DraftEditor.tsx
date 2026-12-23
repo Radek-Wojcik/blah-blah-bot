@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type Ref,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
@@ -149,17 +157,33 @@ export function DraftEditor(props: {
 
   useEffect(() => () => dragCleanupRef.current?.(), []);
 
+  // The newest read wins, and a read that a change overtook is made again: a save does not
+  // announce itself with `draft-changed`, so a late answer would undo what it showed.
+  const loadSeq = useRef(0);
+  const changes = useRef(0);
+  const show = useCallback((v: DraftView) => {
+    changes.current += 1;
+    setView(v);
+  }, []);
   const load = useCallback(() => {
-    backend
-      .getDraft(meetingId)
-      .then((v) => {
-        setNoDraft(false);
-        setView(v);
-      })
-      .catch((e) => {
-        if (isIpcError(e) && e.code === "no_draft") setNoDraft(true);
-        else setError(errorMessage(e));
-      });
+    const read = () => {
+      const seq = ++loadSeq.current;
+      const before = changes.current;
+      backend
+        .getDraft(meetingId)
+        .then((v) => {
+          if (seq !== loadSeq.current) return;
+          if (before !== changes.current) return read();
+          setNoDraft(false);
+          setView(v);
+        })
+        .catch((e) => {
+          if (seq !== loadSeq.current) return;
+          if (isIpcError(e) && e.code === "no_draft") setNoDraft(true);
+          else setError(errorMessage(e));
+        });
+    };
+    read();
   }, [backend, meetingId]);
 
   const [voiceMapState, setVoiceMapState] = useState<{
@@ -265,18 +289,42 @@ export function DraftEditor(props: {
   }, [sourceOf]);
 
   /** Runs a change that answers with the new view. */
-  const apply = useCallback((change: Promise<DraftView>): Promise<boolean> => {
+  const apply = useCallback(
+    (change: Promise<DraftView>): Promise<boolean> => {
+      setError(null);
+      return change
+        .then((v) => {
+          show(v);
+          return true;
+        })
+        .catch((e) => {
+          setError(errorMessage(e));
+          return false;
+        });
+    },
+    [show],
+  );
+
+  const reportEdits = useRef<ReportEdits>(null);
+  const [accepting, setAccepting] = useState(false);
+  /** The new draft replaces the hand-edited texts, so nothing typed before may follow it. */
+  const acceptNewDraft = async () => {
+    setAccepting(true);
     setError(null);
-    return change
-      .then((v) => {
-        setView(v);
-        return true;
-      })
-      .catch((e) => {
-        setError(errorMessage(e));
-        return false;
-      });
-  }, []);
+    try {
+      // Saved first, so that it is kept when the new draft cannot be accepted.
+      await reportEdits.current?.flush();
+      const next = await backend.acceptNewDraft(meetingId);
+      await reportEdits.current?.abandon();
+      failedReportSaves.delete(meetingId);
+      failedNeutralSaves.delete(meetingId);
+      show(next);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setAccepting(false);
+    }
+  };
 
   const columns = useMemo(() => (view ? buildColumns(view.draft) : []), [view]);
   useEffect(() => {
@@ -580,8 +628,8 @@ export function DraftEditor(props: {
           <span className="banner-actions">
             <button
               className="btn btn-small btn-record"
-              disabled={published}
-              onClick={() => void apply(backend.acceptNewDraft(meetingId))}
+              disabled={published || accepting}
+              onClick={() => void acceptNewDraft()}
             >
               Accept new draft
             </button>
@@ -848,7 +896,7 @@ export function DraftEditor(props: {
           view={view}
           speakerMap={speakerMap}
           sending={sending}
-          onViewUpdated={setView}
+          onViewUpdated={show}
           onOpenTranscript={(atMs) => {
             setBrowseOpen(false);
             onOpenTranscript(atMs);
@@ -865,9 +913,11 @@ export function DraftEditor(props: {
           view={view}
           published={published}
           sending={sending}
+          replacing={accepting}
+          editsRef={reportEdits}
           reportKind={reportKind}
           onOpenTranscript={() => onOpenTranscript(0)}
-          onViewUpdated={setView}
+          onViewUpdated={show}
           onSaveError={setError}
         />
       )}
@@ -1979,11 +2029,19 @@ const failedReportSaves: FailedSaves = new Map();
 const failedNeutralSaves: FailedSaves = new Map();
 
 /** The report as the layout renders it: live-editable Markdown in Text mode, preview, and neutral summary. */
+/** What the editor of the draft needs from the hand-edited texts. */
+interface ReportEdits {
+  flush: () => Promise<void>;
+  abandon: () => Promise<void>;
+}
+
 function ReportPane({
   meetingId,
   view,
   published,
   sending,
+  replacing,
+  editsRef,
   reportKind,
   onOpenTranscript,
   onViewUpdated,
@@ -1993,6 +2051,9 @@ function ReportPane({
   view: DraftView;
   published: boolean;
   sending: boolean;
+  /** A newer draft is being accepted. */
+  replacing: boolean;
+  editsRef: Ref<ReportEdits>;
   reportKind: ReportKind;
   onOpenTranscript: () => void;
   onViewUpdated: (next: DraftView) => void;
@@ -2055,6 +2116,15 @@ function ReportPane({
     onViewUpdated,
     onSaveError,
   });
+
+  useImperativeHandle(editsRef, () => ({
+    flush: async () => {
+      await Promise.all([classic.flush(), neutral.flush()]);
+    },
+    abandon: async () => {
+      await Promise.all([classic.abandon(), neutral.abandon()]);
+    },
+  }));
 
   const handleMarkdownChange = (next: string) => {
     clearUpdateMessages();
@@ -2127,6 +2197,7 @@ function ReportPane({
       return;
     }
     await classic.flush();
+    if (classic.isDirty()) return;
     await note.save(neutralSummaryFileName(projectName, view.draft.date));
   };
 
@@ -2240,6 +2311,7 @@ function ReportPane({
         <button
           type="button"
           className="btn btn-small btn-ghost"
+          disabled={sending}
           onClick={() => void resetToGenerated(kind)}
         >
           Discard edits
@@ -2256,6 +2328,7 @@ function ReportPane({
       <button
         type="button"
         className="btn btn-small btn-ghost"
+        disabled={sending}
         onClick={() => setConfirmingReset(kind)}
       >
         {label}
@@ -2326,7 +2399,17 @@ function ReportPane({
               <span className="chip">{MODE_LABELS[view.draft.mode]}</span>
             </>
           )}
-          <button type="button" className="btn btn-small" onClick={copy}>
+          <button
+            type="button"
+            className="btn btn-small"
+            // Not loaded yet: copying would only empty the clipboard.
+            disabled={
+              reportKind === "neutral"
+                ? !neutral.ready
+                : variant === "chat" && chatNow?.text == null
+            }
+            onClick={copy}
+          >
             Copy
           </button>
           {reportKind === "classic" && published && (
@@ -2493,6 +2576,9 @@ function ReportPane({
           aria-label={reportKind === "neutral" ? "Neutral summary" : "Rendered report"}
           rows={18}
           value={active.text}
+          readOnly={sending || replacing}
+          // A button outside (Publish, the note of the meeting) must find the text saved.
+          onBlur={() => void active.flush()}
           onChange={(e) =>
             reportKind === "neutral"
               ? neutral.change(e.target.value)

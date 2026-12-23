@@ -102,7 +102,7 @@ function Ask({ cycleId }: { cycleId: string }) {
         setPhase({ name: "done" });
       } else {
         running.current = null;
-        setPhase({ name: "failed", ...FAILURES[event.error] });
+        setPhase({ name: "failed", ...(FAILURES[event.error] ?? FAILURES.internal) });
       }
     };
     const subscription = backend.onKnowledgeAsk(onEvent);

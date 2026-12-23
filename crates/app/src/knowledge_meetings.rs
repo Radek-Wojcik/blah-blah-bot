@@ -40,13 +40,21 @@ static REFRESHING: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::
 /// Refreshes the meeting export of a project before a scan or a question and returns the ids
 /// of the meetings an answer may use. The ids are read from the database on every call, so a
 /// deleted meeting is out of the answers at once, also before the index is rewritten.
-pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>> {
+/// The indexing stops when `cancel` is set, or `blocked` names a reason (which also sets it).
+pub(crate) fn prepare(
+    state: &AppState,
+    cycle_id: &str,
+    cancel: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send,
+) -> IpcResult<Vec<String>> {
     let cfg = state.processing().worker_config();
     let knowledge = state.knowledge();
     refresh(
         knowledge,
         cycle_id,
         || export(state, cycle_id),
+        cancel,
+        blocked,
         |request, cancel| {
             worker::run_kb(
                 None,
@@ -76,6 +84,8 @@ fn refresh(
     knowledge: &Knowledge,
     cycle_id: &str,
     read: impl FnOnce() -> IpcResult<Export>,
+    cancel: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send,
     run: impl FnOnce(&Value, &AtomicBool) -> Result<bool, queue::RunError>,
 ) -> IpcResult<Vec<String>> {
     let dir = knowledge
@@ -102,12 +112,18 @@ fn refresh(
         )
     })?;
     let request = json!({ "kb_dir": dir, "meetings_path": file.path() });
-    let cancel = AtomicBool::new(false);
+    let shared = &project;
     let (result, block) = watched(
-        &cancel,
-        || project.removing().then_some(Block::Removal),
+        cancel,
+        // Moved in: `blocked` only has to be `Send`.
+        move || {
+            shared
+                .removing()
+                .then_some(Block::Removal)
+                .or_else(&blocked)
+        },
         WATCH_EVERY,
-        || run(&request, &cancel),
+        || run(&request, cancel),
     );
     let code = match result {
         Ok(true) => return Ok(export.ids()),
@@ -490,6 +506,32 @@ mod tests {
     }
 
     #[test]
+    fn the_indexing_sees_the_stop_of_its_caller_and_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = Knowledge::new(dir.path());
+        for (stopped, block) in [(true, None), (false, Some(Block::Recording))] {
+            let cancel = AtomicBool::new(stopped);
+            let error = refresh(
+                &knowledge,
+                "NOMAD",
+                || Ok(export_of_one()),
+                &cancel,
+                || block,
+                |_, cancel| {
+                    let started = std::time::Instant::now();
+                    while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        assert!(started.elapsed() < Duration::from_secs(10), "not stopped");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(false)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code, block.map_or("internal", Block::code));
+        }
+    }
+
+    #[test]
     fn a_second_refresh_reads_only_after_the_first_has_indexed() {
         let dir = tempfile::tempdir().unwrap();
         let knowledge = Knowledge::new(dir.path());
@@ -502,6 +544,8 @@ mod tests {
                     &knowledge,
                     "LOCKED",
                     || Ok(export_of_one()),
+                    &AtomicBool::new(false),
+                    || None,
                     |_, _| {
                         started.send(()).unwrap();
                         std::thread::sleep(Duration::from_millis(200));
@@ -519,6 +563,8 @@ mod tests {
                     step("second read");
                     Ok(export_of_one())
                 },
+                &AtomicBool::new(false),
+                || None,
                 |_, _| Ok(true),
             )
             .unwrap();
@@ -549,6 +595,8 @@ mod tests {
                 &knowledge,
                 "NOMAD",
                 || Ok(export_of_one()),
+                &AtomicBool::new(false),
+                || None,
                 |request, _| {
                     seen = PathBuf::from(request["meetings_path"].as_str().unwrap());
                     assert!(seen.is_file());
@@ -573,6 +621,8 @@ mod tests {
             &knowledge,
             "NOMAD",
             || Ok(Export::new(Vec::new())),
+            &AtomicBool::new(false),
+            || None,
             |_, _| panic!("nothing to index"),
         )
         .unwrap();

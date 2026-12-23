@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use knowledge::runner::{watched, Block, Card, Progress, Slot};
+use knowledge::runner::{watched, Block, Card, Progress, Scans, Slot};
 use knowledge::sources::{Protected, Source, SourceError, SourceKind, Sources};
 use knowledge::state::Knowledge;
 use knowledge::{brief, paths};
@@ -488,8 +488,29 @@ fn language_of(state: &AppState, cycle_id: &str) -> Option<String> {
 
 /// The meetings of the project, indexed, as the ids an answer may use. Takes the read lock of
 /// the project itself: never call it while holding that lock.
-fn prepare(app: &AppHandle, cycle_id: &str) -> Result<Vec<String>, &'static str> {
-    knowledge_meetings::prepare(&app.state::<AppState>(), cycle_id).map_err(|e| kb_code(e.code))
+fn prepare(
+    app: &AppHandle,
+    cycle_id: &str,
+    cancel: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send,
+) -> Result<Vec<String>, &'static str> {
+    knowledge_meetings::prepare(&app.state::<AppState>(), cycle_id, cancel, blocked)
+        .map_err(|e| kb_code(e.code))
+}
+
+/// What a scan reports until its first step does.
+const SCAN_START: Progress = Progress {
+    phase: knowledge::runner::Phase::Words,
+    done: 0,
+    total: 0,
+};
+
+/// Claims the scan of a project. It reads as running at once: the screen asks right after the
+/// start, before the thread of the scan has said anything.
+fn claim_scan(scans: &Scans, cycle_id: &str) -> Option<Slot> {
+    let slot = scans.begin(cycle_id)?;
+    slot.set_progress(SCAN_START);
+    Some(slot)
 }
 
 /// One operation on the graphics card: not started, or stopped, when it has to make way. The
@@ -545,7 +566,7 @@ fn run_scan(
     cycle_id: &str,
     blocked: impl Fn() -> Option<Block> + Send,
     every: Duration,
-    meetings: impl Fn() -> Result<Vec<String>, &'static str>,
+    meetings: impl Fn(&AtomicBool) -> Result<Vec<String>, &'static str>,
     scan: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
     summary: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<(), &'static str>,
     mut emit: impl FnMut(ScanEvent),
@@ -556,13 +577,8 @@ fn run_scan(
         scan,
         error,
     };
-    let start = Progress {
-        phase: knowledge::runner::Phase::Words,
-        done: 0,
-        total: 0,
-    };
-    slot.set_progress(start);
-    emit(event("running", Some(start), None));
+    slot.set_progress(SCAN_START);
+    emit(event("running", Some(SCAN_START), None));
     let cancel = slot.cancel_flag();
     let cancelled = || cancel.load(Ordering::SeqCst);
     let mut progress = |worker_event: &WorkerEvent| {
@@ -578,8 +594,12 @@ fn run_scan(
         }
     };
     let (state, error) = 'scan: {
-        let allowed = match meetings() {
+        let allowed = match meetings(cancel) {
             Ok(allowed) => allowed,
+            // Stopped, by the owner or to make way: `internal` says no more than that.
+            Err(code) if cancelled() => {
+                break 'scan ("cancelled", Some(code).filter(|c| *c != "internal"))
+            }
             Err(code) => break 'scan ("failed", Some(code)),
         };
         if cancelled() {
@@ -593,8 +613,12 @@ fn run_scan(
             Ok(_) => break 'scan ("cancelled", block.map(Block::code)),
             Err(e) => break 'scan ("failed", Some(kb_code(&e.message))),
         }
-        let allowed = match meetings() {
+        let allowed = match meetings(cancel) {
             Ok(allowed) => allowed,
+            // Stopped, by the owner or to make way: `internal` says no more than that.
+            Err(code) if cancelled() => {
+                break 'scan ("cancelled", Some(code).filter(|c| *c != "internal"))
+            }
             Err(code) => break 'scan ("failed", Some(code)),
         };
         if cancelled() {
@@ -626,7 +650,7 @@ fn run_ask(
     blocked: impl Fn() -> Option<Block> + Send + Sync,
     search_blocked: impl Fn() -> Option<Block> + Send + Sync,
     every: Duration,
-    meetings: impl FnOnce() -> Result<Vec<String>, &'static str>,
+    meetings: impl FnOnce(&AtomicBool) -> Result<Vec<String>, &'static str>,
     mut run: impl FnMut(&[String], bool, &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
     mut emit: impl FnMut(AskStage),
 ) {
@@ -638,7 +662,7 @@ fn run_ask(
             Some(block) if block.code() != "gpu_busy" => return Err(block.code()),
             _ => {}
         }
-        let allowed = meetings()?;
+        let allowed = meetings(&flags.stop)?;
         let mut on_event = |worker_event: &WorkerEvent| {
             let WorkerEvent::Kb { kind, data } = worker_event else {
                 return;
@@ -863,9 +887,7 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
         }
         let knowledge = state.knowledge().clone();
         // Claimed before the sources are read, so that a removal cannot come in between.
-        let slot = knowledge
-            .scans()
-            .begin(&cycle_id)
+        let slot = claim_scan(knowledge.scans(), &cycle_id)
             .ok_or_else(|| IpcError::new("busy", "a scan is already running"))?;
         let sources = request_sources(app, state, &cycle_id)?;
         let dir = knowledge.project_dir(&cycle_id).map_err(source_failure)?;
@@ -894,7 +916,10 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                     &cycle_id,
                     || blocked(&app, &cfg.env_dir, block_of),
                     WATCH_EVERY,
-                    || prepare(&app, &cycle_id),
+                    |cancel| {
+                        let blocked = || blocked(&app, &cfg.env_dir, block_of);
+                        prepare(&app, &cycle_id, cancel, blocked)
+                    },
                     |allowed, cancel, on_event| {
                         let mut request = request.clone();
                         request["allowed_meetings"] = json!(allowed);
@@ -1037,7 +1062,16 @@ pub async fn knowledge_ask(
                         )
                     },
                     WATCH_EVERY,
-                    || prepare(&app, &cycle_id),
+                    // Also needed to only find the passages, so a recording does not stop it.
+                    |cancel| {
+                        prepare(&app, &cycle_id, cancel, || {
+                            reader_block(
+                                false,
+                                false,
+                                queue::environment::env_updating(&cfg.env_dir),
+                            )
+                        })
+                    },
                     |allowed, passages_only, cancel, on_event| {
                         request["allowed_meetings"] = json!(allowed);
                         request["passages_only"] = json!(passages_only);
@@ -1135,8 +1169,9 @@ pub async fn knowledge_delete(app: AppHandle, cycle_id: String) -> IpcResult<()>
 }
 
 #[tauri::command]
-pub async fn knowledge_model_status(state: State<'_, AppState>) -> IpcResult<SearchModelStatus> {
-    Ok(state.processing().search_model_status())
+pub async fn knowledge_model_status(app: AppHandle) -> IpcResult<SearchModelStatus> {
+    // Starts a process of the worker: not on a thread of the async runtime.
+    blocking(app, |_, state| Ok(state.processing().search_model_status())).await
 }
 
 #[tauri::command]
@@ -1151,7 +1186,6 @@ pub fn knowledge_cancel_model_download(state: State<'_, AppState>) -> IpcResult<
 
 #[cfg(test)]
 mod tests {
-    use knowledge::runner::Scans;
 
     use super::*;
 
@@ -1278,7 +1312,7 @@ mod tests {
             "a",
             blocked,
             EVERY,
-            || {
+            |_| {
                 calls.borrow_mut().push("meetings".to_string());
                 Ok(vec!["m1".into()])
             },
@@ -1357,6 +1391,36 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_reads_as_running_as_soon_as_it_is_claimed() {
+        let scans = Scans::default();
+        let _slot = claim_scan(&scans, "a").unwrap();
+        assert!(scans.progress("a").is_some());
+        assert!(claim_scan(&scans, "a").is_none());
+    }
+
+    #[test]
+    fn a_scan_stopped_while_the_meetings_are_indexed_is_cancelled() {
+        for (code, reason) in [("internal", None), ("gpu_busy", Some("gpu_busy"))] {
+            let scans = Scans::default();
+            let mut events = Vec::new();
+            run_scan(
+                scans.begin("a").unwrap(),
+                "a",
+                || None,
+                EVERY,
+                |cancel| {
+                    cancel.store(true, Ordering::SeqCst);
+                    Err(code)
+                },
+                |_, _, _| panic!("scanned"),
+                |_, _, _| panic!("summarised"),
+                |e| events.push((e.state, e.error)),
+            );
+            assert_eq!(events.last(), Some(&("cancelled", reason)));
+        }
+    }
+
+    #[test]
     fn a_summary_needs_the_card_and_stops_with_the_scan() {
         let card = Card::default();
         let stop = AtomicBool::new(false);
@@ -1413,7 +1477,7 @@ mod tests {
             blocked,
             || None,
             EVERY,
-            || Ok(vec!["m1".into()]),
+            |_| Ok(vec!["m1".into()]),
             run,
             |stage| {
                 let event = AskEvent {
