@@ -1386,6 +1386,13 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             "an earlier update was partly posted to Discord: part of it may appear twice".into(),
         );
     }
+    // A failed operation of publishing whose decision changed is not among them.
+    cancel_ids.extend(
+        status
+            .cancel
+            .iter()
+            .filter(|id| !superseded.iter().any(|o| o.id == **id)),
+    );
     plan.cancel_ids = cancel_ids;
 
     plan

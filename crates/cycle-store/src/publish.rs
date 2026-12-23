@@ -228,16 +228,56 @@ pub struct TopicEdit {
     pub only_if_closed_in: Option<String>,
     /// Closing only: the `closed_in` the topic gets.
     pub closed_in: Option<String>,
+    /// When not empty, the edit is made only while the history it is built on holds one of
+    /// these commits: the proof that the change it takes back ever arrived.
+    pub only_if_landed: Vec<String>,
+}
+
+/// What is about to be pushed, told right before each push so that a record can be kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pushing {
+    /// Counts from 1.
+    pub attempt: u32,
+    pub commit: String,
+    /// The topics whose status this commit changes.
+    pub topics: Vec<PushedTopic>,
+}
+
+/// A change of the status of a topic in a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushedTopic {
+    pub id: String,
+    /// True reopens, false closes.
+    pub open: bool,
+    /// `closed_in` before the change.
+    pub previous_closed_in: Option<String>,
+}
+
+/// Whether `commit` is part of the remote branch as last fetched or pushed. False without a
+/// remote or for a commit this clone does not know.
+pub fn landed(repo: &Repo, commit: &str) -> Result<bool, PublishError> {
+    let g = Git {
+        root: repo.root(),
+        env: Vec::new(),
+        auth_env: Vec::new(),
+        secrets: Vec::new(),
+    };
+    let target = target_of(&g)?;
+    match &target.remote {
+        Some(remote) => is_on_remote(&g, remote, &target, commit),
+        None => Ok(false),
+    }
 }
 
 /// What a [`TopicEdit`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopicOutcome {
-    /// The topic has the new status by this edit (or an earlier attempt at the same close).
+    /// The topic has the new status by this edit.
     Changed,
     /// The topic had the wanted status already.
     Already,
-    /// The topic was closed somewhere else and is left as it is.
+    /// The topic was closed somewhere else, or the change to take back never arrived: it is
+    /// left as it is.
     Foreign,
     /// There is no such topic.
     Missing,
@@ -1220,6 +1260,15 @@ pub fn publish_meeting_observed(
     req: &PublishRequest,
     before_push: &mut dyn FnMut(u32),
 ) -> Result<Published, PublishError> {
+    publish_meeting_tracked(repo, req, &mut |p| before_push(p.attempt))
+}
+
+/// [`publish_meeting_observed`] that says which commit each push carries.
+pub fn publish_meeting_tracked(
+    repo: &Repo,
+    req: &PublishRequest,
+    before_push: &mut dyn FnMut(&Pushing),
+) -> Result<Published, PublishError> {
     validate(req)?;
     if !repo.is_git_repo() {
         return Err(PublishError::permanent(format!(
@@ -1265,7 +1314,21 @@ pub fn publish_meeting_observed(
             if existing && parent.is_some() && is_on_remote(&g, remote, &target, &commit)? {
                 pushed = true;
             } else {
-                before_push(attempts);
+                let topics = merged
+                    .iter()
+                    .flat_map(|m| &m.diff.changed)
+                    .filter(|c| c.before.status != c.after.status)
+                    .map(|c| PushedTopic {
+                        id: c.id.clone(),
+                        open: c.after.status == topics::TopicStatus::Open,
+                        previous_closed_in: c.before.closed_in.clone(),
+                    })
+                    .collect();
+                before_push(&Pushing {
+                    attempt: attempts,
+                    commit: commit.clone(),
+                    topics,
+                });
                 let args = push_args(remote, &commit, &target.remote_branch);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = g.run_network(&refs)?;
@@ -1665,27 +1728,27 @@ fn edit_topics(
             continue;
         };
         let previous = topic.closed_in.clone();
+        let mut proven = edit.only_if_landed.is_empty();
+        for commit in &edit.only_if_landed {
+            proven = proven || gi.run(&["merge-base", "--is-ancestor", commit, parent])?.ok;
+        }
         let is_open = topic.status == topics::TopicStatus::Open;
-        let outcome = if edit.open {
-            if is_open {
-                TopicOutcome::Already
-            } else if edit.only_if_closed_in.is_some() && edit.only_if_closed_in != previous {
-                TopicOutcome::Foreign
-            } else {
+        // A topic that has the wanted status already is never claimed: somebody else may
+        // have given it that, on the same day too.
+        let outcome = if edit.open == is_open {
+            TopicOutcome::Already
+        } else if !proven
+            || (edit.open && edit.only_if_closed_in.is_some() && edit.only_if_closed_in != previous)
+        {
+            TopicOutcome::Foreign
+        } else {
+            if edit.open {
                 topic.status = topics::TopicStatus::Open;
                 topic.closed_in = None;
-                changed = true;
-                TopicOutcome::Changed
-            }
-        } else if !is_open {
-            if edit.closed_in.is_some() && edit.closed_in == previous {
-                TopicOutcome::Changed
             } else {
-                TopicOutcome::Already
+                topic.status = topics::TopicStatus::Closed;
+                topic.closed_in = edit.closed_in.clone();
             }
-        } else {
-            topic.status = topics::TopicStatus::Closed;
-            topic.closed_in = edit.closed_in.clone();
             changed = true;
             TopicOutcome::Changed
         };
@@ -1720,7 +1783,7 @@ fn edit_topics(
 fn send_change<T>(
     repo: &Repo,
     req: (&str, &str, Option<&GitAuth>),
-    before_push: &mut dyn FnMut(u32),
+    before_push: &mut dyn FnMut(u32, &Change<T>),
     build: &Build<'_, T>,
 ) -> Result<(Change<T>, Sent), PublishError> {
     let (cycle_id, base_path, auth) = req;
@@ -1752,7 +1815,7 @@ fn send_change<T>(
             if built.existing && is_on_remote(&g, remote, &target, &built.commit)? {
                 pushed = true;
             } else {
-                before_push(attempts);
+                before_push(attempts, &built);
                 let args = push_args(remote, &built.commit, &target.remote_branch);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = g.run_network(&refs)?;
@@ -1809,7 +1872,7 @@ pub fn add_file_observed(
     let (built, sent) = send_change(
         repo,
         (req.cycle_id, req.base_path, req.auth),
-        before_push,
+        &mut |attempt, _| before_push(attempt),
         &|g, parent| build_file(repo, g, parent, req),
     )?;
     Ok(FileAdded {
@@ -1874,7 +1937,8 @@ pub fn update_meeting_observed(
     req: &UpdateMeetingRequest,
     before_push: &mut dyn FnMut(u32),
 ) -> Result<MeetingUpdated, PublishError> {
-    update_meeting_with_topics(repo, req, &[], before_push).map(|(done, _)| done)
+    update_meeting_with_topics(repo, req, &[], &mut |p| before_push(p.attempt))
+        .map(|(done, _)| done)
 }
 
 /// [`update_meeting_observed`] that also changes the status of topics, in the same commit.
@@ -1882,13 +1946,29 @@ pub fn update_meeting_with_topics(
     repo: &Repo,
     req: &UpdateMeetingRequest,
     edits: &[TopicEdit],
-    before_push: &mut dyn FnMut(u32),
+    before_push: &mut dyn FnMut(&Pushing),
 ) -> Result<(MeetingUpdated, Vec<TopicEdited>), PublishError> {
     validate_update(req, edits.len())?;
     let (built, sent) = send_change(
         repo,
         (req.cycle_id, req.base_path, req.auth),
-        before_push,
+        &mut |attempt, built: &Change<Touched>| {
+            let topics = edits
+                .iter()
+                .zip(&built.value.2)
+                .filter(|(_, done)| done.outcome == TopicOutcome::Changed)
+                .map(|(edit, done)| PushedTopic {
+                    id: edit.id.clone(),
+                    open: edit.open,
+                    previous_closed_in: done.previous_closed_in.clone(),
+                })
+                .collect();
+            before_push(&Pushing {
+                attempt,
+                commit: built.commit.clone(),
+                topics,
+            })
+        },
         &|g, parent| build_update(repo, g, parent, req, edits),
     )?;
     let (file, meeting_json, edited) = built.value;

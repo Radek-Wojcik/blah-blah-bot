@@ -87,6 +87,10 @@ pub struct CommitPayload {
     pub topics_add: Vec<TopicAdd>,
     #[serde(default)]
     pub topics_set: Vec<TopicSet>,
+    /// Changes taken out of `topics_set` because their approval was withdrawn before the
+    /// commit was done. An earlier attempt may have pushed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics_withdrawn: Vec<TopicSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -807,6 +811,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 files: input.snapshot.files.clone(),
                 topics_add,
                 topics_set,
+                topics_withdrawn: Vec::new(),
             }),
             after_op_key: None,
         });

@@ -206,6 +206,13 @@ pub struct TopicChange {
     /// Closing: the `closed_in` to write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_in: Option<String>,
+    /// Commits of earlier attempts that may have made this very change: if one arrived, the
+    /// change is the application's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
+    /// Taking back a change that may never have arrived: only if one of these did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_if_landed: Vec<String>,
 }
 
 fn yes() -> bool {

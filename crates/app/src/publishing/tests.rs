@@ -408,7 +408,10 @@ fn an_auto_cycle_publishes_a_finished_draft_by_itself_but_never_a_status_change(
 
 #[test]
 fn publishing_records_the_finished_tasks_of_approved_changes_and_auto_publishing_does_not() {
-    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::Auto), None)));
+    // Linked to GitHub, so that the changes of the issues are queued.
+    let (rig, _lab) = gated(Visibility::Private);
+    let repos = rig.repos.lock().unwrap().clone();
+    crate::cycles::set_target_rule(&repos, "NOMAD", "github", Some(PublishMode::Auto)).unwrap();
     let mut d = draft();
     let mut automatic = proposal("s1", "#12", ProposedStatus::Done, Decision::Approved);
     automatic.auto_approved = true;
@@ -3956,7 +3959,7 @@ fn in_a_published_meeting_a_task_follows_the_decision_only_when_the_update_is_qu
     assert!(!open());
 
     click(&rig, Decision::Rejected);
-    assert!(ticked(&rig, &key), "not sent yet");
+    assert!(!ticked(&rig, &key), "a withdrawal does not wait");
     rig.publishing.publish_meeting_update(MEETING).unwrap();
     assert!(!ticked(&rig, &key));
     rig.tick();
@@ -4015,4 +4018,26 @@ fn a_withdrawn_click_cancels_the_queued_status_operation() {
     assert_eq!(op.state, OpState::Cancelled);
     rig.tick();
     assert!(lab.github.issue(REPO, number).unwrap().open);
+}
+
+#[test]
+fn a_task_is_recorded_only_for_a_change_queued_for_github() {
+    // No GitHub link: nothing can be queued for the issue.
+    let (rig, _lab) =
+        Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::OnApproval), None)));
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        "#12",
+        ProposedStatus::Done,
+        Decision::Approved,
+    )];
+    rig.save_draft(&d);
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    rig.tick();
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert!(!ticked(&rig, "#12"));
+    click(&rig, Decision::Approved);
+    let _ = rig.publishing.publish_meeting_update(MEETING);
+    assert!(!ticked(&rig, "#12"));
 }

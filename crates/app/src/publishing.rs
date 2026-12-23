@@ -1251,9 +1251,6 @@ impl Publishing {
         }
         // Freezing the snapshot and comparing topics.yaml still happen under the store lock,
         // together with the queueing. GitHub is not asked in there.
-        // In the repository already: status changes are not queued by this publication but by
-        // "Update published...", which records them.
-        let was_in_repository = self.with_store(|s| flow::in_repository(s, meeting_id))?;
         let outcome = {
             let store = lock(&self.store);
             flow::publish_with_visibility(
@@ -1267,10 +1264,8 @@ impl Publishing {
         // Pressing Publish is what confirms an automatic approval, also when an automatic
         // publication has queued everything already.
         let now = self.env.now_ms();
-        if !was_in_repository {
-            if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
-                tracing::warn!(error = %e.message, "could not record the completed tasks");
-            }
+        if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
+            tracing::warn!(error = %e.message, "could not record the completed tasks");
         }
         self.learn_project_style(&loaded);
         self.wake();
@@ -1761,14 +1756,22 @@ impl Publishing {
     }
 }
 
-/// Records as done every task or topic whose approved change says it is finished, as approving
-/// it by hand does. A completion that is there already is left as it is.
+/// Whether the approved "finished" change of `p` is on its way to GitHub or there.
+fn completion_sent(ops: &[OutboxOp], p: &cycle_store::StatusProposal) -> bool {
+    p.decision == Decision::Approved
+        && p.status == ProposedStatus::Done
+        && flow::status_change_queued(ops, &p.id, &p.target, false)
+}
+
+/// Records as done every task or topic whose approved change says it is finished and was
+/// queued for GitHub. A completion that is there already is left as it is.
 fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::Result<()> {
     let done = store.list_task_completions(&draft.cycle)?;
+    let ops = store.list_ops(Some(&draft.meeting_id))?;
     for p in draft
         .status_proposals
         .iter()
-        .filter(|p| p.decision == Decision::Approved && p.status == ProposedStatus::Done)
+        .filter(|p| completion_sent(&ops, p))
     {
         if !done.iter().any(|c| c.task_key == p.target) {
             store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
@@ -1777,9 +1780,9 @@ fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::R
     Ok(())
 }
 
-/// The tasks of the status changes an update sends (`sent`, proposal ids) follow the decision:
-/// an approved one that is finished is recorded as done, and for a withdrawn one the record
-/// this meeting made is removed.
+/// The tasks follow what an update queued: see [`record_status_completions`]. A change among
+/// `sent` (proposal ids) is a new approval and also counts over an earlier withdrawal. For
+/// every finished change that is not approved the record this meeting made is removed.
 fn record_sent_statuses(
     store: &Store,
     draft: &Draft,
@@ -1788,18 +1791,19 @@ fn record_sent_statuses(
 ) -> store::Result<()> {
     record_status_completions(store, draft, now)?;
     let done = store.list_task_completions(&draft.cycle)?;
+    let ops = store.list_ops(Some(&draft.meeting_id))?;
     for p in draft
         .status_proposals
         .iter()
-        .filter(|p| p.status == ProposedStatus::Done && sent.contains(&p.id))
+        .filter(|p| p.status == ProposedStatus::Done)
     {
         let row = done.iter().find(|c| c.task_key == p.target);
-        if p.decision == Decision::Approved {
-            // Also over an earlier withdrawal: this is a new approval.
-            if !row.is_some_and(|c| c.done) {
+        if completion_sent(&ops, p) {
+            if sent.contains(&p.id) && !row.is_some_and(|c| c.done) {
                 store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
             }
-        } else if row.is_some_and(|c| c.done && c.closed_by_meeting.as_deref() == Some(&draft.date))
+        } else if p.decision != Decision::Approved
+            && row.is_some_and(|c| c.done && c.closed_by_meeting.as_deref() == Some(&draft.date))
         {
             store.delete_task_completion(&draft.cycle, &p.target)?;
         }

@@ -816,6 +816,9 @@ pub fn publish_with_visibility(
     );
     match started {
         Ok(ops) => {
+            if p.trigger == Trigger::Explicit {
+                refresh_waiting_commit(store, &plan, &ops)?;
+            }
             // The plan has no issue for a task ticked in the app, but one queued earlier is
             // still in the outbox.
             cancel_issue_ops_of_done_tasks(store, p.meeting_id, &locally_done, p.env.now_ms())?;
@@ -1310,11 +1313,87 @@ fn ops_of_other_meetings(
     Ok(out)
 }
 
-/// Cancels the operations that would still carry out a decision on a status change that the
-/// user has since changed: a queued `status:<id>`, and queued or failed `status-update`
-/// operations. A topic that a commit not yet tried would close or reopen is taken out of it.
+/// Whether an approved status change is really on its way to GitHub, or has arrived: the
+/// newest live operation that carries proposal `proposal_id` for `target` says `open`. What
+/// an application records about a change (a task as done) follows this, not the decision.
+pub fn status_change_queued(ops: &[OutboxOp], proposal_id: &str, target: &str, open: bool) -> bool {
+    let number = plan::issue_number(target);
+    ops.iter()
+        .filter(|op| {
+            let confirmed = || {
+                op.result
+                    .as_deref()
+                    .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                    .is_some_and(|v| v.get("changed").and_then(|c| c.as_bool()) == Some(true))
+            };
+            matches!(op.state, OpState::Queued | OpState::Running | OpState::Done)
+                || (op.kind == OutboxKind::SetIssueState && confirmed())
+        })
+        // `(sequence, carries the change in this direction)`.
+        .filter_map(|op| {
+            if op.kind == OutboxKind::SetIssueState {
+                let ours = op.op_key == plan::status_key(proposal_id)
+                    || (correction::is_status_update_key(&op.op_key)
+                        && update::status::proposal_of_key(&op.op_key) == Some(proposal_id));
+                let p: plan::StatusPayload = serde_json::from_str(&op.payload).ok()?;
+                (ours && Some(p.number) == number).then(|| {
+                    let seq = correction::update_key_seq(&op.op_key).unwrap_or(0);
+                    (seq, p.open == open && !p.withdrawn)
+                })
+            } else if number.is_some() {
+                None
+            } else if op.op_key == COMMIT_KEY {
+                let p: plan::CommitPayload = serde_json::from_str(&op.payload).ok()?;
+                let set = p.topics_set.iter().find(|t| t.id == target)?;
+                Some((0, set.open == open))
+            } else if correction::is_report_update_key(&op.op_key) {
+                let p: correction::ReportUpdatePayload = serde_json::from_str(&op.payload).ok()?;
+                let change = p.topics.iter().find(|t| t.proposal_id == proposal_id)?;
+                Some((p.seq, change.open == open && !change.withdrawn))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .is_some_and(|(_, carries)| carries)
+}
+
+/// A commit that still waits keeps its payload when it is queued again: an explicit
+/// publication puts the topic decisions of now into it, or they would silently not be sent.
+fn refresh_waiting_commit(
+    store: &Store,
+    plan: &PublishPlan,
+    ops: &[(OutboxOp, bool)],
+) -> Result<(), StoreError> {
+    let Some(wanted) = plan.commit_payload() else {
+        return Ok(());
+    };
+    for (op, created) in ops {
+        if *created || op.op_key != COMMIT_KEY {
+            continue;
+        }
+        if !matches!(op.state, OpState::Queued | OpState::Failed) {
+            continue;
+        }
+        let Ok(mut commit) = serde_json::from_str::<plan::CommitPayload>(&op.payload) else {
+            continue;
+        };
+        if commit.topics_set != wanted.topics_set {
+            commit.topics_set = wanted.topics_set.clone();
+            store.replace_op_payload(op.id, &plan::to_json(&commit))?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes a decision on a status change out of everything that waits in the outbox and would
+/// still carry out an earlier one: queued and failed status operations are cancelled, and
+/// queued and failed commits and report updates lose their change of the topic. What an
+/// earlier attempt may have sent stays on record in the operation, so that the next update
+/// can offer to take it back.
 /// `open` is the approved status (`Some(true)` reopens), `None` when nothing is approved.
-/// Call with the store held from the edit of the draft on, so nothing is claimed in between.
+/// Call with the store held from before the edit of the draft, so nothing is claimed in
+/// between. Returns how many operations were changed.
 pub fn cancel_outdated_status_ops(
     store: &Store,
     meeting_id: &str,
@@ -1323,15 +1402,16 @@ pub fn cancel_outdated_status_ops(
     open: Option<bool>,
     now_ms: i64,
 ) -> Result<usize, StoreError> {
-    let mut cancelled = 0;
+    let mut changed = 0;
     for op in store.list_ops(Some(meeting_id))? {
+        if !matches!(op.state, OpState::Queued | OpState::Failed) {
+            continue;
+        }
         if op.kind == OutboxKind::SetIssueState {
-            let original = op.op_key == plan::status_key(proposal_id);
-            let update = correction::is_status_update_key(&op.op_key)
-                && update::status::proposal_of_key(&op.op_key) == Some(proposal_id);
-            // A failed original waits for the user to retry or cancel it.
-            let waiting = op.state == OpState::Queued || (update && op.state == OpState::Failed);
-            if !(original || update) || !waiting {
+            let ours = op.op_key == plan::status_key(proposal_id)
+                || (correction::is_status_update_key(&op.op_key)
+                    && update::status::proposal_of_key(&op.op_key) == Some(proposal_id));
+            if !ours {
                 continue;
             }
             let Ok(p) = serde_json::from_str::<plan::StatusPayload>(&op.payload) else {
@@ -1344,36 +1424,46 @@ pub fn cancel_outdated_status_ops(
             };
             if !fits {
                 store.cancel_op_releasing_dependents(op.id, now_ms)?;
-                cancelled += 1;
+                changed += 1;
             }
-        } else if op.op_key == COMMIT_KEY && op.state == OpState::Queued && op.attempts == 0 {
+        } else if op.op_key == COMMIT_KEY {
             let Ok(mut commit) = serde_json::from_str::<plan::CommitPayload>(&op.payload) else {
                 continue;
             };
-            let before = commit.topics_set.len();
-            commit
+            let (keep, withdrawn): (Vec<_>, Vec<_>) = commit
                 .topics_set
-                .retain(|t| t.id != target || open == Some(t.open));
-            if commit.topics_set.len() == before {
+                .into_iter()
+                .partition(|t| t.id != target || open == Some(t.open));
+            if withdrawn.is_empty() {
                 continue;
             }
-            // Cancelled and queued again under its key: the same row with the new payload,
-            // so what waits for it still does.
-            store.cancel_op(op.id, now_ms)?;
-            store.enqueue_op(
-                &store::NewOp {
-                    meeting_id: op.meeting_id.clone(),
-                    target: op.target,
-                    kind: op.kind,
-                    op_key: op.op_key.clone(),
-                    payload: plan::to_json(&commit),
-                    after_op_key: None,
-                },
-                now_ms,
-            )?;
+            commit.topics_set = keep;
+            commit.topics_withdrawn.extend(withdrawn);
+            store.replace_op_payload(op.id, &plan::to_json(&commit))?;
+            changed += 1;
+        } else if correction::is_report_update_key(&op.op_key) {
+            let Ok(mut report) =
+                serde_json::from_str::<correction::ReportUpdatePayload>(&op.payload)
+            else {
+                continue;
+            };
+            let before = report.topics.len();
+            report.topics.retain(|t| {
+                t.proposal_id != proposal_id
+                    || if t.withdrawn {
+                        open.is_none()
+                    } else {
+                        open == Some(t.open)
+                    }
+            });
+            if report.topics.len() == before {
+                continue;
+            }
+            store.replace_op_payload(op.id, &plan::to_json(&report))?;
+            changed += 1;
         }
     }
-    Ok(cancelled)
+    Ok(changed)
 }
 
 /// The database part of a meeting update preview: the only part that needs the store.

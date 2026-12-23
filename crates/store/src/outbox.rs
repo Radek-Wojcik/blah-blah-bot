@@ -614,6 +614,21 @@ impl Store {
         Ok(failed + waiting)
     }
 
+    /// Replaces the payload of a queued or failed operation and nothing else: it keeps its
+    /// place, its state, its progress and what waits for it.
+    pub fn replace_op_payload(&self, id: i64, payload: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE outbox SET payload = ?2 WHERE id = ?1 AND state IN ('queued', 'failed')",
+            params![id, payload],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Invalid(format!(
+                "outbox operation {id} is not waiting"
+            )));
+        }
+        Ok(())
+    }
+
     /// queued or failed -> cancelled. A running operation cannot be cancelled.
     pub fn cancel_op(&self, id: i64, now_ms: i64) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -742,6 +757,27 @@ mod tests {
         Failure::Transient {
             retry_after_ms: None,
         }
+    }
+
+    #[test]
+    fn replacing_a_payload_keeps_the_row_and_what_waits_for_it() {
+        let s = store();
+        let (first, _) = s.enqueue_op(&commit("m1"), 1).unwrap();
+        let mut next = new_op(
+            "m1",
+            OutboxTarget::Issues,
+            OutboxKind::CreateIssue,
+            "issue:i1",
+        );
+        next.after_op_key = Some("commit".into());
+        let (next, _) = s.enqueue_op(&next, 1).unwrap();
+        s.replace_op_payload(first.id, r#"{"a":1}"#).unwrap();
+        let after = s.get_op(first.id).unwrap().unwrap();
+        assert_eq!(after.payload, r#"{"a":1}"#);
+        assert_eq!(after.state, OpState::Queued);
+        assert_eq!(s.get_op(next.id).unwrap().unwrap().after_id, Some(first.id));
+        s.claim_next_op(2, &[]).unwrap().unwrap();
+        assert!(s.replace_op_payload(first.id, "{}").is_err());
     }
 
     #[test]

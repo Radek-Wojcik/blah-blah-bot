@@ -2095,10 +2095,10 @@ pub fn set_status_decision(
     after(&app, &meeting_id, view)
 }
 
-/// [`set_status_decision`] with the store locked by the caller. Operations that would still
-/// carry out the earlier decision are cancelled. While the meeting is not in the repository a
-/// finished task is ticked (or unticked) at once; afterwards that happens when the update is
-/// queued.
+/// [`set_status_decision`] with the store locked by the caller. What waits in the outbox
+/// loses the earlier decision. While the meeting is not in the repository a finished task is
+/// ticked at once; afterwards that happens when the update is queued. A withdrawal removes
+/// the tick at once in both cases.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn set_decision_in_store(
     store: &Store,
@@ -2111,6 +2111,16 @@ pub(crate) fn set_decision_in_store(
     comment: Option<String>,
     now: i64,
 ) -> IpcResult<DraftView> {
+    // What waits in the outbox is taken back before the draft is saved: should anything fail
+    // in between, a change is left unsent, never sent against the decision.
+    ensure_draft_editable(store, meeting_id)?;
+    let draft = DraftFiles::new(meeting_dir).load().map_err(draft_error)?;
+    if let Some(p) = draft.status_proposals.iter().find(|p| p.id == proposal_id) {
+        let approved = (decision == Decision::Approved).then_some(p.status == ProposedStatus::Open);
+        publishers::flow::cancel_outdated_status_ops(
+            store, meeting_id, &p.id, &p.target, approved, now,
+        )?;
+    }
     let view = guarded(store, meeting_id, |_, _| {
         set_decision_with_participants(repos, people, meeting_dir, proposal_id, decision, comment)
     })?;
@@ -2123,13 +2133,20 @@ pub(crate) fn set_decision_in_store(
         return Ok(view);
     };
     let approved = (p.decision == Decision::Approved).then_some(p.status == ProposedStatus::Open);
-    publishers::flow::cancel_outdated_status_ops(
-        store, meeting_id, &p.id, &p.target, approved, now,
-    )?;
-    if publishers::flow::in_repository(store, meeting_id)? {
-        return Ok(view);
-    }
+    let in_repository = publishers::flow::in_repository(store, meeting_id)?;
     if approved == Some(false) {
+        // In the repository already: recorded when a change is queued. Only one that was
+        // sent before and stands is recorded at once.
+        if in_repository
+            && !publishers::flow::status_change_queued(
+                &store.list_ops(Some(meeting_id))?,
+                &p.id,
+                &p.target,
+                false,
+            )
+        {
+            return Ok(view);
+        }
         if let Err(e) = store.set_task_done(
             &view.draft.cycle,
             &p.target,
@@ -2139,7 +2156,8 @@ pub(crate) fn set_decision_in_store(
         ) {
             tracing::warn!(error = %e, "could not record the completed task");
         }
-    } else {
+    } else if !(in_repository && approved.is_some()) {
+        // A withdrawal never leaves the record this meeting made behind.
         let was_closed_here = store
             .list_task_completions(&view.draft.cycle)
             .ok()
@@ -2150,7 +2168,14 @@ pub(crate) fn set_decision_in_store(
                 })
             });
         if was_closed_here {
-            if let Err(e) = store.set_task_done(&view.draft.cycle, &p.target, false, None, now) {
+            let undone = if in_repository {
+                store
+                    .delete_task_completion(&view.draft.cycle, &p.target)
+                    .map(drop)
+            } else {
+                store.set_task_done(&view.draft.cycle, &p.target, false, None, now)
+            };
+            if let Err(e) = undone {
                 tracing::warn!(error = %e, "could not reopen the task");
             }
         }

@@ -56,18 +56,19 @@ pub(crate) fn newer_status_op<'a>(
     })
 }
 
-fn newer_topic_op(ops: &[OutboxOp], since: &OutboxOp, topic: &str) -> bool {
+/// Topics belong to a project: another project of the same repository has its own.
+fn newer_topic_op(ops: &[OutboxOp], since: &OutboxOp, cycle: &str, topic: &str) -> bool {
     ops.iter().any(|o| {
         o.meeting_id != since.meeting_id
             && o.state != OpState::Cancelled
             && newer(o, since)
             && if o.op_key == COMMIT_KEY {
                 serde_json::from_str::<CommitPayload>(&o.payload)
-                    .is_ok_and(|p| p.topics_set.iter().any(|t| t.id == topic))
+                    .is_ok_and(|p| p.cycle == cycle && p.topics_set.iter().any(|t| t.id == topic))
             } else {
                 is_report_update_key(&o.op_key)
                     && serde_json::from_str::<ReportUpdatePayload>(&o.payload)
-                        .is_ok_and(|p| p.topics.iter().any(|t| t.id == topic))
+                        .is_ok_and(|p| p.cycle == cycle && p.topics.iter().any(|t| t.id == topic))
             }
     })
 }
@@ -95,6 +96,9 @@ struct Step<'a> {
     /// It waits or runs.
     pending: bool,
     closed_at: ClosedAt,
+    /// Topics, for one not known to have had its effect: commits of attempts that may have
+    /// arrived.
+    pushes: Vec<String>,
     /// Topics: `closed_in` before the change.
     previous_closed_in: Option<String>,
     /// The meeting date the change was sent with.
@@ -215,6 +219,7 @@ fn issue_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, number: u64) -> Vec<S
                 applied,
                 pending: matches!(op.state, OpState::Queued | OpState::Running),
                 closed_at,
+                pushes: Vec::new(),
                 previous_closed_in: None,
                 date: p.date,
             })
@@ -224,71 +229,122 @@ fn issue_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, number: u64) -> Vec<S
     steps
 }
 
+/// The entries of `list` (`ours` or `topics` of a push) about `topic`.
+fn about<'v>(list: Option<&'v Value>, topic: &str) -> Option<&'v Value> {
+    list?
+        .as_array()?
+        .iter()
+        .find(|v| v.get("id").and_then(Value::as_str) == Some(topic))
+}
+
+/// The steps of one topic. A done operation says which changes were its own (`ours`); any
+/// other one may have changed the topic when a push of it that did was tried (`pushes`).
 fn topic_steps<'a>(ops: &'a [OutboxOp], proposal_id: &str, topic: &str) -> Vec<Step<'a>> {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
     let mut steps: Vec<Step> = ops
         .iter()
         .filter_map(|op| {
-            let pending = matches!(op.state, OpState::Queued | OpState::Running);
+            // What the payload still asks for: `(seq, open, withdrawn, date)`.
+            let (asked, seq, date) = if op.op_key == COMMIT_KEY {
+                let p: CommitPayload = serde_json::from_str(&op.payload).ok()?;
+                let set = p.topics_set.iter().find(|t| t.id == topic);
+                (set.map(|t| (t.open, false)), 0, p.date)
+            } else if is_report_update_key(&op.op_key) {
+                let p: ReportUpdatePayload = serde_json::from_str(&op.payload).ok()?;
+                let change = p.topics.iter().find(|t| t.proposal_id == proposal_id);
+                (change.map(|t| (t.open, t.withdrawn)), p.seq, p.meeting_date)
+            } else {
+                return None;
+            };
             let result = json_of(op.result.as_deref());
-            let step = |seq, open, withdrawn, changed, applied, previous, date| Step {
+            let done = op.state == OpState::Done && !is_unpushed_local_commit(op);
+            let pending = matches!(op.state, OpState::Queued | OpState::Running);
+            let mut pushes = Vec::new();
+            let mut pushed = None;
+            for push in result
+                .get("pushes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(entry) = about(push.get("topics"), topic) {
+                    pushes.extend(text(push.get("commit")));
+                    pushed = Some(entry);
+                }
+            }
+            let ours = about(result.get("ours"), topic);
+            // A commit finished by an earlier version did not say which changes were its own.
+            let legacy = done
+                && op.op_key == COMMIT_KEY
+                && asked.is_some()
+                && result.get("ours").is_none()
+                && result
+                    .pointer("/topics/changed")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0);
+            let open = asked.map(|(open, _)| open).or_else(|| {
+                ours.or(pushed)
+                    .and_then(|v| v.get("open"))
+                    .and_then(Value::as_bool)
+            })?;
+            if !done && !pending && pushes.is_empty() {
+                return None;
+            }
+            Some(Step {
                 op,
                 seq,
                 open,
-                withdrawn,
-                changed,
-                applied,
-                pending,
+                withdrawn: asked.is_some_and(|(_, withdrawn)| withdrawn),
+                changed: !done || ours.is_some() || legacy,
+                applied: done,
+                pending: pending && asked.is_some(),
                 closed_at: ClosedAt::NotKept,
-                previous_closed_in: previous,
+                pushes: if done { Vec::new() } else { pushes },
+                previous_closed_in: text(ours.or(pushed).and_then(|v| v.get("previous_closed_in"))),
                 date,
-            };
-            if op.op_key == COMMIT_KEY {
-                let p: CommitPayload = serde_json::from_str(&op.payload).ok()?;
-                let set = p.topics_set.iter().find(|t| t.id == topic)?;
-                let applied = op.state == OpState::Done && !is_unpushed_local_commit(op);
-                let already = result
-                    .pointer("/topics/already_so")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(topic)));
-                let previous = text(
-                    result
-                        .pointer("/topics/previous_closed_in")
-                        .and_then(|v| v.get(topic)),
-                );
-                Some(step(
-                    0, set.open, false, !already, applied, previous, p.date,
-                ))
-            } else if is_report_update_key(&op.op_key) {
-                let p: ReportUpdatePayload = serde_json::from_str(&op.payload).ok()?;
-                let change = p.topics.iter().find(|t| t.proposal_id == proposal_id)?;
-                let applied = op.state == OpState::Done;
-                let done = result
-                    .get("topic_changes")
-                    .and_then(Value::as_array)
-                    .and_then(|a| {
-                        a.iter()
-                            .find(|v| v.get("id").and_then(Value::as_str) == Some(topic))
-                    });
-                let changed = !applied
-                    || text(done.and_then(|v| v.get("outcome"))).as_deref() == Some("changed");
-                let previous = text(done.and_then(|v| v.get("previous_closed_in")));
-                Some(step(
-                    p.seq,
-                    change.open,
-                    change.withdrawn,
-                    changed,
-                    applied,
-                    previous,
-                    p.meeting_date.clone(),
-                ))
-            } else {
-                None
-            }
+            })
         })
         .collect();
     steps.sort_by_key(|s| s.seq);
     steps
+}
+
+/// The attempts after the last finished operation that may have changed the topic.
+fn unconfirmed<'s, 'a>(steps: &'s [Step<'a>]) -> Vec<&'s Step<'a>> {
+    let mut out = Vec::new();
+    for step in steps {
+        if step.applied {
+            out.clear();
+        } else if !step.pushes.is_empty() {
+            out.push(step);
+        }
+    }
+    out
+}
+
+/// [`action`] for a topic, where an attempt that may have arrived has to be reckoned with.
+/// The second value is set for a reversal that must first prove that something arrived.
+fn topic_action<'s, 'a>(
+    desired: Option<bool>,
+    state: Sent<'s, 'a>,
+    maybe: &[&'s Step<'a>],
+) -> (Action<'s, 'a>, bool) {
+    let plain = action(desired, state);
+    let unsure = maybe.iter().rev().find(|s| !s.withdrawn).copied();
+    match desired {
+        Some(open) if maybe.iter().any(|s| s.open != open) => (Action::Apply { open }, false),
+        None if !plain.sends() => match unsure {
+            Some(step) => (
+                Action::Reverse {
+                    open: !step.open,
+                    step,
+                },
+                true,
+            ),
+            None => (plain, false),
+        },
+        _ => (plain, false),
+    }
 }
 
 /// What the status changes of an update group need.
@@ -355,6 +411,10 @@ pub(crate) fn plan(input: &StatusInput<'_>) -> StatusPlan {
         match issue_number(&p.target) {
             Some(number) if input.issues => unsent |= plan_issue(input, p, number, &mut out),
             None if input.topics => unsent |= plan_topic(input, p, &mut out),
+            _ if unsent => out.notes.push(format!(
+                "{} is not changed on GitHub (its issues or the repository are off or not connected): only the decision is saved",
+                p.target
+            )),
             _ => {}
         }
         if unsent {
@@ -372,15 +432,20 @@ fn plan_issue(
     out: &mut StatusPlan,
 ) -> bool {
     let desired = desired(p);
-    let original_failed = input
+    let failed = input
         .existing
         .iter()
-        .any(|o| o.op_key == status_key(&p.id) && o.state == OpState::Failed);
-    if original_failed {
-        out.notes.push(format!(
-            "the status change of #{number} was not sent: retry or cancel it in the outbox first"
-        ));
-        return false;
+        .find(|o| o.op_key == status_key(&p.id) && o.state == OpState::Failed);
+    if let Some(op) = failed {
+        let asked = serde_json::from_str::<StatusPayload>(&op.payload).map(|s| s.open);
+        if asked.ok() == desired && desired.is_some() {
+            out.notes.push(format!(
+                "the status change of #{number} was not sent: retry or cancel it in the outbox first"
+            ));
+            return false;
+        }
+        // The decision changed: a retry must not carry out the old one.
+        out.cancel.push(op.id);
     }
     let steps = issue_steps(input.existing, &p.id, number);
     let on_the_way = action(desired, sent(&steps, true));
@@ -455,20 +520,28 @@ fn plan_issue(
 
 /// Returns whether something of the decision on a topic still has to be sent.
 ///
-/// The change is planned from what has had its effect, not from what waits: a new report
-/// update supersedes a queued one and has to take its topic changes along. It is planned also
-/// when a queued one says the same; applying it twice changes nothing.
+/// The change is planned from what is known to have had its effect, not from what waits: a
+/// new report update supersedes a queued one and has to take its topic changes along. It is
+/// planned also when a queued one says the same; applying it twice changes nothing.
 fn plan_topic(input: &StatusInput<'_>, p: &StatusProposal, out: &mut StatusPlan) -> bool {
     let desired = desired(p);
     let topic = p.target.as_str();
     let steps = topic_steps(input.existing, &p.id, topic);
-    let on_the_way = action(desired, sent(&steps, true));
+    let maybe = unconfirmed(&steps);
+    let (on_the_way, _) = topic_action(desired, sent(&steps, true), &maybe);
     if let Action::Untouched { open } = on_the_way {
         out.notes.push(format!(
             "topic {topic} was already {} before this meeting: it is left as it is",
             if open { "open" } else { "closed" }
         ));
     }
+    let commits = |open: bool| -> Vec<String> {
+        maybe
+            .iter()
+            .filter(|s| s.open == open)
+            .flat_map(|s| s.pushes.clone())
+            .collect()
+    };
     let mut change = TopicChange {
         proposal_id: p.id.clone(),
         id: topic.to_string(),
@@ -476,14 +549,18 @@ fn plan_topic(input: &StatusInput<'_>, p: &StatusProposal, out: &mut StatusPlan)
         withdrawn: false,
         only_if_closed_in: None,
         closed_in: None,
+        earlier: Vec::new(),
+        only_if_landed: Vec::new(),
     };
-    match action(desired, sent(&steps, false)) {
+    let (now, needs_proof) = topic_action(desired, sent(&steps, false), &maybe);
+    match now {
         Action::Apply { open } => {
             change.open = open;
             change.closed_in = (!open).then(|| input.draft.date.clone());
+            change.earlier = commits(open);
         }
         Action::Reverse { open, step } => {
-            if newer_topic_op(input.other, step.op, topic) {
+            if newer_topic_op(input.other, step.op, input.cycle, topic) {
                 out.notes.push(format!(
                     "topic {topic} was changed by a later meeting: it is left as it is"
                 ));
@@ -491,6 +568,9 @@ fn plan_topic(input: &StatusInput<'_>, p: &StatusProposal, out: &mut StatusPlan)
             }
             change.open = open;
             change.withdrawn = true;
+            if needs_proof {
+                change.only_if_landed = commits(!open);
+            }
             if open {
                 change.only_if_closed_in = Some(step.date.clone());
             } else {

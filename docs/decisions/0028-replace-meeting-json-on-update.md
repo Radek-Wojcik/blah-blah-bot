@@ -27,7 +27,12 @@ The same commit also changes `topics.yaml` when the decision on a status change 
 - Only a change the application made is taken back. An issue is reopened only while its `closed_at` is the one GitHub gave when the application closed it, and a topic only while `closed_in` still names the meeting. A newer status operation of another meeting, or a tick in the application, leaves it alone.
 - Once the meeting is in the repository, publishing again queues no status change: decisions go out with "Update published..." only.
 
+- A withdrawal is taken out of every waiting or failed operation. Each push that changes a topic is recorded in the operation before it goes out; a change counts as the application's only when such a commit reached the repository.
+
 Limits:
+
+- `closed_in` holds a date, not a meeting: a topic closed again by hand or by a colleague's application on the same day, after this one closed it, cannot be told apart and may be reopened.
+- A commit finished by an earlier version does not say which topic changes were its own; they are judged by `closed_in` alone.
 
 - Status changes sent before this have no `closed_at`, so a later close by somebody else cannot be noticed.
 - Taking back a reopening closes the issue again when it is open; somebody closing and reopening it in between leaves no trace to check.

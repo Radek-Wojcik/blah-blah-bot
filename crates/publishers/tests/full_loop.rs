@@ -15,7 +15,7 @@ use publishers::github::{Github, RepoRef};
 use publishers::outbox::Env;
 use publishers::rules::{PublishTarget, Trigger};
 use publishers::testing::fixtures::{item, proposal, task};
-use publishers::testing::lab::{lab_draft, Lab, LabOptions, MEETING, REPO, TOKEN};
+use publishers::testing::lab::{git, lab_draft, Lab, LabOptions, MEETING, REPO, TOKEN};
 use publishers::testing::server::{Fault, Reply};
 use serde_json::Value;
 use store::OpState;
@@ -979,35 +979,6 @@ fn a_newer_operation_of_another_meeting_keeps_the_issue_closed() {
 }
 
 #[test]
-fn a_failed_original_operation_has_to_be_settled_first() {
-    let lab = Lab::new(LabOptions::default());
-    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
-    let mut draft = lab_draft(
-        vec![],
-        vec![proposal(
-            "s1",
-            &format!("#{number}"),
-            ProposedStatus::Done,
-            Decision::Approved,
-        )],
-    );
-    lab.github.inject_for(
-        "PATCH",
-        "/repos",
-        Fault::Reply(Reply::json(422, &serde_json::json!({"message": "no"}))),
-        1,
-    );
-    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
-        .unwrap();
-    lab.run_until_settled(8);
-    assert_eq!(lab.op("status:s1").state, OpState::Failed);
-
-    let outcome = decide(&lab, &mut draft, Decision::Rejected);
-    assert!(noted(&outcome, "retry or cancel it in the outbox first"));
-    assert_eq!(writes(&lab), Vec::<String>::new());
-}
-
-#[test]
 fn a_crash_between_the_change_and_the_comment_repeats_neither() {
     let lab = Lab::new(LabOptions::default());
     let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
@@ -1228,4 +1199,386 @@ fn a_queued_topic_change_survives_the_update_that_supersedes_it() {
     lab.run_until_settled(8);
     assert_eq!(lab.op("report-update:1").state, OpState::Cancelled);
     assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+}
+
+// ----- withdrawing what still waits, has failed or was tried ----------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Waiting {
+    /// Never tried.
+    Queued,
+    /// Gave up before anything went out.
+    Failed,
+    /// Tried: the change arrived, the operation did not finish.
+    Attempted,
+}
+
+const EVERY: [Waiting; 3] = [Waiting::Queued, Waiting::Failed, Waiting::Attempted];
+
+/// The user rejects proposal `s1`, then presses "Retry all" and the network is fine.
+fn withdraw_and_retry(lab: &Lab, draft: &mut Draft) {
+    let p = &mut draft.status_proposals[0];
+    p.decision = Decision::Rejected;
+    let target = p.target.clone();
+    {
+        let store = lab.store.lock().unwrap();
+        let now = lab.env.clock();
+        flow::cancel_outdated_status_ops(&store, MEETING, "s1", &target, None, now).unwrap();
+        store.retry_all_ops(now).unwrap();
+    }
+    lab.github.clear_requests();
+    lab.run_until_settled(20);
+}
+
+/// Claims the next operation and lets it fail for good, without carrying anything out.
+fn fail_next(lab: &Lab) {
+    let store = lab.store.lock().unwrap();
+    let now = lab.env.clock();
+    let op = store.claim_next_op(now, &[]).unwrap().unwrap();
+    store
+        .fail_op(op.id, store::Failure::Permanent, "test", now)
+        .unwrap();
+}
+
+/// The next push arrives but its answer is lost: the hook pushes the commit the operation
+/// `key` is about to push and takes the remote away.
+fn lose_the_answer_of(lab: &Lab, key: &'static str) {
+    let store = lab.store.clone();
+    let clone = lab.clone_dir.clone();
+    let remote = lab.remote.clone();
+    let mut done = false;
+    *lab.env.push_hook.lock().unwrap() = Some(Box::new(move |_| {
+        if done {
+            return;
+        }
+        done = true;
+        let op = store
+            .lock()
+            .unwrap()
+            .get_op_by_key(MEETING, key)
+            .unwrap()
+            .unwrap();
+        let result: Value = serde_json::from_str(op.result.as_deref().unwrap()).unwrap();
+        let commit = result["pushes"][0]["commit"].as_str().unwrap().to_string();
+        git(
+            &clone,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                &format!("{commit}:refs/heads/main"),
+            ],
+        );
+        std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    }));
+}
+
+#[test]
+fn a_withdrawn_issue_change_is_never_carried_out_by_retry_all() {
+    for waiting in EVERY {
+        let lab = Lab::new(LabOptions::default());
+        let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+        let mut draft = lab_draft(
+            vec![],
+            vec![proposal(
+                "s1",
+                &format!("#{number}"),
+                ProposedStatus::Done,
+                Decision::Approved,
+            )],
+        );
+        match waiting {
+            Waiting::Queued => {}
+            Waiting::Failed => lab.github.inject_for(
+                "PATCH",
+                "/repos",
+                Fault::Reply(Reply::json(422, &serde_json::json!({"message": "no"}))),
+                1,
+            ),
+            // The issue is closed, the comment is refused.
+            Waiting::Attempted => lab.github.inject_for(
+                "POST",
+                &format!("/repos/{REPO}/issues/{number}/comments"),
+                Fault::Reply(Reply::json(422, &serde_json::json!({"message": "no"}))),
+                1,
+            ),
+        }
+        lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+            .unwrap();
+        if waiting != Waiting::Queued {
+            lab.run_until_settled(8);
+            assert_eq!(lab.op("status:s1").state, OpState::Failed, "{waiting:?}");
+        }
+
+        withdraw_and_retry(&lab, &mut draft);
+        assert_eq!(lab.op("status:s1").state, OpState::Cancelled, "{waiting:?}");
+        assert!(lab.github.requests_to("PATCH", "/repos").is_empty());
+        assert_eq!(is_open(&lab, number), waiting != Waiting::Attempted);
+
+        // What did happen is offered for reversal; what did not, is not sent at all.
+        lab.github.clear_requests();
+        update(&lab, &draft);
+        lab.run_until_settled(8);
+        let expected = if waiting == Waiting::Attempted {
+            reopening(number)
+        } else {
+            vec![]
+        };
+        assert_eq!(writes(&lab), expected, "{waiting:?}");
+        assert!(is_open(&lab, number), "{waiting:?}");
+    }
+}
+
+#[test]
+fn a_failed_original_is_noted_while_it_matches_and_cancelled_when_it_no_longer_does() {
+    let lab = Lab::new(LabOptions::default());
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let mut draft = lab_draft(
+        vec![task("i1", "Design the mount", Some("alex"), None)],
+        vec![proposal(
+            "s1",
+            &format!("#{number}"),
+            ProposedStatus::Done,
+            Decision::Approved,
+        )],
+    );
+    lab.github.inject_for(
+        "PATCH",
+        "/repos",
+        Fault::Reply(Reply::json(422, &serde_json::json!({"message": "no"}))),
+        1,
+    );
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    assert_eq!(lab.op("status:s1").state, OpState::Failed);
+
+    draft.items[0].due = Some("2026-11-27".into());
+    let outcome = update(&lab, &draft);
+    lab.run_until_settled(8);
+    assert!(noted(&outcome, "retry or cancel it in the outbox first"));
+    assert_eq!(lab.op("status:s1").state, OpState::Failed);
+
+    // Withdrawn without the click (the planner is the second guard).
+    decide(&lab, &mut draft, Decision::Rejected);
+    assert_eq!(lab.op("status:s1").state, OpState::Cancelled);
+    assert!(is_open(&lab, number));
+}
+
+fn topic_draft() -> Draft {
+    lab_draft(
+        vec![],
+        vec![proposal(
+            "s1",
+            "t-2",
+            ProposedStatus::Done,
+            Decision::Approved,
+        )],
+    )
+}
+
+#[test]
+fn a_withdrawn_topic_change_of_the_commit_is_never_carried_out_by_retry_all() {
+    for waiting in EVERY {
+        let lab = Lab::new(LabOptions::default());
+        let mut draft = topic_draft();
+        lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+            .unwrap();
+        match waiting {
+            Waiting::Queued => {}
+            Waiting::Failed => fail_next(&lab),
+            Waiting::Attempted => {
+                lose_the_answer_of(&lab, "commit");
+                lab.tick();
+                assert_ne!(lab.op("commit").state, OpState::Done);
+                lab.remote_online();
+                assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+            }
+        }
+
+        withdraw_and_retry(&lab, &mut draft);
+        assert_eq!(lab.op("commit").state, OpState::Done, "{waiting:?}");
+        let arrived = waiting == Waiting::Attempted;
+        assert_eq!(
+            remote_topic(&lab, "t-2").status == TopicStatus::Closed,
+            arrived,
+            "{waiting:?}"
+        );
+
+        let outcome = update(&lab, &draft);
+        lab.run_until_settled(8);
+        assert_eq!(
+            lines(&outcome).contains(&"Reopen topic t-2"),
+            arrived,
+            "{waiting:?}"
+        );
+        assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Open);
+    }
+}
+
+#[test]
+fn a_withdrawn_topic_change_of_an_update_is_never_carried_out_by_retry_all() {
+    for waiting in EVERY {
+        let lab = Lab::new(LabOptions::default());
+        let mut draft = topic_draft();
+        draft.status_proposals[0].decision = Decision::Proposed;
+        lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+            .unwrap();
+        lab.run_until_settled(8);
+        draft.status_proposals[0].decision = Decision::Approved;
+        update(&lab, &draft);
+        match waiting {
+            Waiting::Queued => {}
+            Waiting::Failed => fail_next(&lab),
+            Waiting::Attempted => {
+                lose_the_answer_of(&lab, "report-update:1");
+                lab.tick();
+                assert_ne!(lab.op("report-update:1").state, OpState::Done);
+                lab.remote_online();
+                assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+            }
+        }
+
+        withdraw_and_retry(&lab, &mut draft);
+        let arrived = waiting == Waiting::Attempted;
+        assert_eq!(
+            remote_topic(&lab, "t-2").status == TopicStatus::Closed,
+            arrived,
+            "{waiting:?}"
+        );
+
+        update(&lab, &draft);
+        lab.run_until_settled(8);
+        assert_eq!(
+            remote_topic(&lab, "t-2").status,
+            TopicStatus::Open,
+            "{waiting:?} {:?}",
+            lab.states()
+        );
+    }
+}
+
+/// Somebody else closes `t-2` with the date of this very meeting.
+fn colleague_closes_the_same_day(lab: &Lab) {
+    let yaml = lab.remote_show("meetings/NOMAD/topics.yaml");
+    let mut topics = cycle_store::parse_topics(&yaml).unwrap();
+    for t in topics.iter_mut().filter(|t| t.id == "t-2") {
+        t.status = TopicStatus::Closed;
+        t.closed_in = Some("2026-11-13".into());
+    }
+    lab.colleagues_push_topics(&cycle_store::topics_to_yaml(&topics).unwrap());
+}
+
+#[test]
+fn a_topic_somebody_else_closed_that_day_is_not_claimed() {
+    // Before the commit.
+    let lab = Lab::new(LabOptions::default());
+    let mut draft = topic_draft();
+    colleague_closes_the_same_day(&lab);
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    decide(&lab, &mut draft, Decision::Rejected);
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+
+    // Before an update.
+    let lab = Lab::new(LabOptions::default());
+    let mut draft = topic_draft();
+    draft.status_proposals[0].decision = Decision::Proposed;
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    colleague_closes_the_same_day(&lab);
+    decide(&lab, &mut draft, Decision::Approved);
+    decide(&lab, &mut draft, Decision::Rejected);
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+}
+
+#[test]
+fn an_explicit_publish_reaches_a_commit_queued_automatically() {
+    let lab = Lab::new(LabOptions {
+        github: PublishMode::Auto,
+        ..LabOptions::default()
+    });
+    let draft = topic_draft();
+    lab.publish(&draft, Trigger::Auto, &BOTH, &anchors())
+        .unwrap();
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+}
+
+#[test]
+fn a_change_that_cannot_reach_github_is_said_so() {
+    let lab = Lab::new(LabOptions {
+        linked: false,
+        ..LabOptions::default()
+    });
+    let mut draft = lab_draft(
+        vec![],
+        vec![proposal(
+            "s1",
+            "#12",
+            ProposedStatus::Done,
+            Decision::Proposed,
+        )],
+    );
+    // A remote that is not known to be private has to be confirmed.
+    {
+        let ctx = lab.env.context("NOMAD").unwrap();
+        let store = lab.store.lock().unwrap();
+        flow::confirm_public_repo(&store, lab.env.as_ref(), &ctx).unwrap();
+    }
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    let outcome = decide(&lab, &mut draft, Decision::Approved);
+    assert!(noted(&outcome, "#12 is not changed on GitHub"));
+    assert!(lab.ops().iter().all(|o| !o.op_key.starts_with("status")));
+}
+
+#[test]
+fn a_topic_of_another_project_in_the_repository_does_not_block_a_reversal() {
+    let lab = Lab::new(LabOptions::default());
+    let mut draft = topic_draft();
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(8);
+    {
+        let store = lab.store.lock().unwrap();
+        store
+            .create_meeting(&store::Meeting {
+                id: "20261120-140000".into(),
+                title: "Other project".into(),
+                started_unix_ms: 2,
+                duration_ms: None,
+                state: store::MeetingState::Stopped,
+                dir: "20261120-140000".into(),
+            })
+            .unwrap();
+        // The same repository, the same topic id, another project.
+        let mut row = store.get_publication(MEETING).unwrap().unwrap();
+        row.meeting_id = "20261120-140000".into();
+        row.cycle_id = "OTHER".into();
+        store.put_publication(&row).unwrap();
+        let (op, _) = store
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: "20261120-140000".into(),
+                    target: store::OutboxTarget::Github,
+                    kind: store::OutboxKind::CommitMeeting,
+                    op_key: "commit".into(),
+                    payload: r#"{"cycle":"OTHER","date":"2026-11-20","snapshot":"x","files":[],"topics_set":[{"id":"t-2","open":false}]}"#.into(),
+                    after_op_key: None,
+                },
+                lab.env.clock(),
+            )
+            .unwrap();
+        let now = lab.env.clock();
+        store.claim_next_op(now, &[]).unwrap().unwrap();
+        store.complete_op(op.id, r#"{"pushed":true}"#, now).unwrap();
+    }
+    decide(&lab, &mut draft, Decision::Rejected);
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Open);
 }

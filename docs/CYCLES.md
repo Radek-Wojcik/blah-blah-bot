@@ -194,9 +194,12 @@ After publishing you can approve, withdraw and add status changes. Nothing is ti
 | applied, but the issue was in that state already | not approved | nothing; a note says so |
 | reversed | approved | it is applied again |
 | anything | the same effect | nothing (a changed comment alone is not sent) |
-| the original operation failed | any | nothing; retry or cancel it in the outbox first |
+| the original operation failed | the same effect | nothing; retry or cancel it in the outbox first |
+| the original operation failed | changed | the failed operation is cancelled, then this table applies |
 
-A reversal is careful. An issue is reopened only when nobody closed it since this application did, no other meeting or tick in the application acted on it later, and it is not already open (then there is no change and no comment). A topic is reopened only while `closed_in` still names the meeting. The reversal comment says that the approval was withdrawn. Withdrawing while the publication is still queued cancels the queued change. Topic changes go into the same commit as `meeting.json`. A status change sends nothing to Discord or Notion.
+A reversal is careful. An issue is reopened only when nobody closed it since this application did, no other meeting or tick in the application acted on it later, and it is not already open (then there is no change and no comment). A topic is reopened only while `closed_in` still names the meeting. The reversal comment says that the approval was withdrawn. Withdrawing takes the change out of everything that still waits or has failed: status operations are cancelled, and a queued or failed commit or report update loses its topic change, so **Retry all** cannot carry it out. A topic push that may have arrived before the withdrawal is offered for reversal, and reversed only if that commit is in the repository. Topic changes go into the same commit as `meeting.json`. A status change sends nothing to Discord or Notion.
+
+A finished task is ticked in the application only for a change that was queued for GitHub: with issues switched off or no GitHub link, the decision is saved and a note says nothing changes there. A withdrawal removes the tick this meeting made at once.
 
 Limits: changes sent by earlier versions have no record of when the issue was closed, so a later close by somebody else is not noticed. Taking back a *reopening* cannot detect that somebody closed and reopened the issue in between. When the answer of GitHub to a change is lost, the change is not treated as made by the application and is not taken back later.
 
