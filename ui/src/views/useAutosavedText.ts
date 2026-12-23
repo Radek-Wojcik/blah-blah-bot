@@ -22,6 +22,8 @@ export interface AutosavedText {
   isDirty: () => boolean;
   /** Drops the edit: `regenerate` removes the stored one and answers with the generated text. */
   discard: (regenerate: () => Promise<string>) => Promise<void>;
+  /** Forgets what was not saved, after the text it belongs to was replaced. */
+  abandon: () => Promise<void>;
 }
 
 /**
@@ -73,7 +75,8 @@ export function useAutosavedText({
   // What the editor holds right now, and the last text sent to the backend. Both are plain refs
   // that change synchronously: a flush or an unmount must never send an older text.
   const editedRef = useRef(recovered?.text ?? source ?? "");
-  const lastSavedRef = useRef(source ?? "");
+  // `null`: a recovered edit is unsaved whatever it says, also when it is empty.
+  const lastSavedRef = useRef<string | null>(recovered ? null : (source ?? ""));
   // Texts this editor saved: the draft view echoing one of them back is not an external change.
   const echoRef = useRef(new Set<string>(source === null ? [] : [source]));
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -123,7 +126,11 @@ export function useAutosavedText({
     const run = async () => {
       try {
         const value = editedRef.current;
-        if (value === lastSavedRef.current) return;
+        if (value === lastSavedRef.current) {
+          // What an earlier save could not store was undone meanwhile.
+          failed.delete(meetingId);
+          return;
+        }
         const previous = lastSavedRef.current;
         lastSavedRef.current = value;
         echoRef.current.add(value);
@@ -133,6 +140,8 @@ export function useAutosavedText({
         }
         try {
           const next = await callbacks.current.save(value);
+          // An older text that failed must not come back over this one.
+          failed.delete(meetingId);
           callbacks.current.onViewUpdated(next);
           if (mountedRef.current) setSaveState("saved");
         } catch (e) {
@@ -230,6 +239,12 @@ export function useAutosavedText({
     }
   };
 
+  const abandon = async () => {
+    clearTimer();
+    await chainRef.current;
+    adopt(lastSavedRef.current ?? "");
+  };
+
   return {
     text,
     ready: source !== null || recovered !== null,
@@ -239,5 +254,6 @@ export function useAutosavedText({
     flush,
     isDirty,
     discard,
+    abandon,
   };
 }

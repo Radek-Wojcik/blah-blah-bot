@@ -1716,18 +1716,24 @@ pub fn accept_new_with_participants(
     let cleared = clear_report_override(meeting_dir);
     let cleared_neutral = clear_neutral_override(meeting_dir);
     let mut view = view_of_with_participants(repos, people, meeting_dir, &draft, &files)?;
-    if let Err(e) = cleared {
-        view.report_warning = Some(format!(
+    let report = cleared.err().map(|e| {
+        format!(
             "The edited report could not be reset ({}): it still replaces the new draft. Use Reset to generated report.",
             e.message
-        ));
-    }
-    if let Err(e) = cleared_neutral {
-        view.report_warning = Some(format!(
+        )
+    });
+    let neutral = cleared_neutral.err().map(|e| {
+        format!(
             "The edited neutral summary could not be reset ({}): it still replaces the new one. Use Reset to generated summary.",
             e.message
-        ));
-    }
+        )
+    });
+    // Each of them, and what the template already said.
+    let warnings: Vec<String> = [view.report_warning.take(), report, neutral]
+        .into_iter()
+        .flatten()
+        .collect();
+    view.report_warning = (!warnings.is_empty()).then(|| warnings.join(" "));
     Ok(view)
 }
 
@@ -4159,6 +4165,32 @@ mod tests {
         let accepted = accept_new(lab.repos(), &dir).unwrap();
         assert!(!accepted.neutral_edited);
         assert_eq!(neutral(), generated);
+    }
+
+    // A file another program holds without sharing its deletion, as Windows does it.
+    #[cfg(windows)]
+    #[test]
+    fn both_edits_that_cannot_be_reset_are_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (lab, dir) = lab_with_draft();
+        let people = ReportPeople::default();
+        save_report_markdown_with_participants(lab.repos(), &people, &dir, "# Mine").unwrap();
+        save_neutral_summary_with_participants(lab.repos(), &people, &dir, "Mine").unwrap();
+        let files = DraftFiles::new(&dir);
+        files.save_new(&files.load().unwrap()).unwrap();
+        let held: Vec<_> = [report_override_path(&dir), neutral_override_path(&dir)]
+            .into_iter()
+            // FILE_SHARE_READ only.
+            .map(|path| fs::OpenOptions::new().read(true).share_mode(1).open(path))
+            .collect();
+        assert!(held.iter().all(Result::is_ok));
+
+        let warning = accept_new(lab.repos(), &dir)
+            .unwrap()
+            .report_warning
+            .unwrap();
+        assert!(warning.contains("Reset to generated report"), "{warning}");
+        assert!(warning.contains("Reset to generated summary"), "{warning}");
     }
 
     fn neutral_snapshot(lab: &Lab, dir: &Path) -> crate::local_export::ExportSnapshot {
