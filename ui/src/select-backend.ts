@@ -29,7 +29,7 @@ export function selectBackend(search: string = window.location.search): Backend 
   // `ghtoken=none` starts without a saved GitHub token; `ghfault=name-taken|offline` makes
   // creating a GitHub repository fail. The project wizard then falls back to a local project.
   const ghfault = params.get("ghfault");
-  // `knowledge=empty|no-model|gpu-busy` changes the state of the project knowledge base.
+  // `knowledge=empty|no-model|gpu-busy|env-not-ready|timeout` changes the state of the project knowledge base.
   const knowledge = parseKnowledgeScenario(params.get("knowledge"));
   return createMockBackend({
     ...(knowledge === undefined ? {} : { knowledge }),

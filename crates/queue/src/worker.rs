@@ -1350,13 +1350,30 @@ impl Drop for KbRequest {
     }
 }
 
+/// Every code a knowledge base operation can fail with: those of the worker
+/// (`kb/contracts.py`) and those the application adds itself.
+pub const KB_ERROR_CODES: [&str; 10] = [
+    "bad_request",
+    "environment_not_ready",
+    "gpu_busy",
+    "internal",
+    "llm_not_local",
+    "model_missing",
+    "newer_database",
+    "no_knowledge_base",
+    "not_implemented",
+    "timeout",
+];
+
 /// Only the request path goes on the command line: the question and the folders are in the
-/// file. No Hugging Face token; the key of a language model only for the operations that call it.
+/// file. No Hugging Face token; the key of the external language model server only for the
+/// operations that call it (`external_llm`: the request asks for that server).
 fn kb_command(
     launcher: Option<&Launcher>,
     cfg: &WorkerConfig,
     op: KbOp,
     request_path: &Path,
+    external_llm: bool,
 ) -> Command {
     let mut cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
         if launcher.is_none() {
@@ -1365,7 +1382,7 @@ fn kb_command(
         c.args(["kb", op.as_str(), "--request"]).arg(request_path);
         c.env("HF_HUB_OFFLINE", "1");
     });
-    if op.uses_llm() {
+    if op.uses_llm() && external_llm {
         if let Some(key) = &cfg.llm_api_key {
             cmd.env(LLM_API_KEY_ENV, key.expose());
         }
@@ -1373,30 +1390,31 @@ fn kb_command(
     cmd
 }
 
-/// A `kb` process reads the owner's files, so its error output may quote them: only a code, or
-/// a message this module wrote itself, is passed on.
+/// A `kb` process reads the owner's files, so its error output may quote them: only one of
+/// [`KB_ERROR_CODES`] is passed on.
 fn kb_error(error: RunError) -> RunError {
-    let message = &error.message;
-    let is_code =
-        !message.is_empty() && message.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    let own = [
-        "could not start the worker: ",
-        "the worker was stopped after ",
-        "the worker exited with ",
-    ]
-    .iter()
-    .any(|prefix| message.starts_with(prefix));
-    if is_code || own {
-        error
-    } else {
-        RunError::new("internal")
+    let message = error.message.as_str();
+    if KB_ERROR_CODES.contains(&message) {
+        return error;
     }
+    if message.starts_with("the worker was stopped after ") {
+        return RunError::new("timeout");
+    }
+    // Written by this module, so safe to log.
+    if ["could not start the worker: ", "the worker exited with "]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        tracing::warn!(error = %message, "a knowledge operation failed");
+    }
+    RunError::new("internal")
 }
 
 /// Run one knowledge base operation. `request` holds the fields of
 /// `schemas/knowledge-request.schema.json` without `version` and `op`; it is written to a file
 /// in `requests_dir` that is removed before this returns. Never waits for an environment
-/// update. Returns `Ok(true)` on completion and `Ok(false)` when stopped via `cancel`.
+/// update. Returns `Ok(true)` on completion and `Ok(false)` when stopped via `cancel`; an
+/// error message is one of [`KB_ERROR_CODES`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_kb(
     launcher: Option<&Launcher>,
@@ -1409,16 +1427,20 @@ pub fn run_kb(
 ) -> Result<bool, RunError> {
     let _env = match launcher {
         Some(_) => None,
-        None => Some(require_current_environment(cfg)?),
+        None => Some(require_current_environment(cfg).map_err(|e| {
+            tracing::warn!(error = %e.message, "a knowledge operation was not started");
+            RunError::new("environment_not_ready")
+        })?),
     };
-    let file = KbRequest::write(requests_dir, op, request)?;
+    let file = KbRequest::write(requests_dir, op, request).map_err(kb_error)?;
+    let external_llm = request.pointer("/llm/kind").and_then(Value::as_str) == Some("external");
     let idle = if op.uses_llm() {
         LLM_STEP_IDLE_TIMEOUT
     } else {
         STEP_IDLE_TIMEOUT
     };
     match run_process_watched(
-        kb_command(launcher, cfg, op, &file.0),
+        kb_command(launcher, cfg, op, &file.0, external_llm),
         cfg.step_timeout,
         Some(idle),
         Some(cancel),
@@ -1428,7 +1450,7 @@ pub fn run_kb(
     {
         ProcessOutcome::Done => Ok(true),
         ProcessOutcome::Cancelled => Ok(false),
-        ProcessOutcome::Idle => Err(RunError::new(IDLE_ERROR_PREFIX)),
+        ProcessOutcome::Idle => Err(RunError::new("timeout")),
     }
 }
 
@@ -1833,7 +1855,7 @@ mod tests {
     fn a_kb_command_carries_only_the_request_path_and_no_token() {
         let cfg = kb_test_config(Path::new("worker"));
         for op in [KbOp::Preview, KbOp::Scan, KbOp::Ask] {
-            let cmd = kb_command(None, &cfg, op, Path::new("request.json"));
+            let cmd = kb_command(None, &cfg, op, Path::new("request.json"), true);
             let args: Vec<_> = cmd
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -1848,6 +1870,48 @@ mod tests {
             assert!(env["HF_HUB_OFFLINE"]);
             assert_eq!(env[LLM_API_KEY_ENV], op == KbOp::Ask);
         }
+    }
+
+    #[test]
+    fn only_an_external_language_model_gets_the_key() {
+        let cfg = kb_test_config(Path::new("worker"));
+        let cmd = kb_command(None, &cfg, KbOp::Ask, Path::new("r.json"), false);
+        assert_eq!(env_of(&cmd, LLM_API_KEY_ENV), Some(None));
+        let cmd = kb_command(None, &cfg, KbOp::Ask, Path::new("r.json"), true);
+        assert_eq!(env_of(&cmd, LLM_API_KEY_ENV), Some(Some("llm-key".into())));
+    }
+
+    #[test]
+    fn a_knowledge_error_is_always_a_listed_code() {
+        for (message, expected) in [
+            ("model_missing", "model_missing"),
+            ("secret_budget", "internal"),
+            ("SECRET FILE TEXT", "internal"),
+            ("the worker exited with exit status: 1", "internal"),
+            (
+                "the worker was stopped after 30 minutes without finishing",
+                "timeout",
+            ),
+        ] {
+            assert_eq!(kb_error(RunError::new(message)).message, expected);
+        }
+    }
+
+    #[test]
+    fn run_kb_without_a_current_environment_says_so_with_a_code() {
+        let dir = crate::test_util::TestDir::new("kb-env");
+        let cfg = kb_test_config(&dir);
+        let error = run_kb(
+            None,
+            &cfg,
+            KbOp::Ask,
+            &json!({}),
+            &dir.join("requests"),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "environment_not_ready");
     }
 
     #[test]
@@ -1934,6 +1998,32 @@ mod tests {
              print(json.dumps({'event': 'error', 'step': 'kb', 'message': 'model_missing'}), flush=True)\n\
              sys.exit(1)\n",
         );
+        // The key reaches the process only when the request names the external server.
+        let key = script(
+            "key.py",
+            "import json, os\n\
+             data = {'key': os.environ.get('BBB_LLM_API_KEY')}\n\
+             print(json.dumps({'event': 'kb', 'kind': 'status', 'data': data}), flush=True)\n",
+        );
+        for (kind, expected) in [("managed", json!(null)), ("external", json!("llm-key"))] {
+            let mut seen = None;
+            run_kb(
+                Some(&key),
+                &cfg,
+                KbOp::Ask,
+                &json!({ "llm": { "kind": kind } }),
+                &requests,
+                &never,
+                |ev| {
+                    if let WorkerEvent::Kb { data, .. } = ev {
+                        seen = Some(data["key"].clone());
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, Some(expected), "{kind}");
+        }
+
         for (launcher, expected) in [(crash, "internal"), (coded, "model_missing")] {
             let error = run_kb(
                 Some(&launcher),

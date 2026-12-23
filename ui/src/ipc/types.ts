@@ -1983,12 +1983,14 @@ export interface DiscordRole {
 
 export type KnowledgeErrorCode =
   | "bad_request"
+  | "environment_not_ready"
   | "gpu_busy"
   | "internal"
   | "llm_not_local"
   | "model_missing"
   | "newer_database"
-  | "no_knowledge_base";
+  | "no_knowledge_base"
+  | "timeout";
 
 export type KnowledgeSourceKind = "folder" | "file";
 

@@ -535,6 +535,43 @@ pub struct SearchModelStatus {
     pub size_mb: u64,
 }
 
+/// Fetches the search model. Never changes the environment: it is optional, so it must not
+/// start an update that meeting processing would have to wait for.
+fn fetch_search_model(
+    cfg: &WorkerConfig,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<bool, queue::RunError> {
+    // Released at once: the download takes its own use of the environment, and holding two
+    // would block for good behind a waiting update.
+    drop(worker::require_current_environment(cfg).map_err(|e| {
+        tracing::info!(error = %e.message, "search model download not started");
+        queue::RunError::new("update the environment first")
+    })?);
+    worker::ensure_models_cancellable(cfg, &[SEARCH_KEY], cancel, |ev| {
+        if let WorkerEvent::Progress { fraction, .. } = ev {
+            progress(*fraction);
+        }
+    })
+}
+
+/// Marks the search model download as over when dropped, also after a panic. The flag tells its
+/// own run from a later one, which it must leave alone.
+struct SearchDownloadRunning(Arc<Processing>, Arc<AtomicBool>);
+
+impl Drop for SearchDownloadRunning {
+    fn drop(&mut self) {
+        let mut running = self
+            .0
+            .search_download
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if running.as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.1)) {
+            *running = None;
+        }
+    }
+}
+
 // ----- service --------------------------------------------------------------------------------
 
 /// Clears a "busy" flag when dropped, so a panic in a background thread (or a failed thread
@@ -2939,14 +2976,7 @@ impl Processing {
     pub fn download_search_model(self: &Arc<Self>) -> IpcResult<()> {
         let cfg = self.worker_config();
         self.start_search_download(move |cancel, progress| {
-            if !worker::ensure_environment_cancellable(&cfg, cancel)? {
-                return Ok(false);
-            }
-            worker::ensure_models_cancellable(&cfg, &[SEARCH_KEY], cancel, |ev| {
-                if let WorkerEvent::Progress { fraction, .. } = ev {
-                    progress(*fraction);
-                }
-            })
+            fetch_search_model(&cfg, cancel, progress)
         })
     }
 
@@ -2972,6 +3002,7 @@ impl Processing {
             *running = Some(cancel.clone());
         }
         let this = self.clone();
+        let busy = SearchDownloadRunning(self.clone(), cancel.clone());
         let spawned = std::thread::Builder::new()
             .name("search-model-download".into())
             .spawn(move || {
@@ -2991,10 +3022,7 @@ impl Processing {
                     }
                 });
                 // Over before the last event, so an immediate retry is not refused.
-                *this
-                    .search_download
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
+                drop(busy);
                 match result {
                     Ok(true) => event("done", 1.0, ""),
                     Ok(false) => event("cancelled", 0.0, ""),
@@ -3004,8 +3032,8 @@ impl Processing {
                     }
                 }
             });
+        // A thread that did not start has dropped its closure, and with it the guard.
         if spawned.is_err() {
-            *self.search_download.lock().map_err(poisoned)? = None;
             return Err(IpcError::new("internal", "could not start the download"));
         }
         Ok(())
@@ -4305,6 +4333,62 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the download did not finish");
+    }
+
+    #[test]
+    fn a_failed_search_model_thread_does_not_stay_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = draft_test_service(dir.path());
+        proc.start_search_download(|_, _| panic!("the download crashed"))
+            .unwrap();
+        for _ in 0..500 {
+            if proc.search_download.lock().unwrap().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the download stays busy");
+    }
+
+    #[test]
+    fn the_search_model_download_never_updates_the_environment() {
+        let dir = test_tmp::TestDir::new("proc-search-env");
+        let proc = draft_test_service(dir.path());
+        let mut cfg = proc.worker_config();
+        cfg.env_dir = dir.path().join("env");
+        cfg.worker_dir = dir.path().to_path_buf();
+        cfg.managed_python = false;
+        std::fs::create_dir_all(cfg.env_dir.join("Scripts")).unwrap();
+        std::fs::write(cfg.env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        std::fs::write(cfg.env_dir.join("Scripts/python.exe"), "x").unwrap();
+        // An outdated environment: the check fails, anything else would succeed.
+        let log = dir.path().join("calls.txt");
+        #[cfg(windows)]
+        {
+            cfg.uv = dir.path().join("uv.cmd");
+            let script = format!(
+                "@echo off\r\necho %*>>\"{}\"\r\n\
+                 echo %* | findstr /C:--check >nul && exit /b 1\r\nexit /b 0\r\n",
+                log.display()
+            );
+            std::fs::write(&cfg.uv, script).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            cfg.uv = dir.path().join("uv.sh");
+            let script = format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *--check*) exit 1;; esac\n",
+                log.display()
+            );
+            std::fs::write(&cfg.uv, script).unwrap();
+            std::fs::set_permissions(&cfg.uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error = fetch_search_model(&cfg, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert_eq!(error.message, "update the environment first");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{calls}");
+        assert!(calls.contains("--check"), "{calls}");
     }
 
     #[test]

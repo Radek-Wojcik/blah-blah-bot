@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockKnowledge, parseKnowledgeScenario } from "./mock-knowledge";
-import type { KnowledgeAskEvent, KnowledgeProgress } from "./types";
+import type { KnowledgeAskEvent, KnowledgeModelProgress, KnowledgeProgress } from "./types";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -32,6 +32,8 @@ describe("the mock knowledge base", () => {
     ["empty", "no_knowledge_base"],
     ["no-model", "model_missing"],
     ["gpu-busy", "gpu_busy"],
+    ["env-not-ready", "environment_not_ready"],
+    ["timeout", "timeout"],
   ] as const)("fails in the %s state", async (scenario, error) => {
     const events = await ask(createMockKnowledge({ scenario }), "What is the budget?");
     expect(events.at(-1)).toMatchObject({ stage: "failed", error });
@@ -55,7 +57,20 @@ describe("the mock knowledge base", () => {
     expect((await backend.knowledgeOverview("NOMAD")).scan).toBeNull();
   });
 
+  it("does not download the search model before the environment is updated", async () => {
+    const backend = createMockKnowledge({ scenario: "env-not-ready" });
+    const events: KnowledgeModelProgress[] = [];
+    await backend.onKnowledgeModelProgress((p) => events.push(p));
+    await backend.knowledgeDownloadModel();
+    await vi.runAllTimersAsync();
+    expect(events.at(-1)).toMatchObject({
+      state: "failed",
+      message: "update the environment first",
+    });
+  });
+
   it("reads only known scenarios from the address", () => {
+    expect(parseKnowledgeScenario("env-not-ready")).toBe("env-not-ready");
     expect(parseKnowledgeScenario("gpu-busy")).toBe("gpu-busy");
     expect(parseKnowledgeScenario("other")).toBeUndefined();
     expect(parseKnowledgeScenario(null)).toBeUndefined();

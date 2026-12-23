@@ -19,14 +19,23 @@ import type {
 
 /**
  * `ready`: a scanned project. `empty`: no sources yet. `no-model`: the search model is not
- * downloaded. `gpu-busy`: passages are found but the card is taken.
+ * downloaded. `gpu-busy`: passages are found but the card is taken. `env-not-ready`: the
+ * environment has to be updated first. `timeout`: passages are found but no answer comes in time.
  */
-export type KnowledgeScenario = "ready" | "empty" | "no-model" | "gpu-busy";
+export type KnowledgeScenario =
+  "ready" | "empty" | "no-model" | "gpu-busy" | "env-not-ready" | "timeout";
+
+const SCENARIOS: readonly KnowledgeScenario[] = [
+  "ready",
+  "empty",
+  "no-model",
+  "gpu-busy",
+  "env-not-ready",
+  "timeout",
+];
 
 export function parseKnowledgeScenario(value: string | null): KnowledgeScenario | undefined {
-  return value === "ready" || value === "empty" || value === "no-model" || value === "gpu-busy"
-    ? value
-    : undefined;
+  return SCENARIOS.find((s) => s === value);
 }
 
 type KnowledgeMethods = Pick<Backend, Extract<keyof Backend, `${string}nowledge${string}`>>;
@@ -264,6 +273,13 @@ export function createMockKnowledge(
       if (model.downloading) fail("busy", "a download is already running");
       model = { ...model, downloading: true };
       emitModel({ state: "running", fraction: 0, message: "" });
+      if (scenario === "env-not-ready") {
+        modelTimer = setTimeout(() => {
+          stopModelDownload();
+          emitModel({ state: "failed", fraction: 0, message: "update the environment first" });
+        }, stepMs);
+        return;
+      }
       modelTimer = setTimeout(() => {
         emitModel({ state: "running", fraction: 0.5, message: "" });
         modelTimer = setTimeout(() => {
@@ -291,7 +307,9 @@ export function createMockKnowledge(
           : "project";
       emitAsk({ ...base, stage: "searching" });
       later(() => {
-        if (!project(cycleId).index) {
+        if (scenario === "env-not-ready") {
+          emitAsk({ ...base, stage: "failed", error: "environment_not_ready" });
+        } else if (!project(cycleId).index) {
           emitAsk({ ...base, stage: "failed", error: "no_knowledge_base" });
         } else if (model.status !== "ready") {
           emitAsk({ ...base, stage: "failed", error: "model_missing" });
@@ -301,7 +319,9 @@ export function createMockKnowledge(
             emitAsk(
               scenario === "gpu-busy"
                 ? { ...base, stage: "failed", error: "gpu_busy" }
-                : { ...base, stage: "answer", answer: ANSWERS[mark] },
+                : scenario === "timeout"
+                  ? { ...base, stage: "failed", error: "timeout" }
+                  : { ...base, stage: "answer", answer: ANSWERS[mark] },
             ),
           );
         }
