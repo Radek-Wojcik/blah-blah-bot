@@ -169,8 +169,8 @@ def test_removed_text_leaves_the_summary_and_corrections_are_never_touched(tmp_p
 
     # Even when the model cannot be used, nothing of the removed file stays.
     add(index, "c.md", "Gamma fact.")
-    with pytest.raises(Exception, match="reachable"):
-        brief.run(_request(tmp_path, "http://127.0.0.1:1/v1"))
+    with pytest.raises(contracts.KbError, match="llm_not_local"):
+        brief.run(_request(tmp_path, "http://192.168.0.5:8080/v1"))
     for path in (tmp_path / "kb").rglob("*"):
         if path.is_file() and not path.name.startswith("kb.sqlite"):
             assert "Secretive" not in path.read_text(encoding="utf-8")

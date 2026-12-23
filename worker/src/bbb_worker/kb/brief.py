@@ -411,7 +411,6 @@ def _summarise(
 
 
 def run(request: contracts.Request) -> None:
-    cfg = _config(request)
     kb_dir = Path(request["kb_dir"])
     conn = db.open_reader(kb_dir)
     try:
@@ -421,6 +420,8 @@ def run(request: contracts.Request) -> None:
         _forget_removed(kb_dir, keys)
         if not files:
             return
+        # Only now: removed text leaves the summary whatever the model settings are.
+        cfg = _config(request)
         state = _state(kb_dir)
         if state.get("complete") and set(state["keys"]) == keys and (kb_dir / BRIEF_FILE).is_file():
             return
