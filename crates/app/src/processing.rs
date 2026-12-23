@@ -461,6 +461,15 @@ pub(crate) fn draft_wanted(s: &ProcessingSettings) -> bool {
         && model.is_file()
 }
 
+/// The free memory the worker asks for before it starts with the draft (`DRAFT_MIN_FREE_MIB` in
+/// `worker/src/bbb_worker/llama.py`). A card with less than this in total never gets there.
+const DRAFT_MIN_TOTAL_MIB: u64 = 10_300;
+
+/// Whether the GPU is large enough to ever use the draft. An unknown size counts as too small.
+fn gpu_can_use_draft(total_mib: Option<u64>) -> bool {
+    total_mib.is_some_and(|total| total >= DRAFT_MIN_TOTAL_MIB)
+}
+
 /// Whether the cache state the worker reports calls for a download. A worker that does not know
 /// the model is left alone.
 fn draft_needs_download(state: Option<ModelCacheState>) -> bool {
@@ -2863,7 +2872,8 @@ impl Processing {
     }
 
     fn draft_download_needed(&self, cfg: &WorkerConfig) -> bool {
-        cfg.worker_dir.is_absolute()
+        gpu_can_use_draft(NvmlSampler::new().sample().map(|s| s.total_mib))
+            && cfg.worker_dir.is_absolute()
             && setup::env_ready(&self.env_dir)
             && !queue::environment::env_updating(&self.env_dir)
             && !(cfg.managed_python && worker::environment_outdated(cfg))
@@ -4108,6 +4118,15 @@ mod tests {
         assert!(draft_needs_download(Some(ModelCacheState::Older)));
         assert!(!draft_needs_download(Some(ModelCacheState::Ready)));
         assert!(!draft_needs_download(None));
+    }
+
+    #[test]
+    fn the_draft_is_not_fetched_for_a_gpu_that_can_never_use_it() {
+        assert!(!gpu_can_use_draft(None));
+        assert!(!gpu_can_use_draft(Some(8_192)));
+        assert!(!gpu_can_use_draft(Some(10_240)));
+        assert!(gpu_can_use_draft(Some(DRAFT_MIN_TOTAL_MIB)));
+        assert!(gpu_can_use_draft(Some(12_288)));
     }
 
     #[test]

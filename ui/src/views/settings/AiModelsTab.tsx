@@ -623,7 +623,8 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
                     </span>
                     {m.key === "gemma-mtp" && status !== "ready" && (
                       <small className="model-note">
-                        Downloads by itself when the default Gemma 4 12B model is in use.
+                        Downloads by itself when the default Gemma 4 12B model is in use and the
+                        graphics card has enough memory.
                       </small>
                     )}
                     {m.gated && status !== "ready" && (

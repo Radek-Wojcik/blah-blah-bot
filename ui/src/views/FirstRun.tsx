@@ -1161,8 +1161,8 @@ function LlmStep({ ctx }: { ctx: Ctx }) {
         <>
           <p className="setup-help">
             Optional: about twice as fast at writing, only for the default model, and it needs a 12
-            GB graphics card. It downloads by itself once the default model is in use; you can
-            cancel it.
+            GB graphics card. On such a card it downloads by itself once the default model is in
+            use; you can cancel it.
           </p>
           <ul className="models" aria-label="Summary speed-up">
             <ModelRow ctx={ctx} modelKey="gemma-mtp" />
