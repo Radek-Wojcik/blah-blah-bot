@@ -2487,6 +2487,9 @@ textarea {
   gap: 8px;
   margin: var(--gap) 0;
 }
+.pane-toggle .browse-all {
+  margin-left: auto;
+}
 .report-kind-switch {
   display: inline-flex;
   flex-wrap: wrap;

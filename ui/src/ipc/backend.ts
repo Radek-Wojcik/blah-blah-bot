@@ -345,6 +345,10 @@ export interface Backend {
   saveReportMarkdown(meetingId: string, markdown: string): Promise<DraftView>;
   /** Drop the hand-edited report: the report is generated from the draft again. */
   resetReportMarkdown(meetingId: string): Promise<DraftView>;
+  /** Keep a hand-edited neutral summary; `renderReport(id, "neutral")` returns it from now on. */
+  saveNeutralSummary(meetingId: string, markdown: string): Promise<DraftView>;
+  /** Drop the hand-edited neutral summary. */
+  resetNeutralSummary(meetingId: string): Promise<DraftView>;
   /**
    * Decide a proposed status change. Nothing is written back before it is `approved`. `comment`
    * absent keeps the text, an empty one clears it. Rejects with `published` while the draft is

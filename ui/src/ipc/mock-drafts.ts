@@ -25,6 +25,8 @@ type DraftMethods = Pick<
   | "renderReport"
   | "saveReportMarkdown"
   | "resetReportMarkdown"
+  | "saveNeutralSummary"
+  | "resetNeutralSummary"
   | "setStatusDecision"
   | "addStatusProposal"
   | "onDraftChanged"
@@ -34,6 +36,7 @@ interface Held {
   draft: Draft;
   newDraft: Draft | null;
   reportOverride?: string | null;
+  neutralOverride?: string | null;
 }
 
 type DecisionListener = (meetingId: string, proposalId: string, decision: StatusDecision) => void;
@@ -141,6 +144,7 @@ export function createMockDrafts(
       transcriptPresent: hasTranscript(id),
       reportWarning: warning,
       reportEdited: h.reportOverride != null,
+      neutralEdited: h.neutralOverride != null,
       locked: isSending(id),
       published: isPublished(id),
     };
@@ -224,6 +228,7 @@ export function createMockDrafts(
       h.draft = h.newDraft;
       h.newDraft = null;
       h.reportOverride = null;
+      h.neutralOverride = null;
       emit(id);
       return view(id);
     },
@@ -238,6 +243,7 @@ export function createMockDrafts(
         fail("invalid", "the variant is markdown, chat or neutral");
       const h = held(id);
       if (variant === "neutral") {
+        if (h.neutralOverride != null) return h.neutralOverride;
         const people = cycles.cycle(h.draft.cycle)?.participants ?? [];
         return renderNeutralSummary(h.draft, people);
       }
@@ -255,6 +261,18 @@ export function createMockDrafts(
     resetReportMarkdown: async (id) => {
       const h = held(id);
       h.reportOverride = null;
+      emit(id);
+      return view(id);
+    },
+    saveNeutralSummary: async (id, markdown) => {
+      const h = held(id);
+      h.neutralOverride = markdown;
+      emit(id);
+      return view(id);
+    },
+    resetNeutralSummary: async (id) => {
+      const h = held(id);
+      h.neutralOverride = null;
       emit(id);
       return view(id);
     },

@@ -65,6 +65,7 @@ import { CorrectionsPanel } from "./CorrectionsPanel";
 import { PublicRepoDialog, PublishPanel } from "./PublishPanel";
 import { StatusProposals } from "./StatusProposals";
 import { UpdateConfirmDialog } from "./UpdatePublishedSection";
+import { useAutosavedText, type FailedSaves } from "./useAutosavedText";
 
 function splitPersonNames(raw: string): string[] {
   const chunks: string[] = [];
@@ -714,15 +715,6 @@ export function DraftEditor(props: {
         </button>
         <button
           type="button"
-          className="btn btn-small btn-ghost"
-          aria-haspopup="dialog"
-          aria-expanded={browseOpen}
-          onClick={() => setBrowseOpen(true)}
-        >
-          Browse all items
-        </button>
-        <button
-          type="button"
           className={pane === "report" ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
           aria-pressed={pane === "report"}
           onClick={() => setPane("report")}
@@ -763,6 +755,15 @@ export function DraftEditor(props: {
             Edit sections
           </button>
         )}
+        <button
+          type="button"
+          className="btn btn-small btn-ghost browse-all"
+          aria-haspopup="dialog"
+          aria-expanded={browseOpen}
+          onClick={() => setBrowseOpen(true)}
+        >
+          Browse all items
+        </button>
       </div>
 
       {pane === "items" && editingSections && draft.mode !== "fixed" && !locked && (
@@ -1973,13 +1974,9 @@ const VARIANTS: { value: Exclude<RenderVariant, "neutral">; label: string }[] = 
   { value: "chat", label: "Chat (Discord, Notion: plain bullets)" },
 ];
 
-const REPORT_AUTOSAVE_DEBOUNCE_MS = 400;
-
-/**
- * Report edits whose save failed after their pane was gone (another meeting was opened). They
- * are kept here and put back in the editor, with the reason, when the meeting is opened again.
- */
-const failedReportSaves = new Map<string, { text: string; message: string }>();
+// Unsaved edits of editors that are already gone, per meeting (see `useAutosavedText`).
+const failedReportSaves: FailedSaves = new Map();
+const failedNeutralSaves: FailedSaves = new Map();
 
 /** The report as the layout renders it: live-editable Markdown in Text mode, preview, and neutral summary. */
 function ReportPane({
@@ -2022,15 +2019,6 @@ function ReportPane({
   const [rendered, setRendered] = useState(false);
 
   const markdown = view.reportMarkdown;
-  // An edit that could not be saved when this meeting was left comes back as unsaved text.
-  const [recovered] = useState(() => failedReportSaves.get(meetingId) ?? null);
-  const [editedMarkdown, setEditedMarkdown] = useState(recovered?.text ?? markdown);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">(
-    recovered ? "error" : "idle",
-  );
-  const [saveError, setSaveError] = useState<string | null>(
-    recovered ? `${recovered.message} It was put back here; saving again.` : null,
-  );
   const [updatingPublished, setUpdatingPublished] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateNotes, setUpdateNotes] = useState<string[]>([]);
@@ -2040,169 +2028,37 @@ function ReportPane({
     visibility: string;
     repo: string | null;
   } | null>(null);
-  const [confirmingReset, setConfirmingReset] = useState(false);
+  const [confirmingReset, setConfirmingReset] = useState<ReportKind | null>(null);
 
-  // What the editor holds right now, and the last text sent to the backend. Both are plain refs
-  // that change synchronously: a flush or an unmount must never send an older text.
-  const editedRef = useRef(recovered?.text ?? markdown);
-  const lastSavedRef = useRef(markdown);
-  // Texts this pane saved: the draft view echoing one of them back is not an external change.
-  const echoRef = useRef(new Set<string>([markdown]));
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Saves run one after another, so a slow answer can never overwrite a newer text.
-  const chainRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingRef = useRef(0);
-  const mountedRef = useRef(true);
-  const onViewUpdatedRef = useRef(onViewUpdated);
-  const onSaveErrorRef = useRef(onSaveError);
-  useEffect(() => {
-    onViewUpdatedRef.current = onViewUpdated;
-    onSaveErrorRef.current = onSaveError;
-  });
-
-  const clearTimer = () => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-
-  const adopt = useCallback((text: string) => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    editedRef.current = text;
-    lastSavedRef.current = text;
-    echoRef.current = new Set([text]);
-    setEditedMarkdown(text);
-    setSaveState("idle");
-    setSaveError(null);
-  }, []);
-
-  // An external change of the report (an item edit, an accepted new draft, a reset) replaces the
-  // text, unless the user has typed something that was not saved yet or a save is under way.
-  useEffect(() => {
-    if (echoRef.current.has(markdown)) return;
-    const dirty =
-      editedRef.current !== lastSavedRef.current ||
-      timerRef.current !== null ||
-      pendingRef.current > 0;
-    if (dirty) return;
-    adopt(markdown);
+  const clearUpdateMessages = () => {
     setUpdateStatus(null);
     setUpdateError(null);
-  }, [markdown, adopt]);
-
-  /** Saves the text the editor holds now (after the saves already under way). Never rejects. */
-  const persist = useCallback((): Promise<void> => {
-    pendingRef.current += 1;
-    const run = async () => {
-      try {
-        const value = editedRef.current;
-        if (value === lastSavedRef.current) return;
-        const previous = lastSavedRef.current;
-        lastSavedRef.current = value;
-        echoRef.current.add(value);
-        if (mountedRef.current) {
-          setSaveState("saving");
-          setSaveError(null);
-        }
-        try {
-          const next = await backend.saveReportMarkdown(meetingId, value);
-          onViewUpdatedRef.current(next);
-          if (mountedRef.current) setSaveState("saved");
-        } catch (e) {
-          // Not saved: the text stays unsaved, so the next change or flush tries again.
-          lastSavedRef.current = previous;
-          if (mountedRef.current) {
-            setSaveState("error");
-            setSaveError(errorMessage(e));
-          } else {
-            const message = `The report edit was not saved: ${errorMessage(e)}`;
-            failedReportSaves.set(meetingId, { text: value, message });
-            console.error(message);
-            onSaveErrorRef.current(message);
-          }
-        }
-      } finally {
-        pendingRef.current -= 1;
-      }
-    };
-    const next = chainRef.current.then(run);
-    chainRef.current = next;
-    return next;
-  }, [backend, meetingId]);
-
-  const flushPendingSave = useCallback((): Promise<void> => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    return persist();
-  }, [persist]);
-
-  const persistRef = useRef(persist);
-  useEffect(() => {
-    persistRef.current = persist;
+  };
+  const classic = useAutosavedText({
+    meetingId,
+    source: markdown,
+    echoes: true,
+    save: (value) => backend.saveReportMarkdown(meetingId, value),
+    failed: failedReportSaves,
+    label: "report edit",
+    onViewUpdated,
+    onSaveError,
+    onExternal: clearUpdateMessages,
   });
-  // Leaving the pane (another tab, another meeting) keeps what was typed.
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      if (editedRef.current !== lastSavedRef.current) void persistRef.current();
-    };
-  }, []);
-
-  // Coming back to a meeting whose last edit was not saved: say why and try again.
-  useEffect(() => {
-    if (!recovered) return;
-    failedReportSaves.delete(meetingId);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      void persistRef.current();
-    }, REPORT_AUTOSAVE_DEBOUNCE_MS);
-    // Only once, on mount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Closing the window or hiding the page while the debounce runs: start the save now.
-  useEffect(() => {
-    const flushNow = () => {
-      if (editedRef.current !== lastSavedRef.current) {
-        if (timerRef.current !== null) {
-          clearTimeout(timerRef.current);
-          timerRef.current = null;
-        }
-        void persistRef.current();
-      }
-    };
-    const onHide = () => {
-      if (document.visibilityState === "hidden") flushNow();
-    };
-    window.addEventListener("beforeunload", flushNow);
-    document.addEventListener("visibilitychange", onHide);
-    return () => {
-      window.removeEventListener("beforeunload", flushNow);
-      document.removeEventListener("visibilitychange", onHide);
-    };
-  }, []);
+  const neutral = useAutosavedText({
+    meetingId,
+    source: neutralResult?.text ?? null,
+    revision: neutralResult,
+    save: (value) => backend.saveNeutralSummary(meetingId, value),
+    failed: failedNeutralSaves,
+    label: "neutral summary edit",
+    onViewUpdated,
+    onSaveError,
+  });
 
   const handleMarkdownChange = (next: string) => {
-    editedRef.current = next;
-    setEditedMarkdown(next);
-    setUpdateStatus(null);
-    setUpdateError(null);
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      void persist();
-    }, REPORT_AUTOSAVE_DEBOUNCE_MS);
+    clearUpdateMessages();
+    classic.change(next);
   };
 
   // The chat version is generated even when the Markdown report is hand-edited and stays the
@@ -2247,10 +2103,10 @@ function ReportPane({
         : null;
   const text =
     reportKind === "neutral"
-      ? (neutralNow?.text ?? "")
+      ? neutral.text
       : variant === "chat"
         ? (chatNow?.text ?? "")
-        : editedMarkdown;
+        : classic.text;
 
   const copy = () => {
     setCopied(null);
@@ -2264,10 +2120,13 @@ function ReportPane({
     // The project name is read now: the one of another meeting must never reach the file name.
     const projectName = await lookupProjectName(backend, view.draft.cycle);
     if (reportKind === "neutral") {
+      // The file is written from the stored summary: never export one that differs from the screen.
+      await neutral.flush();
+      if (neutral.isDirty()) return;
       await neutralSummary.save(neutralSummaryFileName(projectName, view.draft.date));
       return;
     }
-    await flushPendingSave();
+    await classic.flush();
     await note.save(neutralSummaryFileName(projectName, view.draft.date));
   };
 
@@ -2285,8 +2144,8 @@ function ReportPane({
     setUpdatingPublished(true);
     try {
       // Save edits before previewing so nothing is cut or left behind.
-      await flushPendingSave();
-      if (editedRef.current !== lastSavedRef.current) {
+      await classic.flush();
+      if (classic.isDirty()) {
         throw new Error("The report edit is not saved yet, so it cannot be published.");
       }
       const plan = await backend.publishPlan(meetingId);
@@ -2355,19 +2214,53 @@ function ReportPane({
     }
   };
 
-  const resetToGenerated = async () => {
-    setConfirmingReset(false);
-    clearTimer();
-    try {
-      await chainRef.current;
-      const next = await backend.resetReportMarkdown(meetingId);
-      adopt(next.reportMarkdown);
-      onViewUpdatedRef.current(next);
-    } catch (e) {
-      setSaveError(errorMessage(e));
-      setSaveState("error");
+  const resetToGenerated = async (kind: ReportKind) => {
+    setConfirmingReset(null);
+    if (kind === "classic") {
+      await classic.discard(async () => {
+        const next = await backend.resetReportMarkdown(meetingId);
+        onViewUpdated(next);
+        return next.reportMarkdown;
+      });
+      return;
     }
+    await neutral.discard(async () => {
+      const next = await backend.resetNeutralSummary(meetingId);
+      const generated = await backend.renderReport(meetingId, "neutral");
+      setNeutralResult({ draft: next.draft, text: generated, error: null });
+      onViewUpdated(next);
+      return generated;
+    });
   };
+
+  const resetControls = (kind: ReportKind, label: string) =>
+    confirmingReset === kind ? (
+      <>
+        Discard your edits?{" "}
+        <button
+          type="button"
+          className="btn btn-small btn-ghost"
+          onClick={() => void resetToGenerated(kind)}
+        >
+          Discard edits
+        </button>{" "}
+        <button
+          type="button"
+          className="btn btn-small btn-ghost"
+          onClick={() => setConfirmingReset(null)}
+        >
+          Keep them
+        </button>
+      </>
+    ) : (
+      <button
+        type="button"
+        className="btn btn-small btn-ghost"
+        onClick={() => setConfirmingReset(kind)}
+      >
+        {label}
+      </button>
+    );
 
   // The newest update operations of this meeting, per target, from the outbox.
   const updateOps = useMemo(() => {
@@ -2383,7 +2276,8 @@ function ReportPane({
 
   const metaWarning = meetingJsonWarning(outbox ? opsOf(outbox, meetingId) : []);
   const activeSave = reportKind === "neutral" ? neutralSummary : note;
-  const isEditableMarkdown = reportKind === "classic" && variant === "markdown";
+  const active = reportKind === "neutral" ? neutral : classic;
+  const isEditable = reportKind === "neutral" ? neutral.ready : variant === "markdown";
 
   return (
     <section className="report-pane" aria-label="Report">
@@ -2402,7 +2296,7 @@ function ReportPane({
             className={rendered ? "btn btn-small btn-stop" : "btn btn-small btn-ghost"}
             aria-pressed={rendered}
             onClick={() => {
-              void flushPendingSave();
+              void active.flush();
               setRendered(true);
             }}
           >
@@ -2418,7 +2312,7 @@ function ReportPane({
                   aria-label="Report format"
                   value={variant}
                   onChange={(e) => {
-                    void flushPendingSave();
+                    void classic.flush();
                     setVariant(e.target.value as Exclude<RenderVariant, "neutral">);
                   }}
                 >
@@ -2472,33 +2366,14 @@ function ReportPane({
           items or sections. Use "Reset to generated report" to go back to the automatic version.{" "}
           {view.headerPeople.length > 0 &&
             `People detected in this meeting now: ${view.headerPeople.join(", ")}. `}
-          {confirmingReset ? (
-            <>
-              Discard your edits?{" "}
-              <button
-                type="button"
-                className="btn btn-small btn-ghost"
-                onClick={() => void resetToGenerated()}
-              >
-                Discard edits
-              </button>{" "}
-              <button
-                type="button"
-                className="btn btn-small btn-ghost"
-                onClick={() => setConfirmingReset(false)}
-              >
-                Keep them
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-small btn-ghost"
-              onClick={() => setConfirmingReset(true)}
-            >
-              Reset to generated report
-            </button>
-          )}
+          {resetControls("classic", "Reset to generated report")}
+        </p>
+      )}
+      {reportKind === "neutral" && view.neutralEdited && (
+        <p className="section-hint report-edited-note">
+          You edited this summary by hand, so it no longer updates automatically when you change
+          items or sections. Copy and Download use your text. Use "Reset to generated summary" to go
+          back to the automatic version. {resetControls("neutral", "Reset to generated summary")}
         </p>
       )}
       {reportKind === "classic" && variant === "chat" && view.reportEdited && (
@@ -2510,21 +2385,25 @@ function ReportPane({
       {(copied ||
         activeSave.savedPath ||
         activeSave.error ||
-        saveState === "saving" ||
-        saveState === "saved" ||
-        saveError ||
+        active.saveState === "saving" ||
+        active.saveState === "saved" ||
+        classic.saveError ||
+        neutral.saveError ||
         renderError ||
         updateStatus ||
         updateNotes.length > 0 ||
         updateError ||
         updateOps.length > 0) && (
         <div className="report-status">
-          {saveState === "saving" && <span role="status">Saving…</span>}
-          {saveState === "saved" && <span role="status">Saved</span>}
-          {saveError && (
-            <span className="error" role="alert">
-              {saveError}
-            </span>
+          {active.saveState === "saving" && <span role="status">Saving…</span>}
+          {active.saveState === "saved" && <span role="status">Saved</span>}
+          {[classic.saveError, neutral.saveError].map(
+            (message, idx) =>
+              message && (
+                <span key={idx} className="error" role="alert">
+                  {message}
+                </span>
+              ),
           )}
           {renderError && (
             <span className="error" role="alert">
@@ -2608,13 +2487,17 @@ function ReportPane({
           }
           onOpenTranscript={onOpenTranscript}
         />
-      ) : isEditableMarkdown ? (
+      ) : isEditable ? (
         <textarea
           className="report-pre report-editor"
-          aria-label="Rendered report"
+          aria-label={reportKind === "neutral" ? "Neutral summary" : "Rendered report"}
           rows={18}
-          value={editedMarkdown}
-          onChange={(e) => handleMarkdownChange(e.target.value)}
+          value={active.text}
+          onChange={(e) =>
+            reportKind === "neutral"
+              ? neutral.change(e.target.value)
+              : handleMarkdownChange(e.target.value)
+          }
         />
       ) : (
         <pre

@@ -82,6 +82,7 @@ function makeView(item: DraftItem, extra: Partial<DraftView> = {}): DraftView {
     transcriptPresent: false,
     reportWarning: null,
     reportEdited: false,
+    neutralEdited: false,
     locked: false,
     ...extra,
   };
@@ -532,6 +533,7 @@ describe("DraftEditor reordering & section limits", () => {
       transcriptPresent: false,
       reportWarning: null,
       reportEdited: false,
+      neutralEdited: false,
       locked: false,
     };
   }
@@ -600,12 +602,14 @@ describe("DraftEditor reordering & section limits", () => {
     );
     expect(perSectionShowAll).toHaveLength(0);
 
-    // Single "Browse all items" button sits next to Items in the view switcher.
+    // A single "Browse all items" button, at the far right of the view switcher.
     const viewBar = document.body.querySelector('.pane-toggle[aria-label="View"]')!;
     const browseBtn = [...viewBar.querySelectorAll("button")].find(
       (b) => b.textContent?.trim() === "Browse all items",
     )!;
     expect(browseBtn).toBeTruthy();
+    expect(viewBar.lastElementChild).toBe(browseBtn);
+    expect(browseBtn.classList.contains("browse-all")).toBe(true);
 
     act(() => {
       browseBtn.click();
@@ -1700,6 +1704,94 @@ describe("DraftEditor report header", () => {
     expect(host.querySelector(".report-edited-note")?.textContent).toContain(
       "People detected in this meeting now: Kasia Demo, Speaker 2.",
     );
+  });
+});
+
+describe("DraftEditor neutral summary editing", () => {
+  const editor = () =>
+    host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Neutral summary"]')!;
+  const type = (value: string) => {
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      set.call(editor(), value);
+      editor().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  async function open() {
+    const backend = createMockBackend();
+    let stored: string | null = null;
+    const view = () => makeView(makeTask(), { neutralEdited: stored !== null });
+    vi.spyOn(backend, "getDraft").mockImplementation(async () => view());
+    vi.spyOn(backend, "renderReport").mockImplementation(async () => stored ?? "# Generated");
+    const save = vi.spyOn(backend, "saveNeutralSummary").mockImplementation(async (_id, text) => {
+      stored = text;
+      return view();
+    });
+    const reset = vi.spyOn(backend, "resetNeutralSummary").mockImplementation(async () => {
+      stored = null;
+      return view();
+    });
+    const saveReport = vi.spyOn(backend, "saveReportMarkdown");
+    mountEditor(backend);
+    await flush();
+    clickButton("Rendered report");
+    await flush();
+    clickButton("Neutral summary");
+    await flush();
+    return { backend, save, reset, saveReport };
+  }
+
+  it("keeps an edit, across the report types, and resets it", async () => {
+    const { save, reset, saveReport } = await open();
+    expect(editor().value).toBe("# Generated");
+
+    type("# Mine");
+    clickButton("Classic report");
+    clickButton("Neutral summary");
+    await flush();
+    expect(editor().value).toBe("# Mine");
+    clickButton("Preview");
+    await flush();
+    expect(save).toHaveBeenCalledWith("m1", "# Mine");
+    expect(saveReport).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Mine");
+    expect(host.textContent).toContain("You edited this summary by hand");
+
+    clickButton("Text");
+    clickButton("Reset to generated summary");
+    clickButton("Discard edits");
+    await flush();
+    expect(reset).toHaveBeenCalledWith("m1");
+    expect(editor().value).toBe("# Generated");
+    expect(host.textContent).not.toContain("You edited this summary by hand");
+  });
+
+  it("stores the text on screen before the file is written", async () => {
+    const { backend, save } = await open();
+    vi.spyOn(backend, "saveFileAs").mockResolvedValue("C:/out/summary.md");
+    const write = vi.spyOn(backend, "saveNeutralSummaryAs").mockResolvedValue("C:/out/summary.md");
+
+    type("# Mine");
+    clickButton("Download summary (.md)");
+    await flush(20);
+
+    expect(write).toHaveBeenCalled();
+    expect(save.mock.invocationCallOrder[0]).toBeLessThan(write.mock.invocationCallOrder[0]!);
+  });
+
+  it("exports nothing while the edit cannot be saved", async () => {
+    const { backend, save } = await open();
+    save.mockRejectedValue(new Error("disk full"));
+    const write = vi.spyOn(backend, "saveNeutralSummaryAs");
+
+    type("# Mine");
+    clickButton("Download summary (.md)");
+    await flush(20);
+
+    expect(write).not.toHaveBeenCalled();
+    expect(editor().value).toBe("# Mine");
+    expect(host.textContent).toContain("disk full");
   });
 });
 

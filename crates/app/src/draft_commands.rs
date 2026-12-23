@@ -245,6 +245,8 @@ pub struct DraftView {
     /// `report_markdown` is the text the user edited by hand: it no longer follows edits of
     /// the items, the sections or the report mode until it is reset to the generated report.
     pub report_edited: bool,
+    /// The neutral summary was edited by hand; `render_report` returns the edited text.
+    pub neutral_edited: bool,
     /// The draft is read-only right now because an outbox operation of the meeting is running.
     pub locked: bool,
     /// The meeting has been published (or is currently being published).
@@ -968,6 +970,56 @@ pub fn save_report_override(meeting_dir: &Path, markdown: &str) -> IpcResult<()>
     write_atomic(&report_override_path(meeting_dir), markdown)
 }
 
+fn neutral_override_path(meeting_dir: &Path) -> std::path::PathBuf {
+    meeting_dir
+        .join("work")
+        .join(queue::draft::NEUTRAL_EDITED_FILE)
+}
+
+/// Loads the user-edited neutral summary Markdown override, if present.
+pub fn load_neutral_override(meeting_dir: &Path) -> IpcResult<Option<String>> {
+    match std::fs::read_to_string(neutral_override_path(meeting_dir)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(IpcError::new("io", e.to_string())),
+    }
+}
+
+/// Removes the user-edited neutral summary override if present.
+pub fn clear_neutral_override(meeting_dir: &Path) -> IpcResult<()> {
+    match std::fs::remove_file(neutral_override_path(meeting_dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(IpcError::new("io", e.to_string())),
+    }
+}
+
+/// Saves a user-edited neutral summary and returns the updated draft view. It is returned and
+/// exported as written; the report and publishing are not affected.
+pub fn save_neutral_summary_with_participants(
+    repos: &[CycleRepoSetting],
+    people: &ReportPeople,
+    meeting_dir: &Path,
+    markdown: &str,
+) -> IpcResult<DraftView> {
+    let files = DraftFiles::new(meeting_dir);
+    let draft = files.load().map_err(draft_error)?;
+    write_atomic(&neutral_override_path(meeting_dir), markdown)?;
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
+}
+
+/// Drops the hand-edited neutral summary: it is generated from the draft again.
+pub fn reset_neutral_summary_with_participants(
+    repos: &[CycleRepoSetting],
+    people: &ReportPeople,
+    meeting_dir: &Path,
+) -> IpcResult<DraftView> {
+    let files = DraftFiles::new(meeting_dir);
+    let draft = files.load().map_err(draft_error)?;
+    clear_neutral_override(meeting_dir)?;
+    view_of_with_participants(repos, people, meeting_dir, &draft, &files)
+}
+
 /// Writes `text` to `path` through a temporary file in the same folder and a rename.
 fn write_atomic(path: &Path, text: &str) -> IpcResult<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1040,6 +1092,7 @@ fn view_of_with_participants(
         draft: draft.into(),
         report_markdown,
         report_edited,
+        neutral_edited: load_neutral_override(meeting_dir)?.is_some(),
         has_new_draft: files.has_new_draft(),
         participants,
         header_people: header.unwrap_or_default(),
@@ -1658,13 +1711,20 @@ pub fn accept_new_with_participants(
 ) -> IpcResult<DraftView> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.accept_new_draft().map_err(draft_error)?;
-    // The new draft replaces the hand-edited report. A file that cannot be removed (locked by
+    // The new draft replaces the hand-edited report and neutral summary. A file that cannot be removed (locked by
     // another program) is said in the view, not hidden: it would still override the new draft.
     let cleared = clear_report_override(meeting_dir);
+    let cleared_neutral = clear_neutral_override(meeting_dir);
     let mut view = view_of_with_participants(repos, people, meeting_dir, &draft, &files)?;
     if let Err(e) = cleared {
         view.report_warning = Some(format!(
             "The edited report could not be reset ({}): it still replaces the new draft. Use Reset to generated report.",
+            e.message
+        ));
+    }
+    if let Err(e) = cleared_neutral {
+        view.report_warning = Some(format!(
+            "The edited neutral summary could not be reset ({}): it still replaces the new one. Use Reset to generated summary.",
             e.message
         ));
     }
@@ -2301,6 +2361,42 @@ pub fn reset_report_markdown(
     let view = state.with_store_ipc(|s| {
         guarded(s, &meeting_id, |_, people| {
             reset_report_markdown_with_participants(&repos, people, &dir)
+        })
+    });
+    after(&app, &meeting_id, view)
+}
+
+#[tauri::command]
+pub fn save_neutral_summary(
+    state: State<'_, AppState>,
+    meeting_id: String,
+    markdown: String,
+) -> IpcResult<DraftView> {
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let repos = state.cycle_repos();
+    // Like `save_report_markdown`: no `draft-changed` for every autosave. The neutral summary
+    // is not part of the automatic local export.
+    state
+        .with_store_ipc(|s| {
+            guarded(s, &meeting_id, |_, people| {
+                save_neutral_summary_with_participants(&repos, people, &dir, &markdown)
+            })
+        })
+        .and_then(|v| with_lock(&state, &meeting_id, v))
+}
+
+/// Drops the hand-edited neutral summary.
+#[tauri::command]
+pub fn reset_neutral_summary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<DraftView> {
+    let dir = meeting_dir(&state, &meeting_id)?;
+    let repos = state.cycle_repos();
+    let view = state.with_store_ipc(|s| {
+        guarded(s, &meeting_id, |_, people| {
+            reset_neutral_summary_with_participants(&repos, people, &dir)
         })
     });
     after(&app, &meeting_id, view)
@@ -4022,6 +4118,60 @@ mod tests {
             .items
             .iter()
             .any(|i| i.item_type == ItemType::Task));
+    }
+
+    #[test]
+    fn a_hand_edited_neutral_summary_is_kept_exported_and_reset() {
+        let (lab, dir) = lab_with_draft();
+        let people = ReportPeople::default();
+        let report = load_view(lab.repos(), &dir).unwrap().report_markdown;
+        let snap = neutral_snapshot(&lab, &dir);
+        let neutral = || {
+            crate::local_export::render_neutral_summary_markdown_from_snapshot(&snap, &dir).unwrap()
+        };
+        let generated = neutral();
+        let mine = "# My summary\n\n@everyone agreed.\n";
+
+        let view =
+            save_neutral_summary_with_participants(lab.repos(), &people, &dir, mine).unwrap();
+        assert!(view.neutral_edited);
+        assert!(!view.report_edited);
+        assert_eq!(view.report_markdown, report);
+        assert_eq!(neutral(), mine);
+        let dest = dir.join("summary.md");
+        crate::local_export::save_neutral_summary_as_from_snapshot(
+            &snap,
+            &dir,
+            &dest.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), mine);
+        assert!(DraftFiles::new(&dir).has_user_edits().unwrap());
+
+        let reset = reset_neutral_summary_with_participants(lab.repos(), &people, &dir).unwrap();
+        assert!(!reset.neutral_edited);
+        assert_eq!(neutral(), generated);
+
+        // Accepting the draft of a re-run replaces the edited summary, like the edited report.
+        save_neutral_summary_with_participants(lab.repos(), &people, &dir, mine).unwrap();
+        let files = DraftFiles::new(&dir);
+        files.save_new(&files.load().unwrap()).unwrap();
+        let accepted = accept_new(lab.repos(), &dir).unwrap();
+        assert!(!accepted.neutral_edited);
+        assert_eq!(neutral(), generated);
+    }
+
+    fn neutral_snapshot(lab: &Lab, dir: &Path) -> crate::local_export::ExportSnapshot {
+        let meeting_id = DraftFiles::new(dir).load().unwrap().meeting_id;
+        let _ = lab.store.create_meeting(&store::Meeting {
+            id: meeting_id.clone(),
+            title: "Sync".into(),
+            started_unix_ms: 1_700_000_000_000,
+            duration_ms: Some(60_000),
+            state: store::MeetingState::Stopped,
+            dir: meeting_id.clone(),
+        });
+        crate::local_export::collect_export_snapshot(&lab.store, &meeting_id).unwrap()
     }
 
     #[test]

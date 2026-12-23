@@ -134,23 +134,71 @@ def test_diarize_hook_maps_stages_and_throttles_to_200ms(monkeypatch):
     hook("segmentation", None, completed=4, total=4)
     assert fractions[-1] == 0.45
 
-    # Embeddings: 0.45..0.90
+    # Speaker counting: 0.45..0.47, one report without batch counts.
     now[0] = 0.35
-    hook("embeddings", None, completed=1, total=2)
-    assert 0.45 < fractions[-1] < 0.90
-    now[0] = 0.40
-    hook("embeddings", None, completed=2, total=2)
-    assert fractions[-1] == 0.90
+    hook("speaker_counting", object())
+    assert fractions[-1] == 0.47
 
-    # Clustering / speaker_counting: 0.90..0.98
-    now[0] = 0.45
-    hook("speaker_counting", None, completed=1, total=2)
-    assert 0.90 <= fractions[-1] <= 0.98
-    now[0] = 0.50
-    hook("clustering", None, completed=2, total=2)
+    # Embeddings: 0.47..0.95
+    now[0] = 0.60
+    hook("embeddings", None, completed=1, total=2)
+    assert 0.47 < fractions[-1] < 0.95
+    now[0] = 0.65
+    hook("embeddings", None, completed=2, total=2)
+    assert fractions[-1] == 0.95
+
+    # Discrete diarization: 0.95..0.98
+    now[0] = 0.70
+    hook("discrete_diarization", object())
     assert fractions[-1] == 0.98
 
     assert all(0.0 < p1 <= p2 < 1.0 for p1, p2 in itertools.pairwise(fractions))
+
+
+def test_diarize_hook_follows_pyannote_step_order_and_times_the_phases(monkeypatch):
+    fractions: list[float] = []
+    metrics: list[tuple[str, float]] = []
+    ended: list[str] = []
+    monkeypatch.setattr(
+        protocol, "progress", lambda _step, fraction, message="": fractions.append(fraction)
+    )
+    monkeypatch.setattr(
+        protocol, "metric", lambda _step, name, value: metrics.append((name, value))
+    )
+
+    now = [100.0]
+    hook = diarize.make_diarize_hook("meet", clock=lambda: now[0], on_phase_end=ended.append)
+
+    # The calls of pyannote 4.0.7, in its order: (time, step, batch counts).
+    calls: list[tuple[float, str, dict[str, int]]] = [
+        (101.0, "segmentation", {"completed": 2, "total": 2}),
+        (110.0, "segmentation", {}),
+        (111.0, "speaker_counting", {}),
+        (112.0, "embeddings", {"completed": 0, "total": 4}),
+        (130.0, "embeddings", {"completed": 2, "total": 4}),
+        (150.0, "embeddings", {"completed": 4, "total": 4}),
+        (151.0, "embeddings", {}),
+        (158.0, "discrete_diarization", {}),
+    ]
+    seen: list[float] = []
+    for at, step_name, counts in calls:
+        now[0] = at
+        hook(step_name, None, **counts)
+        seen.append(fractions[-1])
+
+    # Speaker counting must not jump near the end: the embeddings still move the bar.
+    assert seen[2] == 0.47
+    assert seen[3] == 0.47
+    assert abs(seen[4] - 0.71) < 1e-9
+    assert seen[5] == 0.95
+    assert seen[-1] == 0.98
+    assert metrics == [
+        ("segmentation_s", 10.0),
+        ("speaker_counting_s", 1.0),
+        ("embeddings_s", 40.0),
+        ("clustering_s", 7.0),
+    ]
+    assert ended == ["segmentation", "speaker_counting", "embeddings", "discrete_diarization"]
 
 
 def test_diarize_falls_back_gracefully_when_mock_pipeline_rejects_hook(tmp_path: Path, monkeypatch):
@@ -202,16 +250,22 @@ def test_diarize_falls_back_gracefully_when_mock_pipeline_rejects_hook(tmp_path:
     monkeypatch.setattr(models, "local_path", lambda _key: tmp_path)
 
     fractions: list[float] = []
-    monkeypatch.setattr(
-        protocol,
-        "progress",
-        lambda step, fraction, message="": (
-            fractions.append(fraction) if step == "diarize" else None
-        ),
-    )
+    messages: list[str] = []
+    metrics: list[str] = []
+
+    def record(step: str, fraction: float, message: str = "") -> None:
+        assert step == "diarize"
+        fractions.append(fraction)
+        messages.append(message)
+
+    monkeypatch.setattr(protocol, "progress", record)
+    monkeypatch.setattr(protocol, "metric", lambda _step, name, _value: metrics.append(name))
 
     diarize.run(m)
     assert fractions[0] == 0.05
+    assert messages[:2] == ["loading libraries", "loading model"]
+    # The fake torch has no GPU to read, so there is no VRAM metric.
+    assert metrics == ["imports_s", "model_load_s"]
     _assert_strictly_monotonic_intermediate(fractions)
     out = read_json(m.work_dir / "diarize" / "meet.json")
     assert out["speakers"] == ["SPEAKER_00"]

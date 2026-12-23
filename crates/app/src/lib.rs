@@ -421,6 +421,8 @@ pub fn run() {
             draft_commands::add_status_proposal,
             draft_commands::render_report,
             draft_commands::save_report_markdown,
+            draft_commands::save_neutral_summary,
+            draft_commands::reset_neutral_summary,
             overlay::overlay_image,
             overlay::overlay_ready,
             overlay::overlay_finish,

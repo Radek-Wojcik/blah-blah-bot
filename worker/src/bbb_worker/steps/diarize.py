@@ -16,13 +16,36 @@ from .. import models, protocol
 from ..manifest import SAMPLE_RATE, Manifest, load_track_audio
 from . import speaker_match, write_json
 
+# In the order pyannote 4 reports them. Clustering has no step of its own: it runs between the
+# end of `embeddings` and `discrete_diarization`.
 STEP_RANGES: dict[str, tuple[float, float]] = {
     "segmentation": (0.05, 0.45),
-    "embeddings": (0.45, 0.90),
-    "speaker_counting": (0.90, 0.98),
-    "clustering": (0.90, 0.98),
-    "discrete_diarization": (0.90, 0.98),
+    "speaker_counting": (0.45, 0.47),
+    "embeddings": (0.47, 0.95),
+    "discrete_diarization": (0.95, 0.98),
 }
+
+# The step whose final report ends a phase, and the metric that gets the phase duration.
+PHASE_METRICS = {
+    "segmentation": "segmentation_s",
+    "speaker_counting": "speaker_counting_s",
+    "embeddings": "embeddings_s",
+    "discrete_diarization": "clustering_s",
+}
+
+
+def log_seconds(name: str, seconds: float) -> None:
+    """Send a duration to the application log."""
+    protocol.metric("diarize", name, round(seconds, 2))
+
+
+def log_free_vram(torch: Any, name: str) -> None:
+    """Send the free GPU memory in MiB to the application log, when it can be read."""
+    try:
+        free, _total = torch.cuda.mem_get_info()
+    except Exception:  # noqa: BLE001 - a diagnostic must never fail the step
+        return
+    protocol.metric("diarize", name, free // (1024 * 1024))
 
 
 def step_fraction(
@@ -45,14 +68,20 @@ def make_diarize_hook(
     total_tracks: int = 1,
     throttle_s: float = 0.2,
     clock: Callable[[], float] = time.monotonic,
+    on_phase_end: Callable[[str], None] | None = None,
 ) -> Callable[..., None]:
-    """Build a pyannote progress hook throttled to at most once per `throttle_s` seconds."""
+    """Build a pyannote progress hook throttled to at most once per `throttle_s` seconds.
+
+    It also reports how long each phase took, counted from the previous phase end (the first
+    one from the creation of the hook). `on_phase_end` gets the name of the finished step.
+    """
     total_tracks = max(1, total_tracks)
     track_low = 0.05 + 0.93 * (track_index / total_tracks)
     track_span = 0.93 / total_tracks
     last_emit = -throttle_s - 1.0
     last_step: str | None = None
     last_frac = track_low
+    phase_start = clock()
 
     def hook(
         step_name: str,
@@ -62,7 +91,7 @@ def make_diarize_hook(
         completed: int | None = None,
         **_kwargs: Any,
     ) -> None:
-        nonlocal last_emit, last_step, last_frac
+        nonlocal last_emit, last_step, last_frac, phase_start
         _ = file
         raw = step_fraction(step_name, completed=completed, total=total)
         if raw is None:
@@ -71,6 +100,12 @@ def make_diarize_hook(
         normalized = (raw - 0.05) / 0.93
         frac = min(0.98, max(last_frac, track_low + track_span * normalized))
         now = clock()
+        # pyannote reports the end of a step once, without batch counts.
+        if completed is None and total is None:
+            log_seconds(PHASE_METRICS[step_name], now - phase_start)
+            phase_start = now
+            if on_phase_end is not None:
+                on_phase_end(step_name)
         is_new_step = step_name != last_step
         is_step_done = completed is not None and total is not None and completed >= total
         if not is_new_step and not is_step_done and (now - last_emit) < throttle_s:
@@ -110,13 +145,20 @@ def run(manifest: Manifest) -> None:
 
     # Heavy imports only when there is something to diarize: they cost seconds (or much more
     # on a cold start) and are pointless for an empty stage.
+    protocol.progress("diarize", 0.05, "loading libraries")
+    started = time.monotonic()
     import torch
     from pyannote.audio import Pipeline
 
+    log_seconds("imports_s", time.monotonic() - started)
+
     protocol.progress("diarize", 0.05, "loading model")
+    log_free_vram(torch, "free_vram_before_load_mb")
+    started = time.monotonic()
     path = models.local_path("diarization")
     pipeline = Pipeline.from_pretrained(str(path))
     pipeline.to(torch.device("cuda"))
+    log_seconds("model_load_s", time.monotonic() - started)
     # BBB_DIARIZE_SEG_BATCH and BBB_DIARIZE_EMB_BATCH (default unset = the model's own
     # settings): batch sizes of the segmentation and the speaker embedding passes. Larger
     # batches are faster and use more GPU memory; the result does not change.
@@ -130,6 +172,10 @@ def run(manifest: Manifest) -> None:
 
     max_speakers = manifest.options.get("max_speakers")
     bounds: dict[str, Any] = {"max_speakers": max_speakers} if max_speakers else {}
+
+    def log_vram_after(step_name: str) -> None:
+        if step_name == "embeddings":
+            log_free_vram(torch, "free_vram_after_embeddings_mb")
 
     total_tracks = len(tracks)
     for index, track in enumerate(tracks):
@@ -146,7 +192,7 @@ def run(manifest: Manifest) -> None:
         labels: list[str] = []
         if len(audio) / SAMPLE_RATE >= 1.0:
             waveform = torch.from_numpy(audio)[None, :]
-            hook = make_diarize_hook(track.name, index, total_tracks)
+            hook = make_diarize_hook(track.name, index, total_tracks, on_phase_end=log_vram_after)
             audio_input = {"waveform": waveform, "sample_rate": SAMPLE_RATE}
             try:
                 out = pipeline(audio_input, hook=hook, **bounds)
