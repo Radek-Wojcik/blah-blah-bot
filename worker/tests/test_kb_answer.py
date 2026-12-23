@@ -478,3 +478,30 @@ def test_the_managed_backend_is_the_report_model(tmp_path, events, monkeypatch):
         assert ask(tmp_path, {"kind": "managed", "model_path": str(model)}) == 0
     assert seen["model"] == model
     assert engine.MAX_TOKENS == server.requests[0]["max_tokens"]
+
+
+def test_a_request_to_the_local_model_does_not_go_through_a_proxy(monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setattr(urllib.request, "_opener", None)
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        assert llama.chat(f"http://127.0.0.1:{server.server_address[1]}", {}, 5) == {}
+    finally:
+        thread.join(5)
+        server.server_close()
