@@ -79,9 +79,25 @@ impl Knowledge {
         brief::save(&dir, text)
     }
 
+    /// Two projects (of two repositories) whose ids differ only in case must not share a
+    /// folder, which Windows would do: the one that comes second gets a folder of its own.
     pub fn project_dir(&self, cycle_id: &str) -> Result<PathBuf, SourceError> {
-        paths::project_dir(&self.root, cycle_id)
-            .ok_or(SourceError::Invalid("this is not a project"))
+        let dir = paths::project_dir(&self.root, cycle_id)
+            .ok_or(SourceError::Invalid("this is not a project"))?;
+        let apart = paths::case_variant_dir(&self.root, cycle_id);
+        if fs::symlink_metadata(&apart).is_ok() {
+            return Ok(apart);
+        }
+        let taken = match fs::read_dir(&self.root) {
+            Ok(entries) => entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n != cycle_id && n.eq_ignore_ascii_case(cycle_id))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(if taken { apart } else { dir })
     }
 
     pub fn project(&self, cycle_id: &str) -> Arc<Project> {
@@ -238,6 +254,32 @@ mod tests {
         assert!(fs::symlink_metadata(kb.root().join("linked")).is_err());
         assert!(kb.root().join("b").join(paths::INDEX_FILE).is_file());
         assert!(originals.join("report.txt").is_file());
+    }
+
+    #[test]
+    fn ids_that_differ_only_in_case_keep_their_own_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        kb.save_corrections("Nomad", "first").unwrap();
+        // Nothing of the second is there yet, so deleting it removes nothing.
+        kb.delete("nomad").unwrap();
+        let first = kb.project_dir("Nomad").unwrap();
+        assert_eq!(brief::corrections(&first).unwrap(), "first");
+
+        kb.save_corrections("nomad", "second").unwrap();
+        kb.save_corrections("NOMAD", "third").unwrap();
+        let read = |id| brief::corrections(&kb.project_dir(id).unwrap()).unwrap();
+        assert_eq!(
+            ["Nomad", "nomad", "NOMAD"].map(read),
+            ["first", "second", "third"]
+        );
+        kb.delete("Nomad").unwrap();
+        assert_eq!(
+            ["Nomad", "nomad", "NOMAD"].map(read),
+            ["", "second", "third"]
+        );
+        kb.delete("nomad").unwrap();
+        assert_eq!(read("NOMAD"), "third");
     }
 
     #[test]

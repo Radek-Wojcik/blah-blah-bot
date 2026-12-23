@@ -4,12 +4,14 @@
 //! scan touches and that survives a rebuild of the index:
 //! `{ "version": 1, "corrections": "<plain text>" }`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::meetings::{Export, Meeting};
 use crate::paths;
 use crate::sources::SourceError;
 
@@ -32,6 +34,71 @@ pub fn generated(dir: &Path) -> Result<Option<String>, SourceError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// A mark of every text of each meeting, by meeting id.
+pub type MeetingMarks = BTreeMap<String, BTreeSet<u64>>;
+
+// FNV-1a: the marks are kept on disk, so they must not change with the compiler.
+fn mark(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn texts(meeting: &Meeting) -> impl Iterator<Item = &str> {
+    let items = meeting
+        .items
+        .iter()
+        .flat_map(|i| std::iter::once(&i.text).chain(&i.details));
+    std::iter::once(&meeting.summary)
+        .chain(items)
+        .chain(meeting.corrections.iter().map(|c| &c.text))
+        .chain(meeting.transcript.iter().map(|s| &s.text))
+        .map(String::as_str)
+}
+
+/// The marks of the meetings `ids` as `export` has them; one it lacks is left out.
+pub fn marks(ids: &[String], export: &Export) -> MeetingMarks {
+    export
+        .meetings
+        .iter()
+        .filter(|m| ids.contains(&m.id))
+        .map(|m| (m.id.clone(), texts(m).map(mark).collect()))
+        .collect()
+}
+
+/// Records what the summary just written holds of the meetings; nothing without a summary.
+pub fn save_marks(dir: &Path, marks: &MeetingMarks) -> Result<(), SourceError> {
+    if !dir.join(paths::BRIEF_FILE).is_file() {
+        return Ok(());
+    }
+    let json = serde_json::to_vec(marks).map_err(|_| SourceError::Corrupt)?;
+    let target = dir.join(paths::BRIEF_MEETINGS_FILE);
+    let temporary = target.with_extension("tmp");
+    fs::write(&temporary, json)?;
+    fs::rename(&temporary, &target)?;
+    Ok(())
+}
+
+/// What the summary was made from; `None` without a record.
+pub fn recorded(dir: &Path) -> Result<Option<MeetingMarks>, SourceError> {
+    let text = match fs::read(dir.join(paths::BRIEF_MEETINGS_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    serde_json::from_slice(&text)
+        .map(Some)
+        .map_err(|_| SourceError::Corrupt)
+}
+
+/// Whether a meeting, or a text of one, that the summary was made from is gone. What has been
+/// added to a meeting does not count.
+pub fn stale(before: &MeetingMarks, now: &MeetingMarks) -> bool {
+    before
+        .iter()
+        .any(|(id, held)| !now.get(id).is_some_and(|marks| held.is_subset(marks)))
 }
 
 /// The corrections; empty without a file.
@@ -73,6 +140,50 @@ pub(crate) fn save(dir: &Path, text: &str) -> Result<(), SourceError> {
 mod tests {
     use super::*;
     use crate::state::Knowledge;
+
+    #[test]
+    fn a_summary_is_stale_once_text_of_a_meeting_is_gone() {
+        use crate::meetings::Segment;
+
+        let segment = |text: &str| Segment {
+            speaker: "Ann".into(),
+            start_ms: 0,
+            text: text.into(),
+        };
+        let meeting = |id: &str, texts: &[&str]| Meeting {
+            id: id.into(),
+            title: "t".into(),
+            date: "2026-12-01".into(),
+            summary: "s".into(),
+            items: Vec::new(),
+            corrections: Vec::new(),
+            transcript: texts.iter().map(|t| segment(t)).collect(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ids = ["a".to_string(), "b".to_string()];
+        let both = Export::new(vec![meeting("a", &["one", "two"]), meeting("b", &["x"])]);
+        let check = |export: &Export| {
+            let before = recorded(dir.path()).unwrap().unwrap_or_default();
+            stale(&before, &marks(&ids, export))
+        };
+
+        save_marks(dir.path(), &marks(&ids, &both)).unwrap();
+        assert!(!check(&both), "nothing is recorded without a summary");
+        fs::write(dir.path().join(paths::BRIEF_FILE), "Goal").unwrap();
+        save_marks(dir.path(), &marks(&ids, &both)).unwrap();
+        assert!(!check(&both));
+
+        let added = Export::new(vec![
+            meeting("a", &["one", "two", "three"]),
+            meeting("b", &["x"]),
+            meeting("c", &["y"]),
+        ]);
+        assert!(!check(&added));
+        let excluded = Export::new(vec![meeting("a", &["one"]), meeting("b", &["x"])]);
+        assert!(check(&excluded));
+        let deleted = Export::new(vec![meeting("a", &["one", "two"])]);
+        assert!(check(&deleted));
+    }
 
     #[test]
     fn corrections_are_kept_in_their_own_versioned_file() {

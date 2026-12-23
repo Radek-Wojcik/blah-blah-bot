@@ -362,6 +362,18 @@ def test_passages_come_first_then_the_checked_answer(tmp_path, events):
     assert "8888" not in sent and "8888" not in json.dumps(events())
 
 
+def test_passages_only_starts_no_model(tmp_path, events, monkeypatch):
+    make_index(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("no model while the card is taken")
+
+    monkeypatch.setattr(llm_client, "open_backend", fail)
+    assert ask(tmp_path, {"kind": "managed"}, passages_only=True) == 0
+    found, done = events()
+    assert [found["kind"], done["event"]] == ["passages", "done"]
+
+
 def test_an_allowed_meeting_is_used(tmp_path, events):
     make_index(tmp_path)
     with FakeLlm(lambda body, n: GOOD) as server:

@@ -46,13 +46,7 @@ pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>
     refresh(
         knowledge,
         cycle_id,
-        || {
-            let root = state.recordings_root()?;
-            let rows = state.with_store(|s| read_rows(s, &root, cycle_id))?;
-            Ok(Export::new(
-                rows.into_iter().filter_map(Row::load).collect(),
-            ))
-        },
+        || export(state, cycle_id),
         |request, cancel| {
             worker::run_kb(
                 None,
@@ -65,6 +59,15 @@ pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>
             )
         },
     )
+}
+
+/// The approved meetings of the project as they are now.
+pub(crate) fn export(state: &AppState, cycle_id: &str) -> IpcResult<Export> {
+    let root = state.recordings_root()?;
+    let rows = state.with_store(|s| read_rows(s, &root, cycle_id))?;
+    Ok(Export::new(
+        rows.into_iter().filter_map(Row::load).collect(),
+    ))
 }
 
 /// Reads the meetings and hands them to the indexer; returns their ids. Nothing is created

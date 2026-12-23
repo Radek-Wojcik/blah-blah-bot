@@ -42,7 +42,7 @@ def test_secrets_win_over_extensions_and_tool_folders_are_left_out(tmp_path):
         ".ssh/",
     }
     assert skipped["photo.jpg"] == "unsupported"
-    assert skipped[".git/"] == skipped["node_modules/"] == skipped["~$draft.docx"] == "excluded"
+    assert skipped[".git/"] == skipped["node_modules/"] == skipped["~$draft.docx"] == "ignored"
 
 
 def test_a_secret_selected_as_a_single_file_stays_unread(tmp_path):
@@ -78,11 +78,11 @@ def test_an_unreachable_source_is_not_an_empty_one(tmp_path):
 
 def test_refused_roots(tmp_path):
     _make(tmp_path, "data/a.txt")
-    refused = ([], {".": "excluded"})
+    refused = ([], {".": "ignored"})
     assert _walk(_source(tmp_path / "data"), forbidden=[tmp_path]) == refused
     assert _walk(_source(tmp_path.anchor)) == refused
     found, skipped = _walk(_source(tmp_path), forbidden=[tmp_path / "data"])
-    assert (found, skipped) == ([], {"data/": "excluded"})
+    assert (found, skipped) == ([], {"data/": "ignored"})
 
 
 @pytest.mark.skipif(os.name != "nt", reason="junctions and cloud attributes are Windows")
@@ -150,6 +150,6 @@ def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tm
         "cmake-build-debug/",
         ".vs/",
     }
-    assert set(left.values()) == {"excluded"}
+    assert set(left.values()) == {"ignored"}
     # A folder that the owner selects is read, whatever its name.
     assert _walk(_source(tmp_path / "dist"))[0] == ["bundle.js"]

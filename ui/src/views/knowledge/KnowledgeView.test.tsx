@@ -174,6 +174,19 @@ describe("the knowledge screen", () => {
     expect(text()).toContain("Download cancelled.");
   });
 
+  it("says why an outdated summary is not shown, and who left a file out", async () => {
+    const backend = mockBackend();
+    backend.knowledgeBrief = async () => ({ generated: null, stale: true, corrections: "" });
+    backend.knowledgeSkippedFiles = async () => [
+      { sourceId: "s1", file: "node_modules/", reason: "ignored" },
+    ];
+    await open(backend);
+    expect(text()).toContain("The summary is out of date");
+    expect(text()).not.toContain("No summary yet");
+    expect(text()).toContain("skipped automatically");
+    expect(text()).not.toContain("excluded by you");
+  });
+
   it("saves the corrections of the summary", async () => {
     const backend = mockBackend();
     const save = vi.spyOn(backend, "knowledgeSaveBrief");
