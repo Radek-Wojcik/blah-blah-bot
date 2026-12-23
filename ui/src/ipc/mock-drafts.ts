@@ -253,24 +253,28 @@ export function createMockDrafts(
       return render(h.draft, variant).text;
     },
     saveReportMarkdown: async (id, markdown) => {
+      editable(id);
       const h = held(id);
       h.reportOverride = markdown;
-      emit(id);
+      // Like the application: an autosave is not announced with `draft-changed`.
       return view(id);
     },
     resetReportMarkdown: async (id) => {
+      editable(id);
       const h = held(id);
       h.reportOverride = null;
       emit(id);
       return view(id);
     },
     saveNeutralSummary: async (id, markdown) => {
+      editable(id);
       const h = held(id);
       h.neutralOverride = markdown;
-      emit(id);
+      // Like the application: an autosave is not announced with `draft-changed`.
       return view(id);
     },
     resetNeutralSummary: async (id) => {
+      editable(id);
       const h = held(id);
       h.neutralOverride = null;
       emit(id);

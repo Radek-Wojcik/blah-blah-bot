@@ -45,6 +45,7 @@ SKIP_REASONS = (
     "corrupt",
     "encrypted",
     "excluded",
+    "ignored",
     "link",
     "memory",
     "secret",
@@ -85,6 +86,8 @@ class Request(TypedDict, total=False):
     kb_dir: str
     sources: list[Source]
     question: str
+    # Ask: only find the passages, while something else has the graphics card.
+    passages_only: bool
     llm: LlmOptions
     # Meetings whose passages an answer may use; a deleted or excluded one is absent.
     allowed_meetings: list[str]

@@ -13,8 +13,8 @@ use crate::publish_secrets::{
     NotionSchemaDto, PublishingSecretsDto, WebhookCheckDto,
 };
 use crate::publishing::{
-    ConfirmDto, CorrectionsDto, CycleTasksDto, MeetingUpdateDto, OutboxStateDto, PlanDto,
-    PublishCorrectionsDto, PublishResultDto, ReportUpdateDto,
+    ApproveResultDto, ConfirmDto, CorrectionsDto, CycleTasksDto, MeetingUpdateDto, OutboxStateDto,
+    PlanDto, PublishCorrectionsDto, PublishResultDto, ReportUpdateDto,
 };
 use crate::secrets::Credentials;
 use crate::state::AppState;
@@ -339,6 +339,21 @@ pub async fn publish_meeting(
 ) -> IpcResult<PublishResultDto> {
     let publishing = state.publishing().clone();
     tauri::async_runtime::spawn_blocking(move || publishing.publish(&meeting_id, &targets))
+        .await
+        .map_err(join_error)?
+}
+
+/// Approves a meeting of a project that publishes nowhere. Nothing is sent.
+#[tauri::command]
+pub async fn approve_meeting(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<ApproveResultDto> {
+    // Only the copy to the local folder needs this: the approval does not depend on it.
+    let protected = crate::knowledge_commands::protected(&app, &state);
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.approve(&meeting_id, protected))
         .await
         .map_err(join_error)?
 }

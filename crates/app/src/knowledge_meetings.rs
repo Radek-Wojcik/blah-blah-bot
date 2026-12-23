@@ -3,7 +3,8 @@
 //! The list of meetings comes from the database, never from the recordings folder: deleting a
 //! meeting removes its rows but not its folder. A meeting is approved once the user (or the
 //! automatic rule of the project) has sent it to a target; an operation that was only
-//! cancelled does not count.
+//! cancelled does not count. In a project that publishes nowhere the user approves it instead
+//! (`publishers::flow::approve_locally`).
 //!
 //! The report is taken from the snapshot that was approved (`work/publish/<n>/meeting.json`),
 //! never from the draft, which stays editable while nothing has been sent. A transcript written
@@ -40,19 +41,21 @@ static REFRESHING: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::
 /// Refreshes the meeting export of a project before a scan or a question and returns the ids
 /// of the meetings an answer may use. The ids are read from the database on every call, so a
 /// deleted meeting is out of the answers at once, also before the index is rewritten.
-pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>> {
+/// The indexing stops when `cancel` is set, or `blocked` names a reason (which also sets it).
+pub(crate) fn prepare(
+    state: &AppState,
+    cycle_id: &str,
+    cancel: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send,
+) -> IpcResult<Vec<String>> {
     let cfg = state.processing().worker_config();
     let knowledge = state.knowledge();
     refresh(
         knowledge,
         cycle_id,
-        || {
-            let root = state.recordings_root()?;
-            let rows = state.with_store(|s| read_rows(s, &root, cycle_id))?;
-            Ok(Export::new(
-                rows.into_iter().filter_map(Row::load).collect(),
-            ))
-        },
+        || export(state, cycle_id),
+        cancel,
+        blocked,
         |request, cancel| {
             worker::run_kb(
                 None,
@@ -67,17 +70,31 @@ pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>
     )
 }
 
+/// The approved meetings of the project as they are now.
+pub(crate) fn export(state: &AppState, cycle_id: &str) -> IpcResult<Export> {
+    let root = state.recordings_root()?;
+    let rows = state.with_store(|s| read_rows(s, &root, cycle_id))?;
+    Ok(Export::new(
+        rows.into_iter().filter_map(Row::load).collect(),
+    ))
+}
+
 /// Reads the meetings and hands them to the indexer; returns their ids. Nothing is created
 /// for a project that has neither an approved meeting nor an index.
 fn refresh(
     knowledge: &Knowledge,
     cycle_id: &str,
     read: impl FnOnce() -> IpcResult<Export>,
+    cancel: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send,
     run: impl FnOnce(&Value, &AtomicBool) -> Result<bool, queue::RunError>,
 ) -> IpcResult<Vec<String>> {
     let dir = knowledge
         .project_dir(cycle_id)
         .map_err(|e| IpcError::new("invalid", e.to_string()))?;
+    let project = knowledge.project(cycle_id);
+    // Taken before any wait: a deletion during the wait must not be undone.
+    let ticket = project.ticket();
     let one = REFRESHING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -85,8 +102,9 @@ fn refresh(
         .or_default()
         .clone();
     let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
-    let project = knowledge.project(cycle_id);
-    let _read = project.read();
+    let _read = project
+        .read_unless_removed(ticket)
+        .ok_or_else(|| IpcError::new(Block::Removal.code(), "the knowledge base was deleted"))?;
     let export = read()?;
     if export.meetings.is_empty() && !dir.join(paths::INDEX_FILE).is_file() {
         return Ok(Vec::new());
@@ -99,12 +117,18 @@ fn refresh(
         )
     })?;
     let request = json!({ "kb_dir": dir, "meetings_path": file.path() });
-    let cancel = AtomicBool::new(false);
+    let shared = &project;
     let (result, block) = watched(
-        &cancel,
-        || project.removing().then_some(Block::Removal),
+        cancel,
+        // Moved in: `blocked` only has to be `Send`.
+        move || {
+            shared
+                .removing()
+                .then_some(Block::Removal)
+                .or_else(&blocked)
+        },
         WATCH_EVERY,
-        || run(&request, &cancel),
+        || run(&request, cancel),
     );
     let code = match result {
         Ok(true) => return Ok(export.ids()),
@@ -123,6 +147,8 @@ struct Row {
     folder: PathBuf,
     /// The snapshot that was approved.
     snapshot: PathBuf,
+    /// The snapshot that holds the approved transcript: an update freezes the report alone.
+    transcript_snapshot: PathBuf,
     voices: Vec<store::VoiceRow>,
     participants: Vec<store::ParticipantInfo>,
     /// Ids of the items that are done.
@@ -140,12 +166,15 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
     let mut rows = Vec::new();
     for meeting in store.list_meetings_by_cycle(cycle_id)? {
         let ops = store.list_ops(Some(&meeting.id))?;
-        if ops.iter().all(|op| op.state == OpState::Cancelled) {
-            continue;
-        }
         let Some(publication) = store.get_publication(&meeting.id)? else {
             continue;
         };
+        if ops.iter().all(|op| op.state == OpState::Cancelled)
+            && !publishers::flow::is_local_approval(&publication, &ops)
+        {
+            continue;
+        }
+        let transcript_snapshot = root.join(&publication.snapshot_dir);
         // A later update of the published report replaces what was approved first.
         let snapshot =
             publishers::update::baseline_snapshot(&ops).unwrap_or(publication.snapshot_dir);
@@ -169,6 +198,7 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
         rows.push(Row {
             folder: root.join(&meeting.dir),
             snapshot: root.join(snapshot),
+            transcript_snapshot,
             voices: store.list_meeting_voices(&meeting.id)?,
             participants: store.list_participants()?,
             done,
@@ -192,8 +222,11 @@ impl Row {
     fn read_files(&self) -> Option<Meeting> {
         let approved = self.snapshot.join("meeting.json");
         let draft = Draft::from_json_str(&std::fs::read_to_string(&approved).ok()?).ok()?;
-        let reprocessed = modified(&self.folder.join("work/transcript.json"))
-            .is_some_and(|written| modified(&approved).is_none_or(|at| written > at));
+        let reprocessed =
+            modified(&self.folder.join("work/transcript.json")).is_some_and(|written| {
+                modified(&self.transcript_snapshot.join("meeting.json"))
+                    .is_none_or(|at| written > at)
+            });
         let view = if reprocessed {
             Err(TranscriptError::NotReady)
         } else {
@@ -487,6 +520,80 @@ mod tests {
     }
 
     #[test]
+    fn the_indexing_sees_the_stop_of_its_caller_and_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = Knowledge::new(dir.path());
+        for (stopped, block) in [(true, None), (false, Some(Block::Recording))] {
+            let cancel = AtomicBool::new(stopped);
+            let error = refresh(
+                &knowledge,
+                "NOMAD",
+                || Ok(export_of_one()),
+                &cancel,
+                || block,
+                |_, cancel| {
+                    let started = std::time::Instant::now();
+                    while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        assert!(started.elapsed() < Duration::from_secs(10), "not stopped");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(false)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code, block.map_or("internal", Block::code));
+        }
+    }
+
+    #[test]
+    fn a_meeting_approved_without_publishing_is_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        add_meeting(&store, &root, "m1", false);
+        approve(&store, "m1", "1");
+        // A publication row alone (nothing sent, no approval time) is not an approval.
+        assert!(collect(&store, &root).meetings.is_empty());
+
+        let mut row = store.get_publication("m1").unwrap().unwrap();
+        row.published_unix_ms = Some(5);
+        store.put_publication(&row).unwrap();
+        assert_eq!(collect(&store, &root).ids(), ["m1"]);
+    }
+
+    #[test]
+    fn a_later_report_update_does_not_approve_a_new_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        let work = add_meeting(&store, &root, "m1", true);
+        // Processed again, then an update that froze the report alone.
+        written_at(&work.join("transcript.json"), 3000);
+        fs::create_dir_all(work.join("publish/2")).unwrap();
+        fs::write(work.join("publish/2/meeting.json"), DRAFT).unwrap();
+        written_at(&work.join("publish/2/meeting.json"), 4000);
+        store
+            .enqueue_op(
+                &NewOp {
+                    meeting_id: "m1".into(),
+                    target: OutboxTarget::Discord,
+                    kind: OutboxKind::PostDiscord,
+                    op_key: "discord-update:1".into(),
+                    payload: json!({ "snapshot": "m1/work/publish/2" }).to_string(),
+                    after_op_key: None,
+                },
+                5,
+            )
+            .unwrap();
+        let ops = store.list_ops(Some("m1")).unwrap();
+        assert_eq!(
+            publishers::update::baseline_snapshot(&ops).as_deref(),
+            Some("m1/work/publish/2")
+        );
+        assert!(collect(&store, &root).meetings[0].transcript.is_empty());
+    }
+
+    #[test]
     fn a_second_refresh_reads_only_after_the_first_has_indexed() {
         let dir = tempfile::tempdir().unwrap();
         let knowledge = Knowledge::new(dir.path());
@@ -499,6 +606,8 @@ mod tests {
                     &knowledge,
                     "LOCKED",
                     || Ok(export_of_one()),
+                    &AtomicBool::new(false),
+                    || None,
                     |_, _| {
                         started.send(()).unwrap();
                         std::thread::sleep(Duration::from_millis(200));
@@ -516,6 +625,8 @@ mod tests {
                     step("second read");
                     Ok(export_of_one())
                 },
+                &AtomicBool::new(false),
+                || None,
                 |_, _| Ok(true),
             )
             .unwrap();
@@ -546,6 +657,8 @@ mod tests {
                 &knowledge,
                 "NOMAD",
                 || Ok(export_of_one()),
+                &AtomicBool::new(false),
+                || None,
                 |request, _| {
                     seen = PathBuf::from(request["meetings_path"].as_str().unwrap());
                     assert!(seen.is_file());
@@ -570,6 +683,8 @@ mod tests {
             &knowledge,
             "NOMAD",
             || Ok(Export::new(Vec::new())),
+            &AtomicBool::new(false),
+            || None,
             |_, _| panic!("nothing to index"),
         )
         .unwrap();

@@ -33,7 +33,9 @@ export function BriefSection({
         <h3 className="sub-head tight">Summary</h3>
         {brief.generated === null ? (
           <p className="section-hint">
-            No summary yet. It is written from your files during a scan.
+            {brief.stale
+              ? "The summary is out of date: a meeting it was written from has been deleted or changed. Scan again to write a new one."
+              : "No summary yet. It is written from your files during a scan."}
           </p>
         ) : (
           <p className="knowledge-brief">{brief.generated}</p>

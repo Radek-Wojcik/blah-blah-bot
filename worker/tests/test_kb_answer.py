@@ -10,7 +10,7 @@ import pytest
 
 from bbb_worker import cli, llama, llm_client, protocol, schema
 from bbb_worker.answer import engine, prompt, verify
-from bbb_worker.kb import db, embed
+from bbb_worker.kb import db, embed, shared
 
 from .kb_index_support import add, open_index
 from .llm_support import FakeLlm, RawBody
@@ -362,6 +362,18 @@ def test_passages_come_first_then_the_checked_answer(tmp_path, events):
     assert "8888" not in sent and "8888" not in json.dumps(events())
 
 
+def test_passages_only_starts_no_model(tmp_path, events, monkeypatch):
+    make_index(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("no model while the card is taken")
+
+    monkeypatch.setattr(llm_client, "open_backend", fail)
+    assert ask(tmp_path, {"kind": "managed"}, passages_only=True) == 0
+    found, done = events()
+    assert [found["kind"], done["event"]] == ["passages", "done"]
+
+
 def test_an_allowed_meeting_is_used(tmp_path, events):
     make_index(tmp_path)
     with FakeLlm(lambda body, n: GOOD) as server:
@@ -505,3 +517,41 @@ def test_a_request_to_the_local_model_does_not_go_through_a_proxy(monkeypatch):
     finally:
         thread.join(5)
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("source_id", "exclude", "shown"),
+    [("s1", [], True), ("other", [], False), ("s1", ["plan.md"], False)],
+)
+def test_a_removed_or_excluded_document_is_not_quoted_before_the_next_scan(
+    tmp_path, events, source_id, exclude, shown
+):
+    make_index(tmp_path)
+    conn = db.open_reader(tmp_path / "kb")
+    indexed = conn.execute("SELECT source_id FROM files WHERE path = 'plan.md'").fetchone()[0]
+    conn.close()
+    source = {
+        "id": indexed if source_id == "s1" else source_id,
+        "path": str(tmp_path),
+        "kind": "folder",
+        "index_only": True,
+        "exclude": exclude,
+    }
+    assert ask(tmp_path, {"kind": "managed"}, passages_only=True, sources=[source]) == 0
+    found = events()[0]["data"]["passages"]
+    assert [p["file"] for p in found] == (["plan.md"] if shown else [])
+
+
+def test_long_numbers_that_differ_at_the_end_are_not_the_same():
+    known = "1234567890123456789012345678901"
+    answer = decide(
+        reply("The serial is known.", (f"The serial is {known[:-1]}2.", 1)),
+        [passage(f"Serial {known}.")],
+    )
+    assert answer["mark"] != "project"
+    assert answer["facts"] == []
+
+
+@pytest.mark.parametrize("token", ["<0x0A>", "[AVAILABLE_TOOLS]", "[/TOOL_RESULTS]", "[THINK]"])
+def test_rarer_control_tokens_are_split(token):
+    assert token not in shared.fence_safe(f"a {token} b")

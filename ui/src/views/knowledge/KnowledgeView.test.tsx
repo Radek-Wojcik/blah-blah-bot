@@ -5,6 +5,7 @@ import { BackendProvider } from "../../backend-context";
 import type { Backend } from "../../ipc/backend";
 import { createMockBackend } from "../../ipc/mock";
 import { createMockKnowledge, type KnowledgeScenario } from "../../ipc/mock-knowledge";
+import type { KnowledgeModelStatus } from "../../ipc/types";
 import { KnowledgeView } from "./KnowledgeView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -174,6 +175,19 @@ describe("the knowledge screen", () => {
     expect(text()).toContain("Download cancelled.");
   });
 
+  it("says why an outdated summary is not shown, and who left a file out", async () => {
+    const backend = mockBackend();
+    backend.knowledgeBrief = async () => ({ generated: null, stale: true, corrections: "" });
+    backend.knowledgeSkippedFiles = async () => [
+      { sourceId: "s1", file: "node_modules/", reason: "ignored" },
+    ];
+    await open(backend);
+    expect(text()).toContain("The summary is out of date");
+    expect(text()).not.toContain("No summary yet");
+    expect(text()).toContain("skipped automatically");
+    expect(text()).not.toContain("excluded by you");
+  });
+
   it("saves the corrections of the summary", async () => {
     const backend = mockBackend();
     const save = vi.spyOn(backend, "knowledgeSaveBrief");
@@ -264,5 +278,118 @@ describe("the knowledge screen", () => {
     );
     await advance();
     expect(text()).toContain("The summary was not updated. The knowledge base is busy.");
+  });
+
+  /** A screen whose scan events the test sends itself. */
+  function withProgress() {
+    const backend = mockBackend();
+    const listeners: Parameters<Backend["onKnowledgeProgress"]>[0][] = [];
+    backend.onKnowledgeProgress = async (cb) => {
+      listeners.push(cb);
+      return () => {};
+    };
+    const send = async (event: Parameters<(typeof listeners)[0]>[0]) => {
+      await act(async () => listeners.at(-1)!(event));
+      await advance();
+    };
+    return { backend, send };
+  }
+
+  const cancelled = { cycleId: "NOMAD", state: "cancelled", scan: null } as const;
+
+  it("stays usable when the skipped files cannot be read", async () => {
+    const backend = mockBackend();
+    backend.knowledgeSkippedFiles = async () => {
+      throw { code: "index_busy", message: "busy" };
+    };
+    await open(backend);
+    await click("Scan again");
+    expect(findButton("Cancel scan")).toBeDefined();
+  });
+
+  it("asks for the model only when a download starts and ends, and keeps the newest answer", async () => {
+    const backend = mockBackend("no-model");
+    const status = vi.spyOn(backend, "knowledgeModelStatus");
+    const listeners: Parameters<Backend["onKnowledgeModelProgress"]>[0][] = [];
+    backend.onKnowledgeModelProgress = async (cb) => {
+      listeners.push(cb);
+      return () => {};
+    };
+    await open(backend);
+    status.mockClear();
+    let answerFirst: (status: KnowledgeModelStatus) => void = () => {};
+    status.mockImplementationOnce(() => new Promise((resolve) => (answerFirst = resolve)));
+    status.mockResolvedValue({ status: "ready", downloading: false, sizeMb: 348 });
+    for (const fraction of [0, 0.2, 0.4, 0.6]) {
+      await act(async () => listeners[0]({ state: "running", fraction, message: "" }));
+    }
+    expect(status).toHaveBeenCalledTimes(1);
+    await act(async () => listeners[0]({ state: "done", fraction: 1, message: "" }));
+    await act(async () => answerFirst({ status: "missing", downloading: true, sizeMb: 348 }));
+    await advance();
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(text()).toContain("Search works by words and by meaning");
+  });
+
+  it("keeps the start button when a scan is refused", async () => {
+    const backend = mockBackend("empty");
+    backend.knowledgeStartScan = async () => {
+      throw { code: "gpu_busy", message: "wait for the recording" };
+    };
+    await open(backend);
+    await click("Add folder…");
+    await click("Preview scan");
+    await click("Start scan");
+    expect(text()).toContain("wait for the recording");
+    expect(findButton("Start scan")).toBeDefined();
+  });
+
+  it("keeps the typed exclusions when they are refused", async () => {
+    const backend = mockBackend();
+    backend.knowledgeUpdateSource = async () => {
+      throw { code: "invalid", message: "not inside the folder" };
+    };
+    await open(backend);
+    const input = () => host.querySelector<HTMLInputElement>("li input:not([type])")!;
+    await type(input(), "../tmp");
+    await act(async () => input().closest("form")!.requestSubmit());
+    await advance();
+    expect(text()).toContain("not inside the folder");
+    expect(input().value).toBe("../tmp");
+  });
+
+  it("says why a scan was stopped, also for a code it does not know", async () => {
+    const { backend, send } = withProgress();
+    await open(backend);
+    await send({ ...cancelled, error: "gpu_busy" });
+    expect(text()).toContain("Scan cancelled. You can resume it. The graphics card is busy");
+    await send({ ...cancelled, error: "not_implemented" as "internal" });
+    expect(text()).toContain("Something went wrong inside the app.");
+    expect(text()).not.toContain("undefined");
+  });
+
+  it("ignores the end of a scan that arrives after its knowledge base was deleted", async () => {
+    const { backend, send } = withProgress();
+    await open(backend);
+    await click("Delete knowledge base");
+    await click("Confirm delete");
+    await send({ ...cancelled, error: null });
+    expect(text()).not.toContain("Scan cancelled");
+  });
+
+  it("offers deletion of a damaged knowledge base and of one with only corrections", async () => {
+    const backend = mockBackend();
+    backend.knowledgeOverview = async () => {
+      throw { code: "internal", message: "a file of the knowledge base is damaged" };
+    };
+    await open(backend);
+    expect(findButton("Delete knowledge base")).toBeDefined();
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    const empty = mockBackend("empty");
+    await empty.knowledgeSaveBrief("NOMAD", "The budget is 6000.");
+    await open(empty);
+    expect(findButton("Delete knowledge base")).toBeDefined();
   });
 });

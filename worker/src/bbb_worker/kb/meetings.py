@@ -217,7 +217,9 @@ def _index(kb_dir: Path, meetings: list[dict[str, Any]]) -> None:
             version += "-approx"
         versions = models.MODELS["search"].revision, version
     revision, version = versions
-    conn = db.open_writer(kb_dir, model_revision=revision, chunker_version=version, check=False)
+    conn = db.open_writer(
+        kb_dir, model_revision=revision, chunker_version=version, check=False, keep=True
+    )
     try:
         sync(conn, meetings, lambda: _model_tokenizer() or chunk.ApproximateTokenizer())
     finally:

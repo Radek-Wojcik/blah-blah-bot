@@ -470,6 +470,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     now: () => DEMO_NOW + (Date.now() - startedAt),
     screenshotCount: (id) => meetings.find((m) => m.id === id)?.screenshotCount ?? 0,
     onCyclesChanged: emitCycles,
+    localFolder: (cycleId) => projectPrefs.get(cycleId)?.localSaveDir ?? "",
     isTicked: (cycleId, taskKey) => briefing.issueTicks.has(cycleId, taskKey),
     repoGuard: {
       assertIdle: (repoId) => {

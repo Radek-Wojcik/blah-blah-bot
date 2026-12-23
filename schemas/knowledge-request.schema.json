@@ -73,6 +73,10 @@
       "minLength": 1,
       "maxLength": 2000
     },
+    "passages_only": {
+      "type": "boolean",
+      "description": "Ask: only find the passages; no language model is started."
+    },
     "llm": {
       "type": "object",
       "required": [

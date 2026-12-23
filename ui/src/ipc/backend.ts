@@ -66,6 +66,7 @@ import type {
   ReportUpdateResult,
   PublishPlan,
   PublishResult,
+  ApproveResult,
   PublishTargetName,
   PublishingSecrets,
   OutboxState,
@@ -500,6 +501,11 @@ export interface Backend {
    * `new_draft_pending` while a newer draft waits, with `nothing_to_publish`. From then on the draft is read-only.
    */
   publishMeeting(meetingId: string, targets: string[]): Promise<PublishResult>;
+  /**
+   * Approve a meeting of a project that publishes nowhere: the report is saved on this computer
+   * (and copied to the project's local folder) and joins the knowledge base. Nothing is sent.
+   */
+  approveMeeting(meetingId: string): Promise<ApproveResult>;
   /** The user accepts publishing to the repository of the cycle although it is (or may be) public. */
   confirmPublicRepo(cycleId: string): Promise<PublicRepoConfirmation>;
   outboxState(): Promise<OutboxState>;

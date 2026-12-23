@@ -339,6 +339,7 @@ export type IpcErrorCode =
   | "no_target"
   /** A correction needs a published (locked) meeting. */
   | "not_published"
+  | "publishes"
   /** A correction needs the meeting in the repository, and it is not there. */
   | "not_in_repository"
   /** The correction was queued for publishing: it is part of the record and stays. */
@@ -1658,6 +1659,27 @@ export interface PublishPlan {
   ops: OutboxOp[];
   /** Preview of unsent edits for an already published meeting (`null` before publication). */
   update?: UpdatePreview | null;
+  /** Set when the project publishes nowhere: the meeting is approved on this computer. */
+  approval?: LocalApproval | null;
+}
+
+export interface LocalApproval {
+  /** `null` while the meeting is not approved. */
+  approvedUnixMs: number | null;
+  /** The report or the transcript differs from what was approved. */
+  changed: boolean;
+  /** The local folder of the project that gets a copy, when one is chosen. */
+  folder: string | null;
+  /** Targets of the project that are switched on but not connected. */
+  disconnected: PublishTargetName[];
+}
+
+export interface ApproveResult {
+  plan: PublishPlan;
+  /** Where the approved files were copied to. */
+  copiedTo: string | null;
+  /** Why they were not copied although a folder is chosen; the approval holds anyway. */
+  folderProblem: string | null;
 }
 
 export interface PublishResult {
@@ -2047,7 +2069,10 @@ export type KnowledgeSkipReason =
   | "cloud_placeholder"
   | "corrupt"
   | "encrypted"
+  /** Left out by the owner. */
   | "excluded"
+  /** Left out automatically. */
+  | "ignored"
   | "link"
   | "memory"
   | "secret"
@@ -2075,6 +2100,8 @@ export interface KnowledgePreview {
 export interface KnowledgeBrief {
   /** `null` until a summary has been written. */
   generated: string | null;
+  /** The summary holds text of a meeting since deleted or changed, so `generated` is `null`. */
+  stale: boolean;
   /** The owner's part; a scan never overwrites it. */
   corrections: string;
 }

@@ -160,7 +160,12 @@ def meta(conn: sqlite3.Connection, key: str) -> str | None:
 
 
 def open_writer(
-    kb_dir: Path, *, model_revision: str, chunker_version: str, check: bool = True
+    kb_dir: Path,
+    *,
+    model_revision: str,
+    chunker_version: str,
+    check: bool = True,
+    keep: bool = False,
 ) -> sqlite3.Connection:
     """Open the index for writing, creating it or building it again when it does not fit.
 
@@ -169,23 +174,25 @@ def open_writer(
     a newer version is refused and left untouched.
 
     `check` reads the whole database to find damaged pages (seconds for a large one); a short
-    operation that is not a scan may skip it.
+    operation that is not a scan may skip it. With `keep` an index of this schema is never
+    emptied, whatever model commit and splitting version it has: the two values are only for a
+    new one. Decided under the write lock, so a scan that rebuilds meanwhile is not undone.
     """
     kb_dir = Path(kb_dir)
     kb_dir.mkdir(parents=True, exist_ok=True)
     wanted = {"model_revision": model_revision, "chunker_version": chunker_version}
     try:
-        return _open_writer(kb_dir / DB_NAME, wanted, check)
+        return _open_writer(kb_dir / DB_NAME, wanted, check, keep)
     except sqlite3.DatabaseError as error:
         if not is_corrupt(error):
             raise
     # The index only repeats the files, so nothing is lost. Only its own files are removed.
     for suffix in ("", "-wal", "-shm", "-journal"):
         (kb_dir / (DB_NAME + suffix)).unlink(missing_ok=True)
-    return _open_writer(kb_dir / DB_NAME, wanted, check)
+    return _open_writer(kb_dir / DB_NAME, wanted, check, keep)
 
 
-def _open_writer(path: Path, wanted: dict[str, str], check: bool) -> sqlite3.Connection:
+def _open_writer(path: Path, wanted: dict[str, str], check: bool, keep: bool) -> sqlite3.Connection:
     existed = path.is_file()
     conn = _connect(path)
     try:
@@ -199,7 +206,7 @@ def _open_writer(path: Path, wanted: dict[str, str], check: bool) -> sqlite3.Con
         with transaction(conn):
             # Read again under the write lock: another process may have written meanwhile.
             fits = _version(conn) == SCHEMA_VERSION and all(
-                meta(conn, k) == v for k, v in wanted.items()
+                meta(conn, k) is not None if keep else meta(conn, k) == v for k, v in wanted.items()
             )
             if not fits:
                 _create(conn, wanted)
