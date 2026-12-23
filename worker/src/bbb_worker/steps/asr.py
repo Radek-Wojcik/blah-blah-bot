@@ -39,6 +39,25 @@ def _env_int(name: str, default: int, low: int = 1, high: int = 64) -> int:
     return value if low <= value <= high else default
 
 
+# The glossary is a hint inside the decoder prompt, which also holds the previous text and leaves
+# what remains for the output. A 500-character list left nothing to decode with.
+HOTWORDS_MAX_CHARS = 200
+
+
+def _hotwords(glossary: list[str]) -> str:
+    """The first whole terms of the glossary that fit in `HOTWORDS_MAX_CHARS`, comma separated."""
+    joined = ""
+    for raw in glossary:
+        term = " ".join(raw.split())
+        if not term or len(term) > HOTWORDS_MAX_CHARS:
+            continue
+        longer = f"{joined}, {term}" if joined else term
+        if len(longer) > HOTWORDS_MAX_CHARS:
+            break
+        joined = longer
+    return joined
+
+
 def run(manifest: Manifest) -> None:
     protocol.progress("asr", 0.05, "loading model")
     _prepare_cuda_libraries()
@@ -58,7 +77,7 @@ def run(manifest: Manifest) -> None:
         transcriber = BatchedInferencePipeline(model=model)
 
     language = manifest.language
-    glossary = manifest.options.get("glossary") or []
+    hotwords = _hotwords(manifest.options.get("glossary") or [])
     kwargs: dict[str, Any] = {
         "word_timestamps": True,
         "vad_filter": True,
@@ -69,8 +88,9 @@ def run(manifest: Manifest) -> None:
         kwargs["batch_size"] = batch_size
     if language != "auto":
         kwargs["language"] = language
-    if glossary:
-        kwargs["initial_prompt"] = "Glossary: " + ", ".join(glossary) + "."
+    if hotwords:
+        # No `initial_prompt` besides: it would take more of the same prompt.
+        kwargs["hotwords"] = hotwords
 
     protocol.progress("asr", 0.10, "transcribing")
     out_dir = manifest.work_dir / "asr"

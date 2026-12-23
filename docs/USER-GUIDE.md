@@ -50,7 +50,7 @@ The **Projects** view is the home screen of the application. Each project repres
   - **Audio only:** Extracts and chunks audio into 60-second 16 kHz mono WAV segments.
   - **Audio + Visual Slides:** Extracts audio and detects key slide changes from the video track into timestamped screenshots.
   - Choose the report mode, output language, and whether to start processing immediately or add the job to the queue.
-- **Project settings (`⚙ Settings`):** Modal with tabs for **People & Glossary**, **Report & Templates**, **Integrations** (GitHub repository link, Discord webhook or Bot mode configuration with Store/Clear/Test, Notion database & property mapping, and per-target publishing rules), and **Local Preferences** (local `.md` auto-save folder, per-project AI backend/model override, and **Audio after processing**: use the global setting, keep the audio of this project's meetings, or delete it after processing).
+- **Project settings (`⚙ Settings`):** Modal with tabs for **People & Glossary** (put the most important glossary terms first: transcription uses only about the first 200 characters of them), **Report & Templates**, **Integrations** (GitHub repository link, Discord webhook or Bot mode configuration with Store/Clear/Test, Notion database & property mapping, and per-target publishing rules), and **Local Preferences** (local `.md` auto-save folder, per-project AI backend/model override, and **Audio after processing**: use the global setting, keep the audio of this project's meetings, or delete it after processing).
 
 ## Recording
 

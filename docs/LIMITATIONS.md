@@ -21,14 +21,15 @@ What this build does not do, and what has not been measured. Numbers come from t
 
 These targets are missed in the Stage 8 regression run ([stage8-regression.md](../benchmarks/results/stage8-regression.md)). The project owner accepted them for 1.0; the plan to improve them is in the "Post-1.0 improvements" section of the [roadmap](ROADMAP.md).
 
-- **Term recall is ~35% (35.1%, target 85%)** on the mixed set with the default settings: English technical terms spoken inside Polish sentences are often written phonetically or in Polish spelling. Correct terms in a project glossary help the report, but they do not reach transcription (G1, G9).
+- **Term recall is ~35% (35.1%, target 85%)** on the mixed set with the default settings: English technical terms spoken inside Polish sentences are often written phonetically or in Polish spelling. Terms in a project glossary help the report and are given to transcription as a hint (about the first 200 characters); this figure was measured without one (G1).
 - **Speaker diarization error (DER) is ~29% (29.4% in the worst 2 to 4 speaker meeting, target 15%)**, accepted for 1.0. Short turns and overlapping speech are the main source. Treat speaker labels as suggestions and use the voice samples to confirm them (G1).
 
 ## Languages
 
 - Polish and English, including mixed speech. Other languages are not supported.
 - Whisper turbo on synthetic meetings: word error rate 8.9% Polish, 14.3% English, 16.4% mixed. The best recall of English terms inside Polish speech was 51% against a target of 85%, and the translation rate was 1.3% against a target of 1% (G1).
-- The language of transcription is always detected automatically. The project's transcription language and glossary are stored but not applied to transcription; the glossary reaches only the extraction prompt (G9).
+- The language of transcription is always detected automatically. The project's transcription language is stored but not applied to transcription (G9).
+- Transcription uses only about the first 200 characters of the project glossary's terms, so their order matters.
 - In mixed-language meetings the model writes task text in the report language, so English tasks are translated.
 
 ## Speakers
