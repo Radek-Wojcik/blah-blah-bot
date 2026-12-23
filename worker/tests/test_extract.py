@@ -681,21 +681,68 @@ def test_fits_context_is_conservative_about_the_user_prompt():
 
 
 @pytest.mark.parametrize(
-    "error",
+    "error, requests",
     [
-        None,
-        context_error({"error": {"message": "This model's maximum context length is 8192"}}),
-        context_error({"error": {"code": "context_length_exceeded"}}),
+        (None, 3),  # llama-server: the prompt alone is too large, so split at once
+        # Others may count max_tokens too: 8192, 4096, 2048, 1024, then the two halves.
+        (context_error({"error": {"message": "Maximum context length is 8192 tokens"}}), 6),
+        (context_error({"error": {"code": "context_length_exceeded"}}), 6),
     ],
 )
-def test_context_size_error_of_the_server_splits_the_window(tmp_path, error):
+def test_context_size_error_of_the_server_splits_the_window(tmp_path, error, requests):
     with FakeLlm(rejected_for(50, error)) as fake:
         m = long_meeting(tmp_path, fake.url)
         extract.run(m)
-        assert len(fake.requests) == 3
+        assert len(fake.requests) == requests
     (window,) = windows_doc(m)["windows"]
-    assert window["split"] and not window["skipped"] and window["attempts"] == 3
+    assert window["split"] and not window["skipped"] and window["attempts"] == requests
     assert len(window["items"]) == 3 and window["warnings"] == []
+
+
+@pytest.mark.parametrize("ctx", [None, 8192])
+def test_server_that_counts_max_tokens_gets_a_smaller_budget(tmp_path, ctx):
+    answer = extraction_for(SPLIT_RULES)
+
+    def handle(body, n):
+        system, user = (len(m["content"]) for m in body["messages"][:2])
+        prompt = system / 3 + user / 1.6  # the densest ratio measured
+        if prompt + body["max_tokens"] > 8192:
+            return context_error({"error": {"code": "context_length_exceeded"}})
+        return answer(body, n)
+
+    with FakeLlm(handle) as fake:
+        m = long_meeting(tmp_path, fake.url, **({"ctx": ctx} if ctx else {}))
+        extract.run(m)
+    (window,) = windows_doc(m)["windows"]
+    assert not window["skipped"] and window["warnings"] == []
+    assert {i["text"] for i in window["items"]} == {
+        "Alex prepares the monitor mount",
+        "Use aluminium profiles",
+    }
+
+
+def test_prompt_too_large_without_any_transcript_is_sent_unsplit(tmp_path):
+    with FakeLlm(extraction_for(SPLIT_RULES)) as fake:
+        m = long_meeting(tmp_path, fake.url, ctx=2048)
+        extract.run(m)
+        assert len(fake.requests) == 1
+    assert "split" not in windows_doc(m)["windows"][0]
+
+
+@pytest.mark.parametrize("parallel", [1, 3])
+def test_window_is_split_twice_before_sending_and_no_line_is_lost(tmp_path, parallel):
+    with FakeLlm(extraction_for([])) as fake:
+        m = dense_meeting(tmp_path, fake.url, ctx=12_500, parallel=parallel)
+        extract.run(m)
+        sent = user_prompts(fake)
+    assert len(sent) == 4
+    system = prompts.extract_system("en")
+    assert all(extract.fits_context(system, user, 12_500) for user in sent)
+    everything = "".join(sent)
+    assert all(f"{LEAK} {i}:" in everything for i in range(84) if i not in (40, 70))
+    assert MOUNT in everything and PROFILES in everything
+    (window,) = windows_doc(m)["windows"]
+    assert window["split"] and not window["skipped"]
 
 
 def test_context_size_error_stops_splitting_and_keeps_the_body_out(tmp_path, monkeypatch):
@@ -716,7 +763,8 @@ def test_context_size_error_stops_splitting_and_keeps_the_body_out(tmp_path, mon
 
 
 def test_another_bad_request_still_fails_the_stage(tmp_path):
-    with FakeLlm(lambda body, n: (400, {"error": {"message": "bad schema"}})) as fake:
+    bad = RawBody({"error": {"message": "bad schema"}})
+    with FakeLlm(lambda body, n: (400, bad)) as fake:
         m = long_meeting(tmp_path, fake.url)
         with pytest.raises(llm_client.LlmError, match="HTTP 400"):
             extract.run(m)

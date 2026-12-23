@@ -78,16 +78,25 @@ class TruncatedOutputError(InvalidOutputError):
 
 class ContextSizeError(InvalidOutputError):
     """The server refused the prompt as too large for its context. As with a truncated
-    answer, the caller must send less instead of retrying."""
+    answer, the caller must send less instead of retrying. `prompt_only` says the server
+    counted the prompt alone, so asking for a shorter answer cannot help."""
+
+    def __init__(
+        self,
+        message: str,
+        attempts: int,
+        usage: dict[str, int],
+        seconds: float,
+        prompt_only: bool = False,
+    ):
+        super().__init__(message, attempts, usage, seconds)
+        self.prompt_only = prompt_only
 
 
-# llama-server names the error type; OpenAI-compatible servers use the code or the wording.
-_CONTEXT_MARKERS = (
-    "exceed_context_size_error",
-    "context_length_exceeded",
-    "exceeds the available context size",
-    "maximum context length",
-)
+# llama-server rejects a prompt that alone is too large and names the error type. Other
+# OpenAI-compatible servers also count `max_tokens` and use the code or the wording.
+_PROMPT_MARKERS = ("exceed_context_size_error", "exceeds the available context size")
+_CONTEXT_MARKERS = (*_PROMPT_MARKERS, "context_length_exceeded", "maximum context length")
 _ERROR_BODY_BYTES = 65536
 
 
@@ -98,7 +107,8 @@ def _context_size_error(e: urllib.error.HTTPError) -> ContextSizeError | None:
         body = e.read(_ERROR_BODY_BYTES).decode("utf-8", "replace")
     except (OSError, ValueError, HTTPException):
         return None
-    if not any(marker in body for marker in _CONTEXT_MARKERS):
+    lowered = body.lower()
+    if not any(marker in lowered for marker in _CONTEXT_MARKERS):
         return None
     message = "the prompt does not fit the context of the model"
     try:
@@ -109,7 +119,9 @@ def _context_size_error(e: urllib.error.HTTPError) -> ContextSizeError | None:
     else:
         if isinstance(prompt_tokens, int) and isinstance(ctx, int):
             message += f" ({prompt_tokens} tokens, context {ctx})"
-    return ContextSizeError(message, 1, {"prompt_tokens": 0, "completion_tokens": 0}, 0.0)
+    prompt_only = any(marker in lowered for marker in _PROMPT_MARKERS)
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    return ContextSizeError(message, 1, usage, 0.0, prompt_only)
 
 
 class _Transient(Exception):
@@ -389,7 +401,7 @@ def complete_json(
             resp = backend.post(payload, timeout)
         except ContextSizeError as e:
             seconds = round(time.monotonic() - started, 3)
-            raise ContextSizeError(str(e), attempt, usage, seconds) from None
+            raise ContextSizeError(str(e), attempt, usage, seconds, e.prompt_only) from None
         except _Transient as e:
             last_error = str(e)
             if transient_retries >= len(BACKOFF_S):

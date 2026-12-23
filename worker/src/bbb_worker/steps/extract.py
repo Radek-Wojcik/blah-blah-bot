@@ -236,6 +236,44 @@ def merge_results(
     return merged
 
 
+def _ask(backend: llm_client.Backend, system: str, user: str) -> llm_client.Completion:
+    """The extraction of one prompt. A server that counts `max_tokens` against the context
+    can reject a prompt that fits, so the answer budget is halved down to MIN_TOKENS before
+    the prompt is given up. The rejected requests are counted in the result and the error."""
+    max_tokens = output_budget(len(system) + len(user), backend.ctx)
+    attempts, seconds = 0, 0.0
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+
+    def add_spent(to: llm_client.Completion | llm_client.InvalidOutputError) -> None:
+        for key in usage:
+            usage[key] += to.usage[key]
+
+    while True:
+        try:
+            done = llm_client.complete_json(
+                backend,
+                system=system,
+                user=user,
+                schema=schema.load("extraction"),
+                name="extraction",
+                max_tokens=max_tokens,
+            )
+        except llm_client.InvalidOutputError as e:
+            add_spent(e)
+            attempts += e.attempts
+            seconds = round(seconds + e.seconds, 3)
+            shorten = isinstance(e, llm_client.ContextSizeError) and not e.prompt_only
+            if shorten and max_tokens > MIN_TOKENS:
+                max_tokens = max(MIN_TOKENS, max_tokens // 2)
+                continue
+            e.attempts, e.usage, e.seconds = attempts, usage, seconds
+            raise
+        add_spent(done)
+        return llm_client.Completion(
+            done.data, attempts + done.attempts, usage, round(seconds + done.seconds, 3)
+        )
+
+
 def extract_window(
     backend: llm_client.Backend,
     window: windows.Window,
@@ -266,14 +304,7 @@ def extract_window(
     ):
         return in_halves(_empty_result(window), "the model context")
     try:
-        done = llm_client.complete_json(
-            backend,
-            system=system,
-            user=user,
-            schema=schema.load("extraction"),
-            name="extraction",
-            max_tokens=output_budget(len(system) + len(user), backend.ctx),
-        )
+        done = _ask(backend, system, user)
     except (llm_client.TruncatedOutputError, llm_client.ContextSizeError) as e:
         if halves is None:
             return _skip(window, e)
