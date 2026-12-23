@@ -98,7 +98,7 @@ Only `id` and `name` are required. Unknown keys are rejected, so a misspelled ke
 | `participants[].name` | text | required | Name shown in transcripts and reports. |
 | `participants[].github` | GitHub login | none | Assignee of the participant's task issues. |
 | `participants[].discord` | map | none | Exactly one of `user_id` or `role_id`, a Discord snowflake. Quote the number: unquoted, YAML reads it as a number and the file is rejected. |
-| `glossary` | list | empty | Terms passed to the extraction prompt (and optionally to transcription). |
+| `glossary` | list | empty | Terms passed to the extraction prompt and to transcription. Order matters: transcription uses only about the first 200 characters of the joined terms (whole terms, hints not included), so put the most important ones first. |
 | `glossary[].term` | text | required | The term as it is written. |
 | `glossary[].hint` | text | none | A short explanation. |
 | `report.default_mode` | `fixed`, `template`, `auto`, `by-type` | `fixed` | Report mode offered before recording. See [Report modes](#report-modes). |

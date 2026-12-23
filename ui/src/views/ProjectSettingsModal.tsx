@@ -1095,7 +1095,9 @@ export function ProjectSettingsModal({
 
               <h4 className="field-head">Glossary</h4>
               <p className="section-hint">
-                Project acronyms or domain terms to spell accurately in transcripts and notes.
+                Project acronyms or domain terms to spell accurately in transcripts and notes. Put
+                the most important ones first: transcription uses only about the first 200
+                characters of the terms.
               </p>
               <ul className="rows" aria-label="Glossary">
                 {cycle.glossary.map((g, i) => (
