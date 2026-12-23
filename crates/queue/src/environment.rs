@@ -5,7 +5,8 @@
 //! it shared, so a rebuild never removes files under a running process. A marker next to the
 //! folder records an unfinished sync.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +99,45 @@ pub fn env_files_present(env_dir: &Path) -> bool {
 /// last `uv sync` into it did not stop half way.
 pub fn env_ready(env_dir: &Path) -> bool {
     !sync_marker_path(env_dir).is_some_and(|m| m.exists()) && env_files_present(env_dir)
+}
+
+/// Names of the `*.dist-info` folders of the environment, which change when a sync installs or
+/// removes a package. `None` when they cannot be read.
+pub fn installed_packages(env_dir: &Path) -> Option<BTreeSet<OsString>> {
+    // `Lib/site-packages` on Windows, `lib/python3.x/site-packages` elsewhere.
+    let mut sites = vec![env_dir.join("Lib").join("site-packages")];
+    if let Ok(versions) = std::fs::read_dir(env_dir.join("lib")) {
+        sites.extend(versions.flatten().map(|v| v.path().join("site-packages")));
+    }
+    let mut found = BTreeSet::new();
+    for site in sites {
+        let entries = match std::fs::read_dir(site) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let name = entry.ok()?.file_name();
+            if name.to_string_lossy().ends_with(".dist-info") {
+                found.insert(name);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// For a sync of a ready environment that did not finish (offline, cancelled, timed out):
+/// when the installed packages are the same as `before`, the environment counts as ready again,
+/// so that it stays usable. Returns whether it does. `before` is `None` for an environment that
+/// was not ready.
+pub fn keep_unchanged_environment(env_dir: &Path, before: Option<&BTreeSet<OsString>>) -> bool {
+    let unchanged = before.is_some()
+        && env_files_present(env_dir)
+        && installed_packages(env_dir).as_ref() == before;
+    if unchanged {
+        mark_sync_finished(env_dir);
+    }
+    unchanged && env_ready(env_dir)
 }
 
 /// Whether a `uv` error says it could not remove files of the environment because they are open.

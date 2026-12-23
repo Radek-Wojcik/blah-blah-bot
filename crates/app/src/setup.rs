@@ -3008,6 +3008,9 @@ pub fn run_uv_sync_with_dirs(
         diag.append("plan effective=none");
     }
 
+    let before = was_ready
+        .then(|| environment::installed_packages(env_dir))
+        .flatten();
     mark_sync_started(env_dir);
     let mut sampler = FsSampler::with_python_dir(cache_dir, python_dir, env_dir, plan.clone());
     let outcome = run_uv_sync_with_retries_and_verify_diag(
@@ -3034,8 +3037,18 @@ pub fn run_uv_sync_with_dirs(
         cancel,
         on_progress,
     );
+    // An update that installed and removed nothing (offline, cancelled, timed out) must not
+    // block processing. A file in use is different: a partly removed package looks installed.
+    let in_use = matches!(&outcome, Err(e) if environment::environment_in_use(e));
+    if !matches!(outcome, Ok(UvSyncOutcome::Done))
+        && !in_use
+        && environment::keep_unchanged_environment(env_dir, before.as_ref())
+    {
+        tracing::warn!("the environment was not updated; the current one stays in use");
+        diag.append("uv-sync changed nothing; the current environment stays ready");
+    }
     let outcome = outcome.map_err(|e| {
-        if environment::environment_in_use(&e) {
+        if in_use {
             format!("{}: {e}", environment::IN_USE_MESSAGE)
         } else {
             e
@@ -6027,6 +6040,63 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_sync_of_a_ready_environment_keeps_it_only_when_nothing_changed() {
+        for changes in [false, true] {
+            let d = scratch("failed-update");
+            let env = d.path().join("env");
+            fs::create_dir_all(env.join("Scripts")).unwrap();
+            fs::write(env.join("pyvenv.cfg"), "home = x").unwrap();
+            fs::write(env.join("Scripts").join("python.exe"), "x").unwrap();
+            // Python is there and the dry run works; the sync itself fails.
+            #[cfg(windows)]
+            let uv = {
+                let install = if changes {
+                    "mkdir \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\new-1.0.dist-info\""
+                } else {
+                    "rem nothing"
+                };
+                let path = d.path().join("uv.cmd");
+                let script = format!(
+                    "@echo off\r\nif \"%1\"==\"python\" exit /b 0\r\n\
+                     echo %* | findstr /C:--dry-run >nul && exit /b 0\r\n{install}\r\nexit /b 2\r\n"
+                );
+                fs::write(&path, script).unwrap();
+                path
+            };
+            #[cfg(not(windows))]
+            let uv = {
+                use std::os::unix::fs::PermissionsExt;
+                let install = if changes {
+                    "mkdir -p \"$UV_PROJECT_ENVIRONMENT/lib/python3/site-packages/new-1.0.dist-info\""
+                } else {
+                    ":"
+                };
+                let path = d.path().join("uv.sh");
+                let script = format!(
+                    "#!/bin/sh\ncase \"$*\" in python*|*--dry-run*) exit 0;; esac\n{install}\nexit 2\n"
+                );
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            let result = run_uv_sync_with_dirs(
+                &uv,
+                d.path(),
+                &env,
+                &d.path().join("cache"),
+                Some(&d.path().join("uv-python")),
+                true,
+                None,
+                &Arc::new(AtomicBool::new(false)),
+                |_| {},
+            );
+            // The update itself is still reported as failed.
+            assert!(result.is_err());
+            assert_eq!(env_ready(&env), !changes, "changes: {changes}");
+        }
+    }
+
+    #[test]
     fn failed_sync_leaves_the_marker_and_does_not_look_ready() {
         let d = scratch("failed-sync");
         let env_dir = d.path().join("env");
@@ -6037,6 +6107,8 @@ mod tests {
         fs::write(env_dir.join("bin/python"), "x").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let missing_uv = d.path().join(exe("uv"));
+        // It was not ready before (an earlier sync stopped): nothing makes it ready again.
+        mark_sync_started(&env_dir);
         let res = run_uv_sync(
             &missing_uv,
             d.path(),

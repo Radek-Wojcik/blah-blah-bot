@@ -863,16 +863,36 @@ fn ensure_environment_with_timeout(
             return Ok(true);
         }
     }
-    // Stays until a sync succeeds: a stopped or failed one leaves the environment not ready.
+    let before = was_ready
+        .then(|| environment::installed_packages(&cfg.env_dir))
+        .flatten();
+    let keep_old = || environment::keep_unchanged_environment(&cfg.env_dir, before.as_ref());
+    // Stays until a sync succeeds: a stopped or failed one leaves the environment not ready,
+    // unless it was ready and no package was installed or removed.
     environment::mark_sync_started(&cfg.env_dir);
     let mut retries = IN_USE_BACKOFF.iter();
     loop {
-        match run_sync(cfg, ensure_environment_command(cfg), cancel, timeout)? {
+        let run = match run_sync(cfg, ensure_environment_command(cfg), cancel, timeout) {
+            Ok(run) => run,
+            Err(e) if keep_old() => {
+                tracing::warn!(
+                    error = %e.message,
+                    "the environment was not updated; using the current one for now"
+                );
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
+        match run {
             SyncRun::Ok => {
                 environment::mark_sync_finished(&cfg.env_dir);
                 return Ok(true);
             }
-            SyncRun::Cancelled => return Ok(false),
+            SyncRun::Cancelled => {
+                keep_old();
+                return Ok(false);
+            }
+            // Not kept: a package whose files were partly removed still looks installed.
             SyncRun::Failed(tail) if environment::environment_in_use(&tail) => {
                 let Some(delay) = retries.next() else {
                     return Err(RunError::new(format!(
@@ -887,6 +907,13 @@ fn ensure_environment_with_timeout(
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+            }
+            SyncRun::Failed(tail) if keep_old() => {
+                tracing::warn!(
+                    error = %tail,
+                    "the environment was not updated; using the current one for now"
+                );
+                return Ok(true);
             }
             SyncRun::Failed(tail) => {
                 return Err(RunError::new(format!(
@@ -2322,12 +2349,8 @@ mod tests {
         let dir = crate::test_util::TestDir::new("env-interrupted");
         let mut cfg = python_cfg(dir.join("env"));
         make_env(&cfg.env_dir);
-        // The interpreter is there, the sync itself stops.
-        cfg.uv = fake_uv(
-            &dir,
-            "if \"%1\"==\"python\" exit /b 0\r\nexit /b 2",
-            "case \"$*\" in python*) exit 0;; *) exit 2;; esac",
-        );
+        // The interpreter is there, the sync stops after it has installed a package.
+        cfg.uv = failing_sync_uv(&dir, INSTALL_WINDOWS, INSTALL_UNIX);
         let never = AtomicBool::new(false);
         assert!(ensure_environment_cancellable(&cfg, &never).is_err());
         assert!(!environment::env_ready(&cfg.env_dir));
@@ -2412,6 +2435,86 @@ mod tests {
         assert!(!step.join().unwrap().unwrap());
         assert!(calls(&dir).is_empty());
         drop(sync);
+    }
+
+    const INSTALL_WINDOWS: &str =
+        "mkdir \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\new-1.0.dist-info\"\r\nexit /b 2";
+    const INSTALL_UNIX: &str =
+        "mkdir -p \"$UV_PROJECT_ENVIRONMENT/lib/python3/site-packages/new-1.0.dist-info\"; exit 2";
+
+    /// A `uv` that has Python, reports an outdated environment and then runs `sync`.
+    fn failing_sync_uv(dir: &Path, windows: &str, unix: &str) -> PathBuf {
+        fake_uv(
+            dir,
+            &format!(
+                "if \"%1\"==\"python\" exit /b 0\r\n\
+                 echo %* | findstr /C:--check >nul && exit /b 1\r\n{windows}"
+            ),
+            &format!("case \"$*\" in python*) exit 0;; *--check*) exit 1;; esac\n{unix}"),
+        )
+    }
+
+    /// A ready environment with one installed package.
+    fn installed_env(env_dir: &Path) {
+        make_env(env_dir);
+        let package = env_dir.join("Lib/site-packages/old-1.0.dist-info");
+        std::fs::create_dir_all(package).unwrap();
+    }
+
+    #[test]
+    fn a_failed_update_that_changed_nothing_keeps_the_environment_ready() {
+        let dir = crate::test_util::TestDir::new("env-sync-offline");
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, "exit /b 2", "exit 2");
+        assert!(ensure_environment_cancellable(&cfg, &AtomicBool::new(false)).unwrap());
+        assert!(environment::env_ready(&cfg.env_dir));
+        assert_eq!(calls(&dir).len(), 3, "{:?}", calls(&dir));
+    }
+
+    #[test]
+    fn a_failed_update_that_changed_a_package_leaves_the_environment_not_ready() {
+        let dir = crate::test_util::TestDir::new("env-sync-half");
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, INSTALL_WINDOWS, INSTALL_UNIX);
+        assert!(ensure_environment_cancellable(&cfg, &AtomicBool::new(false)).is_err());
+        assert!(!environment::env_ready(&cfg.env_dir));
+    }
+
+    #[test]
+    fn a_timed_out_update_that_changed_nothing_keeps_the_environment_ready() {
+        let dir = crate::test_util::TestDir::new("env-sync-timeout");
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, "ping -n 60 127.0.0.1 >nul", "exec sleep 60");
+        let never = AtomicBool::new(false);
+        assert!(ensure_environment_with_timeout(&cfg, &never, Duration::from_secs(5)).unwrap());
+        assert!(environment::env_ready(&cfg.env_dir));
+    }
+
+    #[test]
+    fn a_cancelled_update_that_changed_nothing_keeps_the_environment_ready() {
+        let dir = crate::test_util::TestDir::new("env-sync-cancel");
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, "ping -n 60 127.0.0.1 >nul", "exec sleep 60");
+        let cancel = AtomicBool::new(false);
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Python download, check, then the sync that is cancelled.
+                for _ in 0..600 {
+                    if calls(&dir).len() == 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            ensure_environment_cancellable(&cfg, &cancel).unwrap()
+        });
+        assert!(!done);
+        assert!(environment::env_ready(&cfg.env_dir));
     }
 
     /// A `uv` whose check reports an outdated environment and whose Python download fails.
