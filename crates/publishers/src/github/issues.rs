@@ -693,6 +693,27 @@ impl Github {
         number: u64,
         spec: &StatusSpec,
     ) -> Result<(StatusOutcome, Option<cycle_store::OpenIssue>), HttpError> {
+        self.write_status(repo, number, spec, None, &mut |_| {})
+            .map(|w| (w.outcome, w.issue))
+    }
+
+    /// Writes a status change back. `earlier` is what an earlier attempt at the same change
+    /// reported to `on_changed`: the state is then not touched again and only the comment is
+    /// owed. `on_changed` is called as soon as GitHub confirmed a change of state, before
+    /// the comment, so that a crash in between cannot lose the fact that the application made
+    /// it.
+    ///
+    /// A withdrawal ([`StatusSpec::withdrawal`]) is careful: an issue that is in the wanted
+    /// state already gets no change and no comment, and an issue is reopened only when
+    /// nobody closed it since the application did.
+    pub fn write_status(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        spec: &StatusSpec,
+        earlier: Option<&StatusChanged>,
+        on_changed: &mut dyn FnMut(&StatusChanged),
+    ) -> Result<StatusWrite, HttpError> {
         let marker = StatusMarker {
             meeting: spec.meeting_id.clone(),
             proposal: spec.proposal_id.clone(),
@@ -704,23 +725,49 @@ impl Github {
 
         let current = self.send_json(Request::get(issue_url.clone()))?;
         let is_open = current.get("state").and_then(Value::as_str) != Some("closed");
-        let changed = is_open != spec.open;
-        let latest = if changed {
-            let body = if spec.open {
-                json!({"state": "open", "state_reason": "reopened"})
+        let mut changed = earlier.is_some();
+        let mut closed_at = earlier.and_then(|e| e.closed_at.clone());
+        let mut latest = current;
+        if earlier.is_none() {
+            if is_open == spec.open {
+                if spec.withdrawal.is_some() {
+                    return Ok(StatusWrite::untouched(&latest, false));
+                }
             } else {
-                json!({"state": "closed", "state_reason": "completed"})
-            };
-            self.send_json(Request::patch_json(issue_url, &body))?
-        } else {
-            current
-        };
-        let issue = parse_issue_record(&latest).map(|r| cycle_store::OpenIssue {
-            number: r.number,
-            title: r.title,
-            assignee: r.assignee,
-            url: r.url,
-        });
+                if let (Some(withdrawal), true) = (&spec.withdrawal, spec.open) {
+                    let not_planned =
+                        latest.get("state_reason").and_then(Value::as_str) == Some("not_planned");
+                    let closed_again = withdrawal.expected_closed_at.as_deref().is_some_and(|at| {
+                        latest.get("closed_at").and_then(Value::as_str) != Some(at)
+                    });
+                    if not_planned || closed_again {
+                        return Ok(StatusWrite::untouched(&latest, true));
+                    }
+                }
+                let body = if spec.open {
+                    json!({"state": "open", "state_reason": "reopened"})
+                } else {
+                    json!({"state": "closed", "state_reason": "completed"})
+                };
+                latest = self.send_json(Request::patch_json(issue_url.clone(), &body))?;
+                changed = true;
+                if !spec.open {
+                    closed_at = closed_at_of(&latest);
+                    if closed_at.is_none() {
+                        closed_at = self
+                            .send_json(Request::get(issue_url))
+                            .ok()
+                            .as_ref()
+                            .and_then(closed_at_of);
+                    }
+                }
+                on_changed(&StatusChanged {
+                    closed_at: closed_at.clone(),
+                });
+            }
+        }
+        let issue = open_issue_of(&latest);
+        let open = latest.get("state").and_then(Value::as_str) != Some("closed");
 
         let commented = self.comment_once(
             repo,
@@ -728,7 +775,13 @@ impl Github {
             &format!("{}\n\n{marker_comment}\n", spec.comment_text()),
             |body| StatusMarker::parse(body).is_some_and(|m| m == marker),
         )?;
-        Ok((StatusOutcome { changed, commented }, issue))
+        Ok(StatusWrite {
+            outcome: StatusOutcome { changed, commented },
+            issue,
+            open,
+            closed_at,
+            foreign: false,
+        })
     }
 
     /// Posts `text` as a comment on issue `number` unless a comment that `is_ours` accepts is
@@ -842,11 +895,84 @@ pub struct StatusSpec {
     pub transcript_url: Option<String>,
     pub transcript_anchor: Option<String>,
     pub time_ms: Option<u64>,
+    /// Set when this change takes back an earlier one whose approval was withdrawn.
+    pub withdrawal: Option<Withdrawal>,
+}
+
+/// What a change that takes an earlier one back knows about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// `closed_at` of GitHub right after the application closed the issue; `None` when it is
+    /// not known (a change sent by an earlier version) or the change was a reopening.
+    pub expected_closed_at: Option<String>,
+}
+
+/// A change of state that GitHub confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusChanged {
+    /// `closed_at` after closing; `None` after reopening or when GitHub did not say.
+    pub closed_at: Option<String>,
+}
+
+/// What [`Github::write_status`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusWrite {
+    pub outcome: StatusOutcome,
+    pub issue: Option<cycle_store::OpenIssue>,
+    /// The state of the issue as GitHub last reported it.
+    pub open: bool,
+    pub closed_at: Option<String>,
+    /// A withdrawal was not carried out because somebody else changed the issue since.
+    pub foreign: bool,
+}
+
+impl StatusWrite {
+    fn untouched(latest: &Value, foreign: bool) -> Self {
+        Self {
+            outcome: StatusOutcome {
+                changed: false,
+                commented: false,
+            },
+            issue: open_issue_of(latest),
+            open: latest.get("state").and_then(Value::as_str) != Some("closed"),
+            closed_at: None,
+            foreign,
+        }
+    }
+}
+
+fn closed_at_of(issue: &Value) -> Option<String> {
+    issue
+        .get("closed_at")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn open_issue_of(value: &Value) -> Option<cycle_store::OpenIssue> {
+    parse_issue_record(value).map(|r| cycle_store::OpenIssue {
+        number: r.number,
+        title: r.title,
+        assignee: r.assignee,
+        url: r.url,
+    })
 }
 
 impl StatusSpec {
     /// The visible part of the comment.
     fn comment_text(&self) -> String {
+        if self.withdrawal.is_some() {
+            let origin = origin_line(
+                &self.meeting_date,
+                self.report_url.as_deref(),
+                self.transcript_url.as_deref(),
+                self.transcript_anchor.as_deref(),
+                self.time_ms,
+            );
+            return format!(
+                "The approval of this change was withdrawn after the meeting of {}.\n\n{origin}",
+                self.meeting_date
+            );
+        }
         let verb = if self.open {
             "Reopened"
         } else {

@@ -19,6 +19,20 @@
 - The older "update published report" command has no snapshot of the tasks and does not touch `meeting.json`.
 - Operations queued before this change run as before.
 
+## Decisions changed after publishing
+
+The same commit also changes `topics.yaml` when the decision on a status change of a topic changed; issues are changed by separate `status-update:<seq>:<proposal>` operations.
+
+- What was sent is read from the outbox, never from a snapshot of the draft.
+- Only a change the application made is taken back. An issue is reopened only while its `closed_at` is the one GitHub gave when the application closed it, and a topic only while `closed_in` still names the meeting. A newer status operation of another meeting, or a tick in the application, leaves it alone.
+- Once the meeting is in the repository, publishing again queues no status change: decisions go out with "Update published..." only.
+
+Limits:
+
+- Status changes sent before this have no `closed_at`, so a later close by somebody else cannot be noticed.
+- Taking back a reopening closes the issue again when it is open; somebody closing and reopening it in between leaves no trace to check.
+- When the answer to a change of state is lost, the retry cannot tell who made it and does not claim it: it is not taken back later.
+
 ## Consequences
 
 - A second clone reads the corrected tasks after a pull.

@@ -3898,3 +3898,121 @@ fn renaming_a_speaker_of_a_published_meeting_is_an_unsent_change_of_the_report_o
     let plan = rig.publishing.plan(MEETING, &[]).unwrap();
     assert!(!plan.update.expect("update preview").unsent_changes);
 }
+
+// ----- decisions on status changes after publishing ------------------------------------------------
+
+/// The click on a status card, as the command does it.
+fn click(rig: &Rig, decision: Decision) {
+    let repos = rig.repos.lock().unwrap().clone();
+    let dir = rig.meeting_dir();
+    let store = rig.store.lock().unwrap();
+    crate::draft_commands::set_decision_in_store(
+        &store,
+        &repos,
+        &Default::default(),
+        &dir,
+        MEETING,
+        "s1",
+        decision,
+        None,
+        1,
+    )
+    .unwrap();
+}
+
+fn ticked(rig: &Rig, key: &str) -> bool {
+    rig.store
+        .lock()
+        .unwrap()
+        .list_task_completions("NOMAD")
+        .unwrap()
+        .iter()
+        .any(|c| c.task_key == key && c.done)
+}
+
+#[test]
+fn in_a_published_meeting_a_task_follows_the_decision_only_when_the_update_is_queued() {
+    let (rig, lab) = gated(Visibility::Private);
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let key = format!("#{number}");
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        &key,
+        ProposedStatus::Done,
+        Decision::Proposed,
+    )];
+    rig.save_draft(&d);
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    rig.tick();
+    let open = || lab.github.issue(REPO, number).unwrap().open;
+
+    click(&rig, Decision::Approved);
+    assert!(!ticked(&rig, &key), "not sent yet");
+    assert!(open());
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
+    rig.tick();
+    assert!(!open());
+
+    click(&rig, Decision::Rejected);
+    assert!(ticked(&rig, &key), "not sent yet");
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(!ticked(&rig, &key));
+    rig.tick();
+    assert!(open());
+
+    // Approved, withdrawn and approved again is recorded again.
+    click(&rig, Decision::Approved);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
+    rig.tick();
+    click(&rig, Decision::Rejected);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    rig.tick();
+
+    let link = IssueLink {
+        number,
+        meeting: MEETING.into(),
+        item: "i1".into(),
+        open: true,
+    };
+    let path = Repo::open(&lab.clone_dir)
+        .unwrap()
+        .issue_cache_path("NOMAD")
+        .unwrap();
+    let mut cache = IssueCache::load(&path);
+    cache.links = vec![link];
+    cache.save(&path).unwrap();
+
+    // The newest status operation of the issue is the reopening, so ticking acts again.
+    assert!(rig.publishing.sync_task_done("NOMAD", &key, true).unwrap());
+    rig.tick();
+    assert!(!open());
+    assert!(!rig.publishing.sync_task_done("NOMAD", &key, true).unwrap());
+}
+
+#[test]
+fn a_withdrawn_click_cancels_the_queued_status_operation() {
+    let (rig, lab) = gated(Visibility::Private);
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        &format!("#{number}"),
+        ProposedStatus::Done,
+        Decision::Approved,
+    )];
+    rig.save_draft(&d);
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+
+    click(&rig, Decision::Rejected);
+    let op = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key == "status:s1")
+        .unwrap();
+    assert_eq!(op.state, OpState::Cancelled);
+    rig.tick();
+    assert!(lab.github.issue(REPO, number).unwrap().open);
+}

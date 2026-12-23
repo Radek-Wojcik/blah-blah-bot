@@ -178,6 +178,7 @@ fn an_issue_is_created_once_closed_with_a_comment_and_read_back() {
     assert_eq!(again.number, first.number);
 
     let status = StatusSpec {
+        withdrawal: None,
         meeting_id: spec.meeting_id.clone(),
         proposal_id: "s1".into(),
         open: false,

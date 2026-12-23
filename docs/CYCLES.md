@@ -153,7 +153,7 @@ The application writes `cycle.yaml` only after validation. Keys are written in t
 
 The defaults are `on-approval` for all three targets (`github`, `discord`, `notion`; [ADR 0019](decisions/0019-default-publish-rule-per-target.md) and [ADR 0023](decisions/0023-discord-bot-and-notion-export.md)) and are constants in `crates/cycle-store/src/cycle.rs`, not part of `cycle.yaml`. A default is not a choice: a target that was just switched on, or a file without `publish`, follows the global rule, which is `on-approval` until somebody changes it, and a rule is `auto` only when somebody set it. Three things hold for every value:
 
-* Status changes proposed from the transcript (an issue or topic reported as finished) are written back only when you approved that proposal and pressed Publish. `auto` does not publish them.
+* Status changes proposed from the transcript (an issue or topic reported as finished) are written back only when you approved that proposal and pressed Publish. `auto` does not publish them. After the meeting is in the repository, a decision can still be changed (see [Changing a decision after publishing](#changing-a-decision-after-publishing)).
 * A repository that is public, or whose visibility cannot be read, needs your confirmation once before anything is published to it, also under `auto`.
 * After a meeting is published (or while any of its operations is queued) its draft is read-only.
 
@@ -182,6 +182,23 @@ One issue per task item (no labels added), assigned to the participant's `github
 The description is edited in the application, before or after publishing. It keeps its line breaks, an `@name` in it notifies nobody and an HTML comment in it is broken up, so that it cannot pose as the marker. In a public repository (or one of unknown visibility) the plan says how many issues include a description. It goes to the issue and `meeting.json` only, not to the report, Discord or Notion.
 
 The marker links the issue to its item and keeps a retry from creating a second issue; do not delete it. A change the model is at least 90% sure of, with a quote found in the transcript, is approved in advance; like every status change it is written back only when you press Publish (never by `auto`), and only then is the task recorded as done in the application. A status change is written back as a close (reason completed) or reopen plus a comment that carries its own marker (`<!-- bbb:v1 status meeting=... proposal=s2 -->`). Closing an issue on GitHub makes its item count as done in the next briefing.
+
+### Changing a decision after publishing
+
+After publishing you can approve, withdraw and add status changes. Nothing is ticked, closed or reopened until you press **Update published...**, which lists each action (`Close issue #12`, `Reopen issue #12`, `Close topic t-2`) and records finished tasks in the application.
+
+| Sent so far | Decision now | What happens |
+|---|---|---|
+| nothing | approved | the change is applied |
+| applied and it changed something | not approved | it is reversed |
+| applied, but the issue was in that state already | not approved | nothing; a note says so |
+| reversed | approved | it is applied again |
+| anything | the same effect | nothing (a changed comment alone is not sent) |
+| the original operation failed | any | nothing; retry or cancel it in the outbox first |
+
+A reversal is careful. An issue is reopened only when nobody closed it since this application did, no other meeting or tick in the application acted on it later, and it is not already open (then there is no change and no comment). A topic is reopened only while `closed_in` still names the meeting. The reversal comment says that the approval was withdrawn. Withdrawing while the publication is still queued cancels the queued change. Topic changes go into the same commit as `meeting.json`. A status change sends nothing to Discord or Notion.
+
+Limits: changes sent by earlier versions have no record of when the issue was closed, so a later close by somebody else is not noticed. Taking back a *reopening* cannot detect that somebody closed and reopened the issue in between. When the answer of GitHub to a change is lost, the change is not treated as made by the application and is not taken back later.
 
 ### Corrections to a published meeting
 

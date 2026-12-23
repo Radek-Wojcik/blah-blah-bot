@@ -1251,6 +1251,9 @@ impl Publishing {
         }
         // Freezing the snapshot and comparing topics.yaml still happen under the store lock,
         // together with the queueing. GitHub is not asked in there.
+        // In the repository already: status changes are not queued by this publication but by
+        // "Update published...", which records them.
+        let was_in_repository = self.with_store(|s| flow::in_repository(s, meeting_id))?;
         let outcome = {
             let store = lock(&self.store);
             flow::publish_with_visibility(
@@ -1264,8 +1267,10 @@ impl Publishing {
         // Pressing Publish is what confirms an automatic approval, also when an automatic
         // publication has queued everything already.
         let now = self.env.now_ms();
-        if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
-            tracing::warn!(error = %e.message, "could not record the completed tasks");
+        if !was_in_repository {
+            if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
+                tracing::warn!(error = %e.message, "could not record the completed tasks");
+            }
         }
         self.learn_project_style(&loaded);
         self.wake();
@@ -1658,20 +1663,54 @@ impl Publishing {
         let action = if done { "close" } else { "reopen" };
         let prefix = format!("task-status:{number}:");
         let inserted = self.with_store_ipc(|s| {
-            let matching: Vec<_> = s
-                .list_ops(Some(&meeting_id))?
+            // Every status operation of this issue counts, also those that publishing and its
+            // updates queued: after a change was taken back, ticking again has to act.
+            let of_issue: Vec<_> = s
+                .list_ops(None)?
                 .into_iter()
-                .filter(|o| o.kind == OutboxKind::SetIssueState && o.op_key.starts_with(&prefix))
+                .filter(|o| o.kind == OutboxKind::SetIssueState)
+                .filter(|o| {
+                    serde_json::from_str::<publishers::plan::StatusPayload>(&o.payload)
+                        .is_ok_and(|p| p.number == number && p.cycle == cycle_id)
+                })
                 .collect();
-            let last_active = matching
+            let newest = of_issue
                 .iter()
-                .filter(|o| o.state != OpState::Cancelled)
+                // A failed operation of publishing changed nothing and may never be retried; a
+                // failed tick still counts, as before.
+                .filter(|o| match o.state {
+                    OpState::Cancelled => false,
+                    OpState::Failed => o.op_key.starts_with(&prefix),
+                    _ => true,
+                })
+                // One that was left out changed nothing.
+                .filter(|o| {
+                    !o.result
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                        .is_some_and(|v| v.get("skipped").is_some())
+                })
                 .max_by_key(|o| o.id);
-            if let Some(prev) = last_active {
-                if prev.op_key.ends_with(&format!(":{action}")) {
-                    return Ok(false);
-                }
+            let newest_open = newest.and_then(|o| {
+                serde_json::from_str::<publishers::plan::StatusPayload>(&o.payload)
+                    .ok()
+                    .map(|p| p.open)
+            });
+            if newest_open == Some(!done) {
+                return Ok(false);
             }
+            let matching: Vec<_> = of_issue
+                .iter()
+                .filter(|o| o.meeting_id == meeting_id && o.op_key.starts_with(&prefix))
+                .collect();
+            let last_active = of_issue
+                .iter()
+                .filter(|o| o.meeting_id == meeting_id)
+                .filter(|o| {
+                    (o.op_key.starts_with(&prefix) && o.state != OpState::Cancelled)
+                        || matches!(o.state, OpState::Queued | OpState::Running)
+                })
+                .max_by_key(|o| o.id);
             let prev_seq = matching
                 .iter()
                 .filter_map(|o| {
@@ -1697,6 +1736,9 @@ impl Publishing {
                 quote: None,
                 time_ms: None,
                 anchor: None,
+                withdrawn: false,
+                expected_closed_at: None,
+                since_op: None,
             };
             let payload_json = serde_json::to_string(&payload)
                 .map_err(|e| IpcError::new("internal", format!("status payload: {e}")))?;
@@ -1730,6 +1772,36 @@ fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::R
     {
         if !done.iter().any(|c| c.task_key == p.target) {
             store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The tasks of the status changes an update sends (`sent`, proposal ids) follow the decision:
+/// an approved one that is finished is recorded as done, and for a withdrawn one the record
+/// this meeting made is removed.
+fn record_sent_statuses(
+    store: &Store,
+    draft: &Draft,
+    sent: &[String],
+    now: i64,
+) -> store::Result<()> {
+    record_status_completions(store, draft, now)?;
+    let done = store.list_task_completions(&draft.cycle)?;
+    for p in draft
+        .status_proposals
+        .iter()
+        .filter(|p| p.status == ProposedStatus::Done && sent.contains(&p.id))
+    {
+        let row = done.iter().find(|c| c.task_key == p.target);
+        if p.decision == Decision::Approved {
+            // Also over an earlier withdrawal: this is a new approval.
+            if !row.is_some_and(|c| c.done) {
+                store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
+            }
+        } else if row.is_some_and(|c| c.done && c.closed_by_meeting.as_deref() == Some(&draft.date))
+        {
+            store.delete_task_completion(&draft.cycle, &p.target)?;
         }
     }
     Ok(())

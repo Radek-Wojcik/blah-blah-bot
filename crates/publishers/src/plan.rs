@@ -123,6 +123,15 @@ pub struct StatusPayload {
     pub quote: Option<String>,
     pub time_ms: Option<u64>,
     pub anchor: Option<String>,
+    /// The change takes back an earlier one whose approval was withdrawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// `closed_at` of GitHub after the change that is taken back closed the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_closed_at: Option<String>,
+    /// Id of the operation that is taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_op: Option<i64>,
 }
 
 /// Bot settings stored in [`DiscordPayload`] when the cycle posts through a bot. Never holds
@@ -652,7 +661,7 @@ fn normalized(text: &str) -> String {
 }
 
 /// `#12` -> 12.
-fn issue_number(target: &str) -> Option<u64> {
+pub(crate) fn issue_number(target: &str) -> Option<u64> {
     target
         .strip_prefix('#')?
         .parse::<u64>()
@@ -728,6 +737,11 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 && !(input.repo.has_remote && is_unpushed_local_commit(o))
     });
     let anchor = |id: &str| input.anchors.get(id).cloned();
+    // Once the meeting is in the repository, decisions on status changes go out only with
+    // "Update published...": queueing them here too could send one decision under two keys.
+    let commit_done = input.existing.iter().any(|o| {
+        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
+    });
 
     plan.summary.proposals_pending = draft
         .status_proposals
@@ -757,7 +771,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             }
         }
         let mut topics_set = Vec::new();
-        if explicit {
+        if explicit && !commit_done {
             for p in draft
                 .status_proposals
                 .iter()
@@ -851,7 +865,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             let described = plan.summary.issues.iter().filter(|i| i.has_details).count();
             plan.notes
                 .extend(description_note(described, input.repo.visibility));
-            if explicit {
+            if explicit && !commit_done {
                 for p in draft
                     .status_proposals
                     .iter()
@@ -874,6 +888,9 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                             .map(|s| s.quote.clone()),
                         time_ms: p.source.as_ref().map(|s| s.t_start_ms),
                         anchor: anchor(&p.id),
+                        withdrawn: false,
+                        expected_closed_at: None,
+                        since_op: None,
                     };
                     plan.summary.statuses.push(PlannedStatus {
                         proposal_id: p.id.clone(),

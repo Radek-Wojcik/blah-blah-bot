@@ -80,6 +80,12 @@ pub fn issue_update_key(seq: u32, item_id: &str) -> String {
     format!("{ISSUE_UPDATE_PREFIX}{seq}:{item_id}")
 }
 
+/// `op_key` of the n-th (1-based) update of one status change of an issue.
+pub fn status_update_key(seq: u32, proposal_id: &str) -> String {
+    format!("{STATUS_UPDATE_PREFIX}{seq}:{proposal_id}")
+}
+
+pub const STATUS_UPDATE_PREFIX: &str = "status-update:";
 pub const REPORT_UPDATE_PREFIX: &str = "report-update:";
 pub const DISCORD_UPDATE_PREFIX: &str = "discord-update:";
 pub const ISSUE_UPDATE_PREFIX: &str = "issue-update:";
@@ -99,6 +105,11 @@ pub fn is_issue_update_key(key: &str) -> bool {
     key.starts_with(ISSUE_UPDATE_PREFIX)
 }
 
+/// Whether an `op_key` belongs to an update of a status change.
+pub fn is_status_update_key(key: &str) -> bool {
+    key.starts_with(STATUS_UPDATE_PREFIX)
+}
+
 /// Whether an `op_key` is a Notion re-export/update key (`notion:<item>:r<n>`).
 pub fn is_notion_reexport_key(key: &str) -> bool {
     let Some(rest) = key.strip_prefix("notion:") else {
@@ -111,7 +122,7 @@ pub fn is_notion_reexport_key(key: &str) -> bool {
 }
 
 /// Extracts the 1-based update sequence number from `report-update:<n>`, `discord-update:<n>`,
-/// or `issue-update:<n>:<item>`.
+/// `issue-update:<n>:<item>` or `status-update:<n>:<proposal>`.
 pub fn update_key_seq(key: &str) -> Option<u32> {
     if let Some(rest) = key.strip_prefix(REPORT_UPDATE_PREFIX) {
         return rest.parse::<u32>().ok();
@@ -119,7 +130,10 @@ pub fn update_key_seq(key: &str) -> Option<u32> {
     if let Some(rest) = key.strip_prefix(DISCORD_UPDATE_PREFIX) {
         return rest.parse::<u32>().ok();
     }
-    if let Some(rest) = key.strip_prefix(ISSUE_UPDATE_PREFIX) {
+    if let Some(rest) = key
+        .strip_prefix(ISSUE_UPDATE_PREFIX)
+        .or_else(|| key.strip_prefix(STATUS_UPDATE_PREFIX))
+    {
         let (seq_str, _item) = rest.split_once(':')?;
         return seq_str.parse::<u32>().ok();
     }
@@ -127,7 +141,7 @@ pub fn update_key_seq(key: &str) -> Option<u32> {
 }
 
 /// Whether an `op_key` belongs to an update group (`report-update:`, `discord-update:`,
-/// or `issue-update:`).
+/// `issue-update:` or `status-update:`).
 pub fn is_update_key(key: &str) -> bool {
     update_key_seq(key).is_some()
 }
@@ -170,6 +184,28 @@ pub struct ReportUpdatePayload {
     /// `meeting.json` of the meeting folder is replaced by the one of `snapshot`.
     #[serde(default)]
     pub meeting_json: bool,
+    /// Changes of `topics.yaml` that go into the same commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<TopicChange>,
+}
+
+/// A change of the status of a topic sent by a report update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicChange {
+    pub proposal_id: String,
+    /// The id of the topic.
+    pub id: String,
+    /// True reopens, false closes.
+    pub open: bool,
+    /// The change takes back an earlier one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// Reopening: only while `closed_in` is still this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_if_closed_in: Option<String>,
+    /// Closing: the `closed_in` to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_in: Option<String>,
 }
 
 fn yes() -> bool {
