@@ -1174,6 +1174,8 @@ export interface DraftView {
   reportWarning: string | null;
   /** `reportMarkdown` is the text edited by hand: it no longer follows the items until reset. */
   reportEdited: boolean;
+  /** The neutral summary was edited by hand. */
+  neutralEdited: boolean;
   /** The draft is read-only right now because an outbox operation of the meeting is running. */
   locked: boolean;
   /** The meeting has been published (or is currently being published). */

@@ -123,6 +123,9 @@ export function createTauriBackend(): Backend {
     saveReportMarkdown: (meetingId, markdown) =>
       invoke("save_report_markdown", { meetingId, markdown }),
     resetReportMarkdown: (meetingId) => invoke("reset_report_markdown", { meetingId }),
+    saveNeutralSummary: (meetingId, markdown) =>
+      invoke("save_neutral_summary", { meetingId, markdown }),
+    resetNeutralSummary: (meetingId) => invoke("reset_neutral_summary", { meetingId }),
     setStatusDecision: (meetingId, proposalId, decision, comment) =>
       invoke("set_status_decision", { meetingId, proposalId, decision, comment }),
     addStatusProposal: (meetingId, target, status, comment) =>

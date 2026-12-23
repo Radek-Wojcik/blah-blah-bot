@@ -1888,12 +1888,16 @@ fn meeting_person_names(
 }
 
 /// Render a neutral meeting summary `.md` from a pre-fetched [`ExportSnapshot`] (no `Store` lock).
+/// A summary edited by hand is returned as written.
 pub fn render_neutral_summary_markdown_from_snapshot(
     snap: &ExportSnapshot,
     meeting_dir: &Path,
 ) -> IpcResult<String> {
     let files = DraftFiles::new(meeting_dir);
     let draft = files.load().map_err(draft_commands::draft_error)?;
+    if let Some(custom) = draft_commands::load_neutral_override(meeting_dir)? {
+        return Ok(custom);
+    }
     let lang = draft.language;
     let person_names = meeting_person_names(snap, &draft, meeting_dir);
 
