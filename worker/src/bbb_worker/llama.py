@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -49,8 +50,22 @@ def not_found_message(binary: str) -> str:
     )
 
 
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def _open(target: str | urllib.request.Request, timeout: float):
+    # A server on this computer: a system proxy must not see the request. A remote one
+    # keeps the normal route.
+    url = target if isinstance(target, str) else target.full_url
+    if urllib.parse.urlsplit(url).hostname in _LOOPBACK:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            target, timeout=timeout
+        )
+    return urllib.request.urlopen(target, timeout=timeout)
+
+
 def _get(url: str, timeout: float = 2.0) -> bytes:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with _open(url, timeout) as resp:
         return resp.read()
 
 
@@ -241,5 +256,5 @@ def chat(base: str, payload: dict, timeout: float = 600.0) -> dict:
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open(req, timeout) as resp:
         return json.loads(resp.read())
