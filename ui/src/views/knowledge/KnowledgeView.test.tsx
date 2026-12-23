@@ -1,0 +1,244 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BackendProvider } from "../../backend-context";
+import type { Backend } from "../../ipc/backend";
+import { createMockBackend } from "../../ipc/mock";
+import { createMockKnowledge, type KnowledgeScenario } from "../../ipc/mock-knowledge";
+import { KnowledgeView } from "./KnowledgeView";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+});
+
+const STEP = 100;
+
+function mockBackend(scenario: KnowledgeScenario = "ready"): Backend {
+  return { ...createMockBackend(), ...createMockKnowledge({ scenario, stepMs: STEP }) };
+}
+
+async function advance(ms = 0) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function open(backend: Backend) {
+  await act(async () => {
+    root.render(
+      <BackendProvider value={backend}>
+        <KnowledgeView cycleId="NOMAD" />
+      </BackendProvider>,
+    );
+  });
+  await advance();
+}
+
+const text = () => host.textContent ?? "";
+
+function findButton(name: string) {
+  return Array.from(host.querySelectorAll("button")).find(
+    (b) => (b.getAttribute("aria-label") ?? b.textContent) === name,
+  );
+}
+
+async function click(name: string) {
+  const button = findButton(name);
+  if (!button) throw new Error(`no button "${name}"`);
+  expect(button.disabled).toBe(false);
+  await act(async () => button.click());
+  await advance();
+}
+
+async function type(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const proto = Object.getPrototypeOf(el) as object;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+const percent = (label: string) =>
+  host.querySelector(`[role="progressbar"][aria-label="${label}"]`)?.getAttribute("aria-valuenow");
+
+describe("the knowledge screen", () => {
+  it("shows the sources, the index, the skipped files and the summary", async () => {
+    await open(mockBackend());
+    expect(text()).toContain("C:\\Mock\\NOMAD\\docs");
+    expect(text()).toContain("1240 of 1240");
+    expect(text()).toContain("Skipped files (2)");
+    expect(text()).toContain("password protected");
+    expect(text()).toContain("Goal: a rover");
+    expect(text()).toContain("Search works by words and by meaning");
+    expect(findButton("Scan again")).toBeDefined();
+  });
+
+  it("previews before the first scan and shows words and meaning separately", async () => {
+    await open(mockBackend("empty"));
+    expect(text()).toContain("No folders or files yet");
+    expect(text()).toContain("No summary yet");
+    expect(findButton("Preview scan")).toBeUndefined();
+    expect(findButton("Delete knowledge base")).toBeUndefined();
+
+    await click("Add folder…");
+    expect(findButton("Start scan")).toBeUndefined();
+    await click("Preview scan");
+    expect(text()).toContain("24 files, 8.0 MB, 310 pages");
+    expect(text()).toContain("may hold secrets");
+
+    await click("Start scan");
+    expect(percent("Words")).toBe("0");
+    expect(percent("Meaning")).toBe("0");
+    expect(findButton("Add folder…")!.disabled).toBe(true);
+    await advance(STEP * 2);
+    expect(percent("Words")).toBe("67");
+    await advance(STEP * 3);
+    expect(percent("Words")).toBe("100");
+    expect(percent("Meaning")).toBe("33");
+    await advance(STEP * 10);
+    expect(text()).toContain("Scan finished.");
+    expect(text()).toContain("1240 of 1240");
+  });
+
+  it("cancels a scan and offers to resume it", async () => {
+    await open(mockBackend());
+    await click("Scan again");
+    await click("Cancel scan");
+    expect(text()).toContain("Scan cancelled");
+    expect(findButton("Resume scan")).toBeDefined();
+  });
+
+  it("changes and removes sources", async () => {
+    const backend = mockBackend();
+    const update = vi.spyOn(backend, "knowledgeUpdateSource");
+    await open(backend);
+    const row = host.querySelector('li[aria-label="C:\\\\Mock\\\\NOMAD\\\\docs"]')!;
+    await act(async () => row.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    await advance();
+    expect(update).toHaveBeenLastCalledWith("NOMAD", "s1", true, []);
+
+    await type(row.querySelector<HTMLInputElement>("input:not([type])")!, "old, drafts ,");
+    await act(async () => row.querySelector("form")!.requestSubmit());
+    await advance();
+    expect(update).toHaveBeenLastCalledWith("NOMAD", "s1", true, ["old", "drafts"]);
+
+    await click("Remove C:\\Mock\\NOMAD\\docs");
+    expect(text()).not.toContain("C:\\Mock\\NOMAD\\docs");
+  });
+
+  it("downloads the search model, showing its size", async () => {
+    await open(mockBackend("no-model"));
+    expect(text()).toContain("0 of 1240");
+    await click("Download search model (348 MB)");
+    expect(percent("Search model download")).toBe("0");
+    await advance(STEP);
+    expect(percent("Search model download")).toBe("50");
+    await advance(STEP);
+    expect(text()).toContain("Search works by words and by meaning");
+    expect(findButton("Resume scan")).toBeDefined();
+  });
+
+  it("cancels the download and reports a failed one", async () => {
+    // This scenario reports the model as ready; only a missing one can be downloaded.
+    const backend = mockBackend("env-not-ready");
+    backend.knowledgeModelStatus = async () => ({
+      status: "missing",
+      downloading: false,
+      sizeMb: 348,
+    });
+    await open(backend);
+    await click("Download search model (348 MB)");
+    await advance(STEP);
+    expect(text()).toContain("Download failed: update the environment first");
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await open(mockBackend("no-model"));
+    await click("Download search model (348 MB)");
+    await click("Cancel download");
+    expect(text()).toContain("Download cancelled.");
+  });
+
+  it("saves the corrections of the summary", async () => {
+    const backend = mockBackend();
+    const save = vi.spyOn(backend, "knowledgeSaveBrief");
+    await open(backend);
+    expect(findButton("Save corrections")!.disabled).toBe(true);
+    await type(host.querySelector("textarea")!, "The budget is 6000.");
+    await click("Save corrections");
+    expect(save).toHaveBeenCalledWith("NOMAD", "The budget is 6000.");
+    expect(host.querySelector("textarea")!.value).toBe("The budget is 6000.");
+    expect(findButton("Save corrections")!.disabled).toBe(true);
+  });
+
+  it("deletes the knowledge base only after a confirmation", async () => {
+    await open(mockBackend());
+    await click("Delete knowledge base");
+    expect(document.activeElement).toBe(findButton("Cancel"));
+    await click("Cancel");
+    expect(document.activeElement).toBe(findButton("Delete knowledge base"));
+    expect(text()).toContain("C:\\Mock\\NOMAD\\docs");
+
+    await click("Delete knowledge base");
+    await click("Confirm delete");
+    expect(text()).toContain("No folders or files yet");
+    expect(text()).toContain("Nothing has been scanned yet");
+  });
+
+  it("offers deletion of a knowledge base made by a newer version", async () => {
+    const backend = mockBackend();
+    const overview = backend.knowledgeOverview.bind(backend);
+    let newer = true;
+    backend.knowledgeOverview = async (id) => {
+      if (newer) throw { code: "newer_database", message: "newer" };
+      return overview(id);
+    };
+    backend.knowledgeDelete = async () => {
+      newer = false;
+    };
+    await open(backend);
+    expect(text()).toContain("made by a newer version");
+    await click("Delete knowledge base");
+    await click("Confirm delete");
+    expect(text()).toContain("Sources");
+  });
+
+  it("shows why it cannot load and why a scan failed", async () => {
+    const backend = mockBackend();
+    const listeners: Parameters<Backend["onKnowledgeProgress"]>[0][] = [];
+    backend.onKnowledgeProgress = async (cb) => {
+      listeners.push(cb);
+      return () => {};
+    };
+    await open(backend);
+    await act(async () =>
+      listeners[0]({ cycleId: "NOMAD", state: "failed", scan: null, error: "gpu_busy" }),
+    );
+    await advance();
+    expect(text()).toContain("Scan failed. The graphics card is busy");
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    backend.knowledgeOverview = async () => {
+      throw { code: "not_implemented", message: "not available yet" };
+    };
+    await open(backend);
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("not available yet");
+    expect(findButton("Try again")).toBeDefined();
+  });
+});
