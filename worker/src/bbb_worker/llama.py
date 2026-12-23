@@ -5,11 +5,24 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.request
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+
+from . import models
+
+# The only setup the draft was measured with: this model, one slot, at most this context.
+DRAFT_TARGET_MODEL = "gemma-4-12B-it-Q4_K_M.gguf"
+DRAFT_SIZE = 465_109_152
+DRAFT_MAX_CTX = 16384
+# Measured peak with the draft (9,905 MiB) plus a margin. A start that does not fit may not
+# fail: the driver can spill to system memory and run slower.
+DRAFT_MIN_FREE_MIB = 10_300
+# "off" never uses the draft (for support and for benchmark baselines).
+DRAFT_VARIABLE = "BBB_LLAMA_DRAFT"
 
 
 def llama_env() -> dict[str, str]:
@@ -64,6 +77,87 @@ def cache_args(kv_cache_type: str | None, flash_attn: str | None) -> list[str]:
     return args
 
 
+def free_vram_mib() -> int | None:
+    """Free memory of GPU 0 as `nvidia-smi` reports it; None when there is no answer."""
+    cmd = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits", "--id=0"]
+    try:
+        out = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=10, check=True, env=llama_env()
+        )
+        return int(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def draft_args(model: Path, *, mmproj: Path | None, ctx: int, slots: int) -> list[str]:
+    """The flags that start the server with the MTP draft model, or nothing.
+
+    All conditions are required; the cheap ones come first, so other models cost nothing.
+    """
+    if model.name.lower() != DRAFT_TARGET_MODEL.lower() or mmproj:
+        return []
+    if slots != 1 or ctx > DRAFT_MAX_CTX:
+        return []
+    if os.environ.get(DRAFT_VARIABLE, "").strip().lower() == "off":
+        return []
+    try:
+        draft = models.local_path("gemma-mtp") / models.DRAFT_FILE
+        if draft.stat().st_size != DRAFT_SIZE:
+            return []
+    except (models.ModelMissing, OSError):
+        return []
+    free = free_vram_mib()
+    if free is None or free < DRAFT_MIN_FREE_MIB:
+        return []
+    return ["--spec-type", "draft-mtp", "--spec-draft-model", str(draft)]
+
+
+class _ExitedEarly(RuntimeError):
+    """The server process ended before it was ready."""
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        # Wait for the exit, so the GPU memory is free before another start.
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=20)
+
+
+def _start(cmd: list[str], base: str, startup_timeout_s: float) -> subprocess.Popen:
+    """Start the server and wait until it is healthy. A failed wait stops the process."""
+    binary = cmd[0]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=llama_env()
+        )
+    except FileNotFoundError as e:
+        raise RuntimeError(not_found_message(binary)) from e
+    except OSError as e:
+        raise RuntimeError(
+            f"llama-server at '{binary}' could not be started ({e}). "
+            "Check the file in Settings > Processing or run the setup again."
+        ) from e
+    try:
+        deadline = time.time() + startup_timeout_s
+        while True:
+            if proc.poll() is not None:
+                raise _ExitedEarly(f"llama-server exited early with code {proc.returncode}")
+            try:
+                if json.loads(_get(f"{base}/health")).get("status") == "ok":
+                    return proc
+            except (OSError, ValueError):
+                if time.time() > deadline:
+                    raise TimeoutError("llama-server did not become ready") from None
+                time.sleep(1.0)
+    except BaseException:
+        _stop(proc)
+        raise
+
+
 @contextmanager
 def running(
     model: Path,
@@ -87,6 +181,9 @@ def running(
     neither `-np` nor a changed `-c`: the command line is the one used before slots existed.
     `kv_cache_type` ("q8_0", "f16", ...) sets both KV cache types and needs flash attention;
     `flash_attn` is "on", "off" or "auto". Both are left to the server when None.
+
+    When `draft_args` allows it, the server is started with the draft model; if that start
+    exits early or never becomes ready, it is started once more without it.
     """
     if port == 0:
         import socket
@@ -114,37 +211,23 @@ def running(
     ]
     if mmproj:
         cmd += ["--mmproj", str(mmproj)]
-    try:
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=llama_env()
-        )
-    except FileNotFoundError as e:
-        raise RuntimeError(not_found_message(binary)) from e
-    except OSError as e:
-        raise RuntimeError(
-            f"llama-server at '{binary}' could not be started ({e}). "
-            "Check the file in Settings > Processing or run the setup again."
-        ) from e
     base = f"http://127.0.0.1:{port}"
+    draft = draft_args(model, mmproj=mmproj, ctx=ctx, slots=slots)
+    proc = None
+    if draft:
+        try:
+            proc = _start([*cmd, *draft], base, startup_timeout_s)
+            print("llama-server: MTP draft on", file=sys.stderr, flush=True)
+        except (_ExitedEarly, TimeoutError):
+            pass
+    if proc is None:
+        proc = _start(cmd, base, startup_timeout_s)
+        if draft:
+            print("llama-server: MTP draft failed, started without it", file=sys.stderr, flush=True)
     try:
-        deadline = time.time() + startup_timeout_s
-        while True:
-            if proc.poll() is not None:
-                raise RuntimeError(f"llama-server exited early with code {proc.returncode}")
-            try:
-                if json.loads(_get(f"{base}/health")).get("status") == "ok":
-                    break
-            except (OSError, ValueError):
-                if time.time() > deadline:
-                    raise TimeoutError("llama-server did not become ready") from None
-                time.sleep(1.0)
         yield base
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        _stop(proc)
 
 
 def chat(base: str, payload: dict, timeout: float = 600.0) -> dict:
