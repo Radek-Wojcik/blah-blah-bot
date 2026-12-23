@@ -264,6 +264,10 @@ export interface BridgeStatus {
 }
 
 export type IpcErrorCode =
+  /** Knowledge base: the operation is not part of this build yet. */
+  | "not_implemented"
+  /** Knowledge base failures; also the `error` of a `knowledge-ask` event. */
+  | KnowledgeErrorCode
   /** The Inbox project refuses the change (deleting it, publishing integrations). */
   | "inbox"
   | "already_recording"
@@ -1974,3 +1978,143 @@ export interface DiscordRole {
   name: string;
   mentionable: boolean;
 }
+
+// ----- project knowledge base (schemas/knowledge-*.schema.json) -------------------------------
+
+export type KnowledgeErrorCode =
+  | "bad_request"
+  | "environment_not_ready"
+  | "gpu_busy"
+  | "internal"
+  | "llm_not_local"
+  | "model_missing"
+  | "newer_database"
+  | "no_knowledge_base"
+  | "timeout";
+
+export type KnowledgeSourceKind = "folder" | "file";
+
+export interface KnowledgeSource {
+  id: string;
+  path: string;
+  kind: KnowledgeSourceKind;
+  /** Searched, but left out of the project summary. */
+  indexOnly: boolean;
+  exclude: string[];
+  /** False while the folder cannot be reached (a disconnected drive). */
+  available: boolean;
+}
+
+export interface KnowledgeIndex {
+  files: number;
+  /** Passages searchable by words. */
+  chunks: number;
+  /** Passages also searchable by meaning. */
+  embeddedChunks: number;
+  lastScanUnixMs: number | null;
+}
+
+export type KnowledgeScanPhase = "words" | "meaning" | "brief";
+
+export interface KnowledgeScan {
+  phase: KnowledgeScanPhase;
+  done: number;
+  total: number;
+}
+
+export interface KnowledgeOverview {
+  cycleId: string;
+  sources: KnowledgeSource[];
+  /** `null` while the project has no index. */
+  index: KnowledgeIndex | null;
+  /** The running scan, if any. */
+  scan: KnowledgeScan | null;
+}
+
+/** Payload of the `knowledge-progress` event. */
+export interface KnowledgeProgress {
+  cycleId: string;
+  state: "running" | "done" | "cancelled" | "failed";
+  scan: KnowledgeScan | null;
+  error: KnowledgeErrorCode | null;
+}
+
+export type KnowledgeSkipReason =
+  | "cloud_placeholder"
+  | "corrupt"
+  | "encrypted"
+  | "excluded"
+  | "link"
+  | "memory"
+  | "secret"
+  | "timeout"
+  | "too_large"
+  | "unreadable"
+  | "unsupported";
+
+export interface KnowledgeSkippedFile {
+  sourceId: string;
+  file: string;
+  reason: KnowledgeSkipReason;
+}
+
+/** What a scan would read, shown before it is started. */
+export interface KnowledgePreview {
+  files: number;
+  bytes: number;
+  pages: number;
+  estimatedSeconds: number | null;
+  skipped: { reason: KnowledgeSkipReason; count: number }[];
+  warnings: ("many_files" | "many_pages")[];
+}
+
+export interface KnowledgeBrief {
+  /** `null` until a summary has been written. */
+  generated: string | null;
+  /** The owner's part; a scan never overwrites it. */
+  corrections: string;
+}
+
+/** The optional search model. */
+export interface KnowledgeModelStatus {
+  /** `null` while it cannot be checked (no processing environment yet). */
+  status: ModelCacheStatus | null;
+  downloading: boolean;
+  sizeMb: number;
+}
+
+/** Payload of the `knowledge-model-progress` event. */
+export interface KnowledgeModelProgress {
+  state: "running" | "done" | "cancelled" | "failed";
+  fraction: number;
+  message: string;
+}
+
+export interface KnowledgePassage {
+  kind: "document" | "meeting" | "task";
+  file: string;
+  /** Page, slide, heading, sheet and row, or line. */
+  location: string;
+  date: string | null;
+  text: string;
+}
+
+/** From your files, general knowledge, or not found in your files. Decided by code. */
+export type KnowledgeMark = "project" | "general" | "not_in_files";
+
+/** Plain text taken from files and a model: never render it as HTML or Markdown. */
+export interface KnowledgeAnswer {
+  mark: KnowledgeMark;
+  text: string;
+  /** `passage` is an index into the passages of the same question. */
+  facts: { text: string; passage: number | null }[];
+  note: string | null;
+}
+
+/** Payload of the `knowledge-ask` event. */
+export type KnowledgeAskEvent = { askId: string; cycleId: string } & (
+  | { stage: "searching" }
+  | { stage: "passages"; passages: KnowledgePassage[] }
+  | { stage: "answer"; answer: KnowledgeAnswer }
+  | { stage: "failed"; error: KnowledgeErrorCode }
+);

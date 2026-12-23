@@ -1,4 +1,13 @@
-export type Page = "projects" | "project" | "record" | "queue" | "settings" | "meeting";
+export type Page =
+  | "projects"
+  | "project"
+  | "record"
+  | "queue"
+  | "settings"
+  | "meeting"
+  // The knowledge base of the project named by `cycleId`, and questions to it.
+  | "knowledge"
+  | "ask";
 export type MeetingTab = "draft" | "transcript" | "speakers";
 export type SettingsTab =
   "models" | "connectors" | "publishing" | "preferences" | "processing" | "voices";

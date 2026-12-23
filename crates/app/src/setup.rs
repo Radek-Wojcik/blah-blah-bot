@@ -3008,7 +3008,11 @@ pub fn run_uv_sync_with_dirs(
         diag.append("plan effective=none");
     }
 
+    let before = was_ready
+        .then(|| environment::installed_files(env_dir))
+        .flatten();
     mark_sync_started(env_dir);
+    let mut only_downloads = true;
     let mut sampler = FsSampler::with_python_dir(cache_dir, python_dir, env_dir, plan.clone());
     let outcome = run_uv_sync_with_retries_and_verify_diag(
         |_| {
@@ -3033,9 +3037,20 @@ pub fn run_uv_sync_with_dirs(
         || verify_env_ready(env_dir, cancel, ENV_READY_VERIFY_TIMEOUT),
         cancel,
         on_progress,
+        &mut only_downloads,
     );
+    // An offline update that changed nothing must not block processing. Never after a cancel, a
+    // timeout or a file in use: a package whose files were partly removed cannot be used.
+    if outcome.is_err()
+        && only_downloads
+        && environment::keep_unchanged_environment(env_dir, before.as_ref())
+    {
+        tracing::warn!("the environment was not updated; the current one stays in use");
+        diag.append("uv-sync changed nothing; the current environment stays ready");
+    }
+    let in_use = matches!(&outcome, Err(e) if environment::environment_in_use(e));
     let outcome = outcome.map_err(|e| {
-        if environment::environment_in_use(&e) {
+        if in_use {
             format!("{}: {e}", environment::IN_USE_MESSAGE)
         } else {
             e
@@ -3157,6 +3172,7 @@ fn run_uv_sync_with_retries_and_verify(
         verify_ready,
         cancel,
         on_progress,
+        &mut true,
     )
 }
 
@@ -3174,6 +3190,8 @@ fn run_uv_sync_with_retries_and_verify_diag(
     mut verify_ready: impl FnMut() -> bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(UvProgressUpdate),
+    // Cleared when any attempt ends otherwise than by a failed download.
+    only_downloads: &mut bool,
 ) -> Result<UvSyncOutcome, String> {
     let attempts = max_attempts.max(1);
     let mut model = UvProgressModel::new(plan);
@@ -3211,6 +3229,11 @@ fn run_uv_sync_with_retries_and_verify_diag(
             }
             Ok(res)
         });
+        *only_downloads &= match &outcome {
+            Ok(_) => true,
+            Err(UvSyncAttemptError::TimedOut(_)) => false,
+            Err(UvSyncAttemptError::Failed(e)) => environment::download_failed(e),
+        };
         match outcome {
             Ok(outcome) => return Ok(outcome),
             Err(UvSyncAttemptError::TimedOut(err)) => return Err(err),
@@ -6027,6 +6050,121 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_sync_of_a_ready_environment_keeps_it_only_after_a_harmless_download_failure() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Sync {
+            Offline,
+            RemovesFiles,
+            InUseThenOffline,
+            Cancelled,
+        }
+        for case in [
+            Sync::Offline,
+            Sync::RemovesFiles,
+            Sync::InUseThenOffline,
+            Sync::Cancelled,
+        ] {
+            let d = scratch("failed-update");
+            let env = d.path().join("env");
+            let site = env.join("Lib").join("site-packages");
+            fs::create_dir_all(env.join("Scripts")).unwrap();
+            fs::create_dir_all(site.join("old")).unwrap();
+            fs::create_dir_all(site.join("old-1.0.dist-info")).unwrap();
+            fs::write(env.join("pyvenv.cfg"), "home = x").unwrap();
+            fs::write(env.join("Scripts").join("python.exe"), "x").unwrap();
+            fs::write(site.join("old").join("m.py"), "code").unwrap();
+            fs::write(
+                site.join("old-1.0.dist-info").join("RECORD"),
+                "old/m.py,sha256=x,4\n",
+            )
+            .unwrap();
+            let started = d.path().join("started");
+            // Python is there and the dry run works; the sync itself fails.
+            #[cfg(windows)]
+            let uv = {
+                let offline = "echo error: Failed to fetch: dns error 1>&2\r\nexit /b 2";
+                let body = match case {
+                    Sync::Offline => offline.to_string(),
+                    Sync::RemovesFiles => format!(
+                        "del \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\old\\m.py\"\r\n{offline}"
+                    ),
+                    Sync::InUseThenOffline => format!(
+                        "if exist \"%~dp0started\" goto offline\r\necho x>\"%~dp0started\"\r\n\
+                         echo error: failed to remove directory x: denied. (os error 5) 1>&2\r\n\
+                         exit /b 2\r\n:offline\r\n{offline}"
+                    ),
+                    Sync::Cancelled => {
+                        "echo x>\"%~dp0started\"\r\nping -n 60 127.0.0.1 >nul".to_string()
+                    }
+                };
+                let path = d.path().join("uv.cmd");
+                let script = format!(
+                    "@echo off\r\nif \"%1\"==\"python\" exit /b 0\r\n\
+                     echo %* | findstr /C:--dry-run >nul && exit /b 0\r\n{body}\r\n"
+                );
+                fs::write(&path, script).unwrap();
+                path
+            };
+            #[cfg(not(windows))]
+            let uv = {
+                use std::os::unix::fs::PermissionsExt;
+                let offline = "echo 'error: Failed to fetch: dns error' >&2; exit 2";
+                let mark = started.display();
+                let body = match case {
+                    Sync::Offline => offline.to_string(),
+                    Sync::RemovesFiles => format!(
+                        "rm \"$UV_PROJECT_ENVIRONMENT/Lib/site-packages/old/m.py\"; {offline}"
+                    ),
+                    Sync::InUseThenOffline => format!(
+                        "if [ ! -f '{mark}' ]; then : > '{mark}'; \
+                         echo 'error: failed to remove directory x: denied. (os error 5)' >&2; \
+                         exit 2; fi\n{offline}"
+                    ),
+                    Sync::Cancelled => format!(": > '{mark}'; exec sleep 60"),
+                };
+                let path = d.path().join("uv.sh");
+                let script = format!(
+                    "#!/bin/sh\ncase \"$*\" in python*|*--dry-run*) exit 0;; esac\n{body}\n"
+                );
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let result = std::thread::scope(|scope| {
+                if case == Sync::Cancelled {
+                    scope.spawn(|| {
+                        for _ in 0..600 {
+                            if started.exists() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        cancel.store(true, Ordering::SeqCst);
+                    });
+                }
+                run_uv_sync_with_dirs(
+                    &uv,
+                    d.path(),
+                    &env,
+                    &d.path().join("cache"),
+                    Some(&d.path().join("uv-python")),
+                    true,
+                    None,
+                    &cancel,
+                    |_| {},
+                )
+            });
+            match case {
+                Sync::Cancelled => assert_eq!(result, Ok(UvSyncOutcome::Cancelled)),
+                // The update itself is still reported as failed.
+                _ => assert!(result.is_err(), "{case:?}"),
+            }
+            assert_eq!(env_ready(&env), case == Sync::Offline, "{case:?}");
+        }
+    }
+
+    #[test]
     fn failed_sync_leaves_the_marker_and_does_not_look_ready() {
         let d = scratch("failed-sync");
         let env_dir = d.path().join("env");
@@ -6037,6 +6175,8 @@ mod tests {
         fs::write(env_dir.join("bin/python"), "x").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let missing_uv = d.path().join(exe("uv"));
+        // It was not ready before (an earlier sync stopped): nothing makes it ready again.
+        mark_sync_started(&env_dir);
         let res = run_uv_sync(
             &missing_uv,
             d.path(),

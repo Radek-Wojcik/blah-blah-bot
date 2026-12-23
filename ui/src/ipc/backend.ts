@@ -41,6 +41,15 @@ import type {
   MeetingSummary,
   MeetingUpdateResult,
   ModelScanProgress,
+  KnowledgeAskEvent,
+  KnowledgeBrief,
+  KnowledgeModelProgress,
+  KnowledgeModelStatus,
+  KnowledgeOverview,
+  KnowledgePreview,
+  KnowledgeProgress,
+  KnowledgeSkippedFile,
+  KnowledgeSourceKind,
   ModelStatus,
   ModelsProgress,
   NotionAccess,
@@ -629,4 +638,42 @@ export interface Backend {
   onDetectionPrompt(cb: (prompt: DetectionPrompt) => void): Promise<Unsubscribe>;
   /** Payload: the key of the call whose prompt was withdrawn. */
   onDetectionCleared(cb: (key: string) => void): Promise<Unsubscribe>;
+
+  // ----- project knowledge base -----
+
+  knowledgeOverview(cycleId: string): Promise<KnowledgeOverview>;
+  /** Add a folder or a single file; the path comes from a native dialog. */
+  knowledgeAddSource(
+    cycleId: string,
+    path: string,
+    kind: KnowledgeSourceKind,
+  ): Promise<KnowledgeOverview>;
+  knowledgeRemoveSource(cycleId: string, sourceId: string): Promise<KnowledgeOverview>;
+  knowledgeUpdateSource(
+    cycleId: string,
+    sourceId: string,
+    indexOnly: boolean,
+    exclude: string[],
+  ): Promise<KnowledgeOverview>;
+  /** Count what a scan would read; changes nothing. */
+  knowledgePreview(cycleId: string): Promise<KnowledgePreview>;
+  /** Start or resume the scan; follow `onKnowledgeProgress`. */
+  knowledgeStartScan(cycleId: string): Promise<void>;
+  knowledgeCancelScan(cycleId: string): Promise<void>;
+  knowledgeSkippedFiles(cycleId: string): Promise<KnowledgeSkippedFile[]>;
+  knowledgeBrief(cycleId: string): Promise<KnowledgeBrief>;
+  /** Save the owner's part of the summary. */
+  knowledgeSaveBrief(cycleId: string, corrections: string): Promise<KnowledgeBrief>;
+  /** Delete the index, the summary and the source list. The original files stay. */
+  knowledgeDelete(cycleId: string): Promise<void>;
+  knowledgeModelStatus(): Promise<KnowledgeModelStatus>;
+  /** Download the optional search model; follow `onKnowledgeModelProgress`. */
+  knowledgeDownloadModel(): Promise<void>;
+  knowledgeCancelModelDownload(): Promise<void>;
+  /** Ask a question; `askId` is chosen by the caller and names the `onKnowledgeAsk` events. */
+  knowledgeAsk(cycleId: string, askId: string, question: string): Promise<void>;
+  knowledgeCancelAsk(askId: string): Promise<void>;
+  onKnowledgeProgress(cb: (progress: KnowledgeProgress) => void): Promise<Unsubscribe>;
+  onKnowledgeModelProgress(cb: (progress: KnowledgeModelProgress) => void): Promise<Unsubscribe>;
+  onKnowledgeAsk(cb: (event: KnowledgeAskEvent) => void): Promise<Unsubscribe>;
 }

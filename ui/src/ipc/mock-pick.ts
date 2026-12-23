@@ -22,6 +22,7 @@ declare global {
 export const MOCK_PICK_DEFAULTS = {
   media: "C:\\Recordings\\mock-meeting.mp4",
   audio: "C:\\Audio\\mock-sample.wav",
+  document: "C:\\Mock\\budget.xlsx",
   folder: "C:\\Mock\\Folder",
   saveDir: "Documents\\BlahBlahBot\\notes",
 } as const;
@@ -57,7 +58,7 @@ export function createMockPicker(preset: MockPickResults | undefined): PickMetho
     pickFile: async (req) => {
       const given = answer("file");
       if (given !== undefined) return given;
-      return req.kind === "audio" ? MOCK_PICK_DEFAULTS.audio : MOCK_PICK_DEFAULTS.media;
+      return MOCK_PICK_DEFAULTS[req.kind];
     },
     pickFolder: async () => {
       const given = answer("folder");

@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,11 @@ pub enum WorkerEvent {
         cached: serde_json::Map<String, Value>,
         #[serde(default)]
         states: serde_json::Map<String, Value>,
+    },
+    /// A result or progress of a `kb` process (`schemas/knowledge-event.schema.json`).
+    Kb {
+        kind: String,
+        data: Value,
     },
 }
 
@@ -858,10 +863,16 @@ fn ensure_environment_with_timeout(
             return Ok(true);
         }
     }
+    let before = was_ready
+        .then(|| environment::installed_files(&cfg.env_dir))
+        .flatten();
     // Stays until a sync succeeds: a stopped or failed one leaves the environment not ready.
+    // The one exception: a ready environment, every attempt a failed download, nothing changed.
     environment::mark_sync_started(&cfg.env_dir);
+    let mut only_downloads = true;
     let mut retries = IN_USE_BACKOFF.iter();
     loop {
+        // A timeout or a wait error leaves the marker.
         match run_sync(cfg, ensure_environment_command(cfg), cancel, timeout)? {
             SyncRun::Ok => {
                 environment::mark_sync_finished(&cfg.env_dir);
@@ -869,6 +880,7 @@ fn ensure_environment_with_timeout(
             }
             SyncRun::Cancelled => return Ok(false),
             SyncRun::Failed(tail) if environment::environment_in_use(&tail) => {
+                only_downloads = false;
                 let Some(delay) = retries.next() else {
                     return Err(RunError::new(format!(
                         "{}: {tail}",
@@ -882,6 +894,17 @@ fn ensure_environment_with_timeout(
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+            }
+            SyncRun::Failed(tail)
+                if only_downloads
+                    && environment::download_failed(&tail)
+                    && environment::keep_unchanged_environment(&cfg.env_dir, before.as_ref()) =>
+            {
+                tracing::warn!(
+                    error = %tail,
+                    "the environment was not updated; using the current one for now"
+                );
+                return Ok(true);
             }
             SyncRun::Failed(tail) => {
                 return Err(RunError::new(format!(
@@ -1248,6 +1271,178 @@ pub fn run_step_cancellable(
         cancel,
         on_event,
     )
+}
+
+// ----- project knowledge base -----------------------------------------------------------------
+
+/// An operation of `python -m bbb_worker kb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KbOp {
+    Preview,
+    Scan,
+    Status,
+    Ask,
+    Brief,
+    Meetings,
+}
+
+impl KbOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Scan => "scan",
+            Self::Status => "status",
+            Self::Ask => "ask",
+            Self::Brief => "brief",
+            Self::Meetings => "meetings",
+        }
+    }
+
+    /// Operations that may wait a long time for a language model.
+    fn uses_llm(self) -> bool {
+        matches!(self, Self::Ask | Self::Brief)
+    }
+}
+
+/// The request file of one `kb` process, removed when dropped.
+struct KbRequest(PathBuf);
+
+impl KbRequest {
+    fn write(dir: &Path, op: KbOp, request: &Value) -> Result<Self, RunError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let failed =
+            |e: std::io::Error| RunError::new(format!("could not write the request: {}", e.kind()));
+        let mut doc = request.clone();
+        let fields = doc
+            .as_object_mut()
+            .ok_or_else(|| RunError::new("bad_request"))?;
+        fields.insert("version".into(), json!(1));
+        fields.insert("op".into(), json!(op.as_str()));
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        let path = dir.join(format!(
+            "{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Created before writing, so that a partly written file is removed as well.
+        let file = Self(path);
+        std::fs::write(&file.0, doc.to_string()).map_err(failed)?;
+        Ok(file)
+    }
+}
+
+impl Drop for KbRequest {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %e.kind(), "a knowledge request file was not removed");
+            }
+        }
+    }
+}
+
+/// Every code a knowledge base operation can fail with: those of the worker
+/// (`kb/contracts.py`) and those the application adds itself.
+pub const KB_ERROR_CODES: [&str; 10] = [
+    "bad_request",
+    "environment_not_ready",
+    "gpu_busy",
+    "internal",
+    "llm_not_local",
+    "model_missing",
+    "newer_database",
+    "no_knowledge_base",
+    "not_implemented",
+    "timeout",
+];
+
+/// Only the request path goes on the command line: the question and the folders are in the
+/// file. No Hugging Face token; the key of the external language model server only for the
+/// operations that call it (`external_llm`: the request asks for that server).
+fn kb_command(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    op: KbOp,
+    request_path: &Path,
+    external_llm: bool,
+) -> Command {
+    let mut cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
+        if launcher.is_none() {
+            c.args(["python", "-m", "bbb_worker"]);
+        }
+        c.args(["kb", op.as_str(), "--request"]).arg(request_path);
+        c.env("HF_HUB_OFFLINE", "1");
+    });
+    if op.uses_llm() && external_llm {
+        if let Some(key) = &cfg.llm_api_key {
+            cmd.env(LLM_API_KEY_ENV, key.expose());
+        }
+    }
+    cmd
+}
+
+/// A `kb` process reads the owner's files, so its error output may quote them: only one of
+/// [`KB_ERROR_CODES`] is passed on.
+fn kb_error(error: RunError) -> RunError {
+    let message = error.message.as_str();
+    if KB_ERROR_CODES.contains(&message) {
+        return error;
+    }
+    if message.starts_with("the worker was stopped after ") {
+        return RunError::new("timeout");
+    }
+    // Written by this module, so safe to log.
+    if ["could not start the worker: ", "the worker exited with "]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        tracing::warn!(error = %message, "a knowledge operation failed");
+    }
+    RunError::new("internal")
+}
+
+/// Run one knowledge base operation. `request` holds the fields of
+/// `schemas/knowledge-request.schema.json` without `version` and `op`; it is written to a file
+/// in `requests_dir` that is removed before this returns. Never waits for an environment
+/// update. Returns `Ok(true)` on completion and `Ok(false)` when stopped via `cancel`; an
+/// error message is one of [`KB_ERROR_CODES`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_kb(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    op: KbOp,
+    request: &Value,
+    requests_dir: &Path,
+    cancel: &AtomicBool,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    let _env = match launcher {
+        Some(_) => None,
+        None => Some(require_current_environment(cfg).map_err(|e| {
+            tracing::warn!(error = %e.message, "a knowledge operation was not started");
+            RunError::new("environment_not_ready")
+        })?),
+    };
+    let file = KbRequest::write(requests_dir, op, request).map_err(kb_error)?;
+    let external_llm = request.pointer("/llm/kind").and_then(Value::as_str) == Some("external");
+    let idle = if op.uses_llm() {
+        LLM_STEP_IDLE_TIMEOUT
+    } else {
+        STEP_IDLE_TIMEOUT
+    };
+    match run_process_watched(
+        kb_command(launcher, cfg, op, &file.0, external_llm),
+        cfg.step_timeout,
+        Some(idle),
+        Some(cancel),
+        on_event,
+    )
+    .map_err(kb_error)?
+    {
+        ProcessOutcome::Done => Ok(true),
+        ProcessOutcome::Cancelled => Ok(false),
+        ProcessOutcome::Idle => Err(RunError::new("timeout")),
+    }
 }
 
 /// The worker step that implements a stage, if the stage is not done in Rust.
@@ -1628,6 +1823,234 @@ mod tests {
     use super::*;
     use store::{Meeting, MeetingState, Screenshot, Segment, Track};
 
+    const QUESTION: &str = "zanzibar-quokka-7731 & what is the budget?";
+
+    fn kb_test_config(dir: &Path) -> WorkerConfig {
+        WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: dir.to_path_buf(),
+            env_dir: dir.join("env"),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            llama_draft: None,
+            hf_token: Some("hf_SECRETTOKEN".into()),
+            step_timeout: Duration::from_secs(60),
+            llm_api_key: Some(Secret::new("llm-key")),
+        }
+    }
+
+    #[test]
+    fn a_kb_command_carries_only_the_request_path_and_no_token() {
+        let cfg = kb_test_config(Path::new("worker"));
+        for op in [KbOp::Preview, KbOp::Scan, KbOp::Ask] {
+            let cmd = kb_command(None, &cfg, op, Path::new("request.json"), true);
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let tail = &args[args.len() - 4..];
+            assert_eq!(tail, ["kb", op.as_str(), "--request", "request.json"]);
+            let env: std::collections::HashMap<_, _> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
+                .collect();
+            assert!(!env["HF_TOKEN"] && !env["HUGGING_FACE_HUB_TOKEN"]);
+            assert!(env["HF_HUB_OFFLINE"]);
+            assert_eq!(env[LLM_API_KEY_ENV], op == KbOp::Ask);
+        }
+    }
+
+    #[test]
+    fn only_an_external_language_model_gets_the_key() {
+        let cfg = kb_test_config(Path::new("worker"));
+        let cmd = kb_command(None, &cfg, KbOp::Ask, Path::new("r.json"), false);
+        assert_eq!(env_of(&cmd, LLM_API_KEY_ENV), Some(None));
+        let cmd = kb_command(None, &cfg, KbOp::Ask, Path::new("r.json"), true);
+        assert_eq!(env_of(&cmd, LLM_API_KEY_ENV), Some(Some("llm-key".into())));
+    }
+
+    #[test]
+    fn a_knowledge_error_is_always_a_listed_code() {
+        for (message, expected) in [
+            ("model_missing", "model_missing"),
+            ("secret_budget", "internal"),
+            ("SECRET FILE TEXT", "internal"),
+            ("the worker exited with exit status: 1", "internal"),
+            (
+                "the worker was stopped after 30 minutes without finishing",
+                "timeout",
+            ),
+        ] {
+            assert_eq!(kb_error(RunError::new(message)).message, expected);
+        }
+    }
+
+    #[test]
+    fn run_kb_without_a_current_environment_says_so_with_a_code() {
+        let dir = crate::test_util::TestDir::new("kb-env");
+        let cfg = kb_test_config(&dir);
+        let error = run_kb(
+            None,
+            &cfg,
+            KbOp::Ask,
+            &json!({}),
+            &dir.join("requests"),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "environment_not_ready");
+    }
+
+    #[test]
+    fn kb_events_are_part_of_the_protocol() {
+        let line = r#"{"event":"kb","kind":"progress","data":{"done":1}}"#;
+        assert_eq!(
+            parse_event(line),
+            Some(WorkerEvent::Kb {
+                kind: "progress".into(),
+                data: json!({ "done": 1 }),
+            })
+        );
+    }
+
+    #[test]
+    fn run_kb_hands_the_question_over_in_a_file_that_is_removed() {
+        let Some(python) = ["python", "python3", "py"].iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let requests = dir.join("requests");
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            Launcher {
+                program: (*python).into(),
+                args: vec![path.into()],
+            }
+        };
+        let left = || std::fs::read_dir(&requests).unwrap().count();
+        let cfg = kb_test_config(dir);
+        let request = json!({ "question": QUESTION });
+        let never = AtomicBool::new(false);
+
+        let echo = script(
+            "echo.py",
+            "import json, os, sys\n\
+             doc = json.load(open(sys.argv[-1], encoding='utf-8'))\n\
+             data = {'doc': doc, 'argv': sys.argv[1:], 'token': 'HF_TOKEN' in os.environ}\n\
+             print(json.dumps({'event': 'kb', 'kind': 'status', 'data': data}), flush=True)\n",
+        );
+        let mut seen = None;
+        let done = run_kb(
+            Some(&echo),
+            &cfg,
+            KbOp::Ask,
+            &request,
+            &requests,
+            &never,
+            |ev| {
+                if let WorkerEvent::Kb { data, .. } = ev {
+                    seen = Some(data.clone());
+                }
+            },
+        )
+        .unwrap();
+        let seen = seen.expect("the event of the script");
+        assert!(done);
+        assert_eq!(
+            seen["doc"],
+            json!({ "version": 1, "op": "ask", "question": QUESTION })
+        );
+        assert!(!seen["argv"].to_string().contains("zanzibar"));
+        assert_eq!(seen["token"], json!(false));
+        assert_eq!(left(), 0);
+
+        // A crash that quotes a file does not reach the caller.
+        let crash = script(
+            "crash.py",
+            "import sys\nprint('SECRET FILE TEXT', file=sys.stderr)\nsys.exit(1)\n",
+        );
+        let coded = script(
+            "coded.py",
+            "import json, sys\n\
+             print(json.dumps({'event': 'error', 'step': 'kb', 'message': 'model_missing'}), flush=True)\n\
+             sys.exit(1)\n",
+        );
+        // The key reaches the process only when the request names the external server.
+        let key = script(
+            "key.py",
+            "import json, os\n\
+             data = {'key': os.environ.get('BBB_LLM_API_KEY')}\n\
+             print(json.dumps({'event': 'kb', 'kind': 'status', 'data': data}), flush=True)\n",
+        );
+        for (kind, expected) in [("managed", json!(null)), ("external", json!("llm-key"))] {
+            let mut seen = None;
+            run_kb(
+                Some(&key),
+                &cfg,
+                KbOp::Ask,
+                &json!({ "llm": { "kind": kind } }),
+                &requests,
+                &never,
+                |ev| {
+                    if let WorkerEvent::Kb { data, .. } = ev {
+                        seen = Some(data["key"].clone());
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, Some(expected), "{kind}");
+        }
+
+        for (launcher, expected) in [(crash, "internal"), (coded, "model_missing")] {
+            let error = run_kb(
+                Some(&launcher),
+                &cfg,
+                KbOp::Ask,
+                &request,
+                &requests,
+                &never,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(error.message, expected);
+            assert_eq!(left(), 0);
+        }
+
+        let slow = script(
+            "slow.py",
+            "import json, time\n\
+             print(json.dumps({'event': 'progress', 'step': 'kb', 'fraction': 0.5}), flush=True)\n\
+             time.sleep(30)\n",
+        );
+        let cancel = AtomicBool::new(false);
+        let done = run_kb(
+            Some(&slow),
+            &cfg,
+            KbOp::Scan,
+            &request,
+            &requests,
+            &cancel,
+            |_| cancel.store(true, Ordering::SeqCst),
+        )
+        .unwrap();
+        assert!(!done);
+        assert_eq!(left(), 0);
+    }
+
     fn sleeper() -> std::process::Child {
         #[cfg(windows)]
         let mut cmd = {
@@ -2007,12 +2430,8 @@ mod tests {
         let dir = crate::test_util::TestDir::new("env-interrupted");
         let mut cfg = python_cfg(dir.join("env"));
         make_env(&cfg.env_dir);
-        // The interpreter is there, the sync itself stops.
-        cfg.uv = fake_uv(
-            &dir,
-            "if \"%1\"==\"python\" exit /b 0\r\nexit /b 2",
-            "case \"$*\" in python*) exit 0;; *) exit 2;; esac",
-        );
+        // The interpreter is there, the sync stops after it has installed a package.
+        cfg.uv = failing_sync_uv(&dir, INSTALL_WINDOWS, INSTALL_UNIX);
         let never = AtomicBool::new(false);
         assert!(ensure_environment_cancellable(&cfg, &never).is_err());
         assert!(!environment::env_ready(&cfg.env_dir));
@@ -2097,6 +2516,138 @@ mod tests {
         assert!(!step.join().unwrap().unwrap());
         assert!(calls(&dir).is_empty());
         drop(sync);
+    }
+
+    const INSTALL_WINDOWS: &str =
+        "mkdir \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\new-1.0.dist-info\"\r\nexit /b 2";
+    const INSTALL_UNIX: &str =
+        "mkdir -p \"$UV_PROJECT_ENVIRONMENT/lib/python3/site-packages/new-1.0.dist-info\"; exit 2";
+    const OFFLINE_WINDOWS: &str = "echo error: Failed to fetch: dns error 1>&2\r\nexit /b 2";
+    const OFFLINE_UNIX: &str = "echo 'error: Failed to fetch: dns error' >&2; exit 2";
+
+    /// A `uv` that has Python, reports an outdated environment and then runs `sync`.
+    fn failing_sync_uv(dir: &Path, windows: &str, unix: &str) -> PathBuf {
+        fake_uv(
+            dir,
+            &format!(
+                "if \"%1\"==\"python\" exit /b 0\r\n\
+                 echo %* | findstr /C:--check >nul && exit /b 1\r\n{windows}"
+            ),
+            &format!("case \"$*\" in python*) exit 0;; *--check*) exit 1;; esac\n{unix}"),
+        )
+    }
+
+    /// A ready environment with one installed package.
+    fn installed_env(env_dir: &Path) {
+        make_env(env_dir);
+        let site = env_dir.join("Lib").join("site-packages");
+        std::fs::create_dir_all(site.join("old")).unwrap();
+        std::fs::create_dir_all(site.join("old-1.0.dist-info")).unwrap();
+        std::fs::write(site.join("old").join("m.py"), "code").unwrap();
+        std::fs::write(
+            site.join("old-1.0.dist-info").join("RECORD"),
+            "old/m.py,sha256=x,4\nold-1.0.dist-info/RECORD,,\n",
+        )
+        .unwrap();
+    }
+
+    /// Runs an update of an installed environment with a sync that does `windows` / `unix`.
+    fn update(name: &str, windows: &str, unix: &str) -> (Result<bool, RunError>, bool) {
+        let dir = crate::test_util::TestDir::new(name);
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, windows, unix);
+        let result = ensure_environment_cancellable(&cfg, &AtomicBool::new(false));
+        (result, environment::env_ready(&cfg.env_dir))
+    }
+
+    #[test]
+    fn a_failed_download_that_changed_nothing_keeps_the_environment_ready() {
+        let (result, ready) = update("env-sync-offline", OFFLINE_WINDOWS, OFFLINE_UNIX);
+        assert!(result.unwrap());
+        assert!(ready);
+    }
+
+    #[test]
+    fn a_failed_update_that_installed_a_package_leaves_the_environment_not_ready() {
+        let (result, ready) = update("env-sync-half", INSTALL_WINDOWS, INSTALL_UNIX);
+        assert!(result.is_err());
+        assert!(!ready);
+    }
+
+    #[test]
+    fn files_removed_under_a_remaining_dist_info_leave_the_environment_not_ready() {
+        let (result, ready) = update(
+            "env-sync-removed",
+            &format!(
+                "del \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\old\\m.py\"\r\n{OFFLINE_WINDOWS}"
+            ),
+            &format!("rm \"$UV_PROJECT_ENVIRONMENT/Lib/site-packages/old/m.py\"; {OFFLINE_UNIX}"),
+        );
+        assert!(result.is_err());
+        assert!(!ready);
+    }
+
+    #[test]
+    fn a_failure_that_is_no_download_leaves_the_environment_not_ready() {
+        let (result, ready) = update("env-sync-other", "exit /b 2", "exit 2");
+        assert!(result.is_err());
+        assert!(!ready);
+    }
+
+    #[test]
+    fn a_file_in_use_followed_by_a_failed_download_leaves_the_environment_not_ready() {
+        let (result, ready) = update(
+            "env-sync-in-use",
+            &format!(
+                "if exist \"%~dp0second\" goto offline\r\necho x>\"%~dp0second\"\r\n\
+                 echo error: failed to remove directory x: denied. (os error 5) 1>&2\r\n\
+                 exit /b 2\r\n:offline\r\n{OFFLINE_WINDOWS}"
+            ),
+            &format!(
+                "if [ ! -f \"$0.second\" ]; then : > \"$0.second\"; \
+                 echo 'error: failed to remove directory x: denied. (os error 5)' >&2; exit 2; fi\n\
+                 {OFFLINE_UNIX}"
+            ),
+        );
+        let message = result.unwrap_err().message;
+        assert!(message.contains("dns error"), "{message}");
+        assert!(!ready);
+    }
+
+    #[test]
+    fn a_timed_out_update_leaves_the_environment_not_ready() {
+        let dir = crate::test_util::TestDir::new("env-sync-timeout");
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, "ping -n 60 127.0.0.1 >nul", "exec sleep 60");
+        let never = AtomicBool::new(false);
+        assert!(ensure_environment_with_timeout(&cfg, &never, Duration::from_secs(5)).is_err());
+        assert!(!environment::env_ready(&cfg.env_dir));
+    }
+
+    #[test]
+    fn a_cancelled_update_leaves_the_environment_not_ready() {
+        let dir = crate::test_util::TestDir::new("env-sync-cancel");
+        let mut cfg = python_cfg(dir.join("env"));
+        installed_env(&cfg.env_dir);
+        cfg.uv = failing_sync_uv(&dir, "ping -n 60 127.0.0.1 >nul", "exec sleep 60");
+        let cancel = AtomicBool::new(false);
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Python download, check, then the sync that is cancelled.
+                for _ in 0..600 {
+                    if calls(&dir).len() == 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            ensure_environment_cancellable(&cfg, &cancel).unwrap()
+        });
+        assert!(!done);
+        assert!(!environment::env_ready(&cfg.env_dir));
     }
 
     /// A `uv` whose check reports an outdated environment and whose Python download fails.

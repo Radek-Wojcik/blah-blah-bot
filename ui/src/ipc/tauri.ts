@@ -266,6 +266,31 @@ export function createTauriBackend(): Backend {
     onBridgeChanged: (cb) => listen("bridge-changed", (e) => cb(e.payload as never)),
     onDetectionPrompt: (cb) => listen("detection-prompt", (e) => cb(e.payload as never)),
     onDetectionCleared: (cb) => listen("detection-cleared", (e) => cb(e.payload as string)),
+    knowledgeOverview: (cycleId) => invoke("knowledge_overview", { cycleId }),
+    knowledgeAddSource: (cycleId, path, kind) =>
+      invoke("knowledge_add_source", { cycleId, path, kind }),
+    knowledgeRemoveSource: (cycleId, sourceId) =>
+      invoke("knowledge_remove_source", { cycleId, sourceId }),
+    knowledgeUpdateSource: (cycleId, sourceId, indexOnly, exclude) =>
+      invoke("knowledge_update_source", { cycleId, sourceId, indexOnly, exclude }),
+    knowledgePreview: (cycleId) => invoke("knowledge_preview", { cycleId }),
+    knowledgeStartScan: (cycleId) => invoke("knowledge_start_scan", { cycleId }),
+    knowledgeCancelScan: (cycleId) => invoke("knowledge_cancel_scan", { cycleId }),
+    knowledgeSkippedFiles: (cycleId) => invoke("knowledge_skipped_files", { cycleId }),
+    knowledgeBrief: (cycleId) => invoke("knowledge_brief", { cycleId }),
+    knowledgeSaveBrief: (cycleId, corrections) =>
+      invoke("knowledge_save_brief", { cycleId, corrections }),
+    knowledgeDelete: (cycleId) => invoke("knowledge_delete", { cycleId }),
+    knowledgeModelStatus: () => invoke("knowledge_model_status"),
+    knowledgeDownloadModel: () => invoke("knowledge_download_model"),
+    knowledgeCancelModelDownload: () => invoke("knowledge_cancel_model_download"),
+    knowledgeAsk: (cycleId, askId, question) =>
+      invoke("knowledge_ask", { cycleId, askId, question }),
+    knowledgeCancelAsk: (askId) => invoke("knowledge_cancel_ask", { askId }),
+    onKnowledgeProgress: (cb) => listen("knowledge-progress", (e) => cb(e.payload as never)),
+    onKnowledgeModelProgress: (cb) =>
+      listen("knowledge-model-progress", (e) => cb(e.payload as never)),
+    onKnowledgeAsk: (cb) => listen("knowledge-ask", (e) => cb(e.payload as never)),
   };
 }
 

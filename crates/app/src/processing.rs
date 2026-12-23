@@ -32,6 +32,9 @@ type MeetingRootFn = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 pub const EVENT_QUEUE: &str = "queue-changed";
 pub const EVENT_MODELS_PROGRESS: &str = "models-progress";
 pub const EVENT_MODELS_CHANGED: &str = "models-changed";
+/// Progress of the optional search model of the knowledge base. An event of its own: the setup
+/// and the model screens must not treat it as one of their downloads.
+pub const EVENT_KNOWLEDGE_MODEL: &str = "knowledge-model-progress";
 /// Progress of the processing environment set-up (`prepare_worker_env`).
 pub const EVENT_SETUP_PROGRESS: &str = "setup-progress";
 /// Progress of a model-file scan (`find_gguf_models`).
@@ -517,6 +520,58 @@ impl Drop for DraftRunning {
     }
 }
 
+/// The optional model of the knowledge base. It is not in `MODEL_INFO`: no processing step
+/// needs it, the setup never asks for it and it is downloaded only from the knowledge screen.
+const SEARCH_KEY: &str = "search";
+/// Size of the files the worker fetches for it.
+const SEARCH_SIZE_MB: u64 = 348;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchModelStatus {
+    /// `None` while it cannot be checked (no processing environment yet).
+    pub status: Option<ModelCacheState>,
+    pub downloading: bool,
+    pub size_mb: u64,
+}
+
+/// Fetches the search model. Never changes the environment: it is optional, so it must not
+/// start an update that meeting processing would have to wait for.
+fn fetch_search_model(
+    cfg: &WorkerConfig,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<bool, queue::RunError> {
+    // Released at once: the download takes its own use of the environment, and holding two
+    // would block for good behind a waiting update.
+    drop(worker::require_current_environment(cfg).map_err(|e| {
+        tracing::info!(error = %e.message, "search model download not started");
+        queue::RunError::new("update the environment first")
+    })?);
+    worker::ensure_models_cancellable(cfg, &[SEARCH_KEY], cancel, |ev| {
+        if let WorkerEvent::Progress { fraction, .. } = ev {
+            progress(*fraction);
+        }
+    })
+}
+
+/// Marks the search model download as over when dropped, also after a panic. The flag tells its
+/// own run from a later one, which it must leave alone.
+struct SearchDownloadRunning(Arc<Processing>, Arc<AtomicBool>);
+
+impl Drop for SearchDownloadRunning {
+    fn drop(&mut self) {
+        let mut running = self
+            .0
+            .search_download
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if running.as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.1)) {
+            *running = None;
+        }
+    }
+}
+
 // ----- service --------------------------------------------------------------------------------
 
 /// Clears a "busy" flag when dropped, so a panic in a background thread (or a failed thread
@@ -584,6 +639,7 @@ pub trait ProcessingHooks: Send + Sync {
     fn emit_model_scan_progress(&self, payload: serde_json::Value);
     fn on_reduce_completed(&self, meeting_id: &str);
     fn speaker_recognition_threshold(&self) -> f32;
+    fn emit_knowledge_model(&self, _payload: serde_json::Value) {}
 }
 
 struct TauriProcessingHooks(AppHandle);
@@ -601,6 +657,10 @@ impl ProcessingHooks for TauriProcessingHooks {
 
     fn emit_models_changed(&self) {
         let _ = self.0.emit(EVENT_MODELS_CHANGED, ());
+    }
+
+    fn emit_knowledge_model(&self, payload: serde_json::Value) {
+        let _ = self.0.emit(EVENT_KNOWLEDGE_MODEL, payload);
     }
 
     fn emit_setup_progress(&self, payload: serde_json::Value) {
@@ -758,6 +818,9 @@ pub struct Processing {
     /// The draft model is fetched apart from `models_busy`: it starts by itself and must never
     /// hold back a job, a readiness check or another download.
     draft: Mutex<DraftDownload>,
+    /// The cancel flag of a running download of the search model; its own, so that it never
+    /// makes the setup wait for the models a meeting needs.
+    search_download: Mutex<Option<Arc<AtomicBool>>>,
     scan_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -938,6 +1001,7 @@ impl Processing {
             llm_busy: Arc::default(),
             llm_cancel: Arc::default(),
             draft: Mutex::default(),
+            search_download: Mutex::default(),
             scan_cancel: Arc::default(),
         });
         if let Ok(mut t) = progress_target.lock() {
@@ -1029,6 +1093,7 @@ impl Processing {
             llm_busy: Arc::default(),
             llm_cancel: Arc::default(),
             draft: Mutex::default(),
+            search_download: Mutex::default(),
             scan_cancel: Arc::default(),
         });
         let weak = Arc::downgrade(&this);
@@ -2891,6 +2956,89 @@ impl Processing {
         Ok(())
     }
 
+    // ----- search model of the knowledge base
+
+    pub fn search_model_status(&self) -> SearchModelStatus {
+        let cfg = self.worker_config();
+        let status = worker::model_cache_status(&cfg).ok().and_then(|states| {
+            states
+                .into_iter()
+                .find_map(|(key, state)| (key == SEARCH_KEY).then_some(state))
+        });
+        SearchModelStatus {
+            status,
+            downloading: self.search_download.lock().is_ok_and(|d| d.is_some()),
+            size_mb: SEARCH_SIZE_MB,
+        }
+    }
+
+    /// Downloads the search model. Runs only when the user asks for it.
+    pub fn download_search_model(self: &Arc<Self>) -> IpcResult<()> {
+        let cfg = self.worker_config();
+        self.start_search_download(move |cancel, progress| {
+            fetch_search_model(&cfg, cancel, progress)
+        })
+    }
+
+    pub fn cancel_search_model_download(&self) -> IpcResult<()> {
+        if let Some(cancel) = self.search_download.lock().map_err(poisoned)?.as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn start_search_download<F>(self: &Arc<Self>, fetch: F) -> IpcResult<()>
+    where
+        F: FnOnce(&AtomicBool, &mut dyn FnMut(f64)) -> Result<bool, queue::RunError>
+            + Send
+            + 'static,
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut running = self.search_download.lock().map_err(poisoned)?;
+            if running.is_some() {
+                return Err(IpcError::new("busy", "a download is already running"));
+            }
+            *running = Some(cancel.clone());
+        }
+        let this = self.clone();
+        let busy = SearchDownloadRunning(self.clone(), cancel.clone());
+        let spawned = std::thread::Builder::new()
+            .name("search-model-download".into())
+            .spawn(move || {
+                let event = |state: &str, fraction: f64, message: &str| {
+                    this.hooks.emit_knowledge_model(serde_json::json!({
+                        "state": state,
+                        "fraction": fraction,
+                        "message": message,
+                    }));
+                };
+                event("running", 0.0, "");
+                let mut last: Option<Instant> = None;
+                let result = fetch(&cancel, &mut |fraction| {
+                    if last.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(200)) {
+                        last = Some(Instant::now());
+                        event("running", fraction, "");
+                    }
+                });
+                // Over before the last event, so an immediate retry is not refused.
+                drop(busy);
+                match result {
+                    Ok(true) => event("done", 1.0, ""),
+                    Ok(false) => event("cancelled", 0.0, ""),
+                    Err(e) => {
+                        tracing::warn!(error = %e.message, "search model download failed");
+                        event("failed", 0.0, &e.message);
+                    }
+                }
+            });
+        // A thread that did not start has dropped its closure, and with it the guard.
+        if spawned.is_err() {
+            return Err(IpcError::new("internal", "could not start the download"));
+        }
+        Ok(())
+    }
+
     // ----- draft model
 
     /// Fetches the draft model in the background when the default language model is in use, the
@@ -4152,6 +4300,95 @@ mod tests {
         assert!(fallback
             .iter()
             .all(|m| m.status == ModelCacheState::Missing && !m.cached));
+    }
+
+    #[test]
+    fn the_search_model_is_left_out_of_setup_and_blocks_no_meeting() {
+        let states = HashMap::from([(SEARCH_KEY.to_string(), ModelCacheState::Missing)]);
+        assert!(build_model_statuses(&states)
+            .iter()
+            .all(|m| m.key != SEARCH_KEY));
+
+        let dir = tempfile::tempdir().unwrap();
+        let proc = draft_test_service(dir.path());
+        assert!(proc.download_models(vec![SEARCH_KEY.into()]).is_err());
+
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        proc.start_search_download(move |_, _| {
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            Ok(true)
+        })
+        .unwrap();
+        // The flags the setup reads to decide whether a meeting can be processed stay clear.
+        assert!(!proc.models_busy());
+        assert!(proc.models_active_keys().is_empty());
+        let again = proc.start_search_download(|_, _| Ok(true));
+        assert_eq!(again.unwrap_err().code, "busy");
+
+        release.send(()).unwrap();
+        for _ in 0..500 {
+            if proc.search_download.lock().unwrap().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the download did not finish");
+    }
+
+    #[test]
+    fn a_failed_search_model_thread_does_not_stay_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = draft_test_service(dir.path());
+        proc.start_search_download(|_, _| panic!("the download crashed"))
+            .unwrap();
+        for _ in 0..500 {
+            if proc.search_download.lock().unwrap().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the download stays busy");
+    }
+
+    #[test]
+    fn the_search_model_download_never_updates_the_environment() {
+        let dir = test_tmp::TestDir::new("proc-search-env");
+        let proc = draft_test_service(dir.path());
+        let mut cfg = proc.worker_config();
+        cfg.env_dir = dir.path().join("env");
+        cfg.worker_dir = dir.path().to_path_buf();
+        cfg.managed_python = false;
+        std::fs::create_dir_all(cfg.env_dir.join("Scripts")).unwrap();
+        std::fs::write(cfg.env_dir.join("pyvenv.cfg"), "home = x").unwrap();
+        std::fs::write(cfg.env_dir.join("Scripts/python.exe"), "x").unwrap();
+        // An outdated environment: the check fails, anything else would succeed.
+        let log = dir.path().join("calls.txt");
+        #[cfg(windows)]
+        {
+            cfg.uv = dir.path().join("uv.cmd");
+            let script = format!(
+                "@echo off\r\necho %*>>\"{}\"\r\n\
+                 echo %* | findstr /C:--check >nul && exit /b 1\r\nexit /b 0\r\n",
+                log.display()
+            );
+            std::fs::write(&cfg.uv, script).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            cfg.uv = dir.path().join("uv.sh");
+            let script = format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *--check*) exit 1;; esac\n",
+                log.display()
+            );
+            std::fs::write(&cfg.uv, script).unwrap();
+            std::fs::set_permissions(&cfg.uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let error = fetch_search_model(&cfg, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+        assert_eq!(error.message, "update the environment first");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{calls}");
+        assert!(calls.contains("--check"), "{calls}");
     }
 
     #[test]

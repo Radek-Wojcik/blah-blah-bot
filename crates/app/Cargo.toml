@@ -30,6 +30,7 @@ publishers = { path = "../publishers" }
 keyring-core = "1"
 recorder = { path = "../recorder" }
 bridge = { path = "../bridge" }
+knowledge = { path = "../knowledge" }
 sha2 = "0.10"
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }

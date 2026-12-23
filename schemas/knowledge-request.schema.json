@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Radek-Wojcik/blah-blah-bot/schemas/knowledge-request.schema.json",
+  "title": "Knowledge base request",
+  "description": "The file behind `bbb_worker kb <op> --request FILE`. The application writes it and removes it when the process ends.",
+  "type": "object",
+  "required": [
+    "version",
+    "op",
+    "kb_dir"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "op": {
+      "enum": [
+        "preview",
+        "scan",
+        "status",
+        "ask",
+        "brief",
+        "meetings"
+      ]
+    },
+    "kb_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "kind",
+          "index_only",
+          "exclude"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "file"
+            ]
+          },
+          "index_only": {
+            "type": "boolean"
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "llm": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "managed",
+            "external"
+          ],
+          "description": "Version 1.1 answers only with a model on this computer."
+        },
+        "model_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "base_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ctx": {
+          "type": "integer",
+          "minimum": 2048
+        }
+      }
+    },
+    "allowed_meetings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "meetings_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "language": {
+      "type": "string"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "op": {
+            "const": "preview"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "sources"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "op": {
+            "const": "scan"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "sources"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "op": {
+            "const": "ask"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "question",
+          "llm",
+          "allowed_meetings"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "op": {
+            "const": "brief"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "sources",
+          "llm"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "op": {
+            "const": "meetings"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "meetings_path"
+        ]
+      }
+    }
+  ]
+}

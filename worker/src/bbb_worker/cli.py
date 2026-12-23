@@ -5,6 +5,7 @@ ingest  --manifest FILE --meeting-dir DIR  (or --input-path FILE --meeting-dir D
 enroll  --manifest FILE [--meeting-dir DIR] (or --input-path FILE --clip-out-path FILE --output-path FILE)
 models --ensure KEY[,KEY...]     (needs network; reads HF_TOKEN from the environment)
 models --status                  (prints which models are cached, as JSON)
+kb     preview|scan|status|ask|brief|meetings --request FILE   (project knowledge base)
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import enroll, ingest, models, protocol
+from . import enroll, ingest, kb, models, protocol
+from .kb import contracts
 
 PIPELINE_STEPS = ("asr", "diarize", "merge", "vision", "extract", "reduce")
 STEPS = (*PIPELINE_STEPS, "ingest", "enroll")
@@ -134,6 +136,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_enroll.add_argument("--output-path", "--output", dest="output_path", type=Path, default=None)
 
+    p_kb = sub.add_parser("kb")
+    p_kb.add_argument("op", choices=contracts.OPS)
+    # Everything else, the question included, is in the request file: never on the command line.
+    p_kb.add_argument("--request", type=Path, required=True)
+
     m = sub.add_parser("models")
     m.add_argument("--ensure", default="")
     m.add_argument("--status", action="store_true")
@@ -142,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
     # Keep stdout clean for protocol events: library output goes to stderr.
     # `protocol` keeps its own reference to the real stdout.
     sys.stdout = sys.stderr
+    if args.step == "kb":
+        return kb.main(args.op, args.request)
     try:
         if args.step == "models":
             _run_models(args)
