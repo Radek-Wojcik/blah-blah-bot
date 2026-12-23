@@ -98,7 +98,7 @@ Only `id` and `name` are required. Unknown keys are rejected, so a misspelled ke
 | `participants[].name` | text | required | Name shown in transcripts and reports. |
 | `participants[].github` | GitHub login | none | Assignee of the participant's task issues. |
 | `participants[].discord` | map | none | Exactly one of `user_id` or `role_id`, a Discord snowflake. Quote the number: unquoted, YAML reads it as a number and the file is rejected. |
-| `glossary` | list | empty | Terms passed to the extraction prompt and to transcription. Order matters: transcription uses only about the first 200 characters of the joined terms (whole terms, hints not included), so put the most important ones first. |
+| `glossary` | list | empty | Terms passed to the extraction prompt, to transcription, and to offline phonetic term correction during `merge`. Order matters for transcription: Whisper uses only about the first 200 characters of the joined terms (whole terms, hints not included), so put the most important ones first. Offline term correction uses the full list, logs every replacement to `work/term_corrections.json`, never touches user edits, and can be disabled with `BBB_TERM_CORRECT=off`. |
 | `glossary[].term` | text | required | The term as it is written. |
 | `glossary[].hint` | text | none | A short explanation. |
 | `report.default_mode` | `fixed`, `template`, `auto`, `by-type` | `fixed` | Report mode offered before recording. See [Report modes](#report-modes). |
