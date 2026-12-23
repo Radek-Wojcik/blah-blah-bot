@@ -16,6 +16,10 @@ const WARNINGS: Record<KnowledgePreview["warnings"][number], string> = {
   many_pages: "There are many pages. The first scan can take hours.",
 };
 
+/** Also for a code this version of the screen does not know. */
+const errorText = (code: keyof typeof ERROR_MESSAGES) =>
+  ERROR_MESSAGES[code] ?? ERROR_MESSAGES.internal;
+
 /** The preview, the running scan and what the index holds. */
 export function ScanSection({
   cycleId,
@@ -45,8 +49,9 @@ export function ScanSection({
 
   const start = () =>
     run(async () => {
-      setMade(null);
       await backend.knowledgeStartScan(cycleId);
+      // Only now: a refused start keeps the preview and with it the button.
+      setMade(null);
       await onChanged();
     });
 
@@ -88,15 +93,18 @@ export function ScanSection({
         {outcome?.state === "done" && !scan && (
           <p role="status">
             Scan finished.
-            {outcome.error && ` The summary was not updated. ${ERROR_MESSAGES[outcome.error]}`}
+            {outcome.error && ` The summary was not updated. ${errorText(outcome.error)}`}
           </p>
         )}
         {outcome?.state === "cancelled" && !scan && (
-          <p role="status">Scan cancelled. You can resume it.</p>
+          <p role="status">
+            Scan cancelled. You can resume it.
+            {outcome.error && ` ${errorText(outcome.error)}`}
+          </p>
         )}
         {outcome?.state === "failed" && !scan && (
           <p className="error" role="alert">
-            Scan failed. {ERROR_MESSAGES[outcome.error ?? "internal"]}
+            Scan failed. {errorText(outcome.error ?? "internal")}
           </p>
         )}
 

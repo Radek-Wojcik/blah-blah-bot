@@ -108,8 +108,8 @@ function SourceRow({
 }: {
   source: KnowledgeSource;
   locked: boolean;
-  onUpdate: (indexOnly: boolean, exclude: string[]) => Promise<void>;
-  onRemove: () => Promise<void>;
+  onUpdate: (indexOnly: boolean, exclude: string[]) => Promise<boolean>;
+  onRemove: () => Promise<unknown>;
 }) {
   const saved = source.exclude.join(", ");
   const [draft, setDraft] = useState<string | null>(null);
@@ -121,7 +121,8 @@ function SourceRow({
       .split(",")
       .map((part) => part.trim())
       .filter(Boolean);
-    void onUpdate(source.indexOnly, list).then(() => setDraft(null));
+    // What was typed stays when it was not accepted.
+    void onUpdate(source.indexOnly, list).then((saved) => saved && setDraft(null));
   };
 
   return (
