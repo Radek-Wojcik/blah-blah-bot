@@ -184,7 +184,7 @@ Runs only while a job is processing. The environment is created with `uv` on fir
 |---|---|---|
 | `asr` | Transcription per track with word timestamps | faster-whisper large-v3-turbo, language `auto` (alternative: Parakeet-TDT-0.6B-v3; large-v3 as an option) |
 | `diarize` | Speaker segments per multi-speaker track | pyannote.audio 4 with `speaker-diarization-community-1` |
-| `merge` | One transcript from all tracks, ordered by time, with speaker and source | Own code |
+| `merge` | One transcript from all tracks, ordered by time, with speaker, source and optional offline glossary term correction (`work/term_corrections.json`) | Own code |
 | `vision` | Description of each screenshot with surrounding transcript as context | HTTP client to the VLM server |
 | `extract` | Map step: structured items per transcript window | HTTP client to the LLM server, JSON Schema constrained output |
 | `reduce` | Deduplication, linking to open tasks and topics, status proposals, hierarchical summary | Same |
@@ -478,7 +478,7 @@ See [ADR 0005](decisions/0005-llm-backend.md).
 - **Interface:** English only.
 - **Transcription language** (per cycle): `auto`, `pl` or `en`. The default is `auto` (Stage 0: forcing the language did not change turbo's result). The translation rate on mixed speech was 1.3% at best against a 1% requirement; it is re-measured on real recordings.
 - **Output language** (per cycle, overridable per meeting at the report mode gate): `auto`, `pl` or `en`. `auto` resolves to the dominant language of the transcript: stop words and Polish letters decide when one language clearly leads, otherwise the language reported by the ASR step, otherwise English. The resolved language is stored in the draft; built-in headings for `pl` and `en` come from a table in the renderer.
-- The cycle glossary is passed to the extraction prompt, and its terms to the ASR step as faster-whisper `hotwords` (the first whole terms up to 200 characters; a longer hint leaves no room to decode). They are read when transcription starts.
+- The cycle glossary is passed to the extraction prompt, and its terms to the ASR step as faster-whisper `hotwords` (the first whole terms up to 200 characters; a longer hint leaves no room to decode). They are read when transcription starts and saved to `work/glossary.json` so `merge` can apply offline phonetic glossary term correction (with Polish declension) across the full glossary. Without a glossary nothing changes, user edits in `work/edits.json` are never touched, every replacement is recorded in `work/term_corrections.json`, and `BBB_TERM_CORRECT=off` disables it.
 
 ## 10. Privacy and security
 

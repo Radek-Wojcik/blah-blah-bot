@@ -10,6 +10,9 @@
 //! operation reads from there, so a retry days later publishes what the user approved, not
 //! what the draft looks like by then. The draft files of Stage 4 are not touched.
 //!
+//! The snapshot also keeps the people the report header lists (`people.json`, see
+//! [`PEOPLE_FILE`]). It is for the application only: it is neither committed nor attached.
+//!
 //! # The lock
 //!
 //! From the moment an operation of a meeting is running or done (something was sent), the
@@ -42,6 +45,11 @@ use crate::update::{self, BusyReason, UpdatePlan, UpdatePlanInput};
 
 /// Folder of the snapshots below the meeting folder.
 pub const SNAPSHOT_DIR: &str = "work/publish";
+
+/// The names of the people detected in the meeting, as the report header lists them, inside a
+/// snapshot. An empty list means nobody was detected and the header fell back to the project's
+/// participants; a snapshot without the file was made before the list was kept.
+pub const PEOPLE_FILE: &str = "people.json";
 
 /// What goes into a snapshot.
 pub struct SnapshotInput<'a> {
@@ -133,7 +141,32 @@ pub fn freeze(meeting_dir: &Path, input: &SnapshotInput<'_>) -> io::Result<Froze
     Ok(Frozen { n, dir, files })
 }
 
-/// The files of a snapshot, relative and sorted, with `/` separators.
+/// [`freeze`] that also records the detected people of the report header ([`PEOPLE_FILE`]).
+pub fn freeze_with_people(
+    meeting_dir: &Path,
+    input: &SnapshotInput<'_>,
+    header_people: &[String],
+) -> io::Result<Frozen> {
+    let frozen = freeze(meeting_dir, input)?;
+    let written = serde_json::to_vec(header_people)
+        .map_err(io::Error::other)
+        .and_then(|json| write(&frozen.dir.join(PEOPLE_FILE), &json));
+    if let Err(e) = written {
+        let _ = fs::remove_dir_all(&frozen.dir);
+        return Err(e);
+    }
+    Ok(frozen)
+}
+
+/// The detected people a snapshot recorded; `None` when it recorded none (an older snapshot)
+/// or the file cannot be read.
+pub fn read_people(snapshot: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(snapshot.join(PEOPLE_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The files of a snapshot that go out, relative and sorted, with `/` separators:
+/// [`PEOPLE_FILE`] is left out.
 pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
@@ -142,6 +175,9 @@ pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
             if entry.file_type()?.is_dir() {
                 walk(root, &path, out)?;
             } else if let Ok(rel) = path.strip_prefix(root) {
+                if rel == Path::new(PEOPLE_FILE) {
+                    continue;
+                }
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
@@ -316,6 +352,8 @@ pub struct Prepared<'a> {
     pub ctx: &'a RepoContext,
     /// The report rendered for GitHub.
     pub report_md: &'a str,
+    /// The detected people the report header lists; empty when nobody was detected.
+    pub header_people: &'a [String],
     pub transcript_md: Option<&'a str>,
     /// `(name below img/, source file)`, the screenshots that may be published.
     pub images: &'a [(String, PathBuf)],
@@ -708,7 +746,7 @@ pub fn publish_with_visibility(
     let (mut snapshot, mut fresh) = match (live, &publication) {
         (true, Some(row)) => (reuse(row)?, None),
         _ => {
-            let frozen = freeze(
+            let frozen = freeze_with_people(
                 &root.join(p.meeting_rel),
                 &SnapshotInput {
                     draft: p.draft,
@@ -716,6 +754,7 @@ pub fn publish_with_visibility(
                     transcript_md: p.transcript_md,
                     images: p.images,
                 },
+                p.header_people,
             )
             .map_err(|e| StartError::Files(e.to_string()))?;
             (
@@ -777,6 +816,9 @@ pub fn publish_with_visibility(
     );
     match started {
         Ok(ops) => {
+            if p.trigger == Trigger::Explicit {
+                refresh_waiting_commit(store, &plan, &ops)?;
+            }
             // The plan has no issue for a task ticked in the app, but one queued earlier is
             // still in the outbox.
             cancel_issue_ops_of_done_tasks(store, p.meeting_id, &locally_done, p.env.now_ms())?;
@@ -826,7 +868,7 @@ pub fn reexport_notion_with_visibility(
             )
         }
         _ => {
-            let frozen = freeze(
+            let frozen = freeze_with_people(
                 &root.join(p.meeting_rel),
                 &SnapshotInput {
                     draft: p.draft,
@@ -834,6 +876,7 @@ pub fn reexport_notion_with_visibility(
                     transcript_md: p.transcript_md,
                     images: p.images,
                 },
+                p.header_people,
             )
             .map_err(|e| StartError::Files(e.to_string()))?;
             (
@@ -975,6 +1018,14 @@ fn correction_input<'a>(
         discord_post_exists,
         discord_bot_token_set,
     }
+}
+
+/// Whether the commit of the meeting reached the repository: from then on a decision on a
+/// status change goes out with "Update published...".
+pub fn in_repository(store: &Store, meeting_id: &str) -> Result<bool, StoreError> {
+    Ok(store.list_ops(Some(meeting_id))?.iter().any(|o| {
+        o.op_key == COMMIT_KEY && o.state == OpState::Done && !plan::is_unpushed_local_commit(o)
+    }))
 }
 
 /// The meeting is in the repository (its commit landed) or its commit is still on its way.
@@ -1126,6 +1177,8 @@ pub struct PreparedMeetingUpdate<'a> {
     pub ctx: &'a RepoContext,
     /// The current rendered GitHub report (override or generated).
     pub report_md: &'a str,
+    /// The detected people the report header lists; empty when nobody was detected.
+    pub header_people: &'a [String],
     /// Anchor in the published transcript, by item id.
     pub anchors: &'a BTreeMap<String, String>,
     /// The report is a hand edit (the report override exists).
@@ -1160,6 +1213,8 @@ struct UpdateBaseline {
     report: String,
     original_date: String,
     original_snapshot: String,
+    /// The detected people of the baseline snapshot; `None` when it did not record them.
+    people: Option<Vec<String>>,
 }
 
 /// Reads the files of the baseline of an update (no store: `publication` is its row).
@@ -1180,6 +1235,7 @@ fn load_update_baseline(
     let orig_report = fs::read_to_string(orig_dir.join("report.md")).unwrap_or_default();
     let original_date = orig_draft.date.clone();
     let original_snapshot = pub_row.snapshot_dir;
+    let original_people = read_people(&orig_dir);
 
     let legacy = update::legacy_report_baseline_op(existing);
     if let Some((snap_id, snap_rel)) = update::baseline_snapshot_op(existing) {
@@ -1200,6 +1256,7 @@ fn load_update_baseline(
             report,
             original_date,
             original_snapshot,
+            people: read_people(&snap_dir),
         });
     }
 
@@ -1209,6 +1266,7 @@ fn load_update_baseline(
         report,
         original_date,
         original_snapshot,
+        people: original_people,
     })
 }
 
@@ -1219,6 +1277,193 @@ pub struct UpdateData {
     existing_refs: Vec<ExternalRef>,
     in_repository: bool,
     locally_done: Vec<String>,
+    other_ops: Vec<OutboxOp>,
+}
+
+/// The status, commit and report update operations of the other meetings that reach the
+/// same project or repository: they say whether somebody acted on an issue or topic since.
+fn ops_of_other_meetings(
+    store: &Store,
+    meeting_id: &str,
+    ctx: &RepoContext,
+) -> Result<Vec<OutboxOp>, StoreError> {
+    let repo_key = ctx.repo_key();
+    let mut out = Vec::new();
+    for op in store.list_ops(None)? {
+        let relevant = matches!(
+            op.kind,
+            OutboxKind::SetIssueState | OutboxKind::CommitMeeting | OutboxKind::CommitCorrection
+        );
+        if op.meeting_id == meeting_id || !relevant {
+            continue;
+        }
+        let same_project = serde_json::from_str::<serde_json::Value>(&op.payload)
+            .ok()
+            .is_some_and(|v| v.get("cycle").and_then(|c| c.as_str()) == Some(&ctx.cycle.id));
+        let same_repo = || -> Result<bool, StoreError> {
+            Ok(repo_key.is_some()
+                && store
+                    .get_publication(&op.meeting_id)?
+                    .is_some_and(|row| row.repo_key == repo_key))
+        };
+        if same_project || same_repo()? {
+            out.push(op);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an approved status change is really on its way to GitHub, or has arrived: the
+/// newest live operation that carries proposal `proposal_id` for `target` says `open`. What
+/// an application records about a change (a task as done) follows this, not the decision.
+pub fn status_change_queued(ops: &[OutboxOp], proposal_id: &str, target: &str, open: bool) -> bool {
+    let number = plan::issue_number(target);
+    ops.iter()
+        .filter(|op| {
+            let confirmed = || {
+                op.result
+                    .as_deref()
+                    .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                    .is_some_and(|v| v.get("changed").and_then(|c| c.as_bool()) == Some(true))
+            };
+            matches!(op.state, OpState::Queued | OpState::Running | OpState::Done)
+                || (op.kind == OutboxKind::SetIssueState && confirmed())
+        })
+        // `(sequence, carries the change in this direction)`.
+        .filter_map(|op| {
+            if op.kind == OutboxKind::SetIssueState {
+                let ours = op.op_key == plan::status_key(proposal_id)
+                    || (correction::is_status_update_key(&op.op_key)
+                        && update::status::proposal_of_key(&op.op_key) == Some(proposal_id));
+                let p: plan::StatusPayload = serde_json::from_str(&op.payload).ok()?;
+                (ours && Some(p.number) == number).then(|| {
+                    let seq = correction::update_key_seq(&op.op_key).unwrap_or(0);
+                    (seq, p.open == open && !p.withdrawn)
+                })
+            } else if number.is_some() {
+                None
+            } else if op.op_key == COMMIT_KEY && !update::status::left_unsent(op, target) {
+                let p: plan::CommitPayload = serde_json::from_str(&op.payload).ok()?;
+                let set = p.topics_set.iter().find(|t| t.id == target)?;
+                Some((0, set.open == open))
+            } else if correction::is_report_update_key(&op.op_key) {
+                let p: correction::ReportUpdatePayload = serde_json::from_str(&op.payload).ok()?;
+                let change = p.topics.iter().find(|t| t.proposal_id == proposal_id)?;
+                Some((p.seq, change.open == open && !change.withdrawn))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .is_some_and(|(_, carries)| carries)
+}
+
+/// A commit that still waits keeps its payload when it is queued again: an explicit
+/// publication puts the topic decisions of now into it, or they would silently not be sent.
+fn refresh_waiting_commit(
+    store: &Store,
+    plan: &PublishPlan,
+    ops: &[(OutboxOp, bool)],
+) -> Result<(), StoreError> {
+    let Some(wanted) = plan.commit_payload() else {
+        return Ok(());
+    };
+    for (op, created) in ops {
+        if *created || op.op_key != COMMIT_KEY {
+            continue;
+        }
+        if !matches!(op.state, OpState::Queued | OpState::Failed) {
+            continue;
+        }
+        let Ok(mut commit) = serde_json::from_str::<plan::CommitPayload>(&op.payload) else {
+            continue;
+        };
+        if commit.topics_set != wanted.topics_set {
+            commit.topics_set = wanted.topics_set.clone();
+            store.replace_op_payload(op.id, &plan::to_json(&commit))?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes a decision on a status change out of everything that waits in the outbox and would
+/// still carry out an earlier one: queued and failed status operations are cancelled, and
+/// queued and failed commits and report updates lose their change of the topic. What an
+/// earlier attempt may have sent stays on record in the operation, so that the next update
+/// can offer to take it back.
+/// `open` is the approved status (`Some(true)` reopens), `None` when nothing is approved.
+/// Call with the store held from before the edit of the draft, so nothing is claimed in
+/// between. Returns how many operations were changed.
+pub fn cancel_outdated_status_ops(
+    store: &Store,
+    meeting_id: &str,
+    proposal_id: &str,
+    target: &str,
+    open: Option<bool>,
+    now_ms: i64,
+) -> Result<usize, StoreError> {
+    let mut changed = 0;
+    for op in store.list_ops(Some(meeting_id))? {
+        if !matches!(op.state, OpState::Queued | OpState::Failed) {
+            continue;
+        }
+        if op.kind == OutboxKind::SetIssueState {
+            let ours = op.op_key == plan::status_key(proposal_id)
+                || (correction::is_status_update_key(&op.op_key)
+                    && update::status::proposal_of_key(&op.op_key) == Some(proposal_id));
+            if !ours {
+                continue;
+            }
+            let Ok(p) = serde_json::from_str::<plan::StatusPayload>(&op.payload) else {
+                continue;
+            };
+            let fits = if p.withdrawn {
+                open.is_none()
+            } else {
+                open == Some(p.open)
+            };
+            if !fits {
+                store.cancel_op_releasing_dependents(op.id, now_ms)?;
+                changed += 1;
+            }
+        } else if op.op_key == COMMIT_KEY {
+            let Ok(mut commit) = serde_json::from_str::<plan::CommitPayload>(&op.payload) else {
+                continue;
+            };
+            let (keep, withdrawn): (Vec<_>, Vec<_>) = commit
+                .topics_set
+                .into_iter()
+                .partition(|t| t.id != target || open == Some(t.open));
+            if withdrawn.is_empty() {
+                continue;
+            }
+            commit.topics_set = keep;
+            commit.topics_withdrawn.extend(withdrawn);
+            store.replace_op_payload(op.id, &plan::to_json(&commit))?;
+            changed += 1;
+        } else if correction::is_report_update_key(&op.op_key) {
+            let Ok(mut report) =
+                serde_json::from_str::<correction::ReportUpdatePayload>(&op.payload)
+            else {
+                continue;
+            };
+            let before = report.topics.len();
+            report.topics.retain(|t| {
+                t.proposal_id != proposal_id
+                    || if t.withdrawn {
+                        open.is_none()
+                    } else {
+                        open == Some(t.open)
+                    }
+            });
+            if report.topics.len() == before {
+                continue;
+            }
+            store.replace_op_payload(op.id, &plan::to_json(&report))?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// The database part of a meeting update preview: the only part that needs the store.
@@ -1237,6 +1482,7 @@ pub fn gather_update(
         existing_refs,
         in_repository,
         locally_done,
+        other_ops: ops_of_other_meetings(store, p.meeting_id, p.ctx)?,
     })
 }
 
@@ -1258,6 +1504,7 @@ pub fn build_update_preview(
         &baseline,
         data.in_repository,
         &data.locally_done,
+        &data.other_ops,
         "",
     ))
 }
@@ -1272,6 +1519,7 @@ fn build_update_plan(
     baseline: &UpdateBaseline,
     in_repository: bool,
     locally_done: &[String],
+    other_ops: &[OutboxOp],
     snapshot_dir: &str,
 ) -> UpdatePlan {
     let discord_mode = p.ctx.cycle.targets.discord.as_ref().and_then(|d| d.mode());
@@ -1298,6 +1546,7 @@ fn build_update_plan(
         discord_bot_token_set,
         notion_token_set,
         existing,
+        other_ops,
         existing_refs,
         baseline_draft: &baseline.draft,
         baseline_report: &baseline.report,
@@ -1312,6 +1561,13 @@ fn build_update_plan(
         locally_done,
         report_edited: p.report_edited,
         report_only: p.report_only,
+        // Only when the report text differs too: a template without the list has nothing
+        // new to send.
+        people_changed: baseline
+            .people
+            .as_deref()
+            .is_some_and(|before| before != p.header_people)
+            && baseline.report != p.report_md,
     })
 }
 
@@ -1381,6 +1637,8 @@ pub fn publish_meeting_update_with_visibility(
     let locally_done =
         locally_done_items(store, &p.ctx.cycle.id, p.meeting_id).map_err(StartError::Store)?;
 
+    let other_ops = ops_of_other_meetings(store, p.meeting_id, p.ctx).map_err(StartError::Store)?;
+
     let preview = build_update_plan(
         env,
         p,
@@ -1390,6 +1648,7 @@ pub fn publish_meeting_update_with_visibility(
         &baseline,
         in_repository,
         &locally_done,
+        &other_ops,
         "",
     );
     if !preview.diff.has_changes() {
@@ -1402,7 +1661,7 @@ pub fn publish_meeting_update_with_visibility(
     if preview.is_blocked() {
         return Err(StartError::Blocked(preview.blocks).into());
     }
-    if preview.ops.is_empty() {
+    if preview.ops.is_empty() && preview.cancel_ids.is_empty() {
         return Ok(UpdateOutcome {
             plan: preview,
             ops: Vec::new(),
@@ -1416,7 +1675,7 @@ pub fn publish_meeting_update_with_visibility(
     let (plan, frozen_dir, snapshot_rel) = if p.report_only {
         (preview, None, String::new())
     } else {
-        let frozen = freeze(
+        let frozen = freeze_with_people(
             &env.snapshot_root().join(p.meeting_rel),
             &SnapshotInput {
                 draft: p.draft,
@@ -1424,6 +1683,7 @@ pub fn publish_meeting_update_with_visibility(
                 transcript_md: None,
                 images: &[],
             },
+            p.header_people,
         )
         .map_err(|e| StartError::Files(e.to_string()))?;
         let snapshot_rel = format!(
@@ -1440,6 +1700,7 @@ pub fn publish_meeting_update_with_visibility(
             &baseline,
             in_repository,
             &locally_done,
+            &other_ops,
             &snapshot_rel,
         );
         (plan, Some(frozen.dir), snapshot_rel)

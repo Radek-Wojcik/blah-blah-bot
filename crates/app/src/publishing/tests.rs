@@ -10,7 +10,7 @@ use publishers::testing::fixtures::{
     cycle as fixture_cycle, draft as fixture_draft, item, proposal, task,
 };
 use publishers::testing::lab::{git, Lab as PublishLab, LabOptions, REPO, TOKEN};
-use publishers::testing::Visibility;
+use publishers::testing::{Fault, Reply, Visibility};
 use queue::draft::DraftFiles;
 use store::{Meeting, MeetingState, OpState, Store};
 
@@ -38,6 +38,15 @@ struct Rig {
 
 impl Rig {
     fn new(root: PathBuf, repos: Vec<CycleRepoSetting>, keep: Option<test_tmp::TestDir>) -> Rig {
+        Rig::with_notion_api(root, repos, keep, None)
+    }
+
+    fn with_notion_api(
+        root: PathBuf,
+        repos: Vec<CycleRepoSetting>,
+        keep: Option<test_tmp::TestDir>,
+        notion_api: Option<String>,
+    ) -> Rig {
         std::fs::create_dir_all(root.join(MEETING).join("work")).unwrap();
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         store
@@ -57,14 +66,16 @@ impl Rig {
         let (r, root2) = (repos.clone(), root.clone());
         let global = Arc::new(Mutex::new(publishers::rules::GlobalPublishRules::default()));
         let g = global.clone();
-        let env = Arc::new(
-            AppEnv::new(
-                move || r.lock().unwrap().clone(),
-                move || root2.clone(),
-                secrets.clone(),
-            )
-            .with_global_rules(move || *g.lock().unwrap()),
-        );
+        let mut env = AppEnv::new(
+            move || r.lock().unwrap().clone(),
+            move || root2.clone(),
+            secrets.clone(),
+        )
+        .with_global_rules(move || *g.lock().unwrap());
+        if let Some(api) = notion_api {
+            env = env.with_notion_api(api);
+        }
+        let env = Arc::new(env);
         let publishing = Publishing::new(store.clone(), env);
         Rig {
             _keep: keep,
@@ -404,6 +415,328 @@ fn an_auto_cycle_publishes_a_finished_draft_by_itself_but_never_a_status_change(
     assert_eq!(ops[0].op_key, "commit");
     // A second completion changes nothing.
     assert_eq!(rig.publishing.auto_publish(MEETING).unwrap(), 0);
+}
+
+/// The keys of the completed tasks of NOMAD, sorted.
+fn done_tasks(rig: &Rig) -> Vec<String> {
+    let store = rig.store.lock().unwrap();
+    let mut list: Vec<_> = store
+        .list_task_completions("NOMAD")
+        .unwrap()
+        .into_iter()
+        .map(|c| c.task_key)
+        .collect();
+    list.sort();
+    list
+}
+
+fn automatic(id: &str, target: &str) -> cycle_store::StatusProposal {
+    let mut p = proposal(id, target, ProposedStatus::Done, Decision::Approved);
+    p.auto_approved = true;
+    p
+}
+
+#[test]
+fn a_change_that_is_not_queued_for_github_records_nothing() {
+    // Not linked to GitHub: the commit goes out, no issue can be closed.
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::Auto), None)));
+    let mut d = draft();
+    d.status_proposals = vec![automatic("s1", "#12")];
+    rig.save_draft(&d);
+    rig.publishing.auto_publish(MEETING).unwrap();
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert!(done_tasks(&rig).is_empty());
+}
+
+#[test]
+fn publishing_records_the_finished_tasks_of_approved_changes_and_auto_publishing_does_not() {
+    // Linked to GitHub, so that the changes of the issues are queued.
+    let (rig, _lab) = gated(Visibility::Private);
+    let repos = rig.repos.lock().unwrap().clone();
+    crate::cycles::set_target_rule(&repos, "NOMAD", "github", Some(PublishMode::Auto)).unwrap();
+    let mut d = draft();
+    let mut automatic = proposal("s1", "#12", ProposedStatus::Done, Decision::Approved);
+    automatic.auto_approved = true;
+    d.status_proposals = vec![
+        automatic,
+        proposal("s2", "#13", ProposedStatus::Done, Decision::Proposed),
+        proposal("s3", "#14", ProposedStatus::Open, Decision::Approved),
+        proposal("s4", "#15", ProposedStatus::Done, Decision::Approved),
+    ];
+    rig.save_draft(&d);
+    let completions = || {
+        let mut list: Vec<_> = rig
+            .store
+            .lock()
+            .unwrap()
+            .list_task_completions("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.task_key, c.closed_by_meeting, c.updated_unix_ms == 5))
+            .collect();
+        list.sort();
+        list
+    };
+    // The one approved by hand was recorded by the click.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_task_done("NOMAD", "#15", true, Some("2026-11-13"), 5)
+        .unwrap();
+    let clicked = ("#15".to_string(), Some("2026-11-13".to_string()), true);
+
+    rig.publishing.auto_publish(MEETING).unwrap();
+    assert_eq!(completions(), std::slice::from_ref(&clicked));
+
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(
+        completions(),
+        [
+            ("#12".to_string(), Some("2026-11-13".to_string()), false),
+            clicked
+        ]
+    );
+}
+
+/// A project that publishes to GitHub by itself, after it did: the commit and the issues are
+/// out, no status change is. `#done` and `t-1` are approved in advance, `#gone` too.
+fn auto_published() -> (Rig, PublishLab, u64, u64) {
+    let (rig, lab) = gated(Visibility::Private);
+    let repos = rig.repos.lock().unwrap().clone();
+    crate::cycles::set_target_rule(&repos, "NOMAD", "github", Some(PublishMode::Auto)).unwrap();
+    let gone = lab.github.add_issue(REPO, "Order the wheels", &[]);
+    let done = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    rig.publishing
+        .env
+        .context("NOMAD")
+        .unwrap()
+        .repo
+        .save_topics(
+            "NOMAD",
+            &[cycle_store::Topic {
+                id: "t-1".into(),
+                text: "Wheel size".into(),
+                status: cycle_store::TopicStatus::Open,
+                opened_in: "2026-11-06".into(),
+                closed_in: None,
+            }],
+        )
+        .unwrap();
+    let mut d = draft();
+    d.status_proposals = vec![
+        automatic("s1", &format!("#{gone}")),
+        automatic("s2", &format!("#{done}")),
+        automatic("s3", "t-1"),
+    ];
+    rig.save_draft(&d);
+    rig.publishing.auto_publish(MEETING).unwrap();
+    rig.tick();
+    (rig, lab, gone, done)
+}
+
+fn remote_topics(lab: &PublishLab) -> String {
+    git(&lab.remote, &["show", "main:meetings/NOMAD/topics.yaml"])
+}
+
+#[test]
+fn changes_left_out_of_an_automatic_publication_are_sent_once_by_the_update() {
+    let (rig, lab, gone, done) = auto_published();
+    let open = |n: u64| lab.github.issue(REPO, n).unwrap().open;
+    assert!(open(done) && open(gone) && done_tasks(&rig).is_empty());
+    assert!(remote_topics(&lab).contains("status: open"));
+
+    // One approval is withdrawn before anything was sent.
+    click(&rig, Decision::Rejected);
+    let update = rig.publishing.plan(MEETING, &[]).unwrap().update.unwrap();
+    assert!(update.unsent_changes);
+
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(done_tasks(&rig), [format!("#{done}"), "t-1".to_string()]);
+    rig.tick();
+    assert!(!open(done));
+    assert!(open(gone), "a withdrawn approval is not sent");
+    assert!(remote_topics(&lab).contains("status: closed"));
+
+    // Nothing goes out a second time, neither by another update nor by Publish.
+    let ops = rig.ops().len();
+    let update = rig.publishing.plan(MEETING, &[]).unwrap().update.unwrap();
+    assert!(!update.unsent_changes);
+    assert_eq!(
+        rig.publishing
+            .publish_meeting_update(MEETING)
+            .unwrap()
+            .queued,
+        0
+    );
+    assert_eq!(
+        rig.publishing
+            .publish(MEETING, &github_only())
+            .unwrap()
+            .queued,
+        0
+    );
+    assert_eq!(rig.ops().len(), ops);
+}
+
+#[test]
+fn a_cancelled_status_change_leaves_no_tick_and_is_not_revived_by_itself() {
+    let (rig, lab, _gone, done) = auto_published();
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    let key = format!("#{done}");
+    assert!(ticked(&rig, &key));
+    let op = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key.starts_with("status-update:") && o.op_key.ends_with(":s2"))
+        .unwrap();
+
+    rig.publishing.cancel(op.id).unwrap();
+    assert!(!ticked(&rig, &key));
+    assert!(ticked(&rig, "t-1"), "the other changes stand");
+    rig.tick();
+    rig.publishing.auto_publish(MEETING).unwrap();
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    rig.tick();
+    let state = rig.ops().into_iter().find(|o| o.id == op.id).unwrap().state;
+    assert_eq!(state, OpState::Cancelled);
+    assert!(lab.github.issue(REPO, done).unwrap().open);
+    assert!(!ticked(&rig, &key));
+
+    // It is listed as unsent again, and only the user's update sends it.
+    let update = rig.publishing.plan(MEETING, &[]).unwrap().update.unwrap();
+    assert!(update.unsent_changes);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    rig.tick();
+    assert!(!lab.github.issue(REPO, done).unwrap().open);
+    assert!(ticked(&rig, &key));
+}
+
+/// The operation of the update that carries proposal `id`.
+fn status_update_op(rig: &Rig, id: &str) -> store::OutboxOp {
+    rig.ops()
+        .into_iter()
+        .find(|o| o.op_key.starts_with("status-update:") && o.op_key.ends_with(id))
+        .unwrap()
+}
+
+#[test]
+fn cancelling_a_failed_status_change_takes_its_tick_back() {
+    let (rig, lab, _gone, done) = auto_published();
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    let key = format!("#{done}");
+    lab.github.inject_for(
+        "PATCH",
+        &format!("/repos/{REPO}/issues/{done}"),
+        Fault::Reply(Reply::json(422, &serde_json::json!({"message": "no"}))),
+        1,
+    );
+    rig.tick();
+    let op = status_update_op(&rig, ":s2");
+    assert_eq!(op.state, OpState::Failed);
+    assert!(ticked(&rig, &key));
+
+    rig.publishing.cancel(op.id).unwrap();
+    assert!(!ticked(&rig, &key));
+    assert!(ticked(&rig, "t-1"), "the other changes stand");
+}
+
+#[test]
+fn cancelling_the_report_of_an_update_sends_nothing_and_offers_its_status_changes_again() {
+    let (rig, lab) = gated_with(LabOptions {
+        notion: Some(PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    for (entry, secret) in [
+        ("cred:discord/nomad", lab.discord.webhook_url()),
+        ("cred:notion/nomad", lab.notion.token().to_string()),
+    ] {
+        rig.secrets
+            .set(&crate::secrets::target_entry(entry).unwrap(), &secret)
+            .unwrap();
+    }
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let key = format!("#{number}");
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        &key,
+        ProposedStatus::Done,
+        Decision::Proposed,
+    )];
+    rig.save_draft(&d);
+    let all = ["github", "discord", "notion"].map(String::from);
+    rig.publishing.publish(MEETING, &all).unwrap();
+    rig.tick();
+    rig.tick();
+    let told = || {
+        (
+            lab.discord.messages().len(),
+            format!("{:?}", lab.notion.pages()),
+        )
+    };
+    let before = told();
+    assert!(before.0 > 0 && !lab.notion.pages().is_empty());
+
+    click(&rig, Decision::Approved);
+    edit_report(&rig, "# Report\n\nA corrected line.\n");
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
+    let report = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key == "report-update:1")
+        .unwrap();
+
+    rig.publishing.cancel(report.id).unwrap();
+    assert_eq!(status_update_op(&rig, ":s1").state, OpState::Cancelled);
+    assert!(!ticked(&rig, &key));
+    rig.tick();
+    rig.tick();
+    assert_eq!(
+        told(),
+        before,
+        "nothing tells about a report that was not sent"
+    );
+    assert!(lab.github.issue(REPO, number).unwrap().open);
+
+    let update = rig.publishing.plan(MEETING, &[]).unwrap().update.unwrap();
+    assert!(update.unsent_changes);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
+    rig.tick();
+    rig.tick();
+    assert!(!lab.github.issue(REPO, number).unwrap().open);
+}
+
+#[test]
+fn a_description_added_after_publishing_is_one_issue_change_and_one_commit() {
+    let (rig, lab) = published_rig();
+    let commits = || git(&lab.remote, &["rev-list", "--count", "main"]);
+    let before: u32 = commits().trim().parse().unwrap();
+    lab.github.clear_requests();
+
+    let mut edited = draft();
+    edited.items[0].details = Some("Four 40x40 profiles.".into());
+    rig.save_draft(&edited);
+    let updated = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(updated.queued, 2);
+    assert!(updated
+        .plan
+        .ops
+        .iter()
+        .any(|o| o.label == "Update meeting.json in the repository"));
+    assert_eq!(rig.tick().done, 2);
+
+    let patches = lab
+        .github
+        .requests_to("PATCH", &format!("/repos/{REPO}/issues/"));
+    assert_eq!(patches.len(), 1);
+    assert!(lab.github.issues(REPO)[0]
+        .body
+        .starts_with("Four 40x40 profiles.\n\n"));
+    assert_eq!(commits().trim().parse::<u32>().unwrap(), before + 1);
+    assert!(remote_file(&lab, "meeting.json").contains("Four 40x40 profiles."));
+    assert!(!remote_paths(&lab).contains("report-update"));
 }
 
 #[test]
@@ -880,11 +1213,15 @@ fn the_environment_scrubs_every_secret_it_holds() {
 
 /// The repository of a publishers lab, registered as the application would, with a token.
 fn gated(visibility: Visibility) -> (Rig, PublishLab) {
-    let lab = PublishLab::new(LabOptions {
+    gated_with(LabOptions {
         visibility,
         discord: None,
         ..LabOptions::default()
-    });
+    })
+}
+
+fn gated_with(options: LabOptions) -> (Rig, PublishLab) {
+    let lab = PublishLab::new(options);
     let setting = CycleRepoSetting {
         id: "clone".into(),
         path: lab.clone_dir.to_string_lossy().into_owned(),
@@ -902,7 +1239,7 @@ fn gated(visibility: Visibility) -> (Rig, PublishLab) {
     )
     .unwrap();
     let root = lab.tmp.path().join("recordings-app");
-    let rig = Rig::new(root, repos, None);
+    let rig = Rig::with_notion_api(root, repos, None, Some(lab.notion.api_base()));
     crate::publish_secrets::set_github_token(
         rig.secrets.as_ref(),
         Some(&lab.github.api_base()),
@@ -2444,6 +2781,7 @@ fn sync_task_done_does_not_cross_match_create_issue_from_another_cycle() {
             time_ms: None,
             quote: None,
             anchor: None,
+            details: None,
         })
         .unwrap();
         let (op, _) = s
@@ -3672,6 +4010,7 @@ fn the_preview_uses_the_real_message_builder_with_issue_links_and_a_pending_repo
         &publishers::discord::TextSpec {
             draft: &d,
             participants: &participants,
+            header_people: &[],
             template_body: None,
             title: &publishers::discord::meeting_title(&d),
             report_link: "",
@@ -3758,4 +4097,208 @@ fn a_long_message_is_split_like_the_real_post() {
         preview.messages.len()
     );
     assert_eq!(json["discordPreview"]["reportLinkPending"], false);
+}
+
+#[test]
+fn renaming_a_speaker_of_a_published_meeting_is_an_unsent_change_of_the_report_only() {
+    let (rig, lab) = gated(Visibility::Private);
+    std::fs::write(
+        rig.meeting_dir().join("work").join("transcript.json"),
+        serde_json::json!({
+            "version": 1,
+            "meeting_id": MEETING,
+            "language": "en",
+            "speakers": [
+                { "id": "system:SPEAKER_01", "label": "Speaker 1", "kind": "voice", "track": "system" }
+            ],
+            "segments": [
+                { "id": 1, "start_ms": 0, "end_ms": 3000, "track": "system", "speaker": "system:SPEAKER_01", "text": "Hello.", "words": [] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let s = rig.store.lock().unwrap();
+        s.create_participant("p-ola", "Ola", 1).unwrap();
+        s.put_meeting_voices(
+            MEETING,
+            &[store::VoiceRow {
+                voice_id: "system:SPEAKER_01".into(),
+                track: "system".into(),
+                label: "SPEAKER_01".into(),
+                embedding: vec![1.0],
+                speech_ms: 3_000,
+                decision: store::VoiceDecision::Auto,
+                score: Some(0.92),
+                matched_participant: Some("p-ola".into()),
+                assigned_participant: Some("p-ola".into()),
+                confirmed: true,
+                auto_confirmed: false,
+                merged_into: None,
+            }],
+        )
+        .unwrap();
+    }
+    rig.save_draft(&draft());
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(rig.tick().done, 2);
+
+    assert!(rig
+        .store
+        .lock()
+        .unwrap()
+        .rename_participant("p-ola", "Ola Nowak")
+        .unwrap());
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let update = plan.update.expect("update preview");
+    assert!(update.unsent_changes);
+    assert!(update.diff.people_changed);
+
+    let sent = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(sent.queued, 1);
+    assert_eq!(rig.tick().done, 1);
+    assert!(remote_file(&lab, "report-update.md").contains("Ola Nowak"));
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(!plan.update.expect("update preview").unsent_changes);
+}
+
+// ----- decisions on status changes after publishing ------------------------------------------------
+
+/// The click on a status card, as the command does it.
+fn click(rig: &Rig, decision: Decision) {
+    let repos = rig.repos.lock().unwrap().clone();
+    let dir = rig.meeting_dir();
+    let store = rig.store.lock().unwrap();
+    crate::draft_commands::set_decision_in_store(
+        &store,
+        &repos,
+        &Default::default(),
+        &dir,
+        MEETING,
+        "s1",
+        decision,
+        None,
+        1,
+    )
+    .unwrap();
+}
+
+fn ticked(rig: &Rig, key: &str) -> bool {
+    rig.store
+        .lock()
+        .unwrap()
+        .list_task_completions("NOMAD")
+        .unwrap()
+        .iter()
+        .any(|c| c.task_key == key && c.done)
+}
+
+#[test]
+fn in_a_published_meeting_a_task_follows_the_decision_only_when_the_update_is_queued() {
+    let (rig, lab) = gated(Visibility::Private);
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let key = format!("#{number}");
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        &key,
+        ProposedStatus::Done,
+        Decision::Proposed,
+    )];
+    rig.save_draft(&d);
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    rig.tick();
+    let open = || lab.github.issue(REPO, number).unwrap().open;
+
+    click(&rig, Decision::Approved);
+    assert!(!ticked(&rig, &key), "not sent yet");
+    assert!(open());
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
+    rig.tick();
+    assert!(!open());
+
+    click(&rig, Decision::Rejected);
+    assert!(!ticked(&rig, &key), "a withdrawal does not wait");
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(!ticked(&rig, &key));
+    rig.tick();
+    assert!(open());
+
+    // Approved, withdrawn and approved again is recorded again.
+    click(&rig, Decision::Approved);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
+    rig.tick();
+    click(&rig, Decision::Rejected);
+    rig.publishing.publish_meeting_update(MEETING).unwrap();
+    rig.tick();
+
+    let link = IssueLink {
+        number,
+        meeting: MEETING.into(),
+        item: "i1".into(),
+        open: true,
+    };
+    let path = Repo::open(&lab.clone_dir)
+        .unwrap()
+        .issue_cache_path("NOMAD")
+        .unwrap();
+    let mut cache = IssueCache::load(&path);
+    cache.links = vec![link];
+    cache.save(&path).unwrap();
+
+    // The newest status operation of the issue is the reopening, so ticking acts again.
+    assert!(rig.publishing.sync_task_done("NOMAD", &key, true).unwrap());
+    rig.tick();
+    assert!(!open());
+    assert!(!rig.publishing.sync_task_done("NOMAD", &key, true).unwrap());
+}
+
+#[test]
+fn a_withdrawn_click_cancels_the_queued_status_operation() {
+    let (rig, lab) = gated(Visibility::Private);
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        &format!("#{number}"),
+        ProposedStatus::Done,
+        Decision::Approved,
+    )];
+    rig.save_draft(&d);
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+
+    click(&rig, Decision::Rejected);
+    let op = rig
+        .ops()
+        .into_iter()
+        .find(|o| o.op_key == "status:s1")
+        .unwrap();
+    assert_eq!(op.state, OpState::Cancelled);
+    rig.tick();
+    assert!(lab.github.issue(REPO, number).unwrap().open);
+}
+
+#[test]
+fn a_task_is_recorded_only_for_a_change_queued_for_github() {
+    // No GitHub link: nothing can be queued for the issue.
+    let (rig, _lab) =
+        Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::OnApproval), None)));
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        "#12",
+        ProposedStatus::Done,
+        Decision::Approved,
+    )];
+    rig.save_draft(&d);
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    rig.tick();
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert!(!ticked(&rig, "#12"));
+    click(&rig, Decision::Approved);
+    let _ = rig.publishing.publish_meeting_update(MEETING);
+    assert!(!ticked(&rig, "#12"));
 }

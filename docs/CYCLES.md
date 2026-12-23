@@ -98,7 +98,7 @@ Only `id` and `name` are required. Unknown keys are rejected, so a misspelled ke
 | `participants[].name` | text | required | Name shown in transcripts and reports. |
 | `participants[].github` | GitHub login | none | Assignee of the participant's task issues. |
 | `participants[].discord` | map | none | Exactly one of `user_id` or `role_id`, a Discord snowflake. Quote the number: unquoted, YAML reads it as a number and the file is rejected. |
-| `glossary` | list | empty | Terms passed to the extraction prompt and to transcription. Order matters: transcription uses only about the first 200 characters of the joined terms (whole terms, hints not included), so put the most important ones first. |
+| `glossary` | list | empty | Terms passed to the extraction prompt, to transcription, and to offline phonetic term correction during `merge`. Order matters for transcription: Whisper uses only about the first 200 characters of the joined terms (whole terms, hints not included), so put the most important ones first. Offline term correction uses the full list, logs every replacement to `work/term_corrections.json`, never touches user edits, and can be disabled with `BBB_TERM_CORRECT=off`. |
 | `glossary[].term` | text | required | The term as it is written. |
 | `glossary[].hint` | text | none | A short explanation. |
 | `report.default_mode` | `fixed`, `template`, `auto`, `by-type` | `fixed` | Report mode offered before recording. See [Report modes](#report-modes). |
@@ -153,7 +153,7 @@ The application writes `cycle.yaml` only after validation. Keys are written in t
 
 The defaults are `on-approval` for all three targets (`github`, `discord`, `notion`; [ADR 0019](decisions/0019-default-publish-rule-per-target.md) and [ADR 0023](decisions/0023-discord-bot-and-notion-export.md)) and are constants in `crates/cycle-store/src/cycle.rs`, not part of `cycle.yaml`. A default is not a choice: a target that was just switched on, or a file without `publish`, follows the global rule, which is `on-approval` until somebody changes it, and a rule is `auto` only when somebody set it. Three things hold for every value:
 
-* Status changes proposed from the transcript (an issue or topic reported as finished) are written back only when you approved that proposal and pressed Publish. `auto` does not publish them.
+* Status changes proposed from the transcript (an issue or topic reported as finished) are written back only when you approved that proposal and pressed Publish. `auto` does not publish them. After the meeting is in the repository, a decision can still be changed (see [Changing a decision after publishing](#changing-a-decision-after-publishing)).
 * A repository that is public, or whose visibility cannot be read, needs your confirmation once before anything is published to it, also under `auto`.
 * After a meeting is published (or while any of its operations is queued) its draft is read-only.
 
@@ -169,17 +169,39 @@ Before anything is published the panel shows `topics.yaml` before and after, top
 
 Only new files go into the meeting folder `meetings/<ID>/<folder>`: `report.md`, `transcript.md`, `meeting.json` (the draft with its decisions on status changes) and `img/` with the screenshots that are not inside an excluded passage. When the draft lists `key_screenshots`, only those go out (a screenshot in an excluded passage stays out even if it is a key one); without key screenshots all of them go out. Discord attaches the same set. The folder is the date of the meeting, with a suffix `-2`, `-3` if another meeting of the project took the date (chosen against the remote at publishing time). `transcript.md` has one line per segment with an anchor `t-hh-mm-ss` and the speaker's name, and leaves out passages you excluded. `topics.yaml` is the only existing file that publishing changes (below); "Update published..." also replaces `meeting.json` (next paragraph). Other edits to the project (`cycle.yaml`, templates) are not committed by the application; commit them yourself.
 
-**Update published...** sends the changes of a published meeting. In the repository it is one commit: a new report file (`report-update.md`, `report-update-2.md`, ...) and the current `meeting.json`, so that the application and a colleague's clone read the corrected tasks. `report.md`, `transcript.md` and the images stay as they are. A `meeting.json` that was edited by hand in the repository is never overwritten, and a deleted one is not recreated; the result of the operation says so (`kept_foreign`, `missing`). See [ADR 0028](decisions/0028-replace-meeting-json-on-update.md).
+**Update published...** sends the changes of a published meeting. In the repository it is one commit: a new report file (`report-update.md`, `report-update-2.md`, ...) and the current `meeting.json`, so that the application and a colleague's clone read the corrected tasks. `report.md`, `transcript.md` and the images stay as they are. When only task descriptions changed, the commit replaces `meeting.json` alone and the issues of those tasks are updated, with no report file, Discord message or Notion change. A `meeting.json` that was edited by hand in the repository is never overwritten, and a deleted one is not recreated; the result of the operation says so (`kept_foreign`, `missing`). See [ADR 0028](decisions/0028-replace-meeting-json-on-update.md).
 
 ### Issues
 
-One issue per task item (no labels added), assigned to the participant's `github` login when there is one. The body has the text, the due date (in the organization issue field "Target date" when the repository's organization has one, otherwise a `Due: YYYY-MM-DD` line), a link to the report and to the passage of the transcript, the quote, and a hidden marker:
+One issue per task item (no labels added), assigned to the participant's `github` login when there is one. The body has, in this order: the description of the task when it has one, the due date (in the organization issue field "Target date" when the repository's organization has one, otherwise a `Due: YYYY-MM-DD` line), a link to the report and to the passage of the transcript, the quote, and a hidden marker:
 
 ```
 <!-- bbb:v1 cycle=NOMAD meeting=20261113-140501 item=i3 t=745000 -->
 ```
 
-The marker links the issue to its item and keeps a retry from creating a second issue; do not delete it. A status change is written back as a close (reason completed) or reopen plus a comment that carries its own marker (`<!-- bbb:v1 status meeting=... proposal=s2 -->`). Closing an issue on GitHub makes its item count as done in the next briefing.
+The description is edited in the application, before or after publishing. It keeps its line breaks, an `@name` in it notifies nobody and an HTML comment in it is broken up, so that it cannot pose as the marker. In a public repository (or one of unknown visibility) the plan says how many issues include a description. It goes to the issue and `meeting.json` only, not to the report, Discord or Notion.
+
+The marker links the issue to its item and keeps a retry from creating a second issue; do not delete it. A change the model is at least 90% sure of, with a quote found in the transcript, is approved in advance; like every status change it is never written back by `auto`: it goes out when you press Publish, or, when the meeting is in the repository already, with **Update published...**, which lists the changes that are not sent yet. Only a change that is queued for the repository is recorded as done in the application, and cancelling it in the outbox takes that record back. A status change is written back as a close (reason completed) or reopen plus a comment that carries its own marker (`<!-- bbb:v1 status meeting=... proposal=s2 -->`). Closing an issue on GitHub makes its item count as done in the next briefing.
+
+### Changing a decision after publishing
+
+After publishing you can approve, withdraw and add status changes. Nothing is ticked, closed or reopened until you press **Update published...**, which lists each action (`Close issue #12`, `Reopen issue #12`, `Close topic t-2`) and records finished tasks in the application.
+
+| Sent so far | Decision now | What happens |
+|---|---|---|
+| nothing | approved | the change is applied |
+| applied and it changed something | not approved | it is reversed |
+| applied, but the issue was in that state already | not approved | nothing; a note says so |
+| reversed | approved | it is applied again |
+| anything | the same effect | nothing (a changed comment alone is not sent) |
+| the original operation failed | the same effect | nothing; retry or cancel it in the outbox first |
+| the original operation failed | changed | the failed operation is cancelled, then this table applies |
+
+A reversal is careful. An issue is reopened only when nobody closed it since this application did, no other meeting or tick in the application acted on it later, and it is not already open (then there is no change and no comment). A topic is reopened only while `closed_in` still names the meeting. The reversal comment says that the approval was withdrawn. Withdrawing takes the change out of everything that still waits or has failed: status operations are cancelled, and a queued or failed commit or report update loses its topic change, so **Retry all** cannot carry it out. A topic push that may have arrived before the withdrawal is offered for reversal, and reversed only if that commit is in the repository. Topic changes go into the same commit as `meeting.json`. A status change sends nothing to Discord or Notion.
+
+A finished task is ticked in the application only for a change that was queued for GitHub: with issues switched off or no GitHub link, the decision is saved and a note says nothing changes there. A withdrawal removes the tick this meeting made at once.
+
+Limits: changes sent by earlier versions have no record of when the issue was closed, so a later close by somebody else is not noticed. Taking back a *reopening* cannot detect that somebody closed and reopened the issue in between. When the answer of GitHub to a change is lost, the change is not treated as made by the application and is not taken back later.
 
 ### Corrections to a published meeting
 
@@ -313,7 +335,9 @@ sections:
 * `Unknown` speakers and application names are left out. Merged voices and one person on two tracks appear once.
 * Without a readable transcript the named voices are listed. When nobody is found (no speaker detection, or only an unmarked microphone) the header lists the project's participants.
 
-Somebody who has a task but did not speak is not in the header; the task still shows the name. A report that was edited by hand keeps its text. Discord messages built from a custom template are not covered by this rule.
+Somebody who has a task but did not speak is not in the header; the task still shows the name. A report that was edited by hand keeps its text. `{participants}` in a custom Discord template lists the same detected people (the project's participants when nobody was detected, and for meetings published before the list was kept); mentions still follow the project's participants.
+
+After publishing, a change of the detected people (a speaker named or renamed) is an unsent change. **Update published...** sends it as a new report file only, with no Discord message, Notion task or issue change. Meetings published by an earlier version and hand-edited reports are not marked. The publication snapshot keeps the list in `work/publish/<n>/people.json`, which is neither committed nor attached.
 
 ### Item lines
 

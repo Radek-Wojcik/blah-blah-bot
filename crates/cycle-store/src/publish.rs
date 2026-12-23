@@ -217,6 +217,91 @@ pub struct UpdateMeetingRequest<'a> {
     pub auth: Option<&'a GitAuth>,
 }
 
+/// A change of the status of one topic of `topics.yaml`. It is applied to the file of the tip
+/// the commit is built on, so every attempt to push judges what the remote has at that moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicEdit {
+    pub id: String,
+    /// True reopens, false closes.
+    pub open: bool,
+    /// Reopening only: the topic is reopened only while `closed_in` is this.
+    pub only_if_closed_in: Option<String>,
+    /// Closing only: the `closed_in` the topic gets.
+    pub closed_in: Option<String>,
+    /// When not empty, the edit is made only while the history it is built on holds one of
+    /// these commits: the proof that the change it takes back ever arrived.
+    pub only_if_landed: Vec<String>,
+}
+
+/// What is about to be pushed, told right before each push so that a record can be kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pushing {
+    /// Counts from 1.
+    pub attempt: u32,
+    pub commit: String,
+    /// The topics whose status this commit changes.
+    pub topics: Vec<PushedTopic>,
+}
+
+/// A change of the status of a topic in a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushedTopic {
+    pub id: String,
+    /// True reopens, false closes.
+    pub open: bool,
+    /// `closed_in` before the change.
+    pub previous_closed_in: Option<String>,
+}
+
+/// Whether `commit` is part of the remote branch as last fetched or pushed. False without a
+/// remote or for a commit this clone does not know.
+pub fn landed(repo: &Repo, commit: &str) -> Result<bool, PublishError> {
+    let g = Git {
+        root: repo.root(),
+        env: Vec::new(),
+        auth_env: Vec::new(),
+        secrets: Vec::new(),
+    };
+    let target = target_of(&g)?;
+    match &target.remote {
+        Some(remote) => is_on_remote(&g, remote, &target, commit),
+        None => Ok(false),
+    }
+}
+
+/// What a [`TopicEdit`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicOutcome {
+    /// The topic has the new status by this edit.
+    Changed,
+    /// The topic had the wanted status already.
+    Already,
+    /// The topic was closed somewhere else, or the change to take back never arrived: it is
+    /// left as it is.
+    Foreign,
+    /// There is no such topic.
+    Missing,
+}
+
+impl TopicOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Already => "already",
+            Self::Foreign => "foreign",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicEdited {
+    pub id: String,
+    pub outcome: TopicOutcome,
+    /// `closed_in` before the edit.
+    pub previous_closed_in: Option<String>,
+}
+
 /// What [`update_meeting`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeetingUpdated {
@@ -1175,6 +1260,15 @@ pub fn publish_meeting_observed(
     req: &PublishRequest,
     before_push: &mut dyn FnMut(u32),
 ) -> Result<Published, PublishError> {
+    publish_meeting_tracked(repo, req, &mut |p| before_push(p.attempt))
+}
+
+/// [`publish_meeting_observed`] that says which commit each push carries.
+pub fn publish_meeting_tracked(
+    repo: &Repo,
+    req: &PublishRequest,
+    before_push: &mut dyn FnMut(&Pushing),
+) -> Result<Published, PublishError> {
     validate(req)?;
     if !repo.is_git_repo() {
         return Err(PublishError::permanent(format!(
@@ -1220,7 +1314,21 @@ pub fn publish_meeting_observed(
             if existing && parent.is_some() && is_on_remote(&g, remote, &target, &commit)? {
                 pushed = true;
             } else {
-                before_push(attempts);
+                let topics = merged
+                    .iter()
+                    .flat_map(|m| &m.diff.changed)
+                    .filter(|c| c.before.status != c.after.status)
+                    .map(|c| PushedTopic {
+                        id: c.id.clone(),
+                        open: c.after.status == topics::TopicStatus::Open,
+                        previous_closed_in: c.before.closed_in.clone(),
+                    })
+                    .collect();
+                before_push(&Pushing {
+                    attempt: attempts,
+                    commit: commit.clone(),
+                    topics,
+                });
                 let args = push_args(remote, &commit, &target.remote_branch);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = g.run_network(&refs)?;
@@ -1301,7 +1409,7 @@ fn validate_add(req: &AddFileRequest) -> Result<(), PublishError> {
 }
 
 /// The added file and the fate of `meeting.json`, as far as one update asked for them.
-type Touched = (Option<String>, Option<MeetingJson>);
+type Touched = (Option<String>, Option<MeetingJson>, Vec<TopicEdited>);
 
 /// Builds the commit of one attempt on the tip it is given.
 type Build<'a, T> = dyn Fn(&Git, Option<&str>) -> Result<Change<T>, PublishError> + 'a;
@@ -1540,6 +1648,7 @@ fn build_update(
     g: &Git,
     parent: Option<&str>,
     req: &UpdateMeetingRequest,
+    edits: &[TopicEdit],
 ) -> Result<Change<Touched>, PublishError> {
     let dir = format!("{}/{}/{}", req.base_path, req.cycle_id, req.folder);
     let p = require_parent(parent)?;
@@ -1564,11 +1673,13 @@ fn build_update(
         }
         file = Some(name);
     }
+    let edited = edit_topics(&folder, p, req, edits, &mut entries)?;
     let existing = entries.is_empty();
     let commit = if existing {
         let about = match &file {
             Some(name) => format!("{dir}/{name}"),
-            None => json_path,
+            None if req.meeting_json.is_some() => json_path,
+            None => topics_path(req.base_path, req.cycle_id),
         };
         last_commit_touching(&folder.gi, p, &about)?
     } else {
@@ -1585,8 +1696,86 @@ fn build_update(
         },
         commit,
         existing,
-        value: (file, meeting_json),
+        value: (file, meeting_json, edited),
     })
+}
+
+/// Applies `edits` to `topics.yaml` of the tip; an entry is added only when the file changes.
+fn edit_topics(
+    folder: &FolderOnTip,
+    parent: &str,
+    req: &UpdateMeetingRequest,
+    edits: &[TopicEdit],
+    entries: &mut Vec<(String, String)>,
+) -> Result<Vec<TopicEdited>, PublishError> {
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let gi = &folder.gi;
+    let mut topics = match cat_topics_at(gi, parent, req.base_path, req.cycle_id)? {
+        Some(text) => read_topics(&text, "on the remote")?,
+        None => Vec::new(),
+    };
+    let mut changed = false;
+    let mut out = Vec::new();
+    for edit in edits {
+        let Some(topic) = topics.iter_mut().find(|t| t.id == edit.id) else {
+            out.push(TopicEdited {
+                id: edit.id.clone(),
+                outcome: TopicOutcome::Missing,
+                previous_closed_in: None,
+            });
+            continue;
+        };
+        let previous = topic.closed_in.clone();
+        let mut proven = edit.only_if_landed.is_empty();
+        for commit in &edit.only_if_landed {
+            proven = proven || gi.run(&["merge-base", "--is-ancestor", commit, parent])?.ok;
+        }
+        let is_open = topic.status == topics::TopicStatus::Open;
+        // A topic that has the wanted status already is never claimed: somebody else may
+        // have given it that, on the same day too.
+        let outcome = if edit.open == is_open {
+            TopicOutcome::Already
+        } else if !proven
+            || (edit.open && edit.only_if_closed_in.is_some() && edit.only_if_closed_in != previous)
+        {
+            TopicOutcome::Foreign
+        } else {
+            if edit.open {
+                topic.status = topics::TopicStatus::Open;
+                topic.closed_in = None;
+            } else {
+                topic.status = topics::TopicStatus::Closed;
+                topic.closed_in = edit.closed_in.clone();
+            }
+            changed = true;
+            TopicOutcome::Changed
+        };
+        out.push(TopicEdited {
+            id: edit.id.clone(),
+            outcome,
+            previous_closed_in: previous,
+        });
+    }
+    if changed {
+        let path = topics_path(req.base_path, req.cycle_id);
+        let yaml =
+            topics::topics_to_yaml(&topics).map_err(|e| PublishError::permanent(e.to_string()))?;
+        let mut tmp = folder._index.0.as_os_str().to_owned();
+        tmp.push(".topics");
+        let tmp = PathBuf::from(tmp);
+        fs::write(&tmp, yaml).map_err(|e| PublishError::permanent(e.to_string()))?;
+        let sha = gi.ok(&[
+            "hash-object",
+            "-w",
+            &format!("--path={path}"),
+            &tmp.to_string_lossy(),
+        ]);
+        let _ = fs::remove_file(&tmp);
+        entries.push((sha?, path));
+    }
+    Ok(out)
 }
 
 /// Builds a commit on the newest tip, pushes it (again on a newer tip when somebody else was
@@ -1594,7 +1783,7 @@ fn build_update(
 fn send_change<T>(
     repo: &Repo,
     req: (&str, &str, Option<&GitAuth>),
-    before_push: &mut dyn FnMut(u32),
+    before_push: &mut dyn FnMut(u32, &Change<T>),
     build: &Build<'_, T>,
 ) -> Result<(Change<T>, Sent), PublishError> {
     let (cycle_id, base_path, auth) = req;
@@ -1626,7 +1815,7 @@ fn send_change<T>(
             if built.existing && is_on_remote(&g, remote, &target, &built.commit)? {
                 pushed = true;
             } else {
-                before_push(attempts);
+                before_push(attempts, &built);
                 let args = push_args(remote, &built.commit, &target.remote_branch);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = g.run_network(&refs)?;
@@ -1683,7 +1872,7 @@ pub fn add_file_observed(
     let (built, sent) = send_change(
         repo,
         (req.cycle_id, req.base_path, req.auth),
-        before_push,
+        &mut |attempt, _| before_push(attempt),
         &|g, parent| build_file(repo, g, parent, req),
     )?;
     Ok(FileAdded {
@@ -1702,7 +1891,7 @@ pub fn add_file_observed(
     })
 }
 
-fn validate_update(req: &UpdateMeetingRequest) -> Result<(), PublishError> {
+fn validate_update(req: &UpdateMeetingRequest, edits: usize) -> Result<(), PublishError> {
     if !is_identifier(req.cycle_id) {
         return Err(PublishError::permanent("the project id is not valid"));
     }
@@ -1721,7 +1910,7 @@ fn validate_update(req: &UpdateMeetingRequest) -> Result<(), PublishError> {
             "the folder or the file name is not allowed",
         ));
     }
-    if req.add.is_none() && req.meeting_json.is_none() {
+    if req.add.is_none() && req.meeting_json.is_none() && edits == 0 {
         return Err(PublishError::permanent("there is nothing to publish"));
     }
     let added = req.add.as_ref().map(|a| a.path);
@@ -1748,28 +1937,58 @@ pub fn update_meeting_observed(
     req: &UpdateMeetingRequest,
     before_push: &mut dyn FnMut(u32),
 ) -> Result<MeetingUpdated, PublishError> {
-    validate_update(req)?;
+    update_meeting_with_topics(repo, req, &[], &mut |p| before_push(p.attempt))
+        .map(|(done, _)| done)
+}
+
+/// [`update_meeting_observed`] that also changes the status of topics, in the same commit.
+pub fn update_meeting_with_topics(
+    repo: &Repo,
+    req: &UpdateMeetingRequest,
+    edits: &[TopicEdit],
+    before_push: &mut dyn FnMut(&Pushing),
+) -> Result<(MeetingUpdated, Vec<TopicEdited>), PublishError> {
+    validate_update(req, edits.len())?;
     let (built, sent) = send_change(
         repo,
         (req.cycle_id, req.base_path, req.auth),
-        before_push,
-        &|g, parent| build_update(repo, g, parent, req),
+        &mut |attempt, built: &Change<Touched>| {
+            let topics = edits
+                .iter()
+                .zip(&built.value.2)
+                .filter(|(_, done)| done.outcome == TopicOutcome::Changed)
+                .map(|(edit, done)| PushedTopic {
+                    id: edit.id.clone(),
+                    open: edit.open,
+                    previous_closed_in: done.previous_closed_in.clone(),
+                })
+                .collect();
+            before_push(&Pushing {
+                attempt,
+                commit: built.commit.clone(),
+                topics,
+            })
+        },
+        &|g, parent| build_update(repo, g, parent, req, edits),
     )?;
-    let (file, meeting_json) = built.value;
-    Ok(MeetingUpdated {
-        repo_path: file
-            .as_ref()
-            .map(|f| format!("{}/{}/{}/{f}", req.base_path, req.cycle_id, req.folder)),
-        file,
-        meeting_json,
-        commit: built.commit,
-        branch: sent.branch,
-        remote: sent.remote,
-        pushed: sent.pushed,
-        already_published: built.existing,
-        attempts: sent.attempts,
-        local: sent.local,
-    })
+    let (file, meeting_json, edited) = built.value;
+    Ok((
+        MeetingUpdated {
+            repo_path: file
+                .as_ref()
+                .map(|f| format!("{}/{}/{}/{f}", req.base_path, req.cycle_id, req.folder)),
+            file,
+            meeting_json,
+            commit: built.commit,
+            branch: sent.branch,
+            remote: sent.remote,
+            pushed: sent.pushed,
+            already_published: built.existing,
+            attempts: sent.attempts,
+            local: sent.local,
+        },
+        edited,
+    ))
 }
 
 /// Whether `commit` is the tip of the remote branch or already contained in it.

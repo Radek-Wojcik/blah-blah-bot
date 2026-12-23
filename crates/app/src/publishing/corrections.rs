@@ -467,6 +467,7 @@ impl Publishing {
             draft: &loaded.draft,
             ctx: &loaded.ctx,
             report_md: &material.report_md,
+            header_people: &material.header_people,
             anchors: &material.anchors,
             report_edited: crate::draft_commands::load_report_override(&loaded.dir)?.is_some(),
             report_only,
@@ -490,6 +491,16 @@ impl Publishing {
             })?
         };
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
+        // The decisions on status changes are on their way now: the tasks follow them.
+        if queued > 0 && !report_only {
+            let now = self.env.now_ms();
+            let sent = &outcome.plan.diff.statuses_changed;
+            if let Err(e) =
+                self.with_store(|s| super::record_sent_statuses(s, &loaded.draft, sent, now))
+            {
+                tracing::warn!(error = %e.message, "could not record the completed tasks");
+            }
+        }
         if queued > 0 {
             self.wake();
             self.env.outbox_changed();

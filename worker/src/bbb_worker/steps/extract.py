@@ -18,7 +18,7 @@ from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
-from .. import assignment, lang, llm_client, prompts, protocol, quotes, schema, windows
+from .. import assignment, dedup, lang, llm_client, prompts, protocol, quotes, schema, windows
 from ..manifest import Manifest
 from . import read_json, write_json
 
@@ -81,6 +81,7 @@ def build_items(
             else []
         )
         assign_everyone = bool(raw.get("assign_everyone", False))
+        details = dedup.clip_details(raw.get("details") or "") if raw["type"] == "task" else ""
         item: dict[str, Any] = {
             "type": raw["type"],
             "text": raw["text"].strip(),
@@ -104,6 +105,8 @@ def build_items(
             "window": window.index,
             "part": window.part,
         }
+        if details:
+            item["details"] = details
         sp_label, sp_kind = speaker_info.get(found.speaker, (found.speaker, ""))
         warnings.extend(
             assignment.resolve_item_assignment(
@@ -134,8 +137,10 @@ def build_status_changes(
     warnings: list[dict[str, Any]] = []
     for raw in data.get("status_changes", []):
         found = quotes.verify(raw["quote"], windows.parse_clock(raw["time"]), corpus)
+        confidence = raw.get("confidence")
         changes.append(
             {
+                **({} if confidence is None else {"confidence": max(0, min(100, int(confidence)))}),
                 "target": raw["target"].strip(),
                 "status": raw["status"],
                 "reason": raw["reason"].strip(),

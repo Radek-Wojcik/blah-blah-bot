@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CycleTasks, StatusDecision, StatusProposal, Topic } from "../ipc/types";
+import type { CycleTasks, OutboxOp, StatusDecision, StatusProposal, Topic } from "../ipc/types";
 import { MarkdownView } from "./MarkdownView";
 import { StatusProposals } from "./StatusProposals";
 
@@ -45,6 +45,8 @@ const proposal = (patch: Partial<StatusProposal> = {}): StatusProposal => ({
   },
   decision: "proposed",
   edited: false,
+  confidence: null,
+  autoApproved: false,
   ...patch,
 });
 
@@ -101,7 +103,7 @@ describe("status proposals", () => {
     expect(host.querySelector(".proposal-line")?.textContent).toContain("alex: reported as done");
     expect(host.querySelector("blockquote")).toBeNull();
     expect(host.textContent).not.toContain("Alex said the drawings are finished.");
-    expect(host.textContent).not.toContain("match 97%");
+    expect(host.textContent).not.toContain("Quote match");
     expect(button("Approve #12")).not.toBeNull();
     expect(button("Reject #12")).not.toBeNull();
   });
@@ -126,7 +128,7 @@ describe("status proposals", () => {
     expect(link.rel).toContain("noreferrer");
     expect(host.textContent).toContain("Finish the antenna mount drawings");
     expect(document.body.textContent).toContain("Closes issue #12 on GitHub and adds a comment");
-    expect(document.body.textContent).toContain("00:04:10 · match 97%");
+    expect(document.body.textContent).toContain("00:04:10 · Quote match 97%");
     expect(host.textContent).toContain("Waiting for your decision");
     expect(host.textContent).toContain("0 of 1 approved, 1 waiting for your decision");
   });
@@ -169,7 +171,7 @@ describe("status proposals", () => {
     expect(onDecide).toHaveBeenLastCalledWith("s1", "proposed", "ok");
   });
 
-  it("is read-only once the meeting is published", async () => {
+  it("is read-only while locked", async () => {
     const onDecide = decider();
     await mount([proposal({ decision: "approved" })], { locked: true, onDecide }).done;
     expect(button("Approve #12").disabled).toBe(true);
@@ -218,5 +220,86 @@ describe("rendered Markdown", () => {
     expect(links.map((a) => a.getAttribute("href"))).toEqual(["https://example.org/a"]);
     expect(host.textContent).toContain("Blah Blah Bot");
     expect(host.querySelector('[aria-label="Discord message preview"]')).not.toBeNull();
+  });
+});
+
+describe("model confidence", () => {
+  const line = () => host.querySelector(".proposal-line")?.textContent;
+
+  it("shows the confidence next to the card, or that it was not rated", async () => {
+    await mount([proposal({ confidence: 94 })]).done;
+    expect(line()).toContain("Confidence 94%");
+    await mount([proposal()]).done;
+    expect(line()).toContain("Confidence not rated");
+    expect(host.textContent).toContain("at least 90% sure of are pre-approved");
+  });
+
+  it("reads an automatic approval as pressed and withdraws it on the next press", async () => {
+    const { done, onDecide } = mount([
+      proposal({ confidence: 94, decision: "approved", autoApproved: true }),
+    ]);
+    await done;
+    expect(host.textContent).toContain("Approved automatically (94%)");
+    expect(button("Approve #12").getAttribute("aria-pressed")).toBe("true");
+    await click(button("Approve #12"));
+    expect(onDecide).toHaveBeenCalledWith("s1", "proposed", "");
+  });
+});
+
+describe("after publication", () => {
+  const op = (state: OutboxOp["state"]): OutboxOp => ({
+    id: 7,
+    meetingId: "m5",
+    target: "issues",
+    kind: "set_issue_state",
+    opKey: "status-update:1:s1",
+    label: "Close issue #12",
+    state,
+    attempts: 0,
+    nextAttemptUnixMs: null,
+    lastError: null,
+    result: null,
+    afterId: null,
+    createdUnixMs: 0,
+    updatedUnixMs: 0,
+  });
+  const card = (p: StatusProposal, statusesChanged: string[], ops: OutboxOp[] = []) =>
+    render(
+      <StatusProposals
+        proposals={[p]}
+        locked={false}
+        published
+        statusesChanged={statusesChanged}
+        ops={ops}
+        tasks={tasks}
+        topics={topics}
+        transcriptPresent
+        onDecide={decider()}
+        onAdd={vi.fn()}
+        onJump={vi.fn()}
+      />,
+    );
+  const comment = () => host.querySelector("textarea")!;
+
+  it("marks a decision that was not sent, and keeps it changeable", async () => {
+    await card(proposal({ decision: "approved" }), ["s1"]);
+    expect(host.textContent).toContain("Changed, not sent yet. Press Update published...");
+    expect(host.textContent).toContain("only if this app closed it");
+    expect(button("Approve #12").disabled).toBe(false);
+    expect(comment().disabled).toBe(false);
+  });
+
+  it("says a sent decision was sent and fixes its comment", async () => {
+    await card(proposal({ decision: "approved" }), [], [op("done")]);
+    expect(host.querySelector(".proposal")?.textContent).toContain("Sent");
+    expect(host.textContent).not.toContain("not sent yet");
+    expect(comment().disabled).toBe(true);
+    expect(button("Approve #12").disabled).toBe(false);
+  });
+
+  it("does not claim that something never queued was sent", async () => {
+    await card(proposal({ decision: "approved" }), []);
+    expect(host.querySelector(".proposal")?.textContent).not.toContain("Sent");
+    expect(comment().disabled).toBe(false);
   });
 });

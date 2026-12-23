@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBackend } from "../backend-context";
 import { ReportModeHelpPopover } from "../components/ReportModeHelpPopover";
+import { TaskDetails } from "../components/TaskDetails";
 import {
   type DraftColumn,
   ITEM_TYPES,
@@ -845,6 +846,8 @@ export function DraftEditor(props: {
           meetingTitle={title}
           view={view}
           speakerMap={speakerMap}
+          sending={sending}
+          onViewUpdated={setView}
           onOpenTranscript={(atMs) => {
             setBrowseOpen(false);
             onOpenTranscript(atMs);
@@ -868,23 +871,24 @@ export function DraftEditor(props: {
         />
       )}
 
-      {(draft.statusProposals?.length ?? 0) > 0 || !published ? (
-        <StatusProposals
-          proposals={draft.statusProposals ?? []}
-          locked={published}
-          tasks={tasks}
-          topics={topics}
-          speakerMap={speakerMap}
-          transcriptPresent={view.transcriptPresent}
-          onDecide={(id, decision, comment) =>
-            apply(backend.setStatusDecision(meetingId, id, decision, comment))
-          }
-          onAdd={(target, status, comment) =>
-            apply(backend.addStatusProposal(meetingId, target, status, comment || undefined))
-          }
-          onJump={(ms) => onOpenTranscript(ms)}
-        />
-      ) : null}
+      <StatusProposals
+        proposals={draft.statusProposals ?? []}
+        locked={sending}
+        published={published}
+        statusesChanged={updatePreview?.diff.statusesChanged ?? null}
+        ops={meetingOps ?? []}
+        tasks={tasks}
+        topics={topics}
+        speakerMap={speakerMap}
+        transcriptPresent={view.transcriptPresent}
+        onDecide={(id, decision, comment) =>
+          apply(backend.setStatusDecision(meetingId, id, decision, comment))
+        }
+        onAdd={(target, status, comment) =>
+          apply(backend.addStatusProposal(meetingId, target, status, comment || undefined))
+        }
+        onJump={(ms) => onOpenTranscript(ms)}
+      />
 
       <PublishPanel
         meetingId={meetingId}
@@ -922,6 +926,7 @@ function SectionColumn(props: {
     id: string,
     patch: {
       text?: string;
+      details?: string | null;
       assignee?: string | null;
       assignees?: string[];
       assignEveryone?: boolean;
@@ -1040,6 +1045,7 @@ function ItemCard(props: {
   onToggleTaskDone?: (nextDone: boolean) => void;
   onUpdate: (patch: {
     text?: string;
+    details?: string | null;
     assignee?: string | null;
     assignees?: string[];
     assignEveryone?: boolean;
@@ -1360,6 +1366,14 @@ function ItemCard(props: {
       )}
 
       <div className="item-actions">
+        {item.type === "task" && (
+          <TaskDetails
+            task={item.text}
+            details={item.details}
+            editable={!locked}
+            onSave={(details) => props.onUpdate({ details })}
+          />
+        )}
         {item.source && (
           <button
             ref={sourceBtnRef}

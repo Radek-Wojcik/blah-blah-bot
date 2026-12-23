@@ -65,6 +65,7 @@ fn dispatcher_spec(id: &str) -> IssueSpec {
         transcript_anchor: Some("t-00-12-25".into()),
         time_ms: Some(745_000),
         quote: Some("We will do it by Friday".into()),
+        details: None,
     }
 }
 

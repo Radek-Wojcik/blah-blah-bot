@@ -321,6 +321,58 @@ fn auto_targets_publish_on_their_own_but_never_a_status_change() {
 }
 
 #[test]
+fn an_automatic_approval_is_never_queued_without_a_click() {
+    let mut case = Case::new(cycle(Some(PublishMode::Auto), None));
+    let mut change = proposal("s1", "#12", ProposedStatus::Done, Decision::Approved);
+    change.confidence = Some(96);
+    change.auto_approved = true;
+    case.draft.status_proposals = vec![change];
+    let plan = case.plan(Trigger::Auto, &[]);
+    assert_eq!(keys(&plan), ["commit", "issue:i1", "issue:i2"]);
+    let explicit = case.explicit(&GITHUB);
+    assert!(
+        keys(&explicit).contains(&"status:s1"),
+        "{:?}",
+        keys(&explicit)
+    );
+}
+
+#[test]
+fn a_description_goes_to_the_issue_and_a_public_repository_is_told_how_many() {
+    let mut case = Case::new(cycle(None, None));
+    case.draft.items[0].details = Some("Four 40x40 profiles.".into());
+    let private = case.explicit(&GITHUB);
+    let issue: IssuePayload = payload_of(&private, "issue:i1");
+    assert_eq!(issue.details.as_deref(), Some("Four 40x40 profiles."));
+    let flags: Vec<bool> = private
+        .summary
+        .issues
+        .iter()
+        .map(|i| i.has_details)
+        .collect();
+    assert_eq!(flags, [true, false]);
+    let note = "1 issue includes a description from the meeting";
+    assert!(
+        !private.notes.iter().any(|n| n == note),
+        "{:?}",
+        private.notes
+    );
+
+    case.repo = facts(RepoVisibility::Public, true);
+    let public = case.explicit(&GITHUB);
+    assert!(public.notes.iter().any(|n| n == note), "{:?}", public.notes);
+    case.draft.items[1].details = Some("Six of them.".into());
+    let both = case.explicit(&GITHUB);
+    assert!(
+        both.notes
+            .iter()
+            .any(|n| n == "2 issues include a description from the meeting"),
+        "{:?}",
+        both.notes
+    );
+}
+
+#[test]
 fn an_auto_discord_target_posts_when_the_draft_is_complete() {
     let case = Case::new(cycle(
         Some(PublishMode::OnApproval),

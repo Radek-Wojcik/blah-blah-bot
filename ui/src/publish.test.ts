@@ -38,6 +38,7 @@ import {
   correctionStatusLine,
   countOps,
   countProposals,
+  confidenceText,
   decisionLabel,
   discordChannelUrl,
   isDiscordConfigured,
@@ -89,6 +90,7 @@ import {
   safeHttpUrl,
   safeHttpsUrl,
   reportedLine,
+  statusSendState,
 } from "./publish";
 
 const op = (id: number, patch: Partial<OutboxOp> = {}): OutboxOp => ({
@@ -127,7 +129,13 @@ const plan = (patch: Partial<PublishPlan> = {}): PublishPlan => ({
     pushes: true,
     files: ["meeting.json", "report.md", "img/0001.png", "img/0002.png"],
     issues: [
-      { itemId: "i03", title: "Update the schedule", assignee: "jan-demo", due: "2026-11-19" },
+      {
+        itemId: "i03",
+        title: "Update the schedule",
+        assignee: "jan-demo",
+        due: "2026-11-19",
+        hasDetails: false,
+      },
     ],
     statuses: [{ proposalId: "s1", target: "#12", open: false }],
     topicsAdded: ["m5-i07"],
@@ -544,6 +552,8 @@ describe("status proposals", () => {
     source: null,
     decision,
     edited: false,
+    confidence: null,
+    autoApproved: false,
   });
 
   it("counts decisions", () => {
@@ -1304,5 +1314,73 @@ describe("N-14 and N-15 update and preview helpers", () => {
         notes: ["GitHub is off in project settings."],
       }),
     ).toBe("GitHub is off in project settings.");
+  });
+});
+
+describe("descriptions and confidence", () => {
+  const rated = (confidence: number | null, autoApproved: boolean): StatusProposal => ({
+    id: "s1",
+    target: "#12",
+    status: "done",
+    reason: "",
+    comment: null,
+    source: null,
+    decision: autoApproved ? "approved" : "proposed",
+    edited: false,
+    confidence,
+    autoApproved,
+  });
+
+  it("words the confidence and an automatic approval", () => {
+    expect(confidenceText(rated(94, false))).toBe("Confidence 94%");
+    expect(confidenceText(rated(null, false))).toBe("Confidence not rated");
+    expect(decisionLabel(rated(94, true))).toBe("Approved automatically (94%)");
+  });
+
+  it("counts the issues with a description in the publish plan", () => {
+    const issue = (itemId: string, hasDetails: boolean) => ({
+      itemId,
+      title: itemId,
+      assignee: null,
+      due: null,
+      hasDetails,
+    });
+    const p = plan();
+    p.summary.issues = [issue("i1", true), issue("i2", false), issue("i3", true)];
+    expect(planTargetBlocks(p)[0].details).toContain("2 issues with a description");
+  });
+});
+
+describe("statusSendState", () => {
+  const proposal = (target: string, decision: StatusProposal["decision"]) =>
+    ({ id: "s1", target, status: "done", decision }) as StatusProposal;
+  const op = (opKey: string, state: OutboxOp["state"], more: Partial<OutboxOp> = {}) =>
+    ({ id: 1, opKey, state, result: null, ...more }) as OutboxOp;
+  const commit = op("commit", "done");
+  const topics = (status: Topic["status"]) => [{ id: "t-1", status }] as Topic[];
+
+  it("follows the commit and the topic for a topic change", () => {
+    const p = proposal("t-1", "approved");
+    const update = (state: OutboxOp["state"]) => [commit, op("report-update:1", state)];
+    expect(statusSendState(p, ["s1"], [commit], topics("open"))).toBe("unsent");
+    expect(statusSendState(p, [], [], topics("closed"))).toBeNull();
+    expect(statusSendState(p, [], update("queued"), topics("open"))).toBe("sending");
+    expect(statusSendState(p, [], update("done"), topics("closed"))).toBe("sent");
+    // Left out of the update (GitHub switched off): the topic is still open.
+    expect(statusSendState(p, [], [commit], topics("open"))).toBeNull();
+    const local = op("commit", "done", { result: { pushed: false } as OutboxOp["result"] });
+    expect(statusSendState(p, [], [local], topics("closed"))).toBeNull();
+  });
+
+  it("does not call a withdrawal sent when the last operation applied the change", () => {
+    const close = op("status-update:1:s1", "done", {
+      kind: "set_issue_state",
+      label: "Close issue #12",
+    });
+    expect(statusSendState(proposal("#12", "approved"), [], [close], [])).toBe("sent");
+    expect(statusSendState(proposal("#12", "rejected"), [], [close], [])).toBeNull();
+    const reopen = { ...close, id: 2, label: "Reopen issue #12" };
+    expect(statusSendState(proposal("#12", "rejected"), [], [close, reopen], [])).toBe("sent");
+    expect(statusSendState(proposal("#12", "approved"), [], [close, reopen], [])).toBeNull();
   });
 });

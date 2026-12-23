@@ -302,6 +302,7 @@ mod tests {
                 transcript_anchor: None,
                 time_ms: None,
                 quote: None,
+                details: None,
             },
             false,
         )

@@ -5349,3 +5349,41 @@ body.projects-dragging-active .project-drag-handle,
   letter-spacing: normal;
   font-size: 0.85rem;
 }
+
+/* TaskDetails */
+.task-details {
+  display: inline-flex;
+}
+.task-details-add {
+  opacity: 0.7;
+}
+.task-details-add:hover,
+.task-details-add:focus-visible {
+  opacity: 1;
+}
+.task-details-add:disabled {
+  opacity: 0.4;
+}
+.task-details-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 89;
+}
+.task-details-text {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+}
+.task-details-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.task-details-note {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.proposal-confidence {
+  color: var(--muted);
+}

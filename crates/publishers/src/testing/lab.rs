@@ -258,6 +258,8 @@ pub struct Lab {
     pub env: Arc<LabEnv>,
     pub dispatcher: Dispatcher,
     pub options: LabOptions,
+    /// The detected people a publication of [`Lab::publish`] records; empty for none.
+    pub header_people: Vec<String>,
     /// The database file of the store.
     pub db_path: PathBuf,
     /// Last, so that it is removed after the store and the dispatcher let go of its files.
@@ -413,6 +415,7 @@ impl Lab {
             env,
             dispatcher,
             options,
+            header_people: Vec::new(),
             db_path,
         }
     }
@@ -461,6 +464,7 @@ impl Lab {
                 draft,
                 ctx: &ctx,
                 report_md: &report,
+                header_people: &self.header_people,
                 transcript_md: Some(
                     "# Transcript\n\n`00:12:25` **Alex:** We will do it by Friday\n",
                 ),

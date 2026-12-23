@@ -95,6 +95,8 @@ fn spec_of(task: &TaskRecord) -> IssueSpec {
         transcript_anchor: task.transcript_anchor.clone(),
         time_ms: task.time_ms,
         quote: task.quote.clone(),
+        // A task record carries no description: publishing writes it through the outbox.
+        details: None,
     }
 }
 

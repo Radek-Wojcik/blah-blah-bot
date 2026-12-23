@@ -28,6 +28,7 @@ import { errorMessage } from "../hooks";
 import { isIpcError } from "../ipc/tauri";
 import type { Briefing, DraftView, ItemType, MeetingSummary } from "../ipc/types";
 import { lookupProjectName } from "../note-export";
+import { TaskDetails } from "../components/TaskDetails";
 import { Modal } from "./Modal";
 
 interface AvailableMeeting {
@@ -45,6 +46,10 @@ export interface AllItemsPanelProps {
   onOpenTranscript: (atMs: number) => void;
   onError: (message: string | null) => void;
   onClose: () => void;
+  /** The current meeting is being sent. */
+  sending?: boolean;
+  /** Takes the new view of the current meeting after a change. */
+  onViewUpdated?: (view: DraftView) => void;
 }
 
 /**
@@ -53,6 +58,7 @@ export interface AllItemsPanelProps {
  */
 export function AllItemsPanel(props: AllItemsPanelProps) {
   const { meetingId, meetingTitle, view, speakerMap, onOpenTranscript, onError, onClose } = props;
+  const { sending, onViewUpdated } = props;
   const backend = useBackend();
   const cycleId = view.draft.cycle;
   const currentTitle = meetingTitle.trim() || meetingId;
@@ -402,6 +408,19 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
     },
     [backend, briefing, cycleId, onError, refreshBriefing, setTaskPending],
   );
+
+  const saveDetails = async (entry: BrowseItemEntry, details: string | null) => {
+    onError(null);
+    try {
+      const next = await backend.updateDraftItem(entry.meetingId, entry.item.id, { details });
+      if (entry.meetingId === meetingId) onViewUpdated?.(next);
+      else setLoadedDrafts((prev) => ({ ...prev, [entry.meetingId]: next }));
+      return true;
+    } catch (e) {
+      onError(errorMessage(e));
+      return false;
+    }
+  };
 
   const toggleMeeting = useCallback((id: string, checked: boolean) => {
     setSelectedMeetingIds((prev) => {
@@ -1046,6 +1065,21 @@ export function AllItemsPanel(props: AllItemsPanelProps) {
                   </div>
 
                   <p className="item-text all-items-text">{item.text}</p>
+
+                  {isTask && (
+                    <div className="item-actions">
+                      <TaskDetails
+                        task={item.text}
+                        details={item.details}
+                        editable={
+                          entry.isCurrentMeeting
+                            ? !(sending || view.locked)
+                            : !loadedDrafts[entry.meetingId]?.locked
+                        }
+                        onSave={(details) => saveDetails(entry, details)}
+                      />
+                    </div>
+                  )}
 
                   {(peopleLabel || item.due || item.source) && (
                     <div className="all-items-meta">

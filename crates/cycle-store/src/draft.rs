@@ -91,6 +91,9 @@ pub struct Source {
     pub match_score: f64,
 }
 
+/// Longest task description the schema allows, in characters.
+pub const MAX_DETAILS_CHARS: usize = 2000;
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -101,6 +104,9 @@ pub struct Item {
     #[serde(rename = "type")]
     pub item_type: ItemType,
     pub text: String,
+    /// Description of a task; `None` (and left out of the file) when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
     /// Primary participant id (kept for backward compatibility with single-assignee readers).
     pub assignee: Option<String>,
     /// Full list of participant ids when multiple people are assigned (omitted when single/none).
@@ -204,6 +210,23 @@ pub struct StatusProposal {
     #[serde(default)]
     pub decision: Decision,
     pub edited: bool,
+    /// How sure the model is, 0 to 100; `None` when it did not say or the change was added
+    /// by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    /// The approval came from the confidence rule, not from the user.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_approved: bool,
+}
+
+impl StatusProposal {
+    /// Whether the user decided or edited this change. An untouched automatic approval is not
+    /// the user's. The same rule as `has_user_edits` of the worker.
+    pub fn touched_by_user(&self) -> bool {
+        self.edited
+            || (self.decision != Decision::Proposed
+                && !(self.decision == Decision::Approved && self.auto_approved))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -338,6 +361,16 @@ impl Draft {
             if !new_text.trim().is_empty() && new_text != item.text {
                 item.text = new_text;
                 changed = true;
+            }
+            if let Some(details) = item.details.as_deref() {
+                let new_details: String = substitute_labels(details, ctx.replacements)
+                    .chars()
+                    .take(MAX_DETAILS_CHARS)
+                    .collect();
+                if !new_details.trim().is_empty() && new_details != details {
+                    item.details = Some(new_details);
+                    changed = true;
+                }
             }
 
             if item.item_type != ItemType::Task || item.assign_everyone {
@@ -918,6 +951,7 @@ pub(crate) mod fixtures {
             id: id.into(),
             item_type: t,
             text: text.into(),
+            details: None,
             assignee: None,
             assignees: Vec::new(),
             assign_everyone: false,
@@ -977,6 +1011,8 @@ pub(crate) mod fixtures {
             source: Some(source(true)),
             decision: Decision::Proposed,
             edited: false,
+            confidence: None,
+            auto_approved: false,
         }
     }
 }
@@ -985,6 +1021,52 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn descriptions_and_confidence_are_left_out_when_absent_and_kept_when_present() {
+        let mut d = draft(vec![item("i1", ItemType::Task, "Order profiles")]);
+        d.status_proposals = vec![proposal("s1", "#12", ProposedStatus::Done)];
+        let value = d.to_value();
+        assert!(value["items"][0].get("details").is_none());
+        assert!(value["status_proposals"][0].get("confidence").is_none());
+        assert!(value["status_proposals"][0].get("auto_approved").is_none());
+
+        d.items[0].details = Some("Four 40x40 profiles.".into());
+        d.status_proposals[0].confidence = Some(94);
+        d.status_proposals[0].decision = Decision::Approved;
+        d.status_proposals[0].auto_approved = true;
+        assert_eq!(Draft::from_value(&d.to_value()).unwrap(), d);
+        d.status_proposals[0].confidence = Some(101);
+        assert!(Draft::from_value(&d.to_value()).is_err());
+    }
+
+    #[test]
+    fn a_speaker_rename_reaches_the_description_of_an_unedited_task_only() {
+        let mut plain = item("i1", ItemType::Task, "Order profiles");
+        plain.details = Some("Speaker_01 wants four of them.".into());
+        let mut edited = plain.clone();
+        edited.id = "i2".into();
+        edited.edited = true;
+        let mut d = draft(vec![plain, edited]);
+        let replacements = vec![("Speaker_01".into(), "Marek".into())];
+        let ctx = SpeakerRefreshContext {
+            replacements: &replacements,
+            voice_to_participant: &HashMap::new(),
+            previous_voice_to_participant: &HashMap::new(),
+            participants: &[],
+            update_short_title: false,
+            colliding_numbers: &HashSet::new(),
+        };
+        assert!(d.refresh_after_speaker_change(&ctx));
+        assert_eq!(
+            d.items[0].details.as_deref(),
+            Some("Marek wants four of them.")
+        );
+        assert_eq!(
+            d.items[1].details.as_deref(),
+            Some("Speaker_01 wants four of them.")
+        );
+    }
 
     #[test]
     fn draft_round_trips_and_validates() {
@@ -1351,6 +1433,8 @@ mod tests {
             source: None,
             decision: Decision::Proposed,
             edited: false,
+            confidence: None,
+            auto_approved: false,
         });
         d.warnings.push(Warning {
             code: WarningCode::AssigneeUnknown,
@@ -1469,6 +1553,8 @@ mod tests {
             source: None,
             decision: Decision::Proposed,
             edited: false,
+            confidence: None,
+            auto_approved: false,
         });
         d.status_proposals.push(StatusProposal {
             id: "s2".into(),
@@ -1479,6 +1565,8 @@ mod tests {
             source: None,
             decision: Decision::Approved,
             edited: true,
+            confidence: None,
+            auto_approved: false,
         });
         d.warnings.push(Warning {
             code: WarningCode::QuoteUnverified,

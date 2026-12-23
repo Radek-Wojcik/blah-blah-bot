@@ -287,6 +287,7 @@ fn a_crash_after_the_issue_was_created_does_not_duplicate_it_either() {
         transcript_anchor: None,
         time_ms: None,
         quote: None,
+        details: None,
     };
     api.publish_issue(&RepoRef::parse(REPO).unwrap(), &spec, false)
         .unwrap();
@@ -343,6 +344,7 @@ fn a_restart_right_after_the_issue_was_created_reuses_it_while_the_lists_lag() {
         transcript_anchor: None,
         time_ms: None,
         quote: None,
+        details: None,
     };
     let made = api
         .publish_issue(&RepoRef::parse(REPO).unwrap(), &spec, false)

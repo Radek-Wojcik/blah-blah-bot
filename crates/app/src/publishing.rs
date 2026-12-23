@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use cycle_store::issues::IssueCache;
 use cycle_store::time::{format_utc_date, now_unix_ms};
-use cycle_store::{Draft, Variant};
+use cycle_store::{Decision, Draft, ProposedStatus, Variant};
 use publishers::flow::{self, Prepared, StartError, VisibilityCache};
 use publishers::gate::RepoVisibility;
 use publishers::http::HttpClient;
@@ -430,7 +430,11 @@ fn label_of(op: &OutboxOp) -> String {
         OutboxKind::CommitCorrection
             if publishers::correction::is_report_update_key(&op.op_key) =>
         {
-            "Add the updated report to the repository".to_string()
+            if payload.get("write_report").and_then(Value::as_bool) == Some(false) {
+                "Update meeting.json in the repository".to_string()
+            } else {
+                "Add the updated report to the repository".to_string()
+            }
         }
         OutboxKind::CommitCorrection => {
             let id = payload
@@ -560,6 +564,8 @@ struct Loaded {
 /// The files and anchors the snapshot is made of.
 struct Material {
     report_md: String,
+    /// The detected people the report header lists; empty when nobody was detected.
+    header_people: Vec<String>,
     transcript_md: Option<String>,
     images: Vec<(String, PathBuf)>,
     anchors: BTreeMap<String, String>,
@@ -877,8 +883,14 @@ impl Publishing {
                 Some((name, loaded.dir.join(&s.file)))
             })
             .collect();
+        let header_people = cycle_store::dedupe_participant_names(queue::voices::meeting_people(
+            view,
+            &loaded.people.voices,
+            &loaded.people.profiles,
+        ));
         Ok(Material {
             report_md,
+            header_people,
             transcript_md,
             images,
             anchors,
@@ -899,6 +911,7 @@ impl Publishing {
             draft: &loaded.draft,
             ctx: &loaded.ctx,
             report_md: &material.report_md,
+            header_people: &material.header_people,
             transcript_md: material.transcript_md.as_deref(),
             images: &material.images,
             anchors: &material.anchors,
@@ -978,6 +991,7 @@ impl Publishing {
         plan: &PublishPlan,
         ops: &[OutboxOp],
         report_url: &str,
+        header_people: &[String],
         notes: &mut Vec<String>,
     ) -> Option<DiscordPreviewDto> {
         if !plan.summary.discord
@@ -1047,6 +1061,7 @@ impl Publishing {
         let spec = publishers::discord::TextSpec {
             draft: &loaded.draft,
             participants: &loaded.ctx.cycle.participants,
+            header_people,
             template_body: template_body.as_deref(),
             title: &title,
             report_link,
@@ -1116,7 +1131,14 @@ impl Publishing {
             .collect();
         let report_url = publication.and_then(|p| p.report_url).unwrap_or_default();
         let mut notes = plan.notes.clone();
-        let discord_preview = self.discord_preview(loaded, plan, &ops, &report_url, &mut notes);
+        let discord_preview = self.discord_preview(
+            loaded,
+            plan,
+            &ops,
+            &report_url,
+            &material.header_people,
+            &mut notes,
+        );
         Ok(PlanDto {
             meeting_id,
             cycle_id: loaded.ctx.cycle.id.clone(),
@@ -1153,6 +1175,7 @@ impl Publishing {
             draft: &loaded.draft,
             ctx: &loaded.ctx,
             report_md: &material.report_md,
+            header_people: &material.header_people,
             anchors: &material.anchors,
             report_edited: crate::draft_commands::load_report_override(&loaded.dir)
                 .map(|o| o.is_some())
@@ -1241,10 +1264,16 @@ impl Publishing {
             )
             .map_err(start_error)?
         };
+        let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
+        // Pressing Publish is what confirms an automatic approval, also when an automatic
+        // publication has queued everything already.
+        let now = self.env.now_ms();
+        if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
+            tracing::warn!(error = %e.message, "could not record the completed tasks");
+        }
         self.learn_project_style(&loaded);
         self.wake();
         self.env.outbox_changed();
-        let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         Ok(PublishResultDto {
             plan: self.plan_dto(&loaded, &material, &outcome.plan, &facts)?,
             queued,
@@ -1478,7 +1507,37 @@ impl Publishing {
                 "the operation is running; wait for it to finish",
             ));
         }
-        self.with_store(|s| s.cancel_op(id, self.env.now_ms()))?;
+        // A meeting whose draft cannot be read has no tick to take back.
+        let draft = self.load(&op.meeting_id).ok().map(|l| l.draft);
+        self.with_store(|s| {
+            let now = self.env.now_ms();
+            // The status changes of an update wait for its report. They are cancelled with it,
+            // so that the next update offers them again. What tells people about the report
+            // (Discord, issue texts, Notion) stays held back.
+            let waiting: Vec<OutboxOp> = if publishers::correction::is_report_update_key(&op.op_key)
+            {
+                s.list_ops(Some(&op.meeting_id))?
+                    .into_iter()
+                    .filter(|o| {
+                        o.kind == OutboxKind::SetIssueState
+                            && o.after_id == Some(op.id)
+                            && matches!(o.state, OpState::Queued | OpState::Failed)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cancelled: Vec<&OutboxOp> = std::iter::once(&op).chain(&waiting).collect();
+            for op in &cancelled {
+                s.cancel_op(op.id, now)?;
+            }
+            if let Some(draft) = &draft {
+                for op in &cancelled {
+                    forget_cancelled_completions(s, draft, op)?;
+                }
+            }
+            Ok(())
+        })?;
         self.env.outbox_changed();
         self.state()
     }
@@ -1633,20 +1692,54 @@ impl Publishing {
         let action = if done { "close" } else { "reopen" };
         let prefix = format!("task-status:{number}:");
         let inserted = self.with_store_ipc(|s| {
-            let matching: Vec<_> = s
-                .list_ops(Some(&meeting_id))?
+            // Every status operation of this issue counts, also those that publishing and its
+            // updates queued: after a change was taken back, ticking again has to act.
+            let of_issue: Vec<_> = s
+                .list_ops(None)?
                 .into_iter()
-                .filter(|o| o.kind == OutboxKind::SetIssueState && o.op_key.starts_with(&prefix))
+                .filter(|o| o.kind == OutboxKind::SetIssueState)
+                .filter(|o| {
+                    serde_json::from_str::<publishers::plan::StatusPayload>(&o.payload)
+                        .is_ok_and(|p| p.number == number && p.cycle == cycle_id)
+                })
                 .collect();
-            let last_active = matching
+            let newest = of_issue
                 .iter()
-                .filter(|o| o.state != OpState::Cancelled)
+                // A failed operation of publishing changed nothing and may never be retried; a
+                // failed tick still counts, as before.
+                .filter(|o| match o.state {
+                    OpState::Cancelled => false,
+                    OpState::Failed => o.op_key.starts_with(&prefix),
+                    _ => true,
+                })
+                // One that was left out changed nothing.
+                .filter(|o| {
+                    !o.result
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                        .is_some_and(|v| v.get("skipped").is_some())
+                })
                 .max_by_key(|o| o.id);
-            if let Some(prev) = last_active {
-                if prev.op_key.ends_with(&format!(":{action}")) {
-                    return Ok(false);
-                }
+            let newest_open = newest.and_then(|o| {
+                serde_json::from_str::<publishers::plan::StatusPayload>(&o.payload)
+                    .ok()
+                    .map(|p| p.open)
+            });
+            if newest_open == Some(!done) {
+                return Ok(false);
             }
+            let matching: Vec<_> = of_issue
+                .iter()
+                .filter(|o| o.meeting_id == meeting_id && o.op_key.starts_with(&prefix))
+                .collect();
+            let last_active = of_issue
+                .iter()
+                .filter(|o| o.meeting_id == meeting_id)
+                .filter(|o| {
+                    (o.op_key.starts_with(&prefix) && o.state != OpState::Cancelled)
+                        || matches!(o.state, OpState::Queued | OpState::Running)
+                })
+                .max_by_key(|o| o.id);
             let prev_seq = matching
                 .iter()
                 .filter_map(|o| {
@@ -1672,6 +1765,9 @@ impl Publishing {
                 quote: None,
                 time_ms: None,
                 anchor: None,
+                withdrawn: false,
+                expected_closed_at: None,
+                since_op: None,
             };
             let payload_json = serde_json::to_string(&payload)
                 .map_err(|e| IpcError::new("internal", format!("status payload: {e}")))?;
@@ -1692,6 +1788,105 @@ impl Publishing {
         }
         Ok(inserted)
     }
+}
+
+/// Whether the approved "finished" change of `p` is on its way to GitHub or there.
+fn completion_sent(ops: &[OutboxOp], p: &cycle_store::StatusProposal) -> bool {
+    p.decision == Decision::Approved
+        && p.status == ProposedStatus::Done
+        && flow::status_change_queued(ops, &p.id, &p.target, false)
+}
+
+/// Records as done every task or topic whose approved change says it is finished and was
+/// queued for GitHub. A completion that is there already is left as it is.
+fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::Result<()> {
+    let done = store.list_task_completions(&draft.cycle)?;
+    let ops = store.list_ops(Some(&draft.meeting_id))?;
+    for p in draft
+        .status_proposals
+        .iter()
+        .filter(|p| completion_sent(&ops, p))
+    {
+        if !done.iter().any(|c| c.task_key == p.target) {
+            store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `op` is one that carries the status change of `p` out.
+fn carries(op: &OutboxOp, p: &cycle_store::StatusProposal) -> bool {
+    use publishers::correction::ReportUpdatePayload;
+    use publishers::correction::{is_report_update_key, is_status_update_key};
+    use publishers::plan::{status_key, CommitPayload, COMMIT_KEY};
+    if op.kind == OutboxKind::SetIssueState {
+        op.op_key == status_key(&p.id)
+            || (is_status_update_key(&op.op_key)
+                && op.op_key.rsplit(':').next() == Some(p.id.as_str()))
+    } else if op.op_key == COMMIT_KEY {
+        serde_json::from_str::<CommitPayload>(&op.payload)
+            .is_ok_and(|c| c.topics_set.iter().any(|t| t.id == p.target))
+    } else {
+        is_report_update_key(&op.op_key)
+            && serde_json::from_str::<ReportUpdatePayload>(&op.payload)
+                .is_ok_and(|u| u.topics.iter().any(|t| t.proposal_id == p.id))
+    }
+}
+
+/// Removes the record this meeting made for a finished change that `cancelled` carried and no
+/// other operation does.
+fn forget_cancelled_completions(
+    store: &Store,
+    draft: &Draft,
+    cancelled: &OutboxOp,
+) -> store::Result<()> {
+    let done = store.list_task_completions(&draft.cycle)?;
+    let ops = store.list_ops(Some(&draft.meeting_id))?;
+    for p in draft.status_proposals.iter().filter(|p| {
+        p.decision == Decision::Approved
+            && p.status == ProposedStatus::Done
+            && carries(cancelled, p)
+            && !completion_sent(&ops, p)
+    }) {
+        let ours = done.iter().any(|c| {
+            c.task_key == p.target && c.done && c.closed_by_meeting.as_deref() == Some(&draft.date)
+        });
+        if ours {
+            store.delete_task_completion(&draft.cycle, &p.target)?;
+        }
+    }
+    Ok(())
+}
+
+/// The tasks follow what an update queued: see [`record_status_completions`]. A change among
+/// `sent` (proposal ids) is a new approval and also counts over an earlier withdrawal. For
+/// every finished change that is not approved the record this meeting made is removed.
+fn record_sent_statuses(
+    store: &Store,
+    draft: &Draft,
+    sent: &[String],
+    now: i64,
+) -> store::Result<()> {
+    record_status_completions(store, draft, now)?;
+    let done = store.list_task_completions(&draft.cycle)?;
+    let ops = store.list_ops(Some(&draft.meeting_id))?;
+    for p in draft
+        .status_proposals
+        .iter()
+        .filter(|p| p.status == ProposedStatus::Done)
+    {
+        let row = done.iter().find(|c| c.task_key == p.target);
+        if completion_sent(&ops, p) {
+            if sent.contains(&p.id) && !row.is_some_and(|c| c.done) {
+                store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
+            }
+        } else if p.decision != Decision::Approved
+            && row.is_some_and(|c| c.done && c.closed_by_meeting.as_deref() == Some(&draft.date))
+        {
+            store.delete_task_completion(&draft.cycle, &p.target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves the open issues the user ticked off in the application (kept in

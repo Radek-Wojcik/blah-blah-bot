@@ -10,6 +10,8 @@
 //!   |-- issue:<item>                  new task added after publication      (target issues)
 //!   `-- discord-update:<seq>          Discord update message (+ bot edit)   (target discord)
 //! notion:<item>[:rN]                  updated or new Notion task pages      (target notion)
+//! report-update:<seq>                 also carries changed topic statuses
+//!   `-- status-update:<seq>:<id>      a status change decided after publishing (target issues)
 //! ```
 //!
 //! Only targets whose original publication operation is `done` receive updates. Explicit
@@ -26,12 +28,14 @@ use store::{ExternalRef, NewOp, OpState, OutboxKind, OutboxOp, OutboxTarget, Ref
 use crate::correction::{
     discord_update_key, is_discord_update_key, is_issue_update_key, is_report_update_key,
     is_update_key, issue_update_key, next_update_seq, report_update_key, report_update_stem,
-    update_key_seq, ReportUpdatePayload,
+    status_update_key, update_key_seq, ReportUpdatePayload,
 };
+pub(crate) mod status;
+
 use crate::gate;
 use crate::plan::{
-    is_unpushed_local_commit, issue_key, issue_payload, notion_key, notion_payload,
-    outside_assignee, to_json, Block, RepoFacts, COMMIT_KEY, DISCORD_KEY,
+    description_note, is_unpushed_local_commit, issue_key, issue_payload, notion_key,
+    notion_payload, outside_assignee, to_json, Block, RepoFacts, COMMIT_KEY, DISCORD_KEY,
 };
 use crate::rules::{GlobalPublishRules, PublishTarget, TargetRules, Trigger};
 
@@ -72,6 +76,17 @@ pub struct UpdateDiff {
     pub tasks_added: Vec<String>,
     pub tasks_removed: Vec<String>,
     pub other_changed: bool,
+    /// The detected people in the report header differ from the published ones. Only the report
+    /// file follows it: it is not part of [`UpdateDiff::differs`], so it sends no Discord,
+    /// Notion or issue operation by itself.
+    pub people_changed: bool,
+    /// Tasks whose description differs. Only their issue and `meeting.json` follow it: it is
+    /// not part of [`UpdateDiff::differs`], so it adds no report file and sends no Discord or
+    /// Notion operation.
+    pub task_details_changed: Vec<String>,
+    /// Status changes (proposal ids) whose decision is not out yet. Like the descriptions they
+    /// send no Discord or Notion operation.
+    pub statuses_changed: Vec<String>,
     /// Operations of an earlier update that never went out (queued or failed) and are carried
     /// into the next update group.
     pub pending_ops: bool,
@@ -80,7 +95,11 @@ pub struct UpdateDiff {
 impl UpdateDiff {
     /// Whether anything differs from the baseline or is still unsent from an earlier update.
     pub fn has_changes(&self) -> bool {
-        self.pending_ops || self.differs()
+        self.pending_ops
+            || self.people_changed
+            || !self.task_details_changed.is_empty()
+            || !self.statuses_changed.is_empty()
+            || self.differs()
     }
 
     /// Whether the current material really differs from the baseline (carried-over unsent
@@ -171,6 +190,24 @@ pub fn diff(
         }
     }
 
+    let base_details: HashMap<&str, Option<&str>> = baseline_draft
+        .items
+        .iter()
+        .filter(|i| i.item_type == ItemType::Task)
+        .map(|i| (i.id.as_str(), i.details.as_deref()))
+        .collect();
+    let task_details_changed = current_draft
+        .items
+        .iter()
+        .filter(|i| i.item_type == ItemType::Task)
+        .filter(|i| {
+            base_details
+                .get(i.id.as_str())
+                .is_some_and(|before| *before != i.details.as_deref())
+        })
+        .map(|i| i.id.clone())
+        .collect();
+
     let mut tasks_removed = Vec::new();
     for item in baseline_draft
         .items
@@ -208,6 +245,9 @@ pub fn diff(
         tasks_added,
         tasks_removed,
         other_changed,
+        people_changed: false,
+        task_details_changed,
+        statuses_changed: Vec::new(),
         pending_ops: false,
     }
 }
@@ -538,6 +578,8 @@ pub struct UpdatePlanInput<'a> {
     pub discord_bot_token_set: bool,
     pub notion_token_set: bool,
     pub existing: &'a [OutboxOp],
+    /// Operations of other meetings that reach the same repository.
+    pub other_ops: &'a [OutboxOp],
     pub existing_refs: &'a [ExternalRef],
     pub baseline_draft: &'a Draft,
     pub baseline_report: &'a str,
@@ -561,6 +603,9 @@ pub struct UpdatePlanInput<'a> {
     pub report_edited: bool,
     /// Plan the report file only (the older "update published report" command).
     pub report_only: bool,
+    /// The detected people of the report header differ from those of the baseline snapshot.
+    /// Ignored for a hand-edited report (its text does not follow them) and `report_only`.
+    pub people_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -677,8 +722,44 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
     if !input.report_edited {
         diff.report_changed = false;
     }
+    diff.people_changed = input.people_changed && !input.report_edited && !input.report_only;
     let superseded = superseded_ops(input.existing);
-    let mut carried = if diff.differs() || superseded.iter().any(|o| o.state == OpState::Failed) {
+    let existing = input.existing;
+    let commit_done = existing.iter().any(|o| {
+        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
+    });
+    let any_issue_done = existing
+        .iter()
+        .any(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done);
+    let github_allowed = rules.allows(PublishTarget::Github, Trigger::Explicit);
+    let seq = next_update_seq(input.existing);
+    let status = if input.report_only {
+        status::StatusPlan::default()
+    } else {
+        status::plan(&status::StatusInput {
+            cycle: &input.cycle.id,
+            draft: input.current_draft,
+            baseline: input.baseline_draft,
+            existing,
+            other: input.other_ops,
+            anchors: input.anchors,
+            seq,
+            issues: (commit_done || any_issue_done)
+                && github_allowed
+                && rules.issues
+                && input.repo.github.is_some(),
+            topics: commit_done && github_allowed && input.in_repository,
+        })
+    };
+    diff.statuses_changed = status.changed.clone();
+    // A report-only update touches no task.
+    let details_changed = !input.report_only && !diff.task_details_changed.is_empty();
+    let mut carried = if diff.differs()
+        || diff.people_changed
+        || details_changed
+        || !diff.statuses_changed.is_empty()
+        || superseded.iter().any(|o| o.state == OpState::Failed)
+    {
         carried_from(&superseded)
     } else {
         Carried::default()
@@ -713,7 +794,6 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
         || !carried.issues_updated.is_empty()
         || !carried.issues_created.is_empty()
         || !carried.notion.is_empty();
-    let seq = next_update_seq(input.existing);
     let title = update_title(
         input.current_draft,
         input
@@ -739,17 +819,11 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
     if !plan.diff.has_changes() {
         return plan;
     }
+    plan.notes.extend(status.notes.clone());
 
-    let existing = input.existing;
-    let commit_done = existing.iter().any(|o| {
-        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
-    });
     let commit_failed = existing
         .iter()
         .any(|o| o.op_key == COMMIT_KEY && o.state == OpState::Failed);
-    let any_issue_done = existing
-        .iter()
-        .any(|o| o.kind == OutboxKind::CreateIssue && o.state == OpState::Done);
     let discord_done = existing
         .iter()
         .any(|o| o.op_key == DISCORD_KEY && o.state == OpState::Done);
@@ -770,9 +844,9 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
 
     // ----- GitHub repository (report update)
     let mut report_op_key: Option<String> = None;
-    let github_allowed = rules.allows(PublishTarget::Github, Trigger::Explicit);
     let write_report = plan.diff.report_changed
         || carried.report
+        || plan.diff.people_changed
         || (!input.report_only && (plan.diff.tasks_affected() || plan.diff.other_changed));
     // A report-only update has no snapshot, so it cannot replace `meeting.json`.
     let meeting_json = !input.report_only;
@@ -781,7 +855,12 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             "GitHub was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)"
                 .into(),
         );
-    } else if commit_done && (write_report || carried.meeting_json) {
+    } else if commit_done
+        && (write_report
+            || details_changed
+            || carried.meeting_json
+            || !plan.diff.statuses_changed.is_empty())
+    {
         if !github_allowed {
             plan.notes
                 .push(if rules.is_configured(PublishTarget::Github) {
@@ -824,6 +903,7 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                         .then(|| input.snapshot_dir.to_string()),
                     write_report,
                     meeting_json,
+                    topics: status.topics.clone(),
                 }),
                 after_op_key,
             });
@@ -850,6 +930,16 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     }
                 ),
             });
+            for topic in &status.topics {
+                plan.lines.push(UpdateTargetLine {
+                    target: "github",
+                    line: format!(
+                        "{} topic {}",
+                        if topic.open { "Reopen" } else { "Close" },
+                        topic.id
+                    ),
+                });
+            }
         }
     }
 
@@ -859,7 +949,11 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
         && rules.issues
         && input.repo.github.is_some();
     let carried_issues = !carried.issues_updated.is_empty() || !carried.issues_created.is_empty();
-    if !input.report_only && issues_eligible && (plan.diff.tasks_affected() || carried_issues) {
+    if !input.report_only
+        && issues_eligible
+        && (plan.diff.tasks_affected() || details_changed || carried_issues)
+    {
+        let mut described = 0usize;
         let mut updated_issues: Vec<String> = Vec::new();
         let mut created_issues: Vec<String> = Vec::new();
 
@@ -870,6 +964,7 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             .filter(|i| i.item_type == ItemType::Task)
         {
             let is_changed = plan.diff.tasks_changed.contains(&item.id)
+                || plan.diff.task_details_changed.contains(&item.id)
                 || carried.issues_updated.contains(&item.id);
             let is_added = plan.diff.tasks_added.contains(&item.id)
                 || carried.issues_created.contains(&item.id);
@@ -908,6 +1003,7 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     "updated",
                     &mut plan.notes,
                 );
+                described += usize::from(payload.details.is_some());
                 updated_issues.push(payload.title.clone());
                 plan.ops.push(NewOp {
                     meeting_id: input.meeting_id.to_string(),
@@ -934,6 +1030,7 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     "created",
                     &mut plan.notes,
                 );
+                described += usize::from(payload.details.is_some());
                 created_issues.push(payload.title.clone());
                 plan.ops.push(NewOp {
                     meeting_id: input.meeting_id.to_string(),
@@ -956,6 +1053,8 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             }
         }
 
+        plan.notes
+            .extend(description_note(described, input.repo.visibility));
         if !updated_issues.is_empty() {
             push_target(&mut plan.targets, "github");
             let line = if updated_issues.len() == 1 {
@@ -989,6 +1088,27 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
                     .push(format!("issue #{number} stays open on GitHub"));
             }
         }
+    }
+
+    // ----- status changes of issues
+    for (proposal_id, payload) in &status.issues {
+        plan.ops.push(NewOp {
+            meeting_id: input.meeting_id.to_string(),
+            target: OutboxTarget::Issues,
+            kind: OutboxKind::SetIssueState,
+            op_key: status_update_key(seq, proposal_id),
+            payload: to_json(payload),
+            after_op_key: report_op_key.clone(),
+        });
+        push_target(&mut plan.targets, "github");
+        plan.lines.push(UpdateTargetLine {
+            target: "issues",
+            line: format!(
+                "{} issue #{}",
+                if payload.open { "Reopen" } else { "Close" },
+                payload.number
+            ),
+        });
     }
 
     // ----- Notion tasks
@@ -1251,7 +1371,8 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             item.as_deref()
                 .is_some_and(|i| planned_item(OutboxTarget::Notion, i))
         } else {
-            false
+            // A status change goes when its decision does.
+            status.cancel.contains(&op.id)
         };
         if moved {
             cancel_ids.push(op.id);
@@ -1265,6 +1386,13 @@ pub fn build(input: &UpdatePlanInput<'_>) -> UpdatePlan {
             "an earlier update was partly posted to Discord: part of it may appear twice".into(),
         );
     }
+    // A failed operation of publishing whose decision changed is not among them.
+    cancel_ids.extend(
+        status
+            .cancel
+            .iter()
+            .filter(|id| !superseded.iter().any(|o| o.id == **id)),
+    );
     plan.cancel_ids = cancel_ids;
 
     plan

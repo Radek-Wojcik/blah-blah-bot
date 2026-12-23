@@ -66,9 +66,19 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _decided(proposal: dict[str, Any]) -> bool:
+    """Whether the decision of a proposal is the user's. The same rule as
+    `has_edited_items` of the application."""
+    decision = proposal.get("decision", "proposed")
+    if decision == "proposed":
+        return False
+    return not (decision == "approved" and proposal.get("auto_approved"))
+
+
 def has_user_edits(path: Path) -> bool:
     """True when the draft at `path` was touched by the user: an item or a status proposal has
-    `edited: true` (or a proposal was decided), or the file no longer has the bytes `reduce`
+    `edited: true` (or a proposal was decided by somebody: an untouched `auto_approved` one
+    does not count), or the file no longer has the bytes `reduce`
     wrote (the hash recorded next to it in `draft.base.sha256`). Deleting items or changing sections and the report mode set no flag,
     so the hash is what catches them. Without a recorded hash only the flags count. A draft
     that cannot be read, or a recorded hash that is not a hash, is treated as edited, because
@@ -84,10 +94,7 @@ def has_user_edits(path: Path) -> bool:
         doc = json.loads(raw.decode("utf-8"))
         if any(it.get("edited") for it in doc.get("items", [])):
             return True
-        if any(
-            p.get("edited") or p.get("decision", "proposed") != "proposed"
-            for p in doc.get("status_proposals", [])
-        ):
+        if any(p.get("edited") or _decided(p) for p in doc.get("status_proposals", [])):
             return True
         recorded_file = path.with_name(BASE_HASH)
         if not recorded_file.exists():

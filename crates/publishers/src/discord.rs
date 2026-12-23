@@ -66,6 +66,9 @@ const FLAG_SUPPRESS_EMBEDS: u64 = 1 << 2;
 pub struct TextSpec<'a> {
     pub draft: &'a Draft,
     pub participants: &'a [Participant],
+    /// The detected people `{participants}` lists, as in the published report; empty keeps the
+    /// names of `participants`. Mentions always use `participants`.
+    pub header_people: &'a [String],
     /// Body of the cycle template named in `targets.discord.template`; `None` for the
     /// built-in short template.
     pub template_body: Option<&'a str>,
@@ -170,6 +173,7 @@ pub fn render_text(spec: &TextSpec<'_>) -> Result<String, Vec<ValidationIssue>> 
         variant: Variant::Chat,
         report_link,
         discord_mentions: true,
+        header_people: (!spec.header_people.is_empty()).then(|| spec.header_people.to_vec()),
         ..RenderOptions::default()
     };
     let rendered = render(
@@ -912,6 +916,7 @@ pub fn meeting_messages(
     let summary_text = render_text(&TextSpec {
         draft: spec.draft,
         participants: spec.participants,
+        header_people: spec.header_people,
         template_body: spec.template_body,
         title: spec.title,
         report_link: spec.report_link,

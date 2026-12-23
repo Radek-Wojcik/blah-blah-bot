@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
+use cycle_store::draft::MAX_DETAILS_CHARS;
 use cycle_store::schema::{self, is_identifier};
 use cycle_store::time::is_iso_date;
 use cycle_store::{
@@ -428,16 +429,18 @@ pub fn has_edited_items(draft: &Draft) -> bool {
         || draft
             .status_proposals
             .iter()
-            .any(|p| p.edited || p.decision != Decision::Proposed)
+            .any(StatusProposal::touched_by_user)
 }
 
 // ----- item operations -------------------------------------------------------------------
 
-/// The changes of one item. `None` leaves a field as it is. `assignee` and `due` are
+/// The changes of one item. `None` leaves a field as it is. `details`, `assignee` and `due` are
 /// double options: `Some(None)` clears the value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemPatch {
     pub text: Option<String>,
+    /// Description of a task; an empty text clears it like `Some(None)`.
+    pub details: Option<Option<String>>,
     pub assignee: Option<Option<String>>,
     /// Full list of participant ids when setting multiple assignees (or clearing with empty vec).
     pub assignees: Option<Vec<String>>,
@@ -485,6 +488,22 @@ pub fn update_item(draft: &mut Draft, id: &str, patch: &ItemPatch) -> Result<(),
             ));
         }
     }
+    let details = patch.details.as_ref().map(|d| {
+        d.as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    });
+    if let Some(Some(text)) = &details {
+        if draft.items[index].item_type != ItemType::Task {
+            return Err(DraftError::Invalid("only a task has a description".into()));
+        }
+        if text.chars().count() > MAX_DETAILS_CHARS {
+            return Err(DraftError::Invalid(format!(
+                "the description is longer than {MAX_DETAILS_CHARS} characters"
+            )));
+        }
+    }
     if let Some(Some(due)) = &patch.due {
         if !is_iso_date(due) {
             return Err(DraftError::Invalid(format!(
@@ -510,6 +529,10 @@ pub fn update_item(draft: &mut Draft, id: &str, patch: &ItemPatch) -> Result<(),
     let mut touched = false;
     if let Some(text) = &patch.text {
         item.text = text.trim().to_string();
+        touched = true;
+    }
+    if let Some(details) = details {
+        item.details = details;
         touched = true;
     }
     if patch.assign_everyone == Some(true) {
@@ -688,6 +711,7 @@ pub fn add_item_reserving(
         id: id.clone(),
         item_type: new.item_type,
         text: new.text.trim().to_string(),
+        details: None,
         certainty: Certainty {
             assignee: assignee_certainty,
             due: decided(&new.due),
@@ -716,7 +740,9 @@ fn proposal_mut<'a>(draft: &'a mut Draft, id: &str) -> Result<&'a mut StatusProp
 }
 
 /// Decides a proposed status change. Nothing is written back to GitHub or `topics.yaml`
-/// before it is `Approved`, and nothing ever approves one by itself. `comment` follows the
+/// before the user publishes it. Every call is an action of the user: it ends an automatic
+/// approval (`auto_approved`), and the proposal then counts as edited so that a withdrawal is
+/// not forgotten. `comment` follows the
 /// double option of the item patch: `None` leaves the text as it is, `Some(None)` (or an
 /// empty text) clears it, `Some(Some(text))` replaces it; a changed text marks the proposal
 /// as edited.
@@ -735,6 +761,10 @@ pub fn set_status_decision(
         }
     }
     proposal.decision = decision;
+    if proposal.auto_approved {
+        proposal.auto_approved = false;
+        proposal.edited = true;
+    }
     Ok(())
 }
 
@@ -784,6 +814,8 @@ pub fn add_status_proposal(
         source: None,
         decision: Decision::Proposed,
         edited: true,
+        confidence: None,
+        auto_approved: false,
     });
     Ok(id)
 }
@@ -1836,8 +1868,80 @@ mod tests {
             source: None,
             decision: Decision::Proposed,
             edited: false,
+            confidence: None,
+            auto_approved: false,
         }];
         d
+    }
+
+    /// The cases the worker's `has_user_edits` is tested with too.
+    #[test]
+    fn edit_detection_agrees_with_the_worker() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../worker/tests/fixtures/edit-detection.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let mut d = with_proposals();
+            d.items.iter_mut().for_each(|i| i.edited = false);
+            d.short_title_edited = false;
+            let p = &mut d.status_proposals[0];
+            p.decision = serde_json::from_value(case["decision"].clone()).unwrap();
+            p.edited = case["edited"].as_bool().unwrap();
+            p.auto_approved = case["auto_approved"].as_bool().unwrap();
+            assert_eq!(
+                has_edited_items(&d),
+                case["touched"].as_bool().unwrap(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_ends_an_automatic_approval_and_stays_recorded() {
+        for decision in [Decision::Approved, Decision::Proposed, Decision::Rejected] {
+            let mut d = with_proposals();
+            d.items.iter_mut().for_each(|i| i.edited = false);
+            d.status_proposals[0].decision = Decision::Approved;
+            d.status_proposals[0].auto_approved = true;
+            assert!(!has_edited_items(&d));
+            set_status_decision(&mut d, "s1", decision, None).unwrap();
+            let p = &d.status_proposals[0];
+            assert_eq!(
+                (p.decision, p.auto_approved, p.edited),
+                (decision, false, true)
+            );
+            assert!(has_edited_items(&d));
+        }
+    }
+
+    #[test]
+    fn a_description_is_set_cleared_and_only_for_tasks() {
+        let mut d = draft();
+        d.items[0].item_type = ItemType::Task;
+        d.items[0].edited = false;
+        d.items[1].item_type = ItemType::Idea;
+        let task = d.items[0].id.clone();
+        let idea = d.items[1].id.clone();
+        let patch = |text: Option<&str>| ItemPatch {
+            details: Some(text.map(String::from)),
+            ..ItemPatch::default()
+        };
+
+        update_item(&mut d, &task, &patch(Some("  Two pieces.  "))).unwrap();
+        assert_eq!(d.items[0].details.as_deref(), Some("Two pieces."));
+        assert!(d.items[0].edited);
+        update_item(&mut d, &task, &ItemPatch::default()).unwrap();
+        assert_eq!(d.items[0].details.as_deref(), Some("Two pieces."));
+        update_item(&mut d, &task, &patch(None)).unwrap();
+        assert_eq!(d.items[0].details, None);
+
+        let longest = "ą".repeat(MAX_DETAILS_CHARS);
+        update_item(&mut d, &task, &patch(Some(&longest))).unwrap();
+        assert!(schema::validate(Schema::Meeting, &d.to_value()).is_empty());
+        let too_long = "ą".repeat(MAX_DETAILS_CHARS + 1);
+        assert!(update_item(&mut d, &task, &patch(Some(&too_long))).is_err());
+        assert!(update_item(&mut d, &idea, &patch(Some("No."))).is_err());
     }
 
     #[test]

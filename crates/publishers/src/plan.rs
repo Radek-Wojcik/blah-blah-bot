@@ -87,6 +87,10 @@ pub struct CommitPayload {
     pub topics_add: Vec<TopicAdd>,
     #[serde(default)]
     pub topics_set: Vec<TopicSet>,
+    /// Changes taken out of `topics_set` because their approval was withdrawn before the
+    /// commit was done. An earlier attempt may have pushed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics_withdrawn: Vec<TopicSet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +109,9 @@ pub struct IssuePayload {
     /// Only a quote that was found in the transcript.
     pub quote: Option<String>,
     pub anchor: Option<String>,
+    /// Description of the task. It goes to the GitHub issue only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +127,15 @@ pub struct StatusPayload {
     pub quote: Option<String>,
     pub time_ms: Option<u64>,
     pub anchor: Option<String>,
+    /// The change takes back an earlier one whose approval was withdrawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// `closed_at` of GitHub after the change that is taken back closed the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_closed_at: Option<String>,
+    /// Id of the operation that is taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_op: Option<i64>,
 }
 
 /// Bot settings stored in [`DiscordPayload`] when the cycle posts through a bot. Never holds
@@ -252,6 +268,8 @@ pub struct PlannedIssue {
     pub title: String,
     pub assignee: Option<String>,
     pub due: Option<String>,
+    /// The issue includes the description of the task.
+    pub has_details: bool,
 }
 
 /// One task that exporting to Notion creates a page for, or updates when it is already there.
@@ -559,7 +577,20 @@ pub(crate) fn issue_payload(
         time_ms: source.map(|s| s.t_start_ms),
         quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
         anchor,
+        details: item.details.clone(),
     }
+}
+
+/// The note shown before descriptions from the meeting go to a repository everybody may see.
+pub(crate) fn description_note(count: usize, visibility: RepoVisibility) -> Option<String> {
+    let subject = match count {
+        0 => return None,
+        1 => "1 issue includes".to_string(),
+        n => format!("{n} issues include"),
+    };
+    visibility
+        .needs_confirmation()
+        .then(|| format!("{subject} a description from the meeting"))
 }
 
 /// The payload of the Notion page of one task. Shared by publishing, the re-export and meeting
@@ -634,7 +665,7 @@ fn normalized(text: &str) -> String {
 }
 
 /// `#12` -> 12.
-fn issue_number(target: &str) -> Option<u64> {
+pub(crate) fn issue_number(target: &str) -> Option<u64> {
     target
         .strip_prefix('#')?
         .parse::<u64>()
@@ -710,6 +741,11 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 && !(input.repo.has_remote && is_unpushed_local_commit(o))
     });
     let anchor = |id: &str| input.anchors.get(id).cloned();
+    // Once the meeting is in the repository, decisions on status changes go out only with
+    // "Update published...": queueing them here too could send one decision under two keys.
+    let commit_done = input.existing.iter().any(|o| {
+        o.op_key == COMMIT_KEY && o.state == OpState::Done && !is_unpushed_local_commit(o)
+    });
 
     plan.summary.proposals_pending = draft
         .status_proposals
@@ -739,7 +775,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             }
         }
         let mut topics_set = Vec::new();
-        if explicit {
+        if explicit && !commit_done {
             for p in draft
                 .status_proposals
                 .iter()
@@ -775,6 +811,7 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 files: input.snapshot.files.clone(),
                 topics_add,
                 topics_set,
+                topics_withdrawn: Vec::new(),
             }),
             after_op_key: None,
         });
@@ -813,11 +850,13 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 );
                 let title = payload.title.clone();
                 let assignee = payload.assignee.clone();
+                let has_details = payload.details.is_some();
                 plan.summary.issues.push(PlannedIssue {
                     item_id: item.id.clone(),
                     title,
                     assignee,
                     due: item.due.clone(),
+                    has_details,
                 });
                 plan.ops.push(NewOp {
                     meeting_id: input.meeting_id.to_string(),
@@ -828,7 +867,10 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                     after_op_key: after_commit.clone(),
                 });
             }
-            if explicit {
+            let described = plan.summary.issues.iter().filter(|i| i.has_details).count();
+            plan.notes
+                .extend(description_note(described, input.repo.visibility));
+            if explicit && !commit_done {
                 for p in draft
                     .status_proposals
                     .iter()
@@ -851,6 +893,9 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                             .map(|s| s.quote.clone()),
                         time_ms: p.source.as_ref().map(|s| s.t_start_ms),
                         anchor: anchor(&p.id),
+                        withdrawn: false,
+                        expected_closed_at: None,
+                        since_op: None,
                     };
                     plan.summary.statuses.push(PlannedStatus {
                         proposal_id: p.id.clone(),

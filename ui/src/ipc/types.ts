@@ -1080,6 +1080,8 @@ export interface DraftItem {
   id: string;
   type: ItemType;
   text: string;
+  /** Description of a task; null when there is none. */
+  details: string | null;
   /** Primary participant id of the cycle (backward compatible). */
   assignee: string | null;
   /** All assigned participant ids when multiple people are assigned. */
@@ -1125,6 +1127,10 @@ export interface StatusProposal {
   source: DraftSource | null;
   decision: StatusDecision;
   edited: boolean;
+  /** How sure the model is, 0 to 100; null when it did not say or the change was added by hand. */
+  confidence: number | null;
+  /** The approval came from the confidence rule, not from the user. */
+  autoApproved: boolean;
 }
 
 export interface Draft {
@@ -1170,9 +1176,10 @@ export interface DraftView {
   published?: boolean;
 }
 
-/** Absent fields stay as they are; `null` clears `assignee` and `due`. */
+/** Absent fields stay as they are; `null` clears `details`, `assignee` and `due`. */
 export interface DraftItemPatch {
   text?: string;
+  details?: string | null;
   assignee?: string | null;
   assignees?: string[];
   assignEveryone?: boolean;
@@ -1357,6 +1364,8 @@ export interface PlannedIssue {
   title: string;
   assignee: string | null;
   due: string | null;
+  /** The issue body includes a description of the task. */
+  hasDetails: boolean;
 }
 
 /** One task that exporting to Notion creates a page for, or updates when it is already there. */
@@ -1534,6 +1543,8 @@ export interface OpResult {
   /** A correction: the path of the file in the repository. */
   path?: string;
   /** A meeting update: what happened to `meeting.json` of the meeting folder. */
+  /** Status changes: false when the issue already was in the wanted state. */
+  changed?: boolean;
   meeting_json?: "updated" | "unchanged" | "kept_foreign" | "missing";
   /** A correction comment: false when an earlier attempt had posted it. */
   commented?: boolean;
@@ -1573,9 +1584,15 @@ export interface OutboxState {
 export interface UpdateDiff {
   reportChanged: boolean;
   tasksChanged: string[];
+  /** Tasks whose description changed: only the issue and `meeting.json` follow. */
+  taskDetailsChanged: string[];
   tasksAdded: string[];
   tasksRemoved: string[];
   otherChanged: boolean;
+  /** Ids of the status changes whose decision differs from what was sent. */
+  statusesChanged: string[];
+  /** The people in the report header differ from the published ones: only the report follows. */
+  peopleChanged: boolean;
   /** Operations of an earlier update that never went out and are carried into the next update. */
   pendingOps: boolean;
 }

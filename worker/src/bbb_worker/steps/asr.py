@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
-from .. import models, protocol
+from .. import models, protocol, terms
 from ..manifest import SAMPLE_RATE, Manifest, load_track_audio
 from . import write_json
 
@@ -82,7 +83,15 @@ def run(manifest: Manifest) -> None:
         transcriber = BatchedInferencePipeline(model=model)
 
     language = manifest.language
-    hotwords = _hotwords(manifest.options.get("glossary") or [])
+    raw_glossary = manifest.options.get("glossary") or []
+    glossary_terms = terms.normalize_glossary(raw_glossary)
+    glossary_path = manifest.work_dir / "glossary.json"
+    if glossary_terms:
+        write_json(glossary_path, glossary_terms)
+    else:
+        with contextlib.suppress(OSError):
+            glossary_path.unlink()
+    hotwords = _hotwords(raw_glossary)
     kwargs: dict[str, Any] = {
         "word_timestamps": True,
         "vad_filter": True,

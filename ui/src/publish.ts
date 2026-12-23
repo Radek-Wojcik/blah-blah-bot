@@ -705,7 +705,8 @@ export function isUpdateOpKey(opKey: string): boolean {
   return (
     opKey.startsWith("report-update:") ||
     opKey.startsWith("discord-update:") ||
-    opKey.startsWith("issue-update:")
+    opKey.startsWith("issue-update:") ||
+    opKey.startsWith("status-update:")
   );
 }
 
@@ -790,6 +791,12 @@ export function planTargetBlocks(plan: PublishPlan): PlanTargetBlock[] {
       }
     }
     const detailParts: string[] = [];
+    const described = s.issues.filter((i) => i.hasDetails).length;
+    if (described > 0) {
+      detailParts.push(
+        described === 1 ? "1 issue with a description" : `${described} issues with a description`,
+      );
+    }
     if (s.statuses.length > 0) {
       detailParts.push(
         s.statuses.length === 1 ? "1 status change" : `${s.statuses.length} status changes`,
@@ -1007,13 +1014,64 @@ export function proposalEffect(p: StatusProposal): string {
     : `${verb} ${what} in topics.yaml.`;
 }
 
-/** `Approved`, `Rejected` or `Waiting for your decision`. */
+/** How sure the model is, which is not how well the quote matches. */
+export function confidenceText(p: StatusProposal): string {
+  return p.confidence === null ? "Confidence not rated" : `Confidence ${p.confidence}%`;
+}
+
+/** `Approved`, `Rejected`, `Waiting for your decision` or how an automatic approval reads. */
 export function decisionLabel(p: StatusProposal): string {
+  if (p.decision === "approved" && p.autoApproved)
+    return p.confidence === null
+      ? "Approved automatically"
+      : `Approved automatically (${p.confidence}%)`;
   return p.decision === "approved"
     ? "Approved"
     : p.decision === "rejected"
       ? "Rejected"
       : "Waiting for your decision";
+}
+
+/** Where a decision about a published meeting stands; null when there is nothing to say. */
+export type StatusSendState = "unsent" | "sending" | "sent" | null;
+
+/**
+ * `statusesChanged` (from the update preview) lists what an update would send. A decision that
+ * is not listed counts as sent only when the outbox (issues) or the project's topics agree with
+ * it: a change can also be left out because it cannot be sent.
+ */
+export function statusSendState(
+  p: StatusProposal,
+  statusesChanged: string[],
+  ops: OutboxOp[],
+  topics: Topic[],
+): StatusSendState {
+  if (statusesChanged.includes(p.id)) return "unsent";
+  if (targetKind(p.target) === "issue") {
+    const newest = ops
+      .filter(
+        (o) =>
+          o.kind === "set_issue_state" &&
+          o.state !== "cancelled" &&
+          /^status(-update:\d+)?:/.test(o.opKey) &&
+          o.opKey.slice(o.opKey.lastIndexOf(":") + 1) === p.id,
+      )
+      .sort((a, b) => b.id - a.id)[0];
+    if (!newest || newest.state === "failed") return null;
+    // The label says which way the operation goes ("Close issue #12", "Reopen issue #12").
+    const applied = newest.label.startsWith("Reopen") === (p.status === "open");
+    if (applied !== (p.decision === "approved")) return null;
+    return newest.state === "done" ? "sent" : "sending";
+  }
+  // A topic change has no operation of its own: it travels with a commit.
+  const commits = ops.filter((o) => o.opKey === "commit" || o.opKey.startsWith("report-update:"));
+  const pushed = commits.some(
+    (o) => o.opKey === "commit" && o.state === "done" && o.result?.pushed !== false,
+  );
+  if (p.decision !== "approved" || !pushed) return null;
+  if (commits.some((o) => o.state === "queued" || o.state === "running")) return "sending";
+  const wanted = p.status === "done" ? "closed" : "open";
+  return topics.some((t) => t.id === p.target && t.status === wanted) ? "sent" : null;
 }
 
 /** Targets a status change may still be added for: not already in the list, open ones only. */
