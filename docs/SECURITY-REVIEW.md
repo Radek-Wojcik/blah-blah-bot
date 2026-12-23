@@ -90,6 +90,7 @@ Hugging Face API on 2026-11-22.
 | Speaker diarization | `pyannote/speaker-diarization-community-1` | `3533c8cf8e369892e6b79ff1bf80f7b0286a54ee` |
 | Vision (GGUF) | `Qwen/Qwen3-VL-8B-Instruct-GGUF` | `f982a07559d4a2f6c8744d840bf6fccab30eea96` |
 | Default LLM (GGUF, first-run download) | `bartowski/gemma-4-12B-it-GGUF` | `2ae7d41be21ca62de00a2d320ee9cec50daa3aa6` (pin unverified against live download; see `downloads.rs` & `INSTALL.md`) |
+| MTP draft (GGUF, optional, automatic) | `ggml-org/gemma-4-12B-it-GGUF` | `501d13dba70e3c02b1b12c78fd9e6b08ad413960` (file `mtp-gemma-4-12B-it-Q8_0.gguf`, 465,109,152 bytes, SHA-256 `16c90eb9f2b2891cc138f3d2b3bf11e23b2ced2aeab9a9d39d90fe446f2f0610`; checked at run time by commit and size, not by hash) |
 
 The turbo repository moved from `mobiuslabsgmbh` to `dropbox-dash`; the API redirected the old
 name to the new one at lookup time, so the registry now names the new owner.

@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Faster report writing with the default Gemma 4 12B: when a small MTP draft model (444 MB) is downloaded, the managed `llama-server` is started with it. In a benchmark on an RTX 3080 12 GB it generated text about twice as fast and used about 520 MiB more video memory. It is used only with one slot, a context of at most 16384 and at least 10,300 MiB of free video memory; otherwise, or if that start fails, the server starts as before. `BBB_LLAMA_DRAFT=off` turns it off.
+- The draft model downloads automatically in the background for the default model, including on existing installations, on a graphics card with at least 10,300 MiB of video memory. It never blocks processing or other downloads. It can be cancelled in Settings > AI Models or in the setup, a cancel is remembered, and **Download** starts it again.
+
+### Changed
+
+- Draft model files (`mtp-*.gguf`) are never offered or accepted as a language model.
+
 ## [1.0.0] - 2026-12-23
 
 First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, published-meeting updates, and the fixes and improvements from stabilization.

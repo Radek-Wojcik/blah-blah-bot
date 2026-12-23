@@ -67,6 +67,7 @@ Source: Hugging Face model metadata and model cards. ADR 0012 expected permissiv
 | Qwen3-VL-8B-Instruct and its GGUF repository | Apache-2.0 | Apache-2.0 | Match. |
 | Qwen3-14B | Apache-2.0 | Apache-2.0, `LICENSE` file present | Match. |
 | Gemma 4 12B instruction-tuned | Apache-2.0 | Metadata and card: Apache-2.0 | Match with a caveat. The repository has no `LICENSE` file, and the license link on the card (`ai.google.dev/gemma/docs/gemma_4_license`) redirects to `gemma.ai`, a domain that cannot be confirmed as Google's. The page there shows the standard Apache-2.0 text. Confirm on Google's own site before 1.0. The Q4_K_M GGUF is a third-party conversion, downloaded on first run from `bartowski/gemma-4-12B-it-GGUF` or supplied by the user. |
+| Gemma 4 12B MTP draft (`ggml-org/gemma-4-12B-it-GGUF`, checked 2026-12-23) | Apache-2.0 | Model card metadata at the pinned commit: `apache-2.0` | Match, with the same caveat as the base model. Optional, downloaded automatically for the default model. |
 | Parakeet-TDT-0.6B-v3 | CC-BY-4.0 | CC-BY-4.0, "governing terms" in the card | Match. Used for benchmarks only. |
 | Mistral-Nemo-Instruct-2407 | Apache-2.0 | Apache-2.0 | Match. Not a candidate. |
 | Chatterbox (test tooling) | MIT | MIT | Match. |
