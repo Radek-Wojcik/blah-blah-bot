@@ -21,5 +21,5 @@ A project should be able to read the owner's folders and past meetings, and answ
 ## Consequences
 
 - The worker environment gains these libraries, so an installed application updates it once.
-- That update may not be possible (offline). A sync that fails, is cancelled or times out without installing or removing a package leaves the old environment usable, so meetings are still processed; the new libraries are imported only where the knowledge base uses them. The search model download never updates the environment itself.
+- That update may not be possible (offline). A sync that only failed to download, and left every installed file as it was, leaves the old environment usable (never after a cancel, a timeout or a file in use), so meetings are still processed; the new libraries are imported only where the knowledge base uses them. The search model download never updates the environment itself.
 - A newer database version than the application knows is refused, not deleted. A change of the search model or of the passage splitting rebuilds the index.

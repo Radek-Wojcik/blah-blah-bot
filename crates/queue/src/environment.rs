@@ -5,8 +5,7 @@
 //! it shared, so a rebuild never removes files under a running process. A marker next to the
 //! folder records an unfinished sync.
 
-use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,43 +100,96 @@ pub fn env_ready(env_dir: &Path) -> bool {
     !sync_marker_path(env_dir).is_some_and(|m| m.exists()) && env_files_present(env_dir)
 }
 
-/// Names of the `*.dist-info` folders of the environment, which change when a sync installs or
-/// removes a package. `None` when they cannot be read.
-pub fn installed_packages(env_dir: &Path) -> Option<BTreeSet<OsString>> {
+/// The installed packages of an environment: every file their `RECORD` lists, with its length
+/// (`None` when it is not there), and every `*.dist-info` folder.
+pub type InstalledFiles = BTreeMap<PathBuf, Option<u64>>;
+
+/// Reads [`InstalledFiles`]. `None` when that cannot be told: a package without a readable
+/// `RECORD`, or a file that cannot be looked at.
+pub fn installed_files(env_dir: &Path) -> Option<InstalledFiles> {
     // `Lib/site-packages` on Windows, `lib/python3.x/site-packages` elsewhere.
     let mut sites = vec![env_dir.join("Lib").join("site-packages")];
     if let Ok(versions) = std::fs::read_dir(env_dir.join("lib")) {
         sites.extend(versions.flatten().map(|v| v.path().join("site-packages")));
     }
-    let mut found = BTreeSet::new();
+    let mut found = InstalledFiles::new();
     for site in sites {
-        let entries = match std::fs::read_dir(site) {
+        let entries = match std::fs::read_dir(&site) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
         for entry in entries {
-            let name = entry.ok()?.file_name();
-            if name.to_string_lossy().ends_with(".dist-info") {
-                found.insert(name);
+            let entry = entry.ok()?;
+            if !entry.file_name().to_string_lossy().ends_with(".dist-info") {
+                continue;
+            }
+            let record = std::fs::read_to_string(entry.path().join("RECORD")).ok()?;
+            found.insert(entry.path(), None);
+            for line in record.lines().filter(|l| !l.is_empty()) {
+                let file = site.join(record_path(line)?);
+                let length = match std::fs::metadata(&file) {
+                    Ok(meta) => Some(meta.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return None,
+                };
+                found.insert(file, length);
             }
         }
     }
     Some(found)
 }
 
-/// For a sync of a ready environment that did not finish (offline, cancelled, timed out):
-/// when the installed packages are the same as `before`, the environment counts as ready again,
-/// so that it stays usable. Returns whether it does. `before` is `None` for an environment that
-/// was not ready.
-pub fn keep_unchanged_environment(env_dir: &Path, before: Option<&BTreeSet<OsString>>) -> bool {
+/// The path of a `RECORD` line (`path,hash,size`, the path quoted when it holds a comma).
+fn record_path(line: &str) -> Option<String> {
+    let path = line.rsplitn(3, ',').nth(2)?;
+    Some(
+        match path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => path.to_string(),
+        },
+    )
+}
+
+/// For a sync of a ready environment that failed to download: when every installed file is as
+/// it was `before`, the environment counts as ready again, so that it stays usable. Returns
+/// whether it does. `before` is `None` for an environment that was not ready.
+pub fn keep_unchanged_environment(env_dir: &Path, before: Option<&InstalledFiles>) -> bool {
     let unchanged = before.is_some()
         && env_files_present(env_dir)
-        && installed_packages(env_dir).as_ref() == before;
+        && installed_files(env_dir).as_ref() == before;
     if unchanged {
         mark_sync_finished(env_dir);
     }
     unchanged && env_ready(env_dir)
+}
+
+/// Whether a `uv` error is a failed download and nothing else. Anything that points at the
+/// files of this computer (in use, no space, access) is not one.
+pub fn download_failed(message: &str) -> bool {
+    const LOCAL: [&str; 9] = [
+        "failed to remove",
+        "failed to install",
+        "failed to download and build",
+        "(os error 5)",
+        "(os error 32)",
+        "(os error 112)",
+        "used by another process",
+        "access is denied",
+        "no space left",
+    ];
+    const NETWORK: [&str; 8] = [
+        "failed to download",
+        "failed to fetch",
+        "error sending request",
+        "dns error",
+        "client error (connect)",
+        "tcp connect error",
+        "request failed after",
+        "could not connect",
+    ];
+    let lower = message.to_lowercase();
+    !LOCAL.iter().any(|p| lower.contains(p)) && NETWORK.iter().any(|p| lower.contains(p))
 }
 
 /// Whether a `uv` error says it could not remove files of the environment because they are open.
@@ -328,6 +380,58 @@ impl Drop for EnvGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_environment_is_kept_only_while_every_recorded_file_is_as_before() {
+        let dir = crate::test_util::TestDir::new("env-record");
+        let env = dir.join("env");
+        let site = env.join("Lib").join("site-packages");
+        std::fs::create_dir_all(env.join("Scripts")).unwrap();
+        std::fs::create_dir_all(site.join("a,b")).unwrap();
+        std::fs::create_dir_all(site.join("a-1.0.dist-info")).unwrap();
+        std::fs::write(env.join("pyvenv.cfg"), "home = x").unwrap();
+        std::fs::write(env.join("Scripts").join("python.exe"), "x").unwrap();
+        let file = site.join("a,b").join("m.py");
+        std::fs::write(&file, "code").unwrap();
+        let record = site.join("a-1.0.dist-info").join("RECORD");
+        std::fs::write(
+            &record,
+            "\"a,b/m.py\",sha256=x,4\r\na-1.0.dist-info/RECORD,,\r\n",
+        )
+        .unwrap();
+        let before = installed_files(&env).unwrap();
+        assert_eq!(before.get(&site.join("a,b/m.py")), Some(&Some(4)));
+        mark_sync_started(&env);
+        assert!(keep_unchanged_environment(&env, Some(&before)));
+
+        // The files are gone, the folder of the package is left.
+        std::fs::remove_file(&file).unwrap();
+        mark_sync_started(&env);
+        assert!(!keep_unchanged_environment(&env, Some(&before)));
+        assert!(!env_ready(&env));
+
+        std::fs::write(&file, "code").unwrap();
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(installed_files(&env), None);
+        assert!(!keep_unchanged_environment(&env, Some(&before)));
+    }
+
+    #[test]
+    fn only_a_failed_download_counts_as_one() {
+        assert!(download_failed(
+            "error: Failed to fetch: `https://x` | dns error"
+        ));
+        assert!(download_failed("error: Request failed after 5 retries"));
+        for other in [
+            "error: failed to remove directory x (os error 5)",
+            "error: Failed to download `a` | No space left on device",
+            "error: Failed to download and build `a`",
+            "error: The lockfile needs to be updated",
+            "uv could not be started (uv): not found",
+        ] {
+            assert!(!download_failed(other), "{other}");
+        }
+    }
 
     fn env_of(cmd: &Command, key: &str) -> Option<Option<String>> {
         cmd.get_envs()
