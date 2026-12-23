@@ -769,6 +769,7 @@ fn the_tasks_of_a_cycle_come_from_the_last_read_of_its_issues() {
     )
     .unwrap();
     let cache = IssueCache {
+        dues: Default::default(),
         repo: "owner/rover".into(),
         label: String::new(),
         fetched_unix_ms: Some(1_794_000_000_000),
@@ -821,6 +822,7 @@ fn all_tasks_mark_done_tasks_ticked_before_the_boundary_as_archived() {
     const BOUNDARY: i64 = 1_794_000_000_000;
     let (rig, lab) = Rig::local(None);
     let closed = |closed: Vec<u64>| IssueCache {
+        dues: Default::default(),
         repo: "owner/rover".into(),
         label: String::new(),
         fetched_unix_ms: Some(BOUNDARY as u64),
@@ -941,6 +943,7 @@ fn many_closed_issues_find_their_text_with_one_read_of_each_meeting() {
         open: false,
     };
     IssueCache {
+        dues: Default::default(),
         repo: "owner/rover".into(),
         label: String::new(),
         fetched_unix_ms: Some(1_794_000_000_000),
@@ -1125,6 +1128,7 @@ fn ticking_a_task_of_a_draft_queues_nothing_even_in_a_project_linked_to_github()
     .unwrap();
     // The cache links the issue to the item of the meeting, as issue sync does.
     IssueCache {
+        dues: Default::default(),
         repo: REPO.into(),
         label: String::new(),
         fetched_unix_ms: Some(1),
@@ -2478,6 +2482,7 @@ fn ticking_task_done_and_unticking_propagates_to_github_issue_via_outbox() {
     // Link the issue to MEETING in the issue cache (as CreateIssue / issue sync does).
     let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
     let cache = cycle_store::IssueCache {
+        dues: Default::default(),
         repo: REPO.into(),
         label: String::new(),
         fetched_unix_ms: Some(1),
@@ -2607,6 +2612,7 @@ fn sync_task_done_resolves_folder_item_key_and_errors_without_meeting_link() {
 
     let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
     let cache = cycle_store::IssueCache {
+        dues: Default::default(),
         repo: REPO.into(),
         label: String::new(),
         fetched_unix_ms: Some(1),
@@ -2840,6 +2846,7 @@ fn sync_task_done_advances_seq_after_cancelled_op() {
 
     let cache_path = lab.repo().issue_cache_path("NOMAD").unwrap();
     let cache = cycle_store::IssueCache {
+        dues: Default::default(),
         repo: REPO.into(),
         label: String::new(),
         fetched_unix_ms: Some(1),

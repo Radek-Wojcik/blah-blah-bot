@@ -170,7 +170,7 @@ impl BriefingSource for CycleStoreSource {
                 }
             }
         }
-        let merged = if closed_known {
+        let mut merged = if closed_known {
             merge_tasks_with_closed(
                 &cache.issues,
                 issues_known.then_some(&closed_set),
@@ -180,6 +180,8 @@ impl BriefingSource for CycleStoreSource {
         } else {
             merge_tasks(&cache.issues, issues_known, meeting, &topics)
         };
+        cache.apply_dues(&mut merged.open);
+        cache.apply_dues(&mut merged.done);
 
         let dto = cycles::repo_dto(&located.setting);
         Ok(TaskFeed {
@@ -1350,6 +1352,7 @@ mod tests {
         );
         // The cache of open issues: #12 is the test plan, #13 belongs to a login nobody knows.
         let cache = cycle_store::IssueCache {
+            dues: Default::default(),
             repo: "owner/rover".into(),
             label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
@@ -2218,6 +2221,7 @@ mod tests {
             &[("i1", "Design the mount", Some("alex"), None, Some("#12"))],
         );
         cycle_store::IssueCache {
+            dues: Default::default(),
             repo: "owner/rover".into(),
             label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
@@ -2284,6 +2288,7 @@ mod tests {
 
     fn save_issue_12(repo: &Repo) {
         cycle_store::IssueCache {
+            dues: Default::default(),
             repo: "owner/rover".into(),
             label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),
@@ -2309,6 +2314,7 @@ mod tests {
         links: Vec<cycle_store::IssueLink>,
     ) {
         cycle_store::IssueCache {
+            dues: Default::default(),
             repo: "owner/rover".into(),
             label: String::new(),
             fetched_unix_ms: Some(1_794_000_000_000),

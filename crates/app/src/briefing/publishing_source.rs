@@ -215,7 +215,9 @@ impl BriefingSource for PublishingSource {
         } else {
             folders_by_meeting_id(&meetings)
         };
-        let merged = merge(&dto, &cache.links, &folders, meeting, &topics);
+        let mut merged = merge(&dto, &cache.links, &folders, meeting, &topics);
+        cache.apply_dues(&mut merged.open);
+        cache.apply_dues(&mut merged.done);
         let state = cycles::repo_dto(&located.setting);
         Ok(TaskFeed {
             open: merged.open,
@@ -569,6 +571,36 @@ mod tests {
         gh.go_online();
         let back = briefing(&src, &lab, true);
         assert!(!back.from_cache && !back.offline && back.error.is_none());
+    }
+
+    #[test]
+    fn the_due_date_of_an_issue_wins_over_an_outdated_meeting_json() {
+        let gh = FakeGithub::start();
+        gh.add_repo(REPO, Visibility::Private);
+        gh.require_token(TOKEN);
+        let lab = linked(&gh);
+        // The meeting says 2026-11-20: a file edited by hand is not overwritten by later
+        // updates, which still move the `Due:` line of the issue.
+        write_meeting(&lab);
+        let store = Arc::new(MemorySecrets::default());
+        set_github_token(store.as_ref(), Some(&gh.api_base()), TOKEN).unwrap();
+        for (item, title) in [("i1", "Task i1"), ("i2", "Task i2")] {
+            let body = format!(
+                "Due: 2027-01-06\n\nDue: 2027-02-01\r\n\r\n> Due: 2028-01-01\n\n\
+                 <!-- bbb:v1 cycle=NOMAD meeting={MEETING_ID} item={item} -->\n"
+            );
+            gh.add_issue_with_body(REPO, title, &body, &[]);
+        }
+        gh.close_issue(REPO, 2);
+        let src = source(store, lab.repos().to_vec());
+
+        let b = briefing(&src, &lab, true);
+        let open: Vec<_> = b.groups.iter().flat_map(|g| &g.tasks).collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].issue, Some(1));
+        assert_eq!(open[0].due.as_deref(), Some("2027-02-01"));
+        assert_eq!(b.done.len(), 1);
+        assert_eq!(b.done[0].due.as_deref(), Some("2027-02-01"));
     }
 
     #[test]
