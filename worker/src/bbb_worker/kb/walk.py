@@ -91,7 +91,8 @@ SECRET_PATTERNS = (
     ".htpasswd",
 )
 SECRET_FOLDERS = frozenset((".ssh", ".gnupg", ".aws", ".azure", ".kube"))
-# Tool folders that hold no documents of the project.
+# Folders of tools and of generated files that hold no documents of the project. To read one
+# anyway, the owner adds it as a source of its own: the root of a source is never skipped.
 IGNORED_FOLDERS = frozenset(
     (
         ".git",
@@ -103,8 +104,52 @@ IGNORED_FOLDERS = frozenset(
         "venv",
         "$recycle.bin",
         "system volume information",
+        "obj",
+        "dist",
+        ".vs",
+        ".idea",
+        ".gradle",
+        ".next",
+        ".nuxt",
+        ".pio",
+        ".tox",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
     )
 )
+# Usually build output, but real source folders have these names too (`src/bin`, `build`).
+BUILD_FOLDERS = frozenset(("bin", "build", "out", "target", "artifacts"))
+# Ordinary words ("release notes"): build output only when the content says so.
+CONFIGURATION_FOLDERS = frozenset(("debug", "release"))
+_HANDWRITTEN = frozenset(
+    [
+        ".py",
+        ".sh",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".rb",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".c",
+        ".cpp",
+        ".h",
+        ".cs",
+        ".cmake",
+    ]
+)
+_BUILT = frozenset(
+    [".exe", ".dll", ".pdb", ".o", ".obj", ".so", ".a", ".lib", ".class", ".jar", ".pyc", ".map"]
+)
+_BUILT_NAMES = frozenset(("cmakecache.txt", "cachedir.tag", "asset-manifest.json"))
+_BUILT_FOLDERS = frozenset(("debug", "release", "cmakefiles", "intermediates"))
 
 MAX_TEXT_BYTES = 10 * 1024 * 1024
 MAX_TABLE_BYTES = 20 * 1024 * 1024
@@ -197,6 +242,31 @@ def file_reason(name: str, info: os.stat_result) -> str | None:
     if info.st_size > limit:
         return "too_large"
     return None
+
+
+def is_build_output(name: str, path: Path) -> bool:
+    """Whether a folder with an ambiguous name holds build output. Looks at names only.
+
+    `bin`, `build`, `out`, `target` and `artifacts` are skipped unless they directly hold code
+    and nothing that only a build makes; `debug` and `release` only when they hold such a thing.
+    """
+    if name not in BUILD_FOLDERS and name not in CONFIGURATION_FOLDERS:
+        return False
+    built = code = False
+    try:
+        with os.scandir(path) as scan:
+            for entry in scan:
+                lower = entry.name.lower()
+                if entry.is_dir(follow_symlinks=False):
+                    built = built or lower in _BUILT_FOLDERS
+                    continue
+                suffix = os.path.splitext(lower)[1]
+                built = built or suffix in _BUILT or lower in _BUILT_NAMES
+                code = code or suffix in _HANDWRITTEN
+    except OSError:
+        # Listed like any folder, so that it is reported as unreadable and its index is kept.
+        return False
+    return built or (name in BUILD_FOLDERS and not code)
 
 
 def forbidden_folders() -> tuple[Path, ...]:
@@ -320,7 +390,13 @@ def walk(
                     yield Skipped(source_id, shown, "secret")
                 elif is_link(meta):
                     yield Skipped(source_id, shown, "link")
-                elif lower in IGNORED_FOLDERS or depth >= MAX_DEPTH or _inside(_key(path), refused):
+                elif (
+                    lower in IGNORED_FOLDERS
+                    or lower.startswith("cmake-build-")
+                    or depth >= MAX_DEPTH
+                    or _inside(_key(path), refused)
+                    or is_build_output(lower, path)
+                ):
                     yield Skipped(source_id, shown, "excluded")
                 else:
                     folders.append((path, shown, depth + 1))

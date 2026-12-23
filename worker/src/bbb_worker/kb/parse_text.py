@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import re
 from dataclasses import replace
+from html.parser import HTMLParser
 from pathlib import Path
 
 from .chunk import Block
@@ -12,6 +13,62 @@ from .chunk import Block
 MARKDOWN = (".md", ".markdown")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)[\s#]*$")
 _FENCE = re.compile(r"^ {0,3}(```|~~~)")
+
+# Text files that only a machine reads: PCB drill and plot files, tool paths.
+_MACHINE_LINE = re.compile(r"(?:%.*|\*|(?:[A-Z][+-]?(?:\d+\.?\d*|\.\d+)\s*)+\*?%?)")
+_COORDINATE = re.compile(r"(?:[GN]\d+\s*)*[XY][+-]?\.?\d")
+_MACHINE_MIN_LINES = 20
+
+# Code and data written for a program: passages of them only crowd out the real text.
+MINIFIABLE = (".js", ".jsx", ".css", ".json", ".xml")
+_MINIFIED_MIN_CHARS = 4000
+_MINIFIED_LINE = 1000
+
+_HTML_HIDDEN = frozenset(("script", "style", "template"))
+_HTML_BLOCKS = frozenset(
+    [
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "body",
+        "br",
+        "caption",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "tbody",
+        "tfoot",
+        "thead",
+        "title",
+        "tr",
+        "ul",
+    ]
+)
+_HTML_HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 
 
 class ReadError(Exception):
@@ -95,15 +152,108 @@ def decode(data: bytes) -> str:
         return data.decode("cp1250", "replace")
 
 
+def _is_machine_data(lines: list[str]) -> bool:
+    """Nearly every line is a code of a machine, and at least half of them are coordinates."""
+    kept = [line for line in map(str.strip, lines) if line and not line.startswith(";")]
+    if len(kept) < _MACHINE_MIN_LINES:
+        return False
+    if sum(bool(_COORDINATE.match(line)) for line in kept) < len(kept) / 2:
+        return False
+    return sum(bool(_MACHINE_LINE.fullmatch(line)) for line in kept) >= 0.9 * len(kept)
+
+
+def _is_minified(name: str, text: str) -> bool:
+    """Most of the text sits in very long lines, or the name says so."""
+    if name.endswith((".min.js", ".min.css")):
+        return True
+    if len(text) <= _MINIFIED_MIN_CHARS:
+        return False
+    return sum(len(x) for x in text.split("\n") if len(x) > _MINIFIED_LINE) > len(text) / 2
+
+
+class _VisibleText(HTMLParser):
+    """The text a browser would show, a block per paragraph, item or table row.
+
+    Tags and their attributes, so also the targets of links, are left out.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.blocks = Blocks()
+        self._parts: list[str] = []
+        self._number = 0
+        self._hidden = 0
+        self._headings: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in _HTML_HIDDEN:
+            self._hidden += 1
+        elif tag in _HTML_BLOCKS:
+            self.flush()
+        elif tag in ("td", "th") and self._parts:
+            self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _HTML_HIDDEN:
+            self._hidden = max(0, self._hidden - 1)
+        elif tag in _HTML_HEADINGS:
+            level, title = int(tag[1]), self._text()
+            if title:
+                self._headings = [h for h in self._headings if h[0] < level] + [(level, title)]
+            self.flush()
+        elif tag in _HTML_BLOCKS:
+            self.flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._hidden:
+            return
+        if not self._parts:
+            if not data.strip():
+                return
+            leading = data[: len(data) - len(data.lstrip())]
+            self._number = self.getpos()[0] + leading.count("\n")
+        self._parts.append(data)
+
+    def _text(self) -> str:
+        return " ".join("".join(self._parts).split())
+
+    def flush(self) -> None:
+        text = self._text()
+        self._parts = []
+        if text:
+            section = " > ".join(title for _, title in self._headings)
+            self.blocks.add(
+                Block(text, section=section, unit="line", number=self._number, start=True)
+            )
+
+
+def _read_html(text: str) -> Blocks:
+    parser = _VisibleText()
+    parser.feed(text)
+    parser.close()
+    parser.flush()
+    return parser.blocks
+
+
 def read(path: Path) -> Blocks:
-    """One block per line, so that a passage knows its line numbers."""
-    text = decode(path.read_bytes())
+    """One block per line, so that a passage knows its line numbers.
+
+    Of HTML only the visible text is read. Machine data and minified files are refused.
+    """
+    text = decode(path.read_bytes()).replace("\r\n", "\n").replace("\r", "\n")
+    suffix = path.suffix.lower()
+    if suffix == ".html":
+        return _read_html(text)
+    if suffix == ".txt" and _is_machine_data(text.split("\n")):
+        raise ReadError("unsupported")
+    if suffix in MINIFIABLE and _is_minified(path.name.lower(), text):
+        raise ReadError("unsupported")
     markdown = path.suffix.lower() in MARKDOWN
     blocks = Blocks()
     headings: list[tuple[int, str]] = []
     fenced = False
     blank = True
-    for number, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
+    for number, line in enumerate(text.split("\n"), 1):
         line = line.rstrip()
         if not line:
             blank = True

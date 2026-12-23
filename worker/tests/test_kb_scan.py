@@ -201,7 +201,7 @@ def test_meetings_are_not_files_of_a_source(project, events):
     conn = db.open_writer(
         project / "kb",
         model_revision=models.MODELS["search"].revision,
-        chunker_version="1-approx",
+        chunker_version=f"{scan.chunk.CHUNK_VERSION}-approx",
     )
     db.replace_file(
         conn, "meetings", "Kickoff", [db.NewPassage("t", "")], kind="meeting", meeting_id="m1"
@@ -334,3 +334,16 @@ def test_a_scan_without_sources_empties_the_index_and_the_summary(project, event
 
     assert _files(project) == [] and _find(project, "zanzibar") == []
     assert not (kb_dir / brief.BRIEF_FILE).exists()
+
+
+def test_a_rescan_that_only_removes_files_reports_its_progress(project, events):
+    _scan(project)
+    (project / "docs" / "power.md").unlink()
+    (project / "docs" / "sub" / "motor.txt").unlink()
+    events.clear()
+
+    _scan(project)
+
+    words = [e["data"] for e in events if e.get("kind") == "progress"]
+    assert words[-1] == {"phase": "words", "done": 2, "total": 2}
+    assert all(w["total"] == 2 for w in words)

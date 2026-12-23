@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 # Changes when the same file gives different passages: the index is then built again.
-CHUNK_VERSION = 1
+CHUNK_VERSION = 2
 
 # The hard limit of the search model, special tokens included.
 MAX_TOKENS = 512
