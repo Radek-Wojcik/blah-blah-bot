@@ -40,7 +40,6 @@ static REFRESHING: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::
 /// Refreshes the meeting export of a project before a scan or a question and returns the ids
 /// of the meetings an answer may use. The ids are read from the database on every call, so a
 /// deleted meeting is out of the answers at once, also before the index is rewritten.
-#[allow(dead_code)] // Called by the scan and ask commands once they are written.
 pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>> {
     let cfg = state.processing().worker_config();
     let knowledge = state.knowledge();

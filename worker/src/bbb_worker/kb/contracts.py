@@ -27,6 +27,7 @@ OPS = tuple(HANDLERS)
 ERROR_CODES = (
     "bad_request",
     "gpu_busy",
+    "index_busy",
     "internal",
     "llm_not_local",
     "model_missing",

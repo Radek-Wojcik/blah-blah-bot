@@ -241,4 +241,28 @@ describe("the knowledge screen", () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toBe("not available yet");
     expect(findButton("Try again")).toBeDefined();
   });
+
+  it("scans after the last source is removed and says when the summary was not updated", async () => {
+    const backend = mockBackend();
+    const listeners: Parameters<Backend["onKnowledgeProgress"]>[0][] = [];
+    backend.onKnowledgeProgress = async (cb) => {
+      listeners.push(cb);
+      return () => {};
+    };
+    await backend.knowledgeRemoveSource("NOMAD", "s1");
+    await backend.knowledgeRemoveSource("NOMAD", "s2");
+    const start = vi.spyOn(backend, "knowledgeStartScan");
+    await open(backend);
+    expect(findButton("Preview scan")).toBeUndefined();
+    await click("Scan again");
+    expect(start).toHaveBeenCalledWith("NOMAD");
+    // The scan of the mock ends; its events do not reach the screen here.
+    await advance(60_000);
+
+    await act(async () =>
+      listeners[0]({ cycleId: "NOMAD", state: "done", scan: null, error: "index_busy" }),
+    );
+    await advance();
+    expect(text()).toContain("The summary was not updated. The knowledge base is busy.");
+  });
 });

@@ -1985,6 +1985,7 @@ export type KnowledgeErrorCode =
   | "bad_request"
   | "environment_not_ready"
   | "gpu_busy"
+  | "index_busy"
   | "internal"
   | "llm_not_local"
   | "model_missing"
@@ -2036,6 +2037,7 @@ export interface KnowledgeProgress {
   cycleId: string;
   state: "running" | "done" | "cancelled" | "failed";
   scan: KnowledgeScan | null;
+  /** With `done`: the files were indexed but the summary could not be written. */
   error: KnowledgeErrorCode | null;
 }
 

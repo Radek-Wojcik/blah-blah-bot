@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
-use crate::paths;
-use crate::runner::{key, Scans};
+use crate::runner::{key, Card, Scans};
 use crate::sources::{SourceError, Sources};
+use crate::{brief, paths};
 
 /// What the processes that open one index share with its removal.
 #[derive(Debug, Default)]
@@ -35,6 +35,7 @@ pub struct Knowledge {
     root: PathBuf,
     scans: Scans,
     previews: Scans,
+    card: Card,
     /// One change of a source list at a time.
     edits: Mutex<()>,
     projects: Mutex<HashMap<String, Arc<Project>>>,
@@ -47,6 +48,7 @@ impl Knowledge {
             root: local_data_dir.join(paths::ROOT_DIR),
             scans: Scans::default(),
             previews: Scans::default(),
+            card: Card::default(),
             edits: Mutex::default(),
             projects: Mutex::default(),
         }
@@ -62,6 +64,19 @@ impl Knowledge {
 
     pub fn previews(&self) -> &Scans {
         &self.previews
+    }
+
+    pub fn card(&self) -> &Card {
+        &self.card
+    }
+
+    /// Replaces the owner's corrections to the summary of a project.
+    pub fn save_corrections(&self, cycle_id: &str, text: &str) -> Result<(), SourceError> {
+        let dir = self.project_dir(cycle_id)?;
+        let project = self.project(cycle_id);
+        let _read = project.read();
+        let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
+        brief::save(&dir, text)
     }
 
     pub fn project_dir(&self, cycle_id: &str) -> Result<PathBuf, SourceError> {

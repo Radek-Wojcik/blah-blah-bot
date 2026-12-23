@@ -15,6 +15,12 @@ pub const RECORDINGS_FILE: &str = ".recordings.json";
 /// The index of one project, written by the worker alone.
 pub const INDEX_FILE: &str = "kb.sqlite";
 
+/// The summary of a project, written by the worker alone.
+pub const BRIEF_FILE: &str = "brief.md";
+
+/// The owner's corrections to the summary, written by the application alone.
+pub const CORRECTIONS_FILE: &str = "corrections.json";
+
 /// Request files of worker processes. The dot keeps the name apart from every project id,
 /// which starts with a letter or a digit.
 pub fn requests_dir(root: &Path) -> PathBuf {

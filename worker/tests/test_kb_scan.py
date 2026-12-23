@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from bbb_worker import cli, models, protocol, schema
-from bbb_worker.kb import contracts, db, embed, sandbox, scan, search, walk
+from bbb_worker.kb import brief, contracts, db, embed, sandbox, scan, search, walk
 from bbb_worker.kb.parse_text import ReadError
 
 from .kb_index_support import WordEmbedder
@@ -259,7 +259,7 @@ def test_a_stopped_scan_continues_where_it_was(project, events, reads, monkeypat
 def test_the_index_is_split_again_once_the_model_is_there(project, events, reads, monkeypatch):
     _scan(project)
     monkeypatch.setattr(models, "local_path", lambda key: project)
-    monkeypatch.setattr(scan.chunk, "load_tokenizer", lambda _: scan._ApproximateTokenizer())
+    monkeypatch.setattr(scan.chunk, "load_tokenizer", lambda _: scan.chunk.ApproximateTokenizer())
     reads.clear()
     _scan(project)
     assert len(reads) == 2
@@ -275,7 +275,7 @@ def test_the_index_is_split_again_once_the_model_is_there(project, events, reads
 
 
 def test_long_text_is_split_within_the_limit_without_the_model():
-    tokenizer = scan._ApproximateTokenizer()
+    tokenizer = scan.chunk.ApproximateTokenizer()
     blocks = [scan.chunk.Block("zażółć gęślą jaźń 12345,67 " * 2000)]
     parts = scan.chunk.chunk(blocks, tokenizer)
     assert len(parts) > 1
@@ -310,4 +310,27 @@ def test_an_index_held_by_a_search_is_reported_as_busy(project, events, monkeypa
     monkeypatch.setattr(db, "open_writer", held)
     with pytest.raises(contracts.KbError) as error:
         _scan(project)
-    assert error.value.code == "gpu_busy"
+    assert error.value.code == "index_busy"
+
+
+def test_a_scan_without_sources_empties_the_index_and_the_summary(project, events):
+    _scan(project)
+    kb_dir = project / "kb"
+    request = {**_request(project), "allowed_meetings": [], "language": "en"}
+    conn = db.open_reader(kb_dir)
+    try:
+        keys = [d.key for d in brief.documents(conn, request)]
+    finally:
+        conn.close()
+    (kb_dir / brief.BRIEF_FILE).write_text("The motor is a zanzibar stepper.", "utf-8")
+    (kb_dir / brief.STATE_FILE).write_text(json.dumps({"keys": keys}), "utf-8")
+
+    scan.run(request)
+    assert (kb_dir / brief.BRIEF_FILE).is_file(), "nothing was removed, so it stays"
+
+    emptied = {**request, "sources": []}
+    schema.validate("knowledge-request", emptied)
+    scan.run(emptied)
+
+    assert _files(project) == [] and _find(project, "zanzibar") == []
+    assert not (kb_dir / brief.BRIEF_FILE).exists()

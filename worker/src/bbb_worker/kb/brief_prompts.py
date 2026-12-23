@@ -6,9 +6,10 @@ chat turn. The system messages hold rules only.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from typing import Any
+
+from .shared import fence_safe
 
 # Raise it when a change of the prompts or of the checks should make the notes again.
 PROMPT_VERSION = 1
@@ -82,19 +83,6 @@ def pick_schema(limit: int) -> dict[str, Any]:
         "required": ["keep"],
         "properties": {"keep": {"type": "array", "maxItems": limit, "items": {"type": "integer"}}},
     }
-
-
-# The same neutralisation as `answer.prompt.fence_safe`.
-_FENCE = re.compile(r"<{3,}|>{3,}")
-# The start of a chat control token ("<end_of_turn>", "<|im_end|>", "<|turn>", "<turn|>"),
-# which llama-server would read as the token itself, also inside a message.
-_TAG = re.compile(r"<(?=[^\s\d=<])|(?<=\|)(?=>)|\[(?=/?(?:INST|SYSTEM_PROMPT|TOOL_CALLS)\])")
-
-
-def fence_safe(text: str) -> str:
-    """Text that cannot open or close a block or a chat turn."""
-    text = _FENCE.sub(lambda m: " ".join(m.group()), text)
-    return _TAG.sub(lambda m: f"{m.group()} ", text)
 
 
 def one_line(text: str) -> str:

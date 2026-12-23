@@ -242,7 +242,9 @@ export function createMockKnowledge(
       };
     },
     knowledgeStartScan: async (cycleId) => {
-      if (project(cycleId).sources.length === 0) fail("invalid", "add a folder or a file first");
+      const p = project(cycleId);
+      // A project whose last source was removed is scanned to empty its index.
+      if (p.sources.length === 0 && !p.index) fail("invalid", "add a folder or a file first");
       if (scans.has(cycleId)) fail("busy", "a scan is already running");
       scanStep(cycleId, { phase: "words", done: 0, total: 3 });
     },

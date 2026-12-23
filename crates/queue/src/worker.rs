@@ -1343,10 +1343,11 @@ impl Drop for KbRequest {
 
 /// Every code a knowledge base operation can fail with: those of the worker
 /// (`kb/contracts.py`) and those the application adds itself.
-pub const KB_ERROR_CODES: [&str; 10] = [
+pub const KB_ERROR_CODES: [&str; 11] = [
     "bad_request",
     "environment_not_ready",
     "gpu_busy",
+    "index_busy",
     "internal",
     "llm_not_local",
     "model_missing",

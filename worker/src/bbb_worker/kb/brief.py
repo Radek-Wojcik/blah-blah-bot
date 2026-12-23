@@ -27,11 +27,10 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
-from .. import llama, llm_client
+from .. import llm_client
 from . import brief_prompts as prompts
-from . import contracts, db, walk
+from . import chunk, contracts, db, shared, walk
 
 BRIEF_FILE = "brief.md"
 STATE_FILE = "brief-state.json"
@@ -50,14 +49,13 @@ MAX_PICK_FACTS = 80
 # Failed files in a row after which the model is taken to be broken.
 MAX_FAILURES = 3
 
-# Counts more tokens than a model does for ordinary text, so the limits hold.
-_PIECE = re.compile(r"\w{1,3}|[^\w\s]")
 _THOUSANDS = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))")
 _DIGITS = re.compile(r"\d+")
 
 
 def tokens(text: str) -> int:
-    return len(_PIECE.findall(text))
+    # Counts more than a model does for ordinary text, so the limits hold.
+    return len(chunk.PIECE.findall(text))
 
 
 @dataclass(frozen=True)
@@ -120,6 +118,16 @@ def documents(conn: sqlite3.Connection, request: contracts.Request) -> list[Docu
         key = hashlib.sha256(json.dumps(content).encode("utf-8")).hexdigest()
         out.append(Document(file_id, path, date, key))
     return out
+
+
+def forget_stale(kb_dir: Path, conn: sqlite3.Connection, request: contracts.Request) -> None:
+    """Remove the summary and the notes made from text that may no longer be summarised. Needs
+    no model, so a scan can do it while the graphics card is taken."""
+    if not (kb_dir / STATE_FILE).is_file() and not (kb_dir / NOTES_DIR).is_dir():
+        return
+    with db.reading():
+        keys = {d.key for d in documents(conn, request)}
+    _forget_removed(kb_dir, keys)
 
 
 # ----- files of the summary ----------------------------------------------------------------------
@@ -332,30 +340,9 @@ def _compose(backend: llm_client.Backend, files: Sequence[Document], facts: list
 # ----- the model ---------------------------------------------------------------------------------
 
 
-def _config(request: contracts.Request) -> llm_client.LlmConfig:
-    """Only a model on this computer. `llm_client` skips the system proxy for these three hosts
-    only, so any other spelling of a loopback address is refused."""
-    cfg = llm_client.config_from(dict(request))
-    if cfg.kind == "external":
-        try:
-            host = urlparse(cfg.base_url or "").hostname
-        except ValueError:
-            host = None
-        if host not in ("localhost", "127.0.0.1", "::1"):
-            raise contracts.KbError("llm_not_local")
-    elif cfg.kind != "managed":
-        raise contracts.KbError("llm_not_local")
-    return cfg
-
-
 def _input_budget(backend: llm_client.Backend) -> int:
     ctx = backend.ctx or llm_client.DEFAULT_CTX
     return max(500, min(MAX_BATCH_TOKENS, ctx - NOTES_TOKENS - 800))
-
-
-def _card_is_full(model: Path) -> bool:
-    free = llama.free_vram_mib()
-    return free is not None and free < model.stat().st_size // (1024 * 1024)
 
 
 # ----- the run -----------------------------------------------------------------------------------
@@ -421,7 +408,7 @@ def run(request: contracts.Request) -> None:
         if not files:
             return
         # Only now: removed text leaves the summary whatever the model settings are.
-        cfg = _config(request)
+        cfg = shared.local_llm_config(request)
         state = _state(kb_dir)
         if state.get("complete") and set(state["keys"]) == keys and (kb_dir / BRIEF_FILE).is_file():
             return
@@ -434,7 +421,7 @@ def run(request: contracts.Request) -> None:
                 _summarise(backend, conn, kb_dir, files, request.get("language", ""))
         except (RuntimeError, TimeoutError):
             # A server that does not start on a card without room for the model.
-            if not started and cfg.kind == "managed" and _card_is_full(Path(cfg.model_path)):
+            if not started and cfg.kind == "managed" and shared.card_is_full(Path(cfg.model_path)):
                 raise contracts.KbError("gpu_busy") from None
             raise
     finally:

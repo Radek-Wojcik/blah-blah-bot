@@ -85,7 +85,12 @@ export function ScanSection({
 
         {scan && <ScanProgress scan={scan} modelReady={modelReady} />}
 
-        {outcome?.state === "done" && !scan && <p role="status">Scan finished.</p>}
+        {outcome?.state === "done" && !scan && (
+          <p role="status">
+            Scan finished.
+            {outcome.error && ` The summary was not updated. ${ERROR_MESSAGES[outcome.error]}`}
+          </p>
+        )}
         {outcome?.state === "cancelled" && !scan && (
           <p role="status">Scan cancelled. You can resume it.</p>
         )}
@@ -113,20 +118,23 @@ export function ScanSection({
               Cancel scan
             </button>
           ) : (
-            sources.length > 0 && (
+            // Without sources a scan still removes what an index holds of the removed ones.
+            (sources.length > 0 || index) && (
               <>
-                <button
-                  type="button"
-                  className="btn btn-small btn-ghost"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () =>
-                      setMade({ signature, preview: await backend.knowledgePreview(cycleId) }),
-                    )
-                  }
-                >
-                  Preview scan
-                </button>
+                {sources.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-small btn-ghost"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () =>
+                        setMade({ signature, preview: await backend.knowledgePreview(cycleId) }),
+                      )
+                    }
+                  >
+                    Preview scan
+                  </button>
+                )}
                 {(preview || index || stopped) && (
                   <button
                     type="button"

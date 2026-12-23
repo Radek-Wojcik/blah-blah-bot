@@ -6,11 +6,11 @@ cannot open or close one. The system message holds rules only.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from typing import Any
 
 from ..kb import contracts
+from ..kb.shared import fence_safe
 
 # What the model says the answer rests on; the mark itself is decided by `verify`.
 BASES = ("files", "general", "none")
@@ -68,18 +68,6 @@ ANSWER_SCHEMA: dict[str, Any] = {
         "note": {"type": ["string", "null"]},
     },
 }
-
-_FENCE = re.compile(r"<{3,}|>{3,}")
-# The start of a chat control token ("<end_of_turn>", "<|im_end|>", "<|turn>", "<turn|>"),
-# which llama-server would read as the token itself, also inside a message.
-_TAG = re.compile(r"<(?=[^\s\d=<])|(?<=\|)(?=>)|\[(?=/?(?:INST|SYSTEM_PROMPT|TOOL_CALLS)\])")
-
-
-def fence_safe(text: str) -> str:
-    """Text that cannot open or close a block or a chat turn: long runs of angle brackets are
-    spread out and the start of a tag is separated."""
-    text = _FENCE.sub(lambda m: " ".join(m.group()), text)
-    return _TAG.sub(lambda m: f"{m.group()} ", text)
 
 
 def _line(text: str) -> str:

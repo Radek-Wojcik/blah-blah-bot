@@ -14,7 +14,6 @@ import contextlib
 import json
 import math
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -26,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import models
-from . import chunk, contracts, db, embed, sandbox, walk
+from . import brief, chunk, contracts, db, embed, sandbox, walk
 from .parse_text import ReadError
 
 # Files read at the same time, each by its own child process.
@@ -162,13 +161,13 @@ def run(request: contracts.Request) -> None:
         _scan(request)
     except PermissionError:
         # A damaged index that a search still holds open cannot be replaced yet.
-        raise contracts.KbError("gpu_busy") from None
+        raise contracts.KbError("index_busy") from None
     except sqlite3.OperationalError as error:
         if not str(getattr(error, "sqlite_errorname", "")).startswith(
             ("SQLITE_BUSY", "SQLITE_LOC")
         ):
             raise
-        raise contracts.KbError("gpu_busy") from None
+        raise contracts.KbError("index_busy") from None
 
 
 def _scan(request: contracts.Request) -> None:
@@ -181,30 +180,15 @@ def _scan(request: contracts.Request) -> None:
     try:
         progress = _Progress()
         _remove_gone(conn, request["sources"], listing)
+        # Removed text also leaves the summary: at once, in case the reading is stopped, and
+        # again once changed files have been read.
+        brief.forget_stale(kb_dir, conn, request)
         _read_changed(conn, listing, tokenizer, progress)
+        brief.forget_stale(kb_dir, conn, request)
         db.mark_scanned(conn)
         _embed(conn, progress)
     finally:
         conn.close()
-
-
-class _ApproximateTokenizer:
-    """Stands in while the search model is not downloaded: search is by words only.
-
-    It counts more tokens than the model does for ordinary text, so passages stay within the
-    limit. The index is built again with the real one once the model is there.
-    """
-
-    @dataclass
-    class Encoding:
-        ids: list[int]
-        offsets: list[tuple[int, int]]
-
-    _PIECE = re.compile(r"\w{1,3}|[^\w\s]")
-
-    def encode(self, text: str) -> _ApproximateTokenizer.Encoding:
-        offsets = [(0, 0), *(m.span() for m in self._PIECE.finditer(text)), (0, 0)]
-        return self.Encoding([0] * len(offsets), offsets)
 
 
 def _tokenizer(kb_dir: Path) -> tuple[Any, str]:
@@ -214,7 +198,7 @@ def _tokenizer(kb_dir: Path) -> tuple[Any, str]:
         return chunk.load_tokenizer(models.local_path("search")), version
     except Exception:  # noqa: BLE001 - a missing or broken model must not stop the scan
         # An index split with the model is not thrown away because the model is gone now.
-        return _ApproximateTokenizer(), (
+        return chunk.ApproximateTokenizer(), (
             version if _index_version(kb_dir) == version else f"{version}-approx"
         )
 

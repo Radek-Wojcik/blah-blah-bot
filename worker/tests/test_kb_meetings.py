@@ -241,5 +241,5 @@ def test_a_busy_index_is_reported_as_busy(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(db, "open_writer", fail)
     monkeypatch.setattr(models, "local_path", lambda _key: tmp_path)
     monkeypatch.setattr(chunk, "load_tokenizer", lambda _dir: WORDS)
-    with pytest.raises(contracts.KbError, match="gpu_busy"):
+    with pytest.raises(contracts.KbError, match="index_busy"):
         meetings.run(_request(tmp_path, {"version": 1, "meetings": [meeting()]}))

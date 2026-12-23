@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -185,23 +184,8 @@ def sync(
         )
 
 
-# The stand-in and the choice of version mirror `scan._ApproximateTokenizer` and
-# `scan._tokenizer`: both write the same index, so they have to agree.
-class _ApproximateTokenizer:
-    """Splits while the search model is not downloaded: search is by words only."""
-
-    @dataclass
-    class Encoding:
-        ids: list[int]
-        offsets: list[tuple[int, int]]
-
-    _PIECE = re.compile(r"\w{1,3}|[^\w\s]")
-
-    def encode(self, text: str) -> _ApproximateTokenizer.Encoding:
-        offsets = [(0, 0), *(m.span() for m in self._PIECE.finditer(text)), (0, 0)]
-        return self.Encoding([0] * len(offsets), offsets)
-
-
+# The choice of version mirrors `scan._tokenizer`: both write the same index, so they have to
+# agree.
 def _model_tokenizer() -> Any | None:
     try:
         return chunk.load_tokenizer(models.local_path("search"))
@@ -235,7 +219,7 @@ def _index(kb_dir: Path, meetings: list[dict[str, Any]]) -> None:
     revision, version = versions
     conn = db.open_writer(kb_dir, model_revision=revision, chunker_version=version, check=False)
     try:
-        sync(conn, meetings, lambda: _model_tokenizer() or _ApproximateTokenizer())
+        sync(conn, meetings, lambda: _model_tokenizer() or chunk.ApproximateTokenizer())
     finally:
         conn.close()
 
@@ -249,10 +233,10 @@ def run(request: contracts.Request) -> None:
         _index(kb_dir, meetings)
     except PermissionError:
         # A damaged index that a search still holds open cannot be replaced yet.
-        raise contracts.KbError("gpu_busy") from None
+        raise contracts.KbError("index_busy") from None
     except sqlite3.OperationalError as error:
         if not str(getattr(error, "sqlite_errorname", "")).startswith(
             ("SQLITE_BUSY", "SQLITE_LOC")
         ):
             raise
-        raise contracts.KbError("gpu_busy") from None
+        raise contracts.KbError("index_busy") from None
