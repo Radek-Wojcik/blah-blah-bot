@@ -73,7 +73,7 @@ fn holds_recordings(folder: &Path) -> bool {
 
 /// The save folders the settings and the projects name now, together with every earlier one:
 /// the meetings written there stay out of the knowledge bases after a change.
-fn keep_save_folders(
+pub(crate) fn keep_save_folders(
     knowledge: &Knowledge,
     store: &store::Store,
     global: &str,
