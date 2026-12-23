@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { Backend } from "./backend";
 import { createMockBackend } from "./mock";
+import { demoDraft, hasUserEdits, rateProposal, setStatusDecision } from "./mock-draft";
 import type { MockHooks } from "./mock-publish";
 import type { DraftView, OutboxState } from "./types";
 
@@ -1415,5 +1416,79 @@ describe("W8: unlocked published meetings, update everywhere, and plan preview",
     expect(content).not.toContain("Meeting updated.");
     expect(content).toContain("See the spec **now** @\u200beveryone <\u200b@123>");
     expect(content).not.toContain("spec.md");
+  });
+});
+
+describe("automatic approval", () => {
+  const rated = (confidence: number | null, verified = true) => {
+    const p = demoDraft("m5").statusProposals![0];
+    return rateProposal({ ...p, confidence, source: { ...p.source!, verified } });
+  };
+
+  it("needs 90 or more and a verified quote", () => {
+    expect([rated(90).decision, rated(90).autoApproved]).toEqual(["approved", true]);
+    for (const p of [rated(89), rated(100, false), rated(null)])
+      expect([p.decision, p.autoApproved]).toEqual(["proposed", false]);
+  });
+
+  it("is not a user edit until the user touches it, and a withdrawal is remembered", () => {
+    const d = demoDraft("m5");
+    d.items.forEach((i) => (i.edited = false));
+    d.statusProposals = [rated(94)];
+    expect(hasUserEdits(d)).toBe(false);
+    setStatusDecision(d, "s1", "proposed");
+    expect([d.statusProposals[0].autoApproved, d.statusProposals[0].edited]).toEqual([false, true]);
+    expect(hasUserEdits(d)).toBe(true);
+  });
+});
+
+describe("task descriptions", () => {
+  it("accepts a description on a task only, up to 2000 characters, and clears it", async () => {
+    const b = fresh();
+    const of = (v: DraftView, id: string) => v.draft.items.find((i) => i.id === id)!;
+    let v = await b.updateDraftItem("m5", "i04", { details: "  Both sheets.  " });
+    expect([of(v, "i04").details, of(v, "i04").edited]).toEqual(["Both sheets.", true]);
+    v = await b.updateDraftItem("m5", "i04", { details: null });
+    expect(of(v, "i04").details).toBeNull();
+    expect(await codeOf(b.updateDraftItem("m5", "i01", { details: "No." }))).toBe("invalid");
+    expect(await codeOf(b.updateDraftItem("m5", "i04", { details: "a".repeat(2001) }))).toBe(
+      "invalid",
+    );
+  });
+
+  it("counts the described issues and notes them for a public repository", async () => {
+    const plan = await fresh().publishPlan("m5");
+    expect(plan.summary.issues.filter((i) => i.hasDetails).map((i) => i.itemId)).toEqual(["i03"]);
+    expect(plan.notes).toContain("1 issue includes a description from the meeting");
+  });
+
+  it("sends a description-only edit to the issue and meeting.json, and nowhere else", async () => {
+    const b = fresh();
+    await b.setTargetSecret("cred:discord/nomad", WEBHOOK);
+    await b.setGithubToken(TOKEN);
+    await publishAll(b);
+    await settled(b);
+    await b.updateDraftItem("m5", "i03", { details: "Only the description changed." });
+    const preview = (await b.publishPlan("m5")).update!;
+    expect(preview.diff.taskDetailsChanged).toEqual(["i03"]);
+    expect(preview.diff.tasksChanged).toEqual([]);
+    expect(preview.lines.map((l) => l.line)).toEqual([
+      "Update meeting.json in the repository and push",
+      "Update 1 GitHub issue: Update the ground station schedule for Thursday.",
+    ]);
+    const before = (await b.outboxState()).ops.length;
+    const files = hooks().correctionFiles().length;
+    await b.publishMeetingUpdate("m5");
+    const state = await settled(b);
+    expect(state.ops.slice(before).map((o) => o.opKey)).toEqual([
+      "report-update:1",
+      "issue-update:1:i03",
+    ]);
+    expect(hooks().correctionFiles()).toHaveLength(files);
+    expect(
+      hooks()
+        .issues()
+        .find((i) => i.item === "i03")?.details,
+    ).toBe("Only the description changed.");
   });
 });

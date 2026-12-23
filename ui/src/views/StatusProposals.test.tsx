@@ -45,6 +45,8 @@ const proposal = (patch: Partial<StatusProposal> = {}): StatusProposal => ({
   },
   decision: "proposed",
   edited: false,
+  confidence: null,
+  autoApproved: false,
   ...patch,
 });
 
@@ -101,7 +103,7 @@ describe("status proposals", () => {
     expect(host.querySelector(".proposal-line")?.textContent).toContain("alex: reported as done");
     expect(host.querySelector("blockquote")).toBeNull();
     expect(host.textContent).not.toContain("Alex said the drawings are finished.");
-    expect(host.textContent).not.toContain("match 97%");
+    expect(host.textContent).not.toContain("Quote match");
     expect(button("Approve #12")).not.toBeNull();
     expect(button("Reject #12")).not.toBeNull();
   });
@@ -126,7 +128,7 @@ describe("status proposals", () => {
     expect(link.rel).toContain("noreferrer");
     expect(host.textContent).toContain("Finish the antenna mount drawings");
     expect(document.body.textContent).toContain("Closes issue #12 on GitHub and adds a comment");
-    expect(document.body.textContent).toContain("00:04:10 · match 97%");
+    expect(document.body.textContent).toContain("00:04:10 · Quote match 97%");
     expect(host.textContent).toContain("Waiting for your decision");
     expect(host.textContent).toContain("0 of 1 approved, 1 waiting for your decision");
   });
@@ -218,5 +220,28 @@ describe("rendered Markdown", () => {
     expect(links.map((a) => a.getAttribute("href"))).toEqual(["https://example.org/a"]);
     expect(host.textContent).toContain("Blah Blah Bot");
     expect(host.querySelector('[aria-label="Discord message preview"]')).not.toBeNull();
+  });
+});
+
+describe("model confidence", () => {
+  const line = () => host.querySelector(".proposal-line")?.textContent;
+
+  it("shows the confidence next to the card, or that it was not rated", async () => {
+    await mount([proposal({ confidence: 94 })]).done;
+    expect(line()).toContain("Confidence 94%");
+    await mount([proposal()]).done;
+    expect(line()).toContain("Confidence not rated");
+    expect(host.textContent).toContain("at least 90% sure of are pre-approved");
+  });
+
+  it("reads an automatic approval as pressed and withdraws it on the next press", async () => {
+    const { done, onDecide } = mount([
+      proposal({ confidence: 94, decision: "approved", autoApproved: true }),
+    ]);
+    await done;
+    expect(host.textContent).toContain("Approved automatically (94%)");
+    expect(button("Approve #12").getAttribute("aria-pressed")).toBe("true");
+    await click(button("Approve #12"));
+    expect(onDecide).toHaveBeenCalledWith("s1", "proposed", "");
   });
 });

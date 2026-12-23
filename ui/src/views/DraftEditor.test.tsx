@@ -38,6 +38,7 @@ function makeTask(patch: Partial<DraftItem> = {}): DraftItem {
     id: "i001",
     type: "task",
     text: "Opróżnić plecak",
+    details: null,
     assignee: null,
     assigneeName: "Marek",
     due: null,
@@ -1733,5 +1734,60 @@ describe("DraftEditor chat preview", () => {
     });
     await flush();
     expect(renderReport).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("DraftEditor task details", () => {
+  const detailButtons = (scope: ParentNode) =>
+    [...scope.querySelectorAll("button")].filter((b) =>
+      /^(Add details to|Details of):/.test(b.getAttribute("aria-label") ?? ""),
+    );
+  const press = async (el: Element | null | undefined) => {
+    expect(el).toBeTruthy();
+    act(() => {
+      el!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+  };
+
+  it("offers details on tasks only, and keeps them editable after publishing", async () => {
+    const view = makeView(makeTask({ details: "Before Friday." }), { published: true });
+    view.draft.items.push(makeTask({ id: "i002", type: "note", text: "A note", source: null }));
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+
+    mountEditor(backend);
+    await flush();
+
+    const buttons = detailButtons(host);
+    expect(buttons.map((b) => b.textContent)).toEqual(["Details"]);
+    await press(buttons[0]);
+    const edit = [...document.querySelectorAll('[role="dialog"] button')].find(
+      (b) => b.textContent === "Edit",
+    ) as HTMLButtonElement;
+    expect(edit.disabled).toBe(false);
+  });
+
+  it("saves from Browse all items, inside that dialog", async () => {
+    const view = makeView(makeTask({ details: "Before Friday." }));
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(view);
+    const update = vi.spyOn(backend, "updateDraftItem").mockResolvedValue({
+      ...view,
+      draft: { ...view.draft, items: [makeTask()] },
+    });
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Browse all items");
+    await flush();
+
+    const modal = document.querySelector(".modal-backdrop")!;
+    await press(detailButtons(modal)[0]);
+    const popover = modal.querySelector(".task-details-card")!;
+    await press([...popover.querySelectorAll("button")].find((b) => b.textContent === "Clear"));
+
+    expect(update).toHaveBeenCalledWith("m1", "i001", { details: null });
+    expect(detailButtons(modal).map((b) => b.textContent)).toEqual(["Add details"]);
   });
 });

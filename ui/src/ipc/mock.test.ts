@@ -372,6 +372,7 @@ describe("report rendering", () => {
       id,
       type,
       text,
+      details: null,
       assignee: null,
       assigneeName: null,
       due: null,

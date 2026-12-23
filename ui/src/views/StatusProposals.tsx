@@ -11,6 +11,7 @@ import type {
 } from "../ipc/types";
 import {
   addableTargets,
+  confidenceText,
   countProposals,
   decisionLabel,
   issueNumber,
@@ -25,8 +26,8 @@ import {
 /**
  * The status changes the model found in the meeting: an open issue or topic that was said to be
  * done. Each card says who reported it; the quote, the reason and what approving does are behind
- * its details button. Nothing is written back before it is approved, and nothing is ever approved by itself. Once the meeting is published
- * the decisions are read-only.
+ * its details button. A change the model is sure of arrives pre-approved; nothing is written back
+ * before publishing. Once the meeting is published the decisions are read-only.
  */
 export function StatusProposals(props: {
   proposals: StatusProposal[];
@@ -50,8 +51,8 @@ export function StatusProposals(props: {
       <div className="panel-body">
         <h3 className="sub-head tight">Status changes</h3>
         <p className="section-hint">
-          Places where an open issue or topic was said to be done. Nothing is written back before
-          you approve it, and the model never approves anything by itself.
+          Places where an open issue or topic was said to be done. Changes the model is at least 90%
+          sure of are pre-approved. Nothing is sent until you press Publish.
         </p>
         {proposals.length > 0 && (
           <p className="status-count" role="status">
@@ -151,6 +152,7 @@ function ProposalCard(props: {
               )
             : "Added by hand"}
         </span>
+        <span className="proposal-confidence">{confidenceText(p)}</span>
         {unverified && (
           <span className="mark mark-unverified" title="The quote was not found in the transcript">
             unverified quote
@@ -162,7 +164,7 @@ function ProposalCard(props: {
             <>
               <blockquote className="proposal-quote">{p.source.quote}</blockquote>
               <p className="proposal-meta">
-                {formatClock(p.source.tStartMs)} · match {matchPercent(p.source.match)}
+                {formatClock(p.source.tStartMs)} · Quote match {matchPercent(p.source.match)}
                 {props.transcriptPresent && (
                   <>
                     {" "}
