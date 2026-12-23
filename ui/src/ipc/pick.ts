@@ -4,8 +4,14 @@
 export const AUDIO_EXTENSIONS = ["mp3", "wav", "m4a", "ogg", "flac", "aac"] as const;
 export const VIDEO_EXTENSIONS = ["mkv", "mp4", "webm", "mov", "avi"] as const;
 
-/** `media`: a meeting recording (audio or video). `audio`: a voice sample. */
-export type PickFileKind = "media" | "audio";
+/** What the knowledge base reads as a single file; the worker decides what it can parse. */
+export const DOCUMENT_EXTENSIONS = ["pdf", "docx", "pptx", "xlsx", "csv", "md", "txt"] as const;
+
+/**
+ * `media`: a meeting recording (audio or video). `audio`: a voice sample. `document`: a file of
+ * a knowledge base.
+ */
+export type PickFileKind = "media" | "audio" | "document";
 
 export interface PickFileRequest {
   kind: PickFileKind;
@@ -33,6 +39,9 @@ export interface DialogFilter {
 export function filtersFor(kind: PickFileKind): DialogFilter[] {
   const audio = { name: "Audio", extensions: [...AUDIO_EXTENSIONS] };
   const video = { name: "Video", extensions: [...VIDEO_EXTENSIONS] };
+  if (kind === "document") {
+    return [{ name: "Documents", extensions: [...DOCUMENT_EXTENSIONS] }];
+  }
   if (kind === "audio") {
     return [audio, { name: "Video (its audio track is used)", extensions: ["mp4"] }];
   }

@@ -40,6 +40,7 @@ pub struct AppState {
     browser_host: Arc<AppHost>,
     detection: Arc<Detection>,
     briefing: Arc<dyn BriefingSource>,
+    knowledge: Arc<knowledge::state::Knowledge>,
     demo: bool,
 }
 
@@ -181,6 +182,7 @@ impl AppState {
             browser,
             browser_host,
             detection,
+            knowledge: Arc::new(knowledge::state::Knowledge::new(&local_data_dir)),
             // The tasks come from the issues Stage 5 reads back from GitHub; a repository that
             // is not linked or whose issues were never read falls back to the cycle files.
             briefing: Arc::new(PublishingSource::new(
@@ -200,6 +202,11 @@ impl AppState {
     /// Where the briefing gets its tasks and topics from.
     pub fn briefing(&self) -> &Arc<dyn BriefingSource> {
         &self.briefing
+    }
+
+    /// The project knowledge bases.
+    pub fn knowledge(&self) -> &Arc<knowledge::state::Knowledge> {
+        &self.knowledge
     }
 
     /// The bridge to the Chrome extension.

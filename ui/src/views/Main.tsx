@@ -20,7 +20,9 @@ import {
   stepBack,
   stepForward,
 } from "../navigation";
+import { AskView } from "./ask/AskView";
 import { FirstRun } from "./FirstRun";
+import { KnowledgeView } from "./knowledge/KnowledgeView";
 import { MeetingDetailView } from "./MeetingDetail";
 import { ProcessPrompt } from "./ProcessPrompt";
 import { ProjectDetailView } from "./ProjectDetail";
@@ -50,7 +52,8 @@ function parseSettingsTab(value: string | null): SettingsTab | undefined {
 
 /**
  * `?page=projects`, `?page=project&cycle=NOMAD`, `?page=record`, `?page=queue`,
- * `?page=settings`, `?page=meeting&meeting=m5`, plus backward-compatible aliases
+ * `?page=settings`, `?page=meeting&meeting=m5`, `?page=knowledge&cycle=NOMAD`,
+ * `?page=ask&cycle=NOMAD`, plus backward-compatible aliases
  * (`meetings`, `cycles`, `cycle`, `briefing`, `draft`, `transcript`, `speakers`).
  */
 function initialRoute(): Route {
@@ -71,6 +74,9 @@ function initialRoute(): Route {
   }
   if ((page === "project" || page === "cycle" || page === "briefing") && cycleId) {
     return { page: "project", meetingId: null, cycleId };
+  }
+  if ((page === "knowledge" || page === "ask") && cycleId) {
+    return { page, meetingId: null, cycleId };
   }
   if (page === "record") return { page: "record", meetingId: null };
   if (page === "queue") return { page: "queue", meetingId: null };
@@ -340,7 +346,12 @@ export function Main() {
   }, [pendingNav]);
   const cancelSettingsExit = useCallback(() => setPendingNav(null), []);
   const runSetupFromSettings = useCallback(() => openSetup("welcome"), [openSetup]);
-  const inProjects = page === "projects" || page === "project" || page === "meeting";
+  const inProjects =
+    page === "projects" ||
+    page === "project" ||
+    page === "meeting" ||
+    page === "knowledge" ||
+    page === "ask";
 
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -408,6 +419,12 @@ export function Main() {
               onContinueMeeting={continueMeeting}
               onOpenSetup={openSetup}
             />
+          )}
+          {page === "knowledge" && route.cycleId && (
+            <KnowledgeView key={route.cycleId} cycleId={route.cycleId} />
+          )}
+          {page === "ask" && route.cycleId && (
+            <AskView key={route.cycleId} cycleId={route.cycleId} />
           )}
           {page === "record" && (
             <RecordView

@@ -16,6 +16,7 @@ import { createCycleStore, type RecordingReport } from "./mock-cycles";
 import { createMockBridge } from "./mock-bridge";
 import { createMockBriefing } from "./mock-briefing";
 import { createMockDetection } from "./mock-detection";
+import { createMockKnowledge, type KnowledgeScenario } from "./mock-knowledge";
 import { createMockDrafts } from "./mock-drafts";
 import { createMockPublishing, type MockHooks } from "./mock-publish";
 import { mockCheckSetupPath, mockGgufModels, mockSetupStatus } from "./mock-readiness";
@@ -322,6 +323,8 @@ export interface MockOptions {
   silentApp?: boolean;
   /** Attach a post-recording low-speech audioWarning to meeting m5. */
   audioWarning?: boolean;
+  /** The state of the project knowledge base; `ready` without it. */
+  knowledge?: KnowledgeScenario;
 }
 
 /** In-memory backend that serves the fictional demo cycle. No audio devices, files or network. */
@@ -2393,6 +2396,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       };
     },
     ...createMockPicker(opts.pick),
+    ...createMockKnowledge({
+      ...(opts.knowledge === undefined ? {} : { scenario: opts.knowledge }),
+      stepMs: stepMs / 4,
+    }),
     exportMeetingMarkdown: async (meetingId: string, destPath?: string | null) => {
       const found = meetings.find((x) => x.id === meetingId);
       if (!found) fail("not_found", "Meeting not found");

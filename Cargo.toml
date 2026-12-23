@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/app", "crates/bridge", "crates/cycle-store", "crates/publishers", "crates/queue", "crates/recorder", "crates/speakers", "crates/store", "crates/test-tmp"]
+members = ["crates/app", "crates/bridge", "crates/cycle-store", "crates/knowledge", "crates/publishers", "crates/queue", "crates/recorder", "crates/speakers", "crates/store", "crates/test-tmp"]
 exclude = ["benchmarks"]
 
 [workspace.package]

@@ -15,6 +15,8 @@ mod github_connect;
 mod hotkeys;
 mod ipc;
 mod issue_sync;
+mod knowledge_commands;
+mod knowledge_meetings;
 mod llm;
 mod local_export;
 mod logging;
@@ -184,6 +186,10 @@ pub fn run() {
                 Err(e) => tracing::warn!(error = %e.message, "could not create the Inbox project"),
             }
             let settings = state.settings()?;
+            // Requests of worker processes and meeting exports that a crash left behind.
+            if let Err(e) = state.knowledge().sweep_temporary() {
+                tracing::warn!(error = %e.kind(), "could not remove temporary knowledge files");
+            }
             app.manage(state);
             handle.state::<AppState>().start_browser(handle.clone());
             handle.state::<AppState>().start_detection(handle.clone());
@@ -418,6 +424,22 @@ pub fn run() {
             overlay::overlay_image,
             overlay::overlay_ready,
             overlay::overlay_finish,
+            knowledge_commands::knowledge_overview,
+            knowledge_commands::knowledge_add_source,
+            knowledge_commands::knowledge_remove_source,
+            knowledge_commands::knowledge_update_source,
+            knowledge_commands::knowledge_preview,
+            knowledge_commands::knowledge_start_scan,
+            knowledge_commands::knowledge_cancel_scan,
+            knowledge_commands::knowledge_skipped_files,
+            knowledge_commands::knowledge_brief,
+            knowledge_commands::knowledge_save_brief,
+            knowledge_commands::knowledge_delete,
+            knowledge_commands::knowledge_model_status,
+            knowledge_commands::knowledge_download_model,
+            knowledge_commands::knowledge_cancel_model_download,
+            knowledge_commands::knowledge_ask,
+            knowledge_commands::knowledge_cancel_ask,
         ])
         .run(tauri::generate_context!());
 

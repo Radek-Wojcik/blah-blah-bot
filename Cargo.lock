@@ -68,6 +68,7 @@ dependencies = [
  "bridge",
  "cycle-store",
  "keyring-core",
+ "knowledge",
  "publishers",
  "queue",
  "recorder",
@@ -2277,6 +2278,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fbf4b551298c67925f38cf341a1ada797a75f1837bdf8ae1fc8e2ebc6efb59"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "knowledge"
+version = "1.0.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

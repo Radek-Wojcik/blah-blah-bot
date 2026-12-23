@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,11 @@ pub enum WorkerEvent {
         cached: serde_json::Map<String, Value>,
         #[serde(default)]
         states: serde_json::Map<String, Value>,
+    },
+    /// A result or progress of a `kb` process (`schemas/knowledge-event.schema.json`).
+    Kb {
+        kind: String,
+        data: Value,
     },
 }
 
@@ -1250,6 +1255,156 @@ pub fn run_step_cancellable(
     )
 }
 
+// ----- project knowledge base -----------------------------------------------------------------
+
+/// An operation of `python -m bbb_worker kb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KbOp {
+    Preview,
+    Scan,
+    Status,
+    Ask,
+    Brief,
+    Meetings,
+}
+
+impl KbOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Scan => "scan",
+            Self::Status => "status",
+            Self::Ask => "ask",
+            Self::Brief => "brief",
+            Self::Meetings => "meetings",
+        }
+    }
+
+    /// Operations that may wait a long time for a language model.
+    fn uses_llm(self) -> bool {
+        matches!(self, Self::Ask | Self::Brief)
+    }
+}
+
+/// The request file of one `kb` process, removed when dropped.
+struct KbRequest(PathBuf);
+
+impl KbRequest {
+    fn write(dir: &Path, op: KbOp, request: &Value) -> Result<Self, RunError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let failed =
+            |e: std::io::Error| RunError::new(format!("could not write the request: {}", e.kind()));
+        let mut doc = request.clone();
+        let fields = doc
+            .as_object_mut()
+            .ok_or_else(|| RunError::new("bad_request"))?;
+        fields.insert("version".into(), json!(1));
+        fields.insert("op".into(), json!(op.as_str()));
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        let path = dir.join(format!(
+            "{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Created before writing, so that a partly written file is removed as well.
+        let file = Self(path);
+        std::fs::write(&file.0, doc.to_string()).map_err(failed)?;
+        Ok(file)
+    }
+}
+
+impl Drop for KbRequest {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %e.kind(), "a knowledge request file was not removed");
+            }
+        }
+    }
+}
+
+/// Only the request path goes on the command line: the question and the folders are in the
+/// file. No Hugging Face token; the key of a language model only for the operations that call it.
+fn kb_command(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    op: KbOp,
+    request_path: &Path,
+) -> Command {
+    let mut cmd = command_with(cfg, launcher, &["run", "--frozen", "--no-sync"]).tap(|c| {
+        if launcher.is_none() {
+            c.args(["python", "-m", "bbb_worker"]);
+        }
+        c.args(["kb", op.as_str(), "--request"]).arg(request_path);
+        c.env("HF_HUB_OFFLINE", "1");
+    });
+    if op.uses_llm() {
+        if let Some(key) = &cfg.llm_api_key {
+            cmd.env(LLM_API_KEY_ENV, key.expose());
+        }
+    }
+    cmd
+}
+
+/// A `kb` process reads the owner's files, so its error output may quote them: only a code, or
+/// a message this module wrote itself, is passed on.
+fn kb_error(error: RunError) -> RunError {
+    let message = &error.message;
+    let is_code =
+        !message.is_empty() && message.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let own = [
+        "could not start the worker: ",
+        "the worker was stopped after ",
+        "the worker exited with ",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix));
+    if is_code || own {
+        error
+    } else {
+        RunError::new("internal")
+    }
+}
+
+/// Run one knowledge base operation. `request` holds the fields of
+/// `schemas/knowledge-request.schema.json` without `version` and `op`; it is written to a file
+/// in `requests_dir` that is removed before this returns. Never waits for an environment
+/// update. Returns `Ok(true)` on completion and `Ok(false)` when stopped via `cancel`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_kb(
+    launcher: Option<&Launcher>,
+    cfg: &WorkerConfig,
+    op: KbOp,
+    request: &Value,
+    requests_dir: &Path,
+    cancel: &AtomicBool,
+    on_event: impl FnMut(&WorkerEvent),
+) -> Result<bool, RunError> {
+    let _env = match launcher {
+        Some(_) => None,
+        None => Some(require_current_environment(cfg)?),
+    };
+    let file = KbRequest::write(requests_dir, op, request)?;
+    let idle = if op.uses_llm() {
+        LLM_STEP_IDLE_TIMEOUT
+    } else {
+        STEP_IDLE_TIMEOUT
+    };
+    match run_process_watched(
+        kb_command(launcher, cfg, op, &file.0),
+        cfg.step_timeout,
+        Some(idle),
+        Some(cancel),
+        on_event,
+    )
+    .map_err(kb_error)?
+    {
+        ProcessOutcome::Done => Ok(true),
+        ProcessOutcome::Cancelled => Ok(false),
+        ProcessOutcome::Idle => Err(RunError::new(IDLE_ERROR_PREFIX)),
+    }
+}
+
 /// The worker step that implements a stage, if the stage is not done in Rust.
 pub fn step_name(stage: Stage) -> Option<&'static str> {
     match stage {
@@ -1627,6 +1782,166 @@ pub fn run_enroll_with(
 mod tests {
     use super::*;
     use store::{Meeting, MeetingState, Screenshot, Segment, Track};
+
+    const QUESTION: &str = "zanzibar-quokka-7731 & what is the budget?";
+
+    fn kb_test_config(dir: &Path) -> WorkerConfig {
+        WorkerConfig {
+            uv: "uv".into(),
+            worker_dir: dir.to_path_buf(),
+            env_dir: dir.join("env"),
+            uv_cache_dir: None,
+            uv_python_dir: None,
+            managed_python: false,
+            models_dir: None,
+            llama_server: None,
+            llama_draft: None,
+            hf_token: Some("hf_SECRETTOKEN".into()),
+            step_timeout: Duration::from_secs(60),
+            llm_api_key: Some(Secret::new("llm-key")),
+        }
+    }
+
+    #[test]
+    fn a_kb_command_carries_only_the_request_path_and_no_token() {
+        let cfg = kb_test_config(Path::new("worker"));
+        for op in [KbOp::Preview, KbOp::Scan, KbOp::Ask] {
+            let cmd = kb_command(None, &cfg, op, Path::new("request.json"));
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let tail = &args[args.len() - 4..];
+            assert_eq!(tail, ["kb", op.as_str(), "--request", "request.json"]);
+            let env: std::collections::HashMap<_, _> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
+                .collect();
+            assert!(!env["HF_TOKEN"] && !env["HUGGING_FACE_HUB_TOKEN"]);
+            assert!(env["HF_HUB_OFFLINE"]);
+            assert_eq!(env[LLM_API_KEY_ENV], op == KbOp::Ask);
+        }
+    }
+
+    #[test]
+    fn kb_events_are_part_of_the_protocol() {
+        let line = r#"{"event":"kb","kind":"progress","data":{"done":1}}"#;
+        assert_eq!(
+            parse_event(line),
+            Some(WorkerEvent::Kb {
+                kind: "progress".into(),
+                data: json!({ "done": 1 }),
+            })
+        );
+    }
+
+    #[test]
+    fn run_kb_hands_the_question_over_in_a_file_that_is_removed() {
+        let Some(python) = ["python", "python3", "py"].iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) else {
+            eprintln!("skipped: no Python interpreter found");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let requests = dir.join("requests");
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            Launcher {
+                program: (*python).into(),
+                args: vec![path.into()],
+            }
+        };
+        let left = || std::fs::read_dir(&requests).unwrap().count();
+        let cfg = kb_test_config(dir);
+        let request = json!({ "question": QUESTION });
+        let never = AtomicBool::new(false);
+
+        let echo = script(
+            "echo.py",
+            "import json, os, sys\n\
+             doc = json.load(open(sys.argv[-1], encoding='utf-8'))\n\
+             data = {'doc': doc, 'argv': sys.argv[1:], 'token': 'HF_TOKEN' in os.environ}\n\
+             print(json.dumps({'event': 'kb', 'kind': 'status', 'data': data}), flush=True)\n",
+        );
+        let mut seen = None;
+        let done = run_kb(
+            Some(&echo),
+            &cfg,
+            KbOp::Ask,
+            &request,
+            &requests,
+            &never,
+            |ev| {
+                if let WorkerEvent::Kb { data, .. } = ev {
+                    seen = Some(data.clone());
+                }
+            },
+        )
+        .unwrap();
+        let seen = seen.expect("the event of the script");
+        assert!(done);
+        assert_eq!(
+            seen["doc"],
+            json!({ "version": 1, "op": "ask", "question": QUESTION })
+        );
+        assert!(!seen["argv"].to_string().contains("zanzibar"));
+        assert_eq!(seen["token"], json!(false));
+        assert_eq!(left(), 0);
+
+        // A crash that quotes a file does not reach the caller.
+        let crash = script(
+            "crash.py",
+            "import sys\nprint('SECRET FILE TEXT', file=sys.stderr)\nsys.exit(1)\n",
+        );
+        let coded = script(
+            "coded.py",
+            "import json, sys\n\
+             print(json.dumps({'event': 'error', 'step': 'kb', 'message': 'model_missing'}), flush=True)\n\
+             sys.exit(1)\n",
+        );
+        for (launcher, expected) in [(crash, "internal"), (coded, "model_missing")] {
+            let error = run_kb(
+                Some(&launcher),
+                &cfg,
+                KbOp::Ask,
+                &request,
+                &requests,
+                &never,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(error.message, expected);
+            assert_eq!(left(), 0);
+        }
+
+        let slow = script(
+            "slow.py",
+            "import json, time\n\
+             print(json.dumps({'event': 'progress', 'step': 'kb', 'fraction': 0.5}), flush=True)\n\
+             time.sleep(30)\n",
+        );
+        let cancel = AtomicBool::new(false);
+        let done = run_kb(
+            Some(&slow),
+            &cfg,
+            KbOp::Scan,
+            &request,
+            &requests,
+            &cancel,
+            |_| cancel.store(true, Ordering::SeqCst),
+        )
+        .unwrap();
+        assert!(!done);
+        assert_eq!(left(), 0);
+    }
 
     fn sleeper() -> std::process::Child {
         #[cfg(windows)]

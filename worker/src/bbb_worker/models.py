@@ -42,6 +42,21 @@ WHISPER_FILES = (
     "vocabulary.json",
 )
 
+# The files of the search model of the project knowledge base: the int8 ONNX export that runs
+# on the CPU, its tokenizer and its pooling settings. An explicit list, so that the other
+# exports of the repository are never fetched.
+SEARCH_FILES = (
+    "1_Pooling/config.json",
+    "config.json",
+    "config_sentence_transformers.json",
+    "modules.json",
+    "onnx/model_quint8_avx2.onnx",
+    "sentence_bert_config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+
 MODELS: dict[str, ModelSpec] = {
     "whisper-turbo": ModelSpec(
         "whisper-turbo",
@@ -64,6 +79,16 @@ MODELS: dict[str, ModelSpec] = {
         "Qwen/Qwen3-VL-8B-Instruct-GGUF",
         "f982a07559d4a2f6c8744d840bf6fccab30eea96",
         ("Qwen3VL-8B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-8B-Instruct-F16.gguf"),
+        False,
+        "Apache-2.0",
+    ),
+    # Optional: only the knowledge base uses it. No processing step needs it (see
+    # `STEP_MODELS`) and the setup never asks for it.
+    "search": ModelSpec(
+        "search",
+        "ibm-granite/granite-embedding-311m-multilingual-r2",
+        "44399559930365213510b1ee2eb15ded83374f0e",
+        SEARCH_FILES,
         False,
         "Apache-2.0",
     ),
