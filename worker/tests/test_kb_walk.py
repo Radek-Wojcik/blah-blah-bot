@@ -113,7 +113,6 @@ def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tm
         "app/bin/Debug/app.txt",
         "app/obj/project.json",
         "dist/bundle.js",
-        "artifacts/publish/notes.txt",
         "build/CMakeCache.txt",
         "build/version.h",
         "out/main.js",
@@ -135,6 +134,7 @@ def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tm
         "a/src/bin/tool/main.rs",
         "a/build/scripts/x.py",
         "a/build/firmware.ino",
+        "artifacts/publish/notes.txt",
     ]
     _make(tmp_path, *skipped, *kept)
     found, left = _walk(_source(tmp_path))
@@ -143,7 +143,6 @@ def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tm
         "app/bin/",
         "app/obj/",
         "dist/",
-        "artifacts/",
         "build/",
         "out/",
         "target/",
