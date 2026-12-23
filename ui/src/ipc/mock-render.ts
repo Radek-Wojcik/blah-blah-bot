@@ -315,6 +315,8 @@ export function renderReport(
   body: string,
   lang: Lang,
   variant: RenderVariant,
+  /** The people detected in the meeting; `{participants}` lists `people` without them. */
+  headerPeople: string[] = [],
 ): string {
   const { tokens, issues } = tokenize(body.replace(/\r\n/g, "\n"));
   if (issues.length > 0) throw new Error(issues[0].message);
@@ -353,7 +355,7 @@ export function renderReport(
       case "date":
         return draft.date;
       case "participants":
-        return people.map((p) => p.name).join(", ");
+        return (headerPeople.length > 0 ? headerPeople : people.map((p) => p.name)).join(", ");
       case "summary":
         return draft.summary.trim();
       case "summary_section": {

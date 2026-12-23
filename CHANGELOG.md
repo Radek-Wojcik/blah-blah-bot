@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- The report header (`{participants}`) lists the people detected in the meeting instead of the project's participants: named or numbered voices with speech that was not excluded, and the owner profile for the microphone. It falls back to the project's participants when nobody is detected.
+
+### Fixed
+
+- **Download note (.md)** uses the project's report template, the meeting title and the current speaker names.
+- Renaming a participant updates the local Markdown export, and deleting one refreshes open reports.
+
 ## [1.0.0] - 2026-12-23
 
 First stable release. It brings the projects workspace, the guided first-run setup, the Windows installer, Notion and Discord bot publishing, published-meeting updates, and the fixes and improvements from stabilization.

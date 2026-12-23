@@ -31,7 +31,7 @@ use serde_json::Value;
 use store::{OpState, OutboxKind, OutboxOp, OutboxTarget, Store};
 
 use crate::cycles::{self, Located};
-use crate::draft_commands::{draft_error, ensure_draft_idle};
+use crate::draft_commands::{draft_error, ensure_draft_idle, ReportPeople};
 use crate::ipc::{IpcError, IpcResult};
 use crate::publish_secrets::{github_identity, scrub};
 use crate::secrets::{self, SecretStore};
@@ -551,6 +551,8 @@ struct Loaded {
     located: Located,
     ctx: RepoContext,
     view: Option<TranscriptView>,
+    /// The voice profiles and the meeting's voices the report names people from.
+    people: ReportPeople,
     screenshots: Vec<store::Screenshot>,
     new_draft_pending: bool,
 }
@@ -825,11 +827,14 @@ impl Publishing {
             located,
             ctx,
             view,
+            people: ReportPeople {
+                profiles: participants,
+                voices,
+            },
         })
     }
 
     fn material(&self, loaded: &Loaded) -> IpcResult<Material> {
-        let store_people = self.with_store(|s| s.list_participants())?;
         let report_md =
             if let Some(custom) = crate::draft_commands::load_report_override(&loaded.dir)? {
                 // The same rule as a generated report: nobody is pinged by a pasted mention.
@@ -837,7 +842,8 @@ impl Publishing {
             } else {
                 crate::draft_commands::render(
                     Some(&loaded.located),
-                    &store_people,
+                    &loaded.people,
+                    loaded.view.as_ref(),
                     &loaded.draft,
                     Variant::Markdown,
                 )?

@@ -456,6 +456,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     (id) => publishHooks.isPublished(id),
     (id) => publishHooks.isSending(id),
     (id) => publishHooks.reservedItemIds(id),
+    (id) => detectedPeople(id),
   );
   const publishing = createMockPublishing({
     cycles,
@@ -589,6 +590,33 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     }
     return null;
   };
+  /**
+   * The report header of the backend (`meeting_people`), from the voices of the meeting: the
+   * demo voices are not linked to the speakers of the demo transcript.
+   */
+  function detectedPeople(id: string) {
+    const transcript = transcripts.get(id);
+    const microphone = new Set(
+      (transcript?.speakers ?? []).filter((s) => s.kind === "user").map((s) => s.id),
+    );
+    const recorded = (transcript?.segments ?? []).some(
+      (s) => !s.excluded && microphone.has(s.speaker),
+    );
+    const owner = recorded ? participantDisplayName(ownerProfileId) : null;
+    const names = voicesOf(id).flatMap((v, i) =>
+      v.mergedInto
+        ? []
+        : [participantDisplayName(v.assignedParticipantId) ?? `Speaker ${i + 1}`],
+    );
+    return {
+      headerPeople: [...new Set(owner ? [owner, ...names] : names)],
+      recorderUnnamed: recorded && owner === null,
+    };
+  }
+  /** Tells an open report that the people of the meeting changed. */
+  function peopleChanged(...meetingIds: string[]) {
+    for (const id of meetingIds) if (drafts.has(id)) drafts.touch(id);
+  }
   /** Like the backend: a meeting whose voices are all decided loses its sample clips. */
   function voicesData(id: string): VoicesData {
     const list = voicesOf(id);
@@ -626,6 +654,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
     }
     v.assignedParticipantId = participantId;
     v.confirmed = true;
+    peopleChanged(id);
     return voicesData(id);
   }
   /** Jobs advanced by the timer, in order. The seeded demo jobs stay frozen. */
@@ -1546,6 +1575,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         }
       }
       v.mergedInto = into;
+      peopleChanged(id);
       return voicesData(id);
     },
     confirmMatches: async (id) => {
@@ -1598,6 +1628,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           participants.sort((a, b) => a.name.localeCompare(b.name));
         }
         emitCycles();
+        peopleChanged(...voices.keys());
         return;
       }
       const p = participants.find((x) => x.id === participantId);
@@ -1606,6 +1637,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         fail("duplicate", "a participant with this name already exists");
       p.name = n;
       participants.sort((a, b) => a.name.localeCompare(b.name));
+      peopleChanged(...voices.keys());
     },
     deleteParticipant: async (participantId) => {
       const inCycle = splitKey(participantId);
@@ -1623,6 +1655,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           if (v.assignedParticipantId === participantId) v.assignedParticipantId = null;
           if (v.suggestedParticipantId === participantId) v.suggestedParticipantId = null;
         }
+      peopleChanged(...voices.keys());
     },
     setVoiceSamplesPerPerson: async (value: number) => {
       if (!Number.isInteger(value) || value < 3 || value > 5) {
@@ -2563,6 +2596,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         removed.add(unlinkCycleId);
         removedProjects.set(prev, removed);
       }
+      peopleChanged(id);
       return voicesData(id);
     },
     ...bridge.methods,

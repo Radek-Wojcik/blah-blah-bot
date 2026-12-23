@@ -76,6 +76,8 @@ function makeView(item: DraftItem, extra: Partial<DraftView> = {}): DraftView {
     reportMarkdown: "# Report",
     hasNewDraft: false,
     participants: [{ id: "alex", name: "Alex" }],
+    headerPeople: [],
+    recorderUnnamed: false,
     transcriptPresent: false,
     reportWarning: null,
     reportEdited: false,
@@ -524,6 +526,8 @@ describe("DraftEditor reordering & section limits", () => {
       reportMarkdown: "# Report",
       hasNewDraft: false,
       participants: [{ id: "alex", name: "Alex" }],
+      headerPeople: [],
+      recorderUnnamed: false,
       transcriptPresent: false,
       reportWarning: null,
       reportEdited: false,
@@ -1672,5 +1676,28 @@ describe("DraftEditor browse all items over the rendered report", () => {
     }
 
     expect(errors.mock.calls.filter((c) => String(c[0]).includes("same key"))).toEqual([]);
+  });
+});
+
+describe("DraftEditor report header", () => {
+  it("hints at the missing owner and lists the detected people beside a hand-edited report", async () => {
+    const backend = createMockBackend();
+    vi.spyOn(backend, "getDraft").mockResolvedValue(
+      makeView(makeTask(), {
+        headerPeople: ["Kasia Demo", "Speaker 2"],
+        recorderUnnamed: true,
+        reportEdited: true,
+      }),
+    );
+
+    mountEditor(backend);
+    await flush();
+    clickButton("Rendered report");
+    await flush();
+
+    expect(host.textContent).toContain("You are not listed in the report header");
+    expect(host.querySelector(".report-edited-note")?.textContent).toContain(
+      "People detected in this meeting now: Kasia Demo, Speaker 2.",
+    );
   });
 });

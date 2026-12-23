@@ -60,6 +60,11 @@ export function createMockDrafts(
   isSending: (meetingId: string) => boolean = () => false,
   /** Item ids present in published snapshots of the meeting (never reused). */
   reservedItemIds: (meetingId: string) => ReadonlySet<string> = () => new Set(),
+  /** Who was detected in the meeting (`queue::voices::meeting_people`). */
+  detected: (meetingId: string) => Pick<DraftView, "headerPeople" | "recorderUnnamed"> = () => ({
+    headerPeople: [],
+    recorderUnnamed: false,
+  }),
 ): MockDrafts {
   const drafts = new Map<string, Held>();
   const listeners = new Set<{ cb: (id: string) => void }>();
@@ -81,17 +86,20 @@ export function createMockDrafts(
     const people = cycles.cycle(d.cycle)?.participants ?? [];
     const name = templateName(d);
     const template = cycles.template(d.cycle, name);
+    const { headerPeople } = detected(d.meetingId);
+    const run = (body: string) =>
+      renderReport(d, people, body, d.language, variant, headerPeople);
     let warning: string | null = null;
     if (template) {
       try {
-        return { text: renderReport(d, people, template.body, d.language, variant), warning };
+        return { text: run(template.body), warning };
       } catch (e) {
         warning = `template ${name} cannot be used: ${(e as Error).message}`;
       }
     } else {
       warning = `template ${name} cannot be read: it does not exist`;
     }
-    return { text: renderReport(d, people, DEFAULT_TEMPLATE_TEXT, d.language, variant), warning };
+    return { text: run(DEFAULT_TEMPLATE_TEXT), warning };
   }
 
   /** Like `ensure_draft_unlocked`: status decisions and new-draft actions stay locked once published. */
@@ -126,6 +134,7 @@ export function createMockDrafts(
         id: p.id,
         name: p.name,
       })),
+      ...detected(id),
       transcriptPresent: hasTranscript(id),
       reportWarning: warning,
       reportEdited: h.reportOverride != null,

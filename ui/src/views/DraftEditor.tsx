@@ -2444,10 +2444,18 @@ function ReportPane({
           </button>
         </div>
       </div>
+      {reportKind === "classic" && view.recorderUnnamed && (
+        <p className="section-hint recorder-unnamed-hint">
+          You are not listed in the report header. To be listed, mark your voice profile as "This is
+          me (owner)" in Settings, under Voice Profiles.
+        </p>
+      )}
       {reportKind === "classic" && view.reportEdited && (
         <p className="section-hint report-edited-note">
           You edited this report by hand, so it no longer updates automatically when you change
           items or sections. Use "Reset to generated report" to go back to the automatic version.{" "}
+          {view.headerPeople.length > 0 &&
+            `People detected in this meeting now: ${view.headerPeople.join(", ")}. `}
           {confirmingReset ? (
             <>
               Discard your edits?{" "}

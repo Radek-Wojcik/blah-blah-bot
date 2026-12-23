@@ -1639,6 +1639,15 @@ pub fn rename_participant(
         })?;
     }
     for bundle in &bundles {
+        // The report header names people, so the local export follows a rename.
+        if let Err(e) = crate::local_export::auto_export_if_enabled(&state, &bundle.snap.meeting_id)
+        {
+            tracing::warn!(
+                meeting = %bundle.snap.meeting_id,
+                error = %e,
+                "automatic local markdown export after participant rename failed"
+            );
+        }
         let _ = app.emit(crate::draft_commands::EVENT_DRAFT, &bundle.snap.meeting_id);
     }
     let _ = app.emit(crate::commands::EVENT_MEETINGS, ());
@@ -1648,10 +1657,38 @@ pub fn rename_participant(
 /// Delete a participant together with the voice profile (and remove them from `cycle.yaml`
 /// for a cycle participant). Voices named after them become unnamed.
 #[tauri::command]
-pub fn delete_participant(state: State<'_, AppState>, participant_id: String) -> IpcResult<()> {
+pub fn delete_participant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    participant_id: String,
+) -> IpcResult<()> {
     let repos = state.cycle_repos();
     let root = state.recordings_root()?;
-    state.with_store_ipc(|s| delete_participant_in(&repos, s, &root, &participant_id))
+    let meetings = state.with_store_ipc(|s| {
+        // Read first: the voices are unnamed once the participant is gone.
+        let meetings = meetings_of_participant(s, &participant_id)?;
+        delete_participant_in(&repos, s, &root, &participant_id)?;
+        Ok(meetings)
+    })?;
+    for meeting_id in meetings {
+        let _ = app.emit(crate::draft_commands::EVENT_DRAFT, &meeting_id);
+    }
+    Ok(())
+}
+
+/// The meetings with a voice named after the participant.
+fn meetings_of_participant(store: &Store, participant_id: &str) -> IpcResult<Vec<String>> {
+    let mut meetings = Vec::new();
+    for m in store.list_summaries()? {
+        let named = store
+            .list_meeting_voices(&m.meeting.id)?
+            .iter()
+            .any(|v| v.assigned_participant.as_deref() == Some(participant_id));
+        if named {
+            meetings.push(m.meeting.id);
+        }
+    }
+    Ok(meetings)
 }
 
 /// Delete every voice profile, stored voice embedding and sample clip.
@@ -3311,6 +3348,35 @@ mod tests {
         let after = voices_data_in_at(lab.repos(), &lab.store, "m1", 0.90, None).unwrap();
         assert!(after.all_confirmed);
         assert!(after.voices[0].confirmed);
+    }
+
+    #[test]
+    fn meetings_of_a_participant_are_found_before_the_participant_is_deleted() {
+        let store = Store::open_in_memory().unwrap();
+        for id in ["m-named", "m-other"] {
+            store
+                .create_meeting(&Meeting {
+                    id: id.into(),
+                    title: id.into(),
+                    started_unix_ms: 1,
+                    duration_ms: None,
+                    state: MeetingState::Stopped,
+                    dir: id.into(),
+                })
+                .unwrap();
+        }
+        store.create_participant("p-ola", "Ola", 1).unwrap();
+        let mut named = voice("sys:SPEAKER_00");
+        named.assigned_participant = Some("p-ola".into());
+        store.put_meeting_voices("m-named", &[named]).unwrap();
+        store
+            .put_meeting_voices("m-other", &[voice("sys:SPEAKER_00")])
+            .unwrap();
+
+        assert_eq!(
+            meetings_of_participant(&store, "p-ola").unwrap(),
+            ["m-named"]
+        );
     }
 
     #[test]

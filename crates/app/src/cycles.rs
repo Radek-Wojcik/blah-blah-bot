@@ -5063,7 +5063,8 @@ targets:
         let located = locate(lab.repos(), "NOMAD").unwrap().unwrap();
         let (report, _) = crate::draft_commands::render(
             Some(&located),
-            &[],
+            &Default::default(),
+            None,
             &draft,
             cycle_store::Variant::Markdown,
         )

@@ -1688,6 +1688,61 @@ pub fn apply_names(
     }
 }
 
+/// The people of a meeting for the `{participants}` header of its report: everyone with at least
+/// one non-excluded segment, in order of first appearance. A detected voice is listed by the
+/// assigned name, otherwise by its transcript label; the microphone (`user`) by the name of the
+/// owner profile, and not at all without one. Without a readable transcript only the named voices
+/// are listed. Empty when nothing was found: the report then keeps the project's participants.
+pub fn meeting_people(
+    view: Option<&TranscriptView>,
+    voices: &[VoiceRow],
+    participants: &[ParticipantInfo],
+) -> Vec<String> {
+    let names = speaker_names(voices, participants);
+    let Some(view) = view else {
+        return cycle_store::dedupe_participant_names(
+            voices
+                .iter()
+                .filter_map(|v| names.get(&v.voice_id).cloned())
+                .collect(),
+        );
+    };
+    let mut view = view.clone();
+    apply_names(&mut view, voices, &names);
+    let owner = participants.iter().find(|p| p.is_owner);
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for segment in view.segments.iter().filter(|s| !s.excluded) {
+        if !seen.insert(segment.speaker.as_str()) {
+            continue;
+        }
+        let Some(speaker) = view.speakers.iter().find(|s| s.id == segment.speaker) else {
+            continue;
+        };
+        match speaker.kind.as_str() {
+            "voice" => out.push(speaker.label.clone()),
+            "user" => out.extend(owner.map(|p| p.name.clone())),
+            _ => {}
+        }
+    }
+    cycle_store::dedupe_participant_names(out)
+}
+
+/// The microphone recorded speech that is published, but no voice profile is marked as the
+/// owner's, so the person recording is missing from the report header.
+pub fn recorder_unnamed(view: Option<&TranscriptView>, participants: &[ParticipantInfo]) -> bool {
+    if participants.iter().any(|p| p.is_owner) {
+        return false;
+    }
+    view.is_some_and(|view| {
+        view.segments.iter().filter(|s| !s.excluded).any(|segment| {
+            view.speakers
+                .iter()
+                .any(|s| s.id == segment.speaker && s.kind == "user")
+        })
+    })
+}
+
 /// Effective display name for each detected voice of a meeting (following `merged_into`
 /// chains, falling back to the transcript's `"Speaker N"` label when available, and finally
 /// to the voice's raw `label`).
@@ -2578,6 +2633,160 @@ mod tests {
         assert_eq!(view.speakers[0].label, "Ola");
         assert_eq!(view.speakers[1].label, "Speaker 3");
         assert_eq!(view.speakers[2].label, "Speaker 3");
+    }
+
+    fn person(id: &str, name: &str, is_owner: bool) -> ParticipantInfo {
+        ParticipantInfo {
+            id: id.into(),
+            name: name.into(),
+            sample_count: 0,
+            speech_ms: 0,
+            cycle_id: None,
+            cycle_participant_id: None,
+            projects: Vec::new(),
+            sample_clip_file: None,
+            is_owner,
+        }
+    }
+
+    /// A transcript with the speakers `(id, label, kind)` and one segment per entry of `spoken`.
+    fn transcript(
+        speakers: &[(&str, &str, &str)],
+        spoken: &[(&str, bool)],
+    ) -> crate::transcript::TranscriptView {
+        use crate::transcript::{Speaker, TranscriptView, ViewSegment};
+        TranscriptView {
+            meeting_id: "m".into(),
+            language: "en".into(),
+            speakers: speakers
+                .iter()
+                .map(|(id, label, kind)| Speaker {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                    kind: (*kind).into(),
+                    track: id.split_once(':').map(|(t, _)| t.to_string()),
+                })
+                .collect(),
+            segments: spoken
+                .iter()
+                .enumerate()
+                .map(|(i, (speaker, excluded))| ViewSegment {
+                    id: i as u32,
+                    track: "t".into(),
+                    speaker: (*speaker).into(),
+                    start_ms: i as u64 * 1_000,
+                    end_ms: i as u64 * 1_000 + 900,
+                    text: "text".into(),
+                    original_text: None,
+                    excluded: *excluded,
+                })
+                .collect(),
+            continuations: Vec::new(),
+        }
+    }
+
+    fn named(id: &str, participant: &str) -> VoiceRow {
+        let mut v = voice(id, vec![1.0], 9_000);
+        v.assigned_participant = Some(participant.into());
+        v
+    }
+
+    #[test]
+    fn the_header_lists_who_spoke_in_order_of_first_appearance() {
+        let view = transcript(
+            &[
+                ("t:A", "Speaker 1", "voice"),
+                ("t:B", "Speaker 2", "voice"),
+                ("t:C", "Speaker 3", "voice"),
+            ],
+            &[
+                ("t:B", false),
+                ("t:C", true),
+                ("t:A", false),
+                ("t:B", false),
+            ],
+        );
+        // Unnamed voices keep their label; a fully excluded speaker is left out.
+        let unnamed = [voice("t:A", vec![1.0], 9_000)];
+        assert_eq!(
+            meeting_people(Some(&view), &unnamed, &[]),
+            ["Speaker 2", "Speaker 1"]
+        );
+        // A suggested match that nobody accepted stays unnamed.
+        let mut suggested = voice("t:A", vec![1.0], 9_000);
+        suggested.matched_participant = Some("ola".into());
+        suggested.decision = VoiceDecision::Suggested;
+        let ola = [person("ola", "Ola", false), person("x", "Silent", false)];
+        assert_eq!(
+            meeting_people(Some(&view), &[suggested, named("t:B", "ola")], &ola),
+            ["Ola", "Speaker 1"]
+        );
+    }
+
+    #[test]
+    fn merged_voices_and_one_person_on_two_tracks_are_listed_once() {
+        let view = transcript(
+            &[
+                ("t:A", "Speaker 1", "voice"),
+                ("t:B", "Speaker 2", "voice"),
+                ("u:A", "Speaker 3", "voice"),
+            ],
+            &[("t:A", false), ("t:B", false), ("u:A", false)],
+        );
+        let mut merged = voice("t:B", vec![1.0], 9_000);
+        merged.merged_into = Some("t:A".into());
+        let voices = [named("t:A", "ola"), merged, named("u:A", "ola")];
+        assert_eq!(
+            meeting_people(Some(&view), &voices, &[person("ola", "Ola", false)]),
+            ["Ola"]
+        );
+    }
+
+    #[test]
+    fn the_microphone_is_the_owner_and_unknown_or_source_speakers_are_skipped() {
+        let view = transcript(
+            &[
+                ("user", "You", "user"),
+                ("t:A", "Speaker 1", "voice"),
+                ("unknown", "Unknown", "unknown"),
+                ("app", "Discord", "source"),
+            ],
+            &[
+                ("user", false),
+                ("unknown", false),
+                ("app", false),
+                ("t:A", false),
+            ],
+        );
+        let nobody = [person("me", "Radek", false)];
+        assert_eq!(meeting_people(Some(&view), &[], &nobody), ["Speaker 1"]);
+        assert!(recorder_unnamed(Some(&view), &nobody));
+        let owner = [person("me", "Radek", true)];
+        assert_eq!(
+            meeting_people(Some(&view), &[], &owner),
+            ["Radek", "Speaker 1"]
+        );
+        assert!(!recorder_unnamed(Some(&view), &owner));
+        // A microphone that only holds excluded speech needs no name.
+        let excluded = transcript(&[("user", "You", "user")], &[("user", true)]);
+        assert!(!recorder_unnamed(Some(&excluded), &nobody));
+        assert!(meeting_people(Some(&excluded), &[], &owner).is_empty());
+    }
+
+    #[test]
+    fn the_header_falls_back_when_the_transcript_names_nobody() {
+        // No readable transcript: the named voices.
+        let voices = [named("t:A", "ola"), voice("t:B", vec![1.0], 9_000)];
+        let people = [person("ola", "Ola", false), person("me", "Radek", true)];
+        assert_eq!(meeting_people(None, &voices, &people), ["Ola"]);
+        assert!(meeting_people(None, &[], &people).is_empty());
+        assert!(!recorder_unnamed(None, &[]));
+        // No diarization, or only an unmarked microphone: nothing to list.
+        let view = transcript(
+            &[("user", "You", "user"), ("app", "Discord", "source")],
+            &[("user", false), ("app", false)],
+        );
+        assert!(meeting_people(Some(&view), &[], &[]).is_empty());
     }
 
     #[test]
