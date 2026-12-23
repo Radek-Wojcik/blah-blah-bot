@@ -22,6 +22,8 @@ use crate::topics::{Topic, TopicStatus};
 pub const DEFAULT_MAX_PREVIOUS_ITEMS: usize = 80;
 /// Default cap on the corrections of earlier meetings put into the context.
 pub const DEFAULT_MAX_CORRECTIONS: usize = 30;
+/// Longest task description of an earlier item, in characters.
+const MAX_PREVIOUS_DETAILS_CHARS: usize = 300;
 /// The report the user edited by hand, next to `meeting.json` of an earlier meeting.
 pub const REPORT_EDITED_FILE: &str = "report.edited.md";
 /// The report as it was generated when the user first edited it: the base for the diff.
@@ -604,6 +606,9 @@ fn collect_previous_items(
             if let Some(name) = &item.assignee_name {
                 value["assignee_name"] = json!(name);
             }
+            if let Some(details) = item.details.as_deref().filter(|d| !d.trim().is_empty()) {
+                value["details"] = json!(clip(details, MAX_PREVIOUS_DETAILS_CHARS));
+            }
             if let Some(l) = link {
                 value["issue"] = json!(format!("#{}", l.number));
             }
@@ -649,6 +654,16 @@ fn single_line(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// [`single_line`] of at most `limit` characters.
+fn clip(text: &str, limit: usize) -> String {
+    let line = single_line(text);
+    if line.chars().count() <= limit {
+        return line;
+    }
+    let head: String = line.chars().take(limit - 1).collect();
+    format!("{}…", head.trim_end())
 }
 
 /// A line without Markdown emphasis marks, normalised for comparing it with item text.
@@ -1135,6 +1150,32 @@ mod tests {
         let items = ctx.value["previous_items"].as_array().unwrap();
         assert_eq!(items[0]["assignee_name"], "Marta Outside");
         assert!(items[1].get("assignee_name").is_none());
+    }
+
+    #[test]
+    fn previous_items_carry_a_clipped_description() {
+        let dir = test_tmp::TestDir::new("context");
+        let mut described = item("a", ItemType::Task, "send the invoice");
+        described.details = Some(format!("First line.\n{}", "x".repeat(400)));
+        let plain = item("b", ItemType::Task, "plain task");
+        write_meeting(
+            dir.path(),
+            "2026-11-13",
+            "m1",
+            "2026-11-13",
+            vec![described, plain],
+        );
+        let c = cycle();
+        let dirs = vec![dir.path().to_path_buf()];
+        let mut req = ContextRequest::new(&c, "2026-11-20");
+        req.previous_dirs = &dirs;
+        let ctx = build_context(&req).unwrap();
+        assert!(schema::validate(Schema::Context, &ctx.value).is_empty());
+        let items = ctx.value["previous_items"].as_array().unwrap();
+        let details = items[0]["details"].as_str().unwrap();
+        assert!(details.starts_with("First line. x"));
+        assert_eq!(details.chars().count(), 300);
+        assert!(items[1].get("details").is_none());
     }
 
     #[test]

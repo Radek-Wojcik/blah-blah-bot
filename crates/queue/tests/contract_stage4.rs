@@ -16,6 +16,12 @@ const EXTRACTION_STATUS: &str =
     include_str!("../../../worker/tests/fixtures/extraction.status.valid.json");
 const MEETING_PROPOSALS: &str =
     include_str!("../../../worker/tests/fixtures/meeting.proposals.valid.json");
+const MEETING_DETAILS: &str =
+    include_str!("../../../worker/tests/fixtures/meeting.details.valid.json");
+const EXTRACTION_DETAILS: &str =
+    include_str!("../../../worker/tests/fixtures/extraction.details.valid.json");
+const CONTEXT_DETAILS: &str =
+    include_str!("../../../worker/tests/fixtures/cycle-context.details.valid.json");
 const CONTEXT_ISSUE: &str =
     include_str!("../../../worker/tests/fixtures/cycle-context.issue.valid.json");
 const CONTEXT_CORRECTIONS: &str =
@@ -212,6 +218,19 @@ fn a_draft_without_proposals_is_written_with_exactly_the_old_bytes() {
         serde_json::to_string_pretty(&draft.to_value()).unwrap(),
         serde_json::to_string_pretty(&without_null_warning_times(json_of(MEETING_VALID))).unwrap()
     );
+}
+
+#[test]
+fn descriptions_and_confidence_round_trip_without_loss() {
+    assert!(validator(SCHEMA_EXTRACTION).is_valid(&json_of(EXTRACTION_DETAILS)));
+    assert!(schema::validate(Schema::Context, &json_of(CONTEXT_DETAILS)).is_empty());
+    let original = json_of(MEETING_DETAILS);
+    assert!(schema::validate(Schema::Meeting, &original).is_empty());
+    let draft = Draft::from_json_str(MEETING_DETAILS).unwrap();
+    assert!(draft.items[0].details.is_some());
+    assert_eq!(draft.status_proposals[0].confidence, Some(94));
+    assert!(draft.status_proposals[0].auto_approved);
+    assert_eq!(draft.to_value(), without_null_warning_times(original));
 }
 
 #[test]

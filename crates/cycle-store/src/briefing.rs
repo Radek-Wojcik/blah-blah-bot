@@ -354,7 +354,12 @@ pub fn draft_topics(
         for p in draft
             .status_proposals
             .iter()
-            .filter(|p| p.decision == Decision::Approved && p.status == ProposedStatus::Done)
+            // An automatic approval closes nothing before the user publishes it.
+            .filter(|p| {
+                p.decision == Decision::Approved
+                    && !p.auto_approved
+                    && p.status == ProposedStatus::Done
+            })
         {
             if let Some(t) = topics
                 .iter_mut()
@@ -745,6 +750,8 @@ mod tests {
             comment: None,
             source: None,
             decision: Decision::Proposed,
+            confidence: None,
+            auto_approved: false,
             edited: false,
         });
         assert_eq!(covered_topic_ids(&topics, &d), ["t-1", "t-3"]);
@@ -1161,6 +1168,22 @@ mod tests {
         );
         assert_eq!(topics[1].closed_in.as_deref(), Some("2026-11-13"));
         assert_eq!(topics[0].opened_in, "2026-11-13");
+    }
+
+    #[test]
+    fn an_automatic_approval_does_not_close_a_draft_topic() {
+        let first = local_draft(
+            "m-1",
+            "2026-11-06",
+            vec![item("i1", ItemType::Topic, "Wheel size")],
+        );
+        let mut closing = local_draft("m-2", "2026-11-13", vec![]);
+        let mut p = crate::draft::fixtures::proposal("s1", "m-1-i1", ProposedStatus::Done);
+        p.decision = Decision::Approved;
+        p.auto_approved = true;
+        closing.status_proposals = vec![p];
+        let topics = draft_topics(&[first, closing], &HashSet::new(), &[]);
+        assert_eq!(topics[0].status, TopicStatus::Open);
     }
 
     #[test]

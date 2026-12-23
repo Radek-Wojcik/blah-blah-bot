@@ -4904,6 +4904,7 @@ targets:
                 id: "i001".into(),
                 item_type: cycle_store::ItemType::Note,
                 text: format!("Note from {id}"),
+                details: None,
                 assignee: None,
                 assignees: vec![],
                 assign_everyone: false,

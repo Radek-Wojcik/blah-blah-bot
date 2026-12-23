@@ -11,7 +11,9 @@ A failed summary or section call never fails the step; it falls back and says so
 
 The status changes the model proposed for open issues and topics become `status_proposals`:
 only targets that exist in the context are kept, one proposal per target (see
-`build_status_proposals`), always with the decision `proposed`. Nothing here ever approves one.
+`build_status_proposals`). One is pre-approved (`auto_approved`) only when the model is at
+least `AUTO_APPROVE_MIN` sure and its quote was found in the transcript; all others are
+`proposed`. A pre-approval sends nothing: the user still has to publish.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from ..windows import format_clock, named_people
 from . import extract, read_json
 
 STEP = "reduce"
+AUTO_APPROVE_MIN = 90
 SUMMARY_TOKENS = 1024
 SECTIONS_TOKENS = 4096
 FIRST_SENTENCE = re.compile(r"^.*?[.!?](?=\s|$)", re.DOTALL)
@@ -406,7 +409,9 @@ def build_status_proposals(
     A change whose target is not an open issue, a linked issue or an open topic of the
     context is dropped, so the model cannot invent targets. Several changes of one target
     become one: the latest in the meeting wins, but a change with a verified quote beats one
-    without. The proposals are ordered by time, numbered `s1`, `s2`, ... and never approved.
+    without. The proposals are ordered by time and numbered `s1`, `s2`, .... A proposal with a
+    confidence of at least `AUTO_APPROVE_MIN` and a verified quote is approved in advance and
+    marked `auto_approved`; every other one, also without a confidence, is `proposed`.
     A window result written before status changes existed has none."""
     targets = status_targets(context)
     best: dict[str, dict[str, Any]] = {}
@@ -428,6 +433,8 @@ def build_status_proposals(
     for n, entry in enumerate(chosen, 1):
         change = entry["change"]
         source = dict(change["source"])
+        confidence = change.get("confidence")
+        auto = confidence is not None and confidence >= AUTO_APPROVE_MIN and source["verified"]
         proposals.append(
             {
                 "id": f"s{n}",
@@ -436,10 +443,14 @@ def build_status_proposals(
                 "reason": change["reason"],
                 "comment": None,
                 "source": source,
-                "decision": "proposed",
+                "decision": "approved" if auto else "proposed",
                 "edited": False,
             }
         )
+        if confidence is not None:
+            proposals[-1]["confidence"] = confidence
+        if auto:
+            proposals[-1]["auto_approved"] = True
         if not source["verified"]:
             warnings.append(
                 {
@@ -837,6 +848,8 @@ def draft_item(raw: dict[str, Any]) -> dict[str, Any]:
         "source": dict(raw["source"]),
         "edited": False,
     }
+    if raw["type"] == "task" and raw.get("details"):
+        item["details"] = raw["details"]
     if raw.get("assignees") and len(raw["assignees"]) > 1:
         item["assignees"] = list(raw["assignees"])
     if raw.get("assign_everyone"):
