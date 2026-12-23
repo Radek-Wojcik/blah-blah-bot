@@ -4,6 +4,7 @@
 //! The token is a parameter of [`fetch_open_issues`]; nothing here reads it from disk or
 //! the environment.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -11,9 +12,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::briefing::TaskItem;
 use crate::error::{CycleError, Result};
 use crate::fsutil::write_atomic;
-use crate::time::{format_utc_date, now_unix_ms};
+use crate::time::{format_utc_date, is_iso_date, now_unix_ms};
 
 /// Pages of 100 issues fetched at most (500 most recently updated issues in the repository).
 pub const MAX_PAGES: u32 = 5;
@@ -60,9 +62,24 @@ pub struct IssueCache {
     /// The issues created from meeting items, found by their marker, open or closed.
     #[serde(default)]
     pub links: Vec<IssueLink>,
+    /// The `Due:` line of the issues made from meeting items, by number, open or closed.
+    /// Publishing keeps it current also when it no longer overwrites a `meeting.json` that
+    /// was edited by hand.
+    #[serde(default)]
+    pub dues: BTreeMap<u64, String>,
 }
 
 impl IssueCache {
+    /// Gives every task that is (or was made into) an issue the due date of that issue: it
+    /// wins over the date of the `meeting.json`. An issue without one leaves the task as it is.
+    pub fn apply_dues(&self, tasks: &mut [TaskItem]) {
+        for task in tasks {
+            if let Some(due) = task.issue.and_then(|n| self.dues.get(&n)) {
+                task.due = Some(due.clone());
+            }
+        }
+    }
+
     /// Whether `closed` is trustworthy: it was read from GitHub (or holds numbers, which only
     /// such a read produces).
     pub fn closed_is_known(&self) -> bool {
@@ -230,6 +247,18 @@ pub struct IssueRecord {
     pub open: bool,
     /// The marker of the body, when the issue was made from a meeting item.
     pub marker: Option<ItemMarker>,
+    /// The date of the `Due:` line of such an issue.
+    pub due: Option<String>,
+}
+
+/// The date of the last `Due: YYYY-MM-DD` line of a body: the publisher writes it below the
+/// description, and quoted lines start with `>`.
+fn due_line(body: &str) -> Option<String> {
+    body.lines()
+        .rev()
+        .filter_map(|l| l.trim_end().strip_prefix("Due: "))
+        .find(|d| is_iso_date(d))
+        .map(String::from)
 }
 
 /// Reads one entry of the list of issues; pull requests and malformed entries give `None`.
@@ -238,16 +267,17 @@ pub fn parse_issue_record(entry: &Value) -> Option<IssueRecord> {
         return None;
     }
     let issue = parse_issue(entry)?;
+    let body = entry.get("body").and_then(Value::as_str);
+    let marker = body.and_then(ItemMarker::parse);
+    let due = marker.as_ref().and(body).and_then(due_line);
     Some(IssueRecord {
         number: issue.number,
         title: issue.title,
         assignee: issue.assignee,
         url: issue.url,
         open: entry.get("state").and_then(Value::as_str) != Some("closed"),
-        marker: entry
-            .get("body")
-            .and_then(Value::as_str)
-            .and_then(ItemMarker::parse),
+        marker,
+        due,
     })
 }
 
@@ -303,6 +333,9 @@ impl IssueCache {
                 });
             } else {
                 cache.closed.push(r.number);
+            }
+            if let Some(due) = &r.due {
+                cache.dues.insert(r.number, due.clone());
             }
             if let Some(m) = r.marker.as_ref().filter(|m| m.cycle == cycle_id) {
                 cache.links.push(IssueLink {
@@ -1101,6 +1134,7 @@ mod tests {
                 assignee: None,
                 url: None,
                 open: false,
+                due: Some("2027-02-01".into()),
                 marker: Some(ItemMarker {
                     cycle: "A".into(),
                     meeting: "M".into(),
@@ -1180,6 +1214,7 @@ mod tests {
             url: None,
             open: false,
             marker: None,
+            due: None,
         };
         let list = apply_fetch(Ok(vec![record]), "o/r", "", "A", &path);
         assert!(!list.from_cache && list.error.is_none());
