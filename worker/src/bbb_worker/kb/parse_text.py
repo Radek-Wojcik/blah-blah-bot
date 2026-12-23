@@ -15,7 +15,7 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)[\s#]*$")
 _FENCE = re.compile(r"^ {0,3}(```|~~~)")
 
 # Text files that only a machine reads: PCB drill and plot files, tool paths.
-_MACHINE_LINE = re.compile(r"(?:%.*|\*|(?:[A-Z][+-]?(?:\d+\.?\d*|\.\d+)\s*)+\*?%?)")
+_MACHINE_LINE = re.compile(r"(?:%.*|\*|(?:[A-Z][+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*)+\*?%?)")
 _COORDINATE = re.compile(r"(?:[GN]\d+\s*)*[XY][+-]?\.?\d")
 _MACHINE_MIN_LINES = 20
 

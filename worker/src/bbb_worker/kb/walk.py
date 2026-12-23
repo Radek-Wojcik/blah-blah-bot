@@ -122,29 +122,6 @@ IGNORED_FOLDERS = frozenset(
 BUILD_FOLDERS = frozenset(("bin", "build", "out", "target", "artifacts"))
 # Ordinary words ("release notes"): build output only when the content says so.
 CONFIGURATION_FOLDERS = frozenset(("debug", "release"))
-_HANDWRITTEN = frozenset(
-    [
-        ".py",
-        ".sh",
-        ".ps1",
-        ".bat",
-        ".cmd",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".ts",
-        ".rb",
-        ".go",
-        ".rs",
-        ".java",
-        ".kt",
-        ".c",
-        ".cpp",
-        ".h",
-        ".cs",
-        ".cmake",
-    ]
-)
 _BUILT = frozenset(
     [".exe", ".dll", ".pdb", ".o", ".obj", ".so", ".a", ".lib", ".class", ".jar", ".pyc", ".map"]
 )
@@ -247,12 +224,12 @@ def file_reason(name: str, info: os.stat_result) -> str | None:
 def is_build_output(name: str, path: Path) -> bool:
     """Whether a folder with an ambiguous name holds build output. Looks at names only.
 
-    `bin`, `build`, `out`, `target` and `artifacts` are skipped unless they directly hold code
-    and nothing that only a build makes; `debug` and `release` only when they hold such a thing.
+    A folder such as `bin`, `build` or `release` is skipped only when it directly holds something
+    that only a build makes: without that proof it may hold documents or code of the project.
     """
     if name not in BUILD_FOLDERS and name not in CONFIGURATION_FOLDERS:
         return False
-    built = code = False
+    built = False
     try:
         with os.scandir(path) as scan:
             for entry in scan:
@@ -262,11 +239,10 @@ def is_build_output(name: str, path: Path) -> bool:
                     continue
                 suffix = os.path.splitext(lower)[1]
                 built = built or suffix in _BUILT or lower in _BUILT_NAMES
-                code = code or suffix in _HANDWRITTEN
     except OSError:
         # Listed like any folder, so that it is reported as unreadable and its index is kept.
         return False
-    return built or (name in BUILD_FOLDERS and not code)
+    return built
 
 
 def forbidden_folders() -> tuple[Path, ...]:

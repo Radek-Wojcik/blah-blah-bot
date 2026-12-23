@@ -128,6 +128,13 @@ def test_build_output_is_left_out_and_source_folders_with_the_same_names_stay(tm
         "scripts/build/installer.ps1",
         "bin/cli.js",
         "docs/release/notes.md",
+        "a/Artifacts/spec.pdf",
+        "b/Build/assembly.docx",
+        "a/Target/audience.md",
+        "a/out/a.pdf",
+        "a/src/bin/tool/main.rs",
+        "a/build/scripts/x.py",
+        "a/build/firmware.ino",
     ]
     _make(tmp_path, *skipped, *kept)
     found, left = _walk(_source(tmp_path))
