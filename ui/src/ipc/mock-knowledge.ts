@@ -121,6 +121,7 @@ export function createMockKnowledge(
         index: empty ? null : fullIndex(),
         brief: {
           generated: empty ? null : "Goal: a rover for the spring competition (budget.xlsx).",
+          stale: false,
           corrections: "",
         },
       };
@@ -267,7 +268,7 @@ export function createMockKnowledge(
       projects.set(cycleId, {
         sources: [],
         index: null,
-        brief: { generated: null, corrections: "" },
+        brief: { generated: null, stale: false, corrections: "" },
       });
     },
     knowledgeModelStatus: async () => ({ ...model }),

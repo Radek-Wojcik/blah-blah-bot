@@ -208,7 +208,7 @@ def file_reason(name: str, info: os.stat_result) -> str | None:
     if is_link(info):
         return "link"
     if name.startswith("~$"):
-        return "excluded"
+        return "ignored"
     limit = max_bytes(name)
     if limit is None:
         return "unsupported"
@@ -275,14 +275,14 @@ def _is_remote(path: Path) -> bool:
 def _root_reason(root: Path, forbidden: Sequence[str]) -> str | None:
     """Why a source is refused as a whole."""
     if not root.is_absolute() or ".." in root.parts or _is_remote(root):
-        return "excluded"
+        return "ignored"
     # Neither the source nor a folder above it may be a link.
     for part in (*reversed(root.parents), root):
         if part.parent != part and is_link(os.lstat(part)):
             return "link"
     real = Path(os.path.realpath(root))
     if real.parent == real or _inside(_key(root), forbidden):
-        return "excluded"
+        return "ignored"
     if any(p.lower() in SECRET_FOLDERS for p in real.parts):
         return "secret"
     return None
@@ -373,7 +373,7 @@ def walk(
                     or _inside(_key(path), refused)
                     or is_build_output(lower, path)
                 ):
-                    yield Skipped(source_id, shown, "excluded")
+                    yield Skipped(source_id, shown, "ignored")
                 else:
                     folders.append((path, shown, depth + 1))
             else:

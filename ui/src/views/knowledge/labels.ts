@@ -6,6 +6,7 @@ export const SKIP_REASONS: Record<KnowledgeSkipReason, string> = {
   corrupt: "damaged file",
   encrypted: "password protected",
   excluded: "excluded by you",
+  ignored: "skipped automatically",
   link: "link or junction",
   memory: "needs too much memory",
   secret: "may hold secrets",

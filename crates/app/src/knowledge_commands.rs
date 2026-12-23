@@ -9,6 +9,7 @@
 //!
 //! Nothing here logs or reports a path or the content of a file.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,8 +44,17 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The longest question, as in `schemas/knowledge-request.schema.json`.
 const MAX_QUESTION: usize = 2000;
 
-/// The questions being answered, by ask id, with their cancel flags.
-static ASKS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = LazyLock::new(Mutex::default);
+/// The questions being answered, by ask id, with their flags.
+static ASKS: LazyLock<Mutex<HashMap<String, Arc<AskFlags>>>> = LazyLock::new(Mutex::default);
+
+/// Why a question stops.
+#[derive(Debug, Default)]
+struct AskFlags {
+    /// The owner has cancelled it: nothing more is said about it.
+    cancelled: AtomicBool,
+    /// Stops its worker on the graphics card: cancelled, or it has to make way.
+    stop: Arc<AtomicBool>,
+}
 
 /// How often a running operation looks whether it has to make way.
 const WATCH_EVERY: Duration = Duration::from_millis(500);
@@ -125,6 +135,9 @@ struct ScanEvent {
 #[serde(rename_all = "camelCase")]
 pub struct Brief {
     generated: Option<String>,
+    /// There is a summary, but it holds text of a meeting that has since been deleted or
+    /// changed, so it is not shown.
+    stale: bool,
     corrections: String,
 }
 
@@ -603,52 +616,84 @@ fn run_scan(
 
 /// Answers one question, from its first event to its last. Nothing more is reported once the
 /// owner has cancelled it.
+///
+/// `run` is told with `true` to only find the passages: while a recording or a job has the
+/// graphics card, they are still searched for (on the processor) before the question fails.
+#[allow(clippy::too_many_arguments)]
 fn run_ask(
     card: &Card,
-    cancel: &Arc<AtomicBool>,
+    flags: &AskFlags,
     blocked: impl Fn() -> Option<Block> + Send + Sync,
+    search_blocked: impl Fn() -> Option<Block> + Send + Sync,
     every: Duration,
     meetings: impl FnOnce() -> Result<Vec<String>, &'static str>,
-    run: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
+    mut run: impl FnMut(&[String], bool, &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
     mut emit: impl FnMut(AskStage),
 ) {
     emit(AskStage::Searching);
-    let mut answered = false;
+    let found = Cell::new(false);
+    let answered = Cell::new(false);
     let result = (|| {
-        if let Some(block) = blocked() {
-            return Err(block.code());
+        match blocked() {
+            Some(block) if block.code() != "gpu_busy" => return Err(block.code()),
+            _ => {}
         }
         let allowed = meetings()?;
-        let Some(_card) = card.take_over(cancel) else {
-            return Ok(());
-        };
-        on_card(cancel, &blocked, every, |cancel| {
-            run(&allowed, cancel, &mut |worker_event| {
-                let WorkerEvent::Kb { kind, data } = worker_event else {
-                    return;
-                };
-                match kind.as_str() {
-                    "passages" => emit(AskStage::Passages {
+        let mut on_event = |worker_event: &WorkerEvent| {
+            let WorkerEvent::Kb { kind, data } = worker_event else {
+                return;
+            };
+            match kind.as_str() {
+                "passages" => {
+                    found.set(true);
+                    emit(AskStage::Passages {
                         passages: data["passages"].clone(),
-                    }),
-                    "answer" => {
-                        answered = true;
-                        emit(AskStage::Answer {
-                            answer: data.clone(),
-                        });
-                    }
-                    _ => {}
+                    });
                 }
-            })
-        })?;
-        if answered {
+                "answer" => {
+                    answered.set(true);
+                    emit(AskStage::Answer {
+                        answer: data.clone(),
+                    });
+                }
+                _ => {}
+            }
+        };
+        let written = match blocked() {
+            Some(block) => Err(block.code()),
+            None => {
+                let Some(_card) = card.take_over(&flags.stop) else {
+                    return Ok(());
+                };
+                on_card(&flags.stop, &blocked, every, |stop| {
+                    run(&allowed, false, stop, &mut on_event)
+                })
+            }
+        };
+        match written {
+            Err("gpu_busy") if !found.get() && !answered.get() => {
+                let stop = AtomicBool::new(false);
+                let watch = || {
+                    if flags.cancelled.load(Ordering::SeqCst) {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    search_blocked()
+                };
+                on_card(&stop, watch, every, |stop| {
+                    run(&allowed, true, stop, &mut on_event)
+                })?;
+                Err("gpu_busy")
+            }
+            written => written,
+        }?;
+        if answered.get() {
             Ok(())
         } else {
             Err("internal")
         }
     })();
     match result {
-        Err(error) if !answered => {
+        Err(error) if !answered.get() && !flags.cancelled.load(Ordering::SeqCst) => {
             tracing::warn!(code = error, "a question was not answered");
             emit(AskStage::Failed { error });
         }
@@ -659,7 +704,7 @@ fn run_ask(
 /// A question that can be cancelled by its id until this is dropped.
 struct Asking {
     id: String,
-    cancel: Arc<AtomicBool>,
+    flags: Arc<AskFlags>,
 }
 
 impl Asking {
@@ -671,11 +716,11 @@ impl Asking {
                 "this question is already being asked",
             ));
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        asks.insert(ask_id.to_string(), cancel.clone());
+        let flags = Arc::new(AskFlags::default());
+        asks.insert(ask_id.to_string(), flags.clone());
         Ok(Self {
             id: ask_id.to_string(),
-            cancel,
+            flags,
         })
     }
 }
@@ -690,8 +735,9 @@ impl Drop for Asking {
 
 fn cancel_ask(ask_id: &str) {
     let asks = ASKS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(cancel) = asks.get(ask_id) {
-        cancel.store(true, Ordering::SeqCst);
+    if let Some(flags) = asks.get(ask_id) {
+        flags.cancelled.store(true, Ordering::SeqCst);
+        flags.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -858,13 +904,22 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                         let mut request = request.clone();
                         request["allowed_meetings"] = json!(allowed);
                         request["llm"] = llm;
+                        // Read first: what is deleted while the summary is written is gone.
+                        let export =
+                            knowledge_meetings::export(&app.state::<AppState>(), &cycle_id);
                         write_brief(
                             knowledge.card(),
                             stop,
                             || blocked(&app, &llm_cfg.env_dir, gpu_block_of),
                             WATCH_EVERY,
                             |cancel| kb(&llm_cfg, KbOp::Brief, &request, cancel, on_event),
-                        )
+                        )?;
+                        if let Ok(export) = export {
+                            if brief::save_marks(&dir, &brief::marks(allowed, &export)).is_err() {
+                                tracing::warn!("could not record what the summary was made from");
+                            }
+                        }
+                        Ok(())
                     },
                     |event| {
                         if let Err(e) = app.emit(EVENT_PROGRESS, event) {
@@ -884,8 +939,26 @@ fn read_brief(state: &AppState, cycle_id: &str) -> IpcResult<Brief> {
         .knowledge()
         .project_dir(cycle_id)
         .map_err(source_failure)?;
+    let mut generated = brief::generated(&dir).map_err(source_failure)?;
+    let mut stale = false;
+    if generated.is_some() {
+        // A record that cannot be read cannot vouch for the summary.
+        stale = match brief::recorded(&dir) {
+            Ok(Some(before)) if !before.is_empty() => {
+                let ids: Vec<String> = before.keys().cloned().collect();
+                let export = knowledge_meetings::export(state, cycle_id)?;
+                brief::stale(&before, &brief::marks(&ids, &export))
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        };
+    }
+    if stale {
+        generated = None;
+    }
     Ok(Brief {
-        generated: brief::generated(&dir).map_err(source_failure)?,
+        generated,
+        stale,
         corrections: brief::corrections(&dir).map_err(source_failure)?,
     })
 }
@@ -948,7 +1021,7 @@ pub async fn knowledge_ask(
                 let project = knowledge.project(&cycle_id);
                 run_ask(
                     knowledge.card(),
-                    &asking.cancel,
+                    &asking.flags,
                     || {
                         if project.removing() {
                             Some(Block::Removal)
@@ -956,10 +1029,18 @@ pub async fn knowledge_ask(
                             blocked(&app, &cfg.env_dir, gpu_block_of)
                         }
                     },
+                    || {
+                        reader_block(
+                            project.removing(),
+                            false,
+                            queue::environment::env_updating(&cfg.env_dir),
+                        )
+                    },
                     WATCH_EVERY,
                     || prepare(&app, &cycle_id),
-                    |allowed, cancel, on_event| {
+                    |allowed, passages_only, cancel, on_event| {
                         request["allowed_meetings"] = json!(allowed);
+                        request["passages_only"] = json!(passages_only);
                         let _read = project.read();
                         worker::run_kb(
                             None,
@@ -1321,15 +1402,16 @@ mod tests {
     }
 
     fn ask(
-        cancel: &Arc<AtomicBool>,
+        flags: &AskFlags,
         blocked: impl Fn() -> Option<Block> + Send + Sync,
-        run: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
+        run: impl FnMut(&[String], bool, &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
     ) -> Vec<Value> {
         let mut events = Vec::new();
         run_ask(
             &Card::default(),
-            cancel,
+            flags,
             blocked,
+            || None,
             EVERY,
             || Ok(vec!["m1".into()]),
             run,
@@ -1347,11 +1429,11 @@ mod tests {
 
     #[test]
     fn a_question_sends_its_passages_then_the_answer() {
-        let flag = || Arc::new(AtomicBool::new(false));
+        let flag = AskFlags::default;
         let events = ask(
             &flag(),
             || None,
-            |allowed, _, on_event| {
+            |allowed, _, _, on_event| {
                 assert_eq!(allowed, ["m1"]);
                 on_event(&kb_event("passages", json!({ "passages": [] })));
                 on_event(&kb_event("answer", json!({ "mark": "general" })));
@@ -1371,28 +1453,89 @@ mod tests {
         let events = ask(
             &flag(),
             || None,
-            |_, _, _| Err(queue::RunError::new("index_busy")),
+            |_, _, _, _| Err(queue::RunError::new("index_busy")),
         );
         assert_eq!(events[1]["error"], "index_busy");
 
         let events = ask(
             &flag(),
-            || Some(Block::Recording),
-            |_, _, _| panic!("started"),
+            || Some(Block::EnvironmentUpdate),
+            |_, _, _, _| panic!("started"),
         );
-        assert_eq!(events[1]["error"], "gpu_busy");
+        assert_eq!(events[1]["error"], "environment_not_ready");
+    }
 
-        // Nothing is said about a question the owner has cancelled.
-        let cancel = flag();
+    #[test]
+    fn a_busy_card_still_gives_the_passages() {
+        let passages = |on_event: OnEvent| {
+            on_event(&kb_event("passages", json!({ "passages": ["p"] })));
+        };
+        let stages = |events: &[Value]| {
+            events
+                .iter()
+                .map(|e| e["stage"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // During a recording only the search runs.
+        let mut runs = Vec::new();
         let events = ask(
-            &cancel,
+            &AskFlags::default(),
+            || Some(Block::Recording),
+            |allowed, passages_only, _, on_event| {
+                assert_eq!(allowed, ["m1"]);
+                runs.push(passages_only);
+                passages(on_event);
+                Ok(true)
+            },
+        );
+        assert_eq!(runs, [true]);
+        assert_eq!(stages(&events), ["searching", "passages", "failed"]);
+        assert_eq!(events[2]["error"], "gpu_busy");
+
+        // A job that starts before the passages are found: they are searched for again.
+        let queued = AtomicBool::new(false);
+        let mut runs = Vec::new();
+        let events = ask(
+            &AskFlags::default(),
+            || queued.load(Ordering::SeqCst).then_some(Block::Processing),
+            |_, passages_only, stop, on_event| {
+                runs.push(passages_only);
+                if !passages_only {
+                    queued.store(true, Ordering::SeqCst);
+                    return until_cancelled(stop);
+                }
+                passages(on_event);
+                Ok(true)
+            },
+        );
+        assert_eq!(runs, [false, true]);
+        assert_eq!(stages(&events), ["searching", "passages", "failed"]);
+    }
+
+    #[test]
+    fn nothing_is_said_about_a_cancelled_question() {
+        let asking = Asking::register("cancelled-while-writing").unwrap();
+        let events = ask(
+            &asking.flags,
             || None,
-            |_, stop, _| {
-                cancel.store(true, Ordering::SeqCst);
+            |_, _, stop, _| {
+                cancel_ask("cancelled-while-writing");
                 until_cancelled(stop)
             },
         );
-        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events.len(), 1, "{events:?}");
+
+        let asking = Asking::register("cancelled-while-searching").unwrap();
+        let events = ask(
+            &asking.flags,
+            || Some(Block::Recording),
+            |_, _, stop, _| {
+                cancel_ask("cancelled-while-searching");
+                until_cancelled(stop)
+            },
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
     }
 
     #[test]
@@ -1400,9 +1543,10 @@ mod tests {
         let asking = Asking::register("cancel-me").unwrap();
         assert!(Asking::register("cancel-me").is_err());
         cancel_ask("other");
-        assert!(!asking.cancel.load(Ordering::SeqCst));
+        assert!(!asking.flags.stop.load(Ordering::SeqCst));
         cancel_ask("cancel-me");
-        assert!(asking.cancel.load(Ordering::SeqCst));
+        assert!(asking.flags.stop.load(Ordering::SeqCst));
+        assert!(asking.flags.cancelled.load(Ordering::SeqCst));
         drop(asking);
         assert!(Asking::register("cancel-me").is_ok());
     }

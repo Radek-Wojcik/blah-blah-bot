@@ -3019,8 +3019,22 @@ pub fn delete_with_knowledge<T>(
         })
     };
     check()?;
+    let had_one = knowledge
+        .project_dir(cycle_id)
+        .is_ok_and(|dir| dir.exists());
     remove("the project was not deleted")?;
-    let committed = commit()?;
+    let committed = commit().map_err(|e| {
+        if !had_one {
+            return e;
+        }
+        IpcError::new(
+            e.code,
+            format!(
+                "the project was not deleted, but its knowledge base already was: {}",
+                e.message
+            ),
+        )
+    })?;
     Ok((committed, remove("the project was removed")))
 }
 
@@ -4772,6 +4786,21 @@ targets:
         .unwrap_err();
         assert_eq!(err.code, "busy");
         assert!(knowledge.root().join("NOMAD").join("kb.sqlite").is_file());
+    }
+
+    #[test]
+    fn a_failed_deletion_says_that_the_knowledge_base_is_gone() {
+        let (_dir, knowledge) = knowledge_lab();
+        let fail = || -> IpcResult<()> { Err(IpcError::new("busy", "a job is running")) };
+        let err = delete_with_knowledge(&knowledge, "NOMAD", || Ok(()), fail).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert_eq!(
+            err.message,
+            "the project was not deleted, but its knowledge base already was: a job is running"
+        );
+        // Nothing is claimed about a knowledge base there never was.
+        let err = delete_with_knowledge(&knowledge, "NONE", || Ok(()), fail).unwrap_err();
+        assert_eq!(err.message, "a job is running");
     }
 
     #[cfg(windows)]

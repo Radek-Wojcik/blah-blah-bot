@@ -18,6 +18,9 @@ pub const INDEX_FILE: &str = "kb.sqlite";
 /// The summary of a project, written by the worker alone.
 pub const BRIEF_FILE: &str = "brief.md";
 
+/// What the summary held of each meeting, written by the application alone.
+pub const BRIEF_MEETINGS_FILE: &str = "brief-meetings.json";
+
 /// The owner's corrections to the summary, written by the application alone.
 pub const CORRECTIONS_FILE: &str = "corrections.json";
 
@@ -39,6 +42,23 @@ pub fn project_dir(root: &Path, cycle_id: &str) -> Option<PathBuf> {
     let first = chars.next()?.is_ascii_alphanumeric();
     let rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     (first && rest).then(|| root.join(cycle_id))
+}
+
+/// The folder of a project whose id differs only in case from that of an earlier one. `~` is
+/// part of no project id, and the hex digits say which letters are upper case. Only for an id
+/// that [`project_dir`] accepts.
+pub(crate) fn case_variant_dir(root: &Path, cycle_id: &str) -> PathBuf {
+    let cases: String = cycle_id
+        .as_bytes()
+        .chunks(4)
+        .map(|four| {
+            let bits = four.iter().enumerate().fold(0, |bits, (i, c)| {
+                bits | u32::from(c.is_ascii_uppercase()) << i
+            });
+            char::from_digit(bits, 16).unwrap_or('0')
+        })
+        .collect();
+    root.join(format!("{}~{cases}", cycle_id.to_ascii_lowercase()))
 }
 
 #[cfg(test)]

@@ -2047,7 +2047,10 @@ export type KnowledgeSkipReason =
   | "cloud_placeholder"
   | "corrupt"
   | "encrypted"
+  /** Left out by the owner. */
   | "excluded"
+  /** Left out automatically. */
+  | "ignored"
   | "link"
   | "memory"
   | "secret"
@@ -2075,6 +2078,8 @@ export interface KnowledgePreview {
 export interface KnowledgeBrief {
   /** `null` until a summary has been written. */
   generated: string | null;
+  /** The summary holds text of a meeting since deleted or changed, so `generated` is `null`. */
+  stale: boolean;
   /** The owner's part; a scan never overwrites it. */
   corrections: string;
 }

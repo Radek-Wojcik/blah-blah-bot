@@ -68,6 +68,8 @@ def run(request: contracts.Request) -> None:
     question = db.storable(request["question"])
     passages = _find(request)
     contracts.emit("passages", {"passages": passages})
+    if request.get("passages_only"):
+        return
     cfg = shared.local_llm_config(request)
     reply, used = _ask_model(cfg, question, passages)
     language = lang.dominant([question], request.get("language", "und"))
