@@ -139,6 +139,7 @@ const plan = (patch: Partial<PublishPlan> = {}): PublishPlan => ({
     statuses: [{ proposalId: "s1", target: "#12", open: false }],
     topicsAdded: ["m5-i07"],
     topicsSet: [{ id: "t-1", open: false }],
+    statusUnsent: [],
     discord: false,
     discordMode: null,
     discordThread: false,
@@ -449,6 +450,15 @@ describe("plan", () => {
     ]);
   });
 
+  it("leaves changes that are not sent out of what was published", () => {
+    const base = plan();
+    const unsent = plan({
+      summary: { ...base.summary, statusUnsent: base.summary.statuses.map((s) => s.proposalId) },
+    });
+    expect(planTargetBlocks(unsent)[0].details).toContain("1 status change");
+    expect(planTargetBlocks(unsent, true)[0].details).not.toContain("status change");
+  });
+
   it("summarizes GitHub local commit, local export, and Discord modes concisely", () => {
     const p = plan({
       summary: {
@@ -459,6 +469,7 @@ describe("plan", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
+        statusUnsent: [],
         discord: true,
       },
     });
@@ -487,6 +498,7 @@ describe("plan", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
+        statusUnsent: [],
         discord: false,
       },
     });
@@ -771,6 +783,7 @@ describe("planTargetBlocks branches", () => {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
+      statusUnsent: [],
       topics: null,
       notion: [],
       discord: false,
@@ -786,6 +799,7 @@ describe("planTargetBlocks branches", () => {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
+      statusUnsent: [],
       discord: true,
       discordMode: "bot" as const,
       discordThread: false,
@@ -806,6 +820,7 @@ describe("planTargetBlocks branches", () => {
             statuses: [],
             topicsAdded: [],
             topicsSet: [],
+            statusUnsent: [],
             discord: false,
             notion,
           },
@@ -828,6 +843,7 @@ describe("planTargetBlocks branches", () => {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
+      statusUnsent: [],
       notion: [],
       discord: false,
     };
@@ -1079,6 +1095,7 @@ describe("Stage 7: Discord bot and Notion helpers", () => {
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
+        statusUnsent: [],
         discord: true,
         discordMode: "bot",
         discordThread: true,

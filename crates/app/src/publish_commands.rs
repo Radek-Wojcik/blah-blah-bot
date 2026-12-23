@@ -343,6 +343,18 @@ pub async fn publish_meeting(
         .map_err(join_error)?
 }
 
+/// Sends the approved status changes of a published meeting that were not sent yet.
+#[tauri::command]
+pub async fn send_status_changes(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> IpcResult<PublishResultDto> {
+    let publishing = state.publishing().clone();
+    tauri::async_runtime::spawn_blocking(move || publishing.send_status_changes(&meeting_id))
+        .await
+        .map_err(join_error)?
+}
+
 /// The user accepts publishing to the repository of the cycle although it is (or may be)
 /// public. Remembered for that repository.
 #[tauri::command]

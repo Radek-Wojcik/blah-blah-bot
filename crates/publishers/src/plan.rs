@@ -34,6 +34,9 @@ use crate::rules::{GlobalPublishRules, PublishTarget, TargetRules, Trigger};
 
 /// `op_key` of the commit.
 pub const COMMIT_KEY: &str = "commit";
+/// Prefix of the `op_key` of a commit that only changes topics of `topics.yaml`: the approved
+/// topic changes of a meeting that was committed without them.
+pub const TOPICS_KEY_PREFIX: &str = "topics:";
 /// `op_key` of the Discord post.
 pub const DISCORD_KEY: &str = "discord";
 /// `ref_key` of the Discord post in `external_refs`.
@@ -401,6 +404,9 @@ pub struct PlanSummary {
     pub notion: Vec<PlannedNotionPage>,
     /// Status changes that were not approved: they are not written back.
     pub proposals_pending: usize,
+    /// Ids of the approved status changes this plan writes back that are not in the outbox yet
+    /// (all of them before the first publication).
+    pub status_unsent: Vec<String>,
 }
 
 /// Why a plan cannot be carried out as it is.
@@ -781,6 +787,30 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
         plan.summary.files = input.snapshot.files.clone();
         plan.summary.topics_added = topics_add.iter().map(|t| t.text.clone()).collect();
         plan.summary.topics_set = topics_set.clone();
+        let sent: Vec<String> = input
+            .existing
+            .iter()
+            .filter(|o| {
+                is_live(o)
+                    && ((live_commit && o.op_key == COMMIT_KEY)
+                        || o.op_key.starts_with(TOPICS_KEY_PREFIX))
+            })
+            .filter_map(|o| serde_json::from_str::<CommitPayload>(&o.payload).ok())
+            .flat_map(|p| p.topics_set.into_iter().map(|t| t.id))
+            .collect();
+        let unsent: Vec<TopicSet> = topics_set
+            .iter()
+            .filter(|t| !sent.contains(&t.id))
+            .cloned()
+            .collect();
+        plan.summary.status_unsent.extend(
+            draft
+                .status_proposals
+                .iter()
+                .filter(|p| unsent.iter().any(|t| t.id == p.target))
+                .filter(|p| p.decision == Decision::Approved)
+                .map(|p| p.id.clone()),
+        );
         plan.ops.push(NewOp {
             meeting_id: input.meeting_id.to_string(),
             target: OutboxTarget::Github,
@@ -796,6 +826,26 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
             }),
             after_op_key: None,
         });
+        // A commit that is there already does not run again: what it does not carry goes in
+        // a commit of its own, which touches `topics.yaml` only.
+        if live_commit && !unsent.is_empty() {
+            let ids: Vec<&str> = unsent.iter().map(|t| t.id.as_str()).collect();
+            plan.ops.push(NewOp {
+                meeting_id: input.meeting_id.to_string(),
+                target: OutboxTarget::Github,
+                kind: OutboxKind::CommitMeeting,
+                op_key: format!("{TOPICS_KEY_PREFIX}{}", ids.join(",")),
+                payload: to_json(&CommitPayload {
+                    cycle: cycle_id.clone(),
+                    date: date.clone(),
+                    snapshot: input.snapshot.dir.clone(),
+                    files: Vec::new(),
+                    topics_add: Vec::new(),
+                    topics_set: unsent,
+                }),
+                after_op_key: Some(COMMIT_KEY.to_string()),
+            });
+        }
     }
     let after_commit = (github || live_commit).then(|| COMMIT_KEY.to_string());
 
@@ -875,6 +925,10 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                         time_ms: p.source.as_ref().map(|s| s.t_start_ms),
                         anchor: anchor(&p.id),
                     };
+                    let key = status_key(&p.id);
+                    if !input.existing.iter().any(|o| o.op_key == key && is_live(o)) {
+                        plan.summary.status_unsent.push(p.id.clone());
+                    }
                     plan.summary.statuses.push(PlannedStatus {
                         proposal_id: p.id.clone(),
                         target: p.target.clone(),

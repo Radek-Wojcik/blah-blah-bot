@@ -1511,3 +1511,43 @@ describe("task descriptions", () => {
     ).toBe("Only the description changed.");
   });
 });
+
+describe("review fixes", () => {
+  it("sends a status change that was left out, on its own", async () => {
+    const b = fresh();
+    await b.setGithubToken(TOKEN);
+    await b.setStatusDecision("m5", "s1", "approved");
+    await b.confirmPublicRepo("NOMAD");
+    hooks().setOffline(true);
+    await b.publishMeeting("m5", ["github"]);
+    const status = (await b.outboxState()).ops.find((o) => o.opKey === "status:s1")!;
+    await b.cancelOutboxOp(status.id);
+    expect((await b.publishPlan("m5")).summary.statusUnsent).toEqual(["s1"]);
+    const before = (await b.outboxState()).ops.length;
+    const sent = await b.sendStatusChanges("m5");
+    expect([sent.queued, sent.plan.summary.statusUnsent]).toEqual([1, []]);
+    expect((await b.outboxState()).ops).toHaveLength(before);
+    hooks().setOffline(false);
+  });
+
+  it("keeps a failed update of meeting.json alone as unsent", async () => {
+    const b = fresh();
+    await b.setGithubToken(TOKEN);
+    await b.confirmPublicRepo("NOMAD");
+    await b.publishMeeting("m5", ["github"]);
+    await settled(b);
+    const original = (await b.getDraft("m5")).draft.items.find((i) => i.id === "i03")!.details;
+    await b.updateDraftItem("m5", "i03", { details: "Changed." });
+    await b.publishMeetingUpdate("m5");
+    const queued = (await b.outboxState()).ops;
+    await b.cancelOutboxOp(queued.find((o) => o.opKey.startsWith("issue-update:"))!.id);
+    const report = queued.find((o) => o.opKey === "report-update:1")!;
+    hooks().failOp(report.id);
+    await b.updateDraftItem("m5", "i03", { details: original ?? null });
+    const preview = (await b.publishPlan("m5")).update!;
+    expect(preview.diff.pendingOps).toBe(true);
+    expect(preview.lines.map((l) => l.line)).toContain(
+      "Update meeting.json in the repository and push",
+    );
+  });
+});

@@ -106,6 +106,7 @@ type PublishMethods = Pick<
   | "reexportNotion"
   | "publishPlan"
   | "publishMeeting"
+  | "sendStatusChanges"
   | "confirmPublicRepo"
   | "outboxState"
   | "retryOutboxOp"
@@ -156,6 +157,8 @@ export interface MockHooks extends IntegrationHooks {
   archiveIssue(number: number): void;
   reopenIssue(number: number): void;
   setVisibility(visibility: "public" | "private"): void;
+  /** A waiting operation fails for good, as after an error that retrying cannot fix. */
+  failOp(id: number): void;
   issues(): FakeIssue[];
   discordPosts(): FakeDiscordPost[];
   /** The earlier items the next processing of the cycle would be given (done ones are left out). */
@@ -1402,6 +1405,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       statuses: [],
       topicsAdded: [],
       topicsSet: [],
+      statusUnsent: [],
       discord: false,
       discordMode: null,
       discordThread: false,
@@ -1444,12 +1448,12 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
               : `${described} issues include a description from the meeting`,
           );
         for (const p of draft.statusProposals ?? []) {
-          if (p.decision === "approved" && p.target.startsWith("#"))
-            summary.statuses.push({
-              proposalId: p.id,
-              target: p.target,
-              open: p.status === "open",
-            });
+          if (p.decision !== "approved" || !p.target.startsWith("#")) continue;
+          summary.statuses.push({ proposalId: p.id, target: p.target, open: p.status === "open" });
+          const sent = opsOfMeeting(meetingId).some(
+            (o) => o.opKey === `status:${p.id}` && o.state !== "cancelled",
+          );
+          if (!sent) summary.statusUnsent.push(p.id);
         }
       } else if (!info.github) {
         notes.push(
@@ -1839,6 +1843,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     const carry = differs || peopleChanged || superseded.some((o) => o.state === "failed");
     const carried = {
       report: false,
+      meetingJson: false,
       discord: false,
       issuesUpdated: [] as string[],
       issuesCreated: [] as string[],
@@ -1849,7 +1854,10 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         if (o.opKey.startsWith("report-update:")) {
           const sp = payloads.get(o.id);
           // A failed update of `meeting.json` alone must not add a report file later.
-          if (sp?.kind === "report-update" && sp.writeReport !== false) carried.report = true;
+          if (sp?.kind === "report-update") {
+            if (sp.writeReport !== false) carried.report = true;
+            if (sp.snapshot) carried.meetingJson = true;
+          }
         } else if (o.opKey.startsWith("discord-update:")) carried.discord = true;
         else if (o.opKey.startsWith("issue-update:")) {
           const itemId = o.opKey.split(":")[2];
@@ -1868,6 +1876,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     }
     const pendingOps =
       carried.report ||
+      carried.meetingJson ||
       carried.discord ||
       carried.issuesUpdated.length > 0 ||
       carried.issuesCreated.length > 0 ||
@@ -1962,8 +1971,8 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         otherChanged ||
         peopleChanged ||
         carried.report ||
-        taskDetailsChanged.length > 0 ||
-        superseded.some((o) => o.state === "failed" && o.opKey.startsWith("report-update:")))
+        carried.meetingJson ||
+        taskDetailsChanged.length > 0)
     ) {
       const writeReport =
         reportChanged || tasksAffected || otherChanged || peopleChanged || carried.report;
@@ -2879,6 +2888,38 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     return { plan: await plan(meetingId, wanted), queued };
   }
 
+  async function sendStatusChanges(meetingId: string): Promise<PublishResult> {
+    const preview = await plan(meetingId, ["github"]);
+    const commitOp = opsOfMeeting(meetingId).find(
+      (o) => o.kind === "commit_meeting" && o.state !== "cancelled",
+    );
+    const snap = snapshots.get(meetingId);
+    if (!commitOp || !snap)
+      fail("not_published", "The meeting is not in the repository yet: publish it first.");
+    const block = preview.blocks[0];
+    if (block) fail(block.code, block.message);
+    const view = await drafts.methods.getDraft(meetingId);
+    let queued = 0;
+    for (const s of preview.summary.statuses) {
+      if (!preview.summary.statusUnsent.includes(s.proposalId)) continue;
+      const p = (view.draft.statusProposals ?? []).find((x) => x.id === s.proposalId)!;
+      const number = Number(s.target.slice(1));
+      const r = queue(
+        meetingId,
+        "set_issue_state",
+        "issues",
+        `status:${s.proposalId}`,
+        `${s.open ? "Reopen" : "Close"} issue #${number}`,
+        { kind: "status", proposalId: s.proposalId, number, open: s.open, comment: p.comment },
+        commitOp.id,
+      );
+      if (r.created) queued += 1;
+    }
+    pump();
+    emit();
+    return { plan: await plan(meetingId, ["github"]), queued };
+  }
+
   async function reexportNotion(meetingId: string): Promise<PublishResult> {
     if (!isLocked(meetingId))
       fail("not_published", "Publish the meeting before re-exporting tasks to Notion.");
@@ -3208,6 +3249,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
 
     publishPlan: (meetingId, targets) => plan(meetingId, targets ?? []),
     publishMeeting: (meetingId, targets) => publish(meetingId, targets),
+    sendStatusChanges,
     confirmPublicRepo: async (cycleId): Promise<PublicRepoConfirmation> => {
       const info = repoInfo(cycleId);
       if (info.key) confirmed.add(info.key);
@@ -3313,6 +3355,10 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       archivedIssues.delete(n);
     },
     setVisibility: (v) => void (world.visibility = v),
+    failOp: (id) => {
+      const op = ops.find((o) => o.id === id);
+      if (op) settle(op, { state: "failed", lastError: "made to fail", nextAttemptUnixMs: null });
+    },
     issues: () => structuredClone(world.issues),
     discordPosts: () => structuredClone(world.discord),
     nextContext: (cycleId) => {

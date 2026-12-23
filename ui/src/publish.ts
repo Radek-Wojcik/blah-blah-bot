@@ -762,8 +762,18 @@ export interface PlanTargetBlock {
 }
 
 /** Concise one-block-per-target summary of what a publish plan will send. */
-export function planTargetBlocks(plan: PublishPlan): PlanTargetBlock[] {
+/** `1 status change` or `2 status changes`. */
+export function statusChangesText(n: number): string {
+  return n === 1 ? "1 status change" : `${n} status changes`;
+}
+
+/** `published`: changes that are not sent yet are not listed as part of the publication. */
+export function planTargetBlocks(plan: PublishPlan, published = false): PlanTargetBlock[] {
   const s: PlanSummary = plan.summary;
+  const unsent = published ? s.statusUnsent : [];
+  const statuses = s.statuses.filter((c) => !unsent.includes(c.proposalId));
+  // An unsent change that is not an issue is a topic: the preview of topics.yaml includes it.
+  const topicUnsent = unsent.some((id) => !s.statuses.some((c) => c.proposalId === id));
   const blocks: PlanTargetBlock[] = [];
   const hasTopics = s.topics
     ? s.topics.changes.length > 0
@@ -796,13 +806,9 @@ export function planTargetBlocks(plan: PublishPlan): PlanTargetBlock[] {
         described === 1 ? "1 issue with a description" : `${described} issues with a description`,
       );
     }
-    if (s.statuses.length > 0) {
-      detailParts.push(
-        s.statuses.length === 1 ? "1 status change" : `${s.statuses.length} status changes`,
-      );
-    }
+    if (statuses.length > 0) detailParts.push(statusChangesText(statuses.length));
     const overrides = s.topics ? s.topics.changes.filter((c) => c.overridesRemote).length : 0;
-    const topicsLine = conciseTopicsCount(s);
+    const topicsLine = topicUnsent ? null : conciseTopicsCount(s);
     if (topicsLine) {
       detailParts.push(topicsLine);
     }

@@ -32,6 +32,7 @@ use crate::gate;
 use crate::plan::{
     description_note, is_unpushed_local_commit, issue_key, issue_payload, notion_key,
     notion_payload, outside_assignee, to_json, Block, RepoFacts, COMMIT_KEY, DISCORD_KEY,
+    TOPICS_KEY_PREFIX,
 };
 use crate::rules::{GlobalPublishRules, PublishTarget, TargetRules, Trigger};
 
@@ -310,6 +311,7 @@ pub fn is_original_pub_op(op: &OutboxOp) -> bool {
         || op.op_key == DISCORD_KEY
         || op.op_key.starts_with("issue:")
         || op.op_key.starts_with("status:")
+        || op.op_key.starts_with(TOPICS_KEY_PREFIX)
         || op.op_key.starts_with("notion:")
 }
 

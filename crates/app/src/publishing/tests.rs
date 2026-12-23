@@ -406,50 +406,72 @@ fn an_auto_cycle_publishes_a_finished_draft_by_itself_but_never_a_status_change(
     assert_eq!(rig.publishing.auto_publish(MEETING).unwrap(), 0);
 }
 
+/// The keys of the completed tasks of NOMAD, sorted.
+fn done_tasks(rig: &Rig) -> Vec<String> {
+    let store = rig.store.lock().unwrap();
+    let mut list: Vec<_> = store
+        .list_task_completions("NOMAD")
+        .unwrap()
+        .into_iter()
+        .map(|c| c.task_key)
+        .collect();
+    list.sort();
+    list
+}
+
+fn automatic(id: &str, target: &str) -> cycle_store::StatusProposal {
+    let mut p = proposal(id, target, ProposedStatus::Done, Decision::Approved);
+    p.auto_approved = true;
+    p
+}
+
 #[test]
-fn publishing_records_the_finished_tasks_of_approved_changes_and_auto_publishing_does_not() {
+fn a_change_that_is_not_queued_for_github_records_nothing() {
+    // Not linked to GitHub: the commit goes out, no issue can be closed.
     let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::Auto), None)));
     let mut d = draft();
-    let mut automatic = proposal("s1", "#12", ProposedStatus::Done, Decision::Approved);
-    automatic.auto_approved = true;
-    d.status_proposals = vec![
-        automatic,
-        proposal("s2", "#13", ProposedStatus::Done, Decision::Proposed),
-        proposal("s3", "#14", ProposedStatus::Open, Decision::Approved),
-        proposal("s4", "#15", ProposedStatus::Done, Decision::Approved),
-    ];
+    d.status_proposals = vec![automatic("s1", "#12")];
     rig.save_draft(&d);
-    let completions = || {
-        let mut list: Vec<_> = rig
-            .store
-            .lock()
-            .unwrap()
-            .list_task_completions("NOMAD")
-            .unwrap()
-            .into_iter()
-            .map(|c| (c.task_key, c.closed_by_meeting, c.updated_unix_ms == 5))
-            .collect();
-        list.sort();
-        list
-    };
-    // The one approved by hand was recorded by the click.
-    rig.store
-        .lock()
-        .unwrap()
-        .set_task_done("NOMAD", "#15", true, Some("2026-11-13"), 5)
-        .unwrap();
-    let clicked = ("#15".to_string(), Some("2026-11-13".to_string()), true);
-
     rig.publishing.auto_publish(MEETING).unwrap();
-    assert_eq!(completions(), std::slice::from_ref(&clicked));
-
     rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert!(done_tasks(&rig).is_empty());
+}
+
+#[test]
+fn changes_left_out_of_a_publication_are_sent_by_their_own_click() {
+    // The state an automatic publication leaves: commit and issues sent, no status change.
+    let (rig, lab) = published_rig();
+    let repo = rig.publishing.env.context("NOMAD").unwrap().repo;
+    repo.save_topics(
+        "NOMAD",
+        &[cycle_store::Topic {
+            id: "t-1".into(),
+            text: "Wheel size".into(),
+            status: cycle_store::TopicStatus::Open,
+            opened_in: "2026-11-06".into(),
+            closed_in: None,
+        }],
+    )
+    .unwrap();
+    let mut d = draft();
+    d.status_proposals = vec![automatic("s1", "#1"), automatic("s2", "t-1")];
+    rig.save_draft(&d);
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert_eq!(plan.summary.status_unsent, ["s2", "s1"]);
+    assert!(done_tasks(&rig).is_empty());
+
+    let sent = rig.publishing.send_status_changes(MEETING).unwrap();
+    assert_eq!(sent.queued, 2);
+    assert!(sent.plan.summary.status_unsent.is_empty());
+    assert_eq!(done_tasks(&rig), ["#1", "t-1"]);
+    assert_eq!(rig.tick().done, 2);
+    assert!(!lab.github.issues(REPO)[0].open);
+    let topics = git(&lab.remote, &["show", "main:meetings/NOMAD/topics.yaml"]);
+    assert!(topics.contains("status: closed"), "{topics}");
+    assert!(remote_file(&lab, "meeting.json").contains("Design the mount"));
     assert_eq!(
-        completions(),
-        [
-            ("#12".to_string(), Some("2026-11-13".to_string()), false),
-            clicked
-        ]
+        rig.publishing.send_status_changes(MEETING).unwrap().queued,
+        0
     );
 }
 
@@ -465,6 +487,11 @@ fn a_description_added_after_publishing_is_one_issue_change_and_one_commit() {
     rig.save_draft(&edited);
     let updated = rig.publishing.publish_meeting_update(MEETING).unwrap();
     assert_eq!(updated.queued, 2);
+    assert!(updated
+        .plan
+        .ops
+        .iter()
+        .any(|o| o.label == "Update meeting.json in the repository"));
     assert_eq!(rig.tick().done, 2);
 
     let patches = lab

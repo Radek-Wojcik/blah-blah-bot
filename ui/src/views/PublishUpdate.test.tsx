@@ -317,6 +317,7 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
         statuses: [],
         topicsAdded: [],
         topicsSet: [],
+        statusUnsent: [],
         discord: true,
         discordMode: "bot",
         discordThread: true,
@@ -443,6 +444,7 @@ describe("W8/W9 UI: N-15 not-connected block and N-19 concise per-target publish
         ],
         topicsAdded: ["Battery supplier"],
         topicsSet: [{ id: "t-1", open: false }],
+        statusUnsent: [],
         topics: {
           againstRemote: true,
           unchanged: 2,

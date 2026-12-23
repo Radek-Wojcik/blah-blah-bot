@@ -664,7 +664,9 @@ fn validate(req: &PublishRequest) -> Result<(), PublishError> {
             )));
         }
     }
-    if req.files.is_empty() {
+    // No files at all: only the topics of a meeting that is in the repository change.
+    let topics_only = req.update_folder.is_some() && req.topics.is_some();
+    if req.files.is_empty() && !topics_only {
         return Err(PublishError::permanent("there is nothing to publish"));
     }
     let mut seen = BTreeSet::new();
@@ -774,7 +776,9 @@ fn build(
             }
             None => false,
         };
-        if same {
+        // Without files there is nothing to compare: the tree check below tells whether the
+        // topics changed anything.
+        if same && !req.files.is_empty() {
             if let Some(p) = parent {
                 let dir = format!("{}/{}/{existing_folder}", req.base_path, req.cycle_id);
                 let commit = last_commit_touching(&gi, p, &dir)?;

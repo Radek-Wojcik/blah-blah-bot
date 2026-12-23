@@ -1427,6 +1427,8 @@ export interface PlanSummary {
   statuses: PlannedStatus[];
   topicsAdded: string[];
   topicsSet: PlannedTopicSet[];
+  /** Ids of the approved status changes that are not in the outbox yet. */
+  statusUnsent: string[];
   /**
    * `topics.yaml` before and after, per topic. Null or absent when the commit leaves the file
    * alone or the comparison is not possible (the plan says so in its notes); `topicsAdded` and

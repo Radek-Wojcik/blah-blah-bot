@@ -412,6 +412,9 @@ fn label_of(op: &OutboxOp) -> String {
     let payload: Value = serde_json::from_str(&op.payload).unwrap_or(Value::Null);
     let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default();
     match op.kind {
+        OutboxKind::CommitMeeting if op.op_key.starts_with(publishers::plan::TOPICS_KEY_PREFIX) => {
+            "Update the topics in the repository".to_string()
+        }
         OutboxKind::CommitMeeting => "Add the report and transcript to the repository".to_string(),
         OutboxKind::CreateIssue if publishers::correction::is_issue_update_key(&op.op_key) => {
             format!("Update the issue: {}", text("title"))
@@ -430,7 +433,11 @@ fn label_of(op: &OutboxOp) -> String {
         OutboxKind::CommitCorrection
             if publishers::correction::is_report_update_key(&op.op_key) =>
         {
-            "Add the updated report to the repository".to_string()
+            if payload.get("write_report").and_then(Value::as_bool) == Some(false) {
+                "Update meeting.json in the repository".to_string()
+            } else {
+                "Add the updated report to the repository".to_string()
+            }
         }
         OutboxKind::CommitCorrection => {
             let id = payload
@@ -1261,12 +1268,7 @@ impl Publishing {
             .map_err(start_error)?
         };
         let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
-        // Pressing Publish is what confirms an automatic approval, also when an automatic
-        // publication has queued everything already.
-        let now = self.env.now_ms();
-        if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
-            tracing::warn!(error = %e.message, "could not record the completed tasks");
-        }
+        self.record_queued_completions(&loaded.draft, &outcome.ops);
         self.learn_project_style(&loaded);
         self.wake();
         self.env.outbox_changed();
@@ -1274,6 +1276,71 @@ impl Publishing {
             plan: self.plan_dto(&loaded, &material, &outcome.plan, &facts)?,
             queued,
         })
+    }
+
+    /// Writes back the approved status changes of a meeting that is in the repository and were
+    /// not sent yet (an automatic publication never sends them). Nothing else is queued.
+    pub fn send_status_changes(&self, meeting_id: &str) -> IpcResult<PublishResultDto> {
+        let loaded = self.load(meeting_id)?;
+        self.ensure_publishable(meeting_id, &loaded)?;
+        let wanted = [PublishTarget::Github];
+        let material = self.material(&loaded)?;
+        let visibility = self.visibility_now(&loaded.ctx);
+        let (preview, facts) =
+            self.preview_plan(&loaded, &material, Trigger::Explicit, &wanted, visibility)?;
+        let has_remote = facts.has_remote;
+        let (ops, queued) = {
+            let store = lock(&self.store);
+            let committed = store.list_ops(Some(meeting_id))?.iter().any(|o| {
+                o.op_key == publishers::plan::COMMIT_KEY
+                    && o.state != OpState::Cancelled
+                    && !(has_remote && publishers::plan::is_unpushed_local_commit(o))
+            });
+            if !committed {
+                return Err(IpcError::new(
+                    "not_published",
+                    "the meeting is not in the repository yet: publish it first",
+                ));
+            }
+            if let Some(block) = preview.blocks.first() {
+                return Err(start_error(StartError::Blocked(vec![block.clone()])));
+            }
+            let unsent = &preview.summary.status_unsent;
+            let ops: Vec<_> = preview
+                .ops
+                .iter()
+                .filter(|o| {
+                    o.op_key.starts_with(publishers::plan::TOPICS_KEY_PREFIX)
+                        || o.op_key
+                            .strip_prefix("status:")
+                            .is_some_and(|id| unsent.iter().any(|u| u == id))
+                })
+                .cloned()
+                .collect();
+            let ops = store.enqueue_ops_superseding(&[], &ops, self.env.now_ms())?;
+            let queued = ops.iter().filter(|(_, created)| *created).count();
+            (ops, queued)
+        };
+        self.record_queued_completions(&loaded.draft, &ops);
+        if queued > 0 {
+            self.wake();
+            self.env.outbox_changed();
+        }
+        let (after, facts) =
+            self.preview_plan(&loaded, &material, Trigger::Explicit, &wanted, visibility)?;
+        Ok(PublishResultDto {
+            plan: self.plan_dto(&loaded, &material, &after, &facts)?,
+            queued,
+        })
+    }
+
+    /// [`record_status_completions`] for the user's click: a failure is only logged, the
+    /// operations are queued already.
+    fn record_queued_completions(&self, draft: &Draft, ops: &[(OutboxOp, bool)]) {
+        let now = self.env.now_ms();
+        if let Err(e) = self.with_store(|s| record_status_completions(s, draft, ops, now)) {
+            tracing::warn!(error = %e.message, "could not record the completed tasks");
+        }
     }
 
     /// Re-exports the tasks of a published meeting to Notion: mapped properties are updated on
@@ -1719,16 +1786,40 @@ impl Publishing {
     }
 }
 
-/// Records as done every task or topic whose approved change says it is finished, as approving
-/// it by hand does. A completion that is there already is left as it is.
-fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::Result<()> {
+/// Records as done every task or topic whose approved change this click queued for the
+/// repository (`ops`, with whether each is new), as approving it by hand does. Pressing Publish
+/// is what confirms an automatic approval; a change that was not queued records nothing. A
+/// completion that is there already is left as it is.
+fn record_status_completions(
+    store: &Store,
+    draft: &Draft,
+    ops: &[(OutboxOp, bool)],
+    now: i64,
+) -> store::Result<()> {
+    let mut queued: Vec<String> = Vec::new();
+    for (op, _) in ops.iter().filter(|(_, created)| *created) {
+        let payload: Value = serde_json::from_str(&op.payload).unwrap_or(Value::Null);
+        match op.kind {
+            OutboxKind::SetIssueState => {
+                queued.extend(payload["number"].as_u64().map(|n| format!("#{n}")));
+            }
+            OutboxKind::CommitMeeting => queued.extend(
+                payload["topics_set"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t["id"].as_str().map(String::from)),
+            ),
+            _ => {}
+        }
+    }
     let done = store.list_task_completions(&draft.cycle)?;
     for p in draft
         .status_proposals
         .iter()
         .filter(|p| p.decision == Decision::Approved && p.status == ProposedStatus::Done)
     {
-        if !done.iter().any(|c| c.task_key == p.target) {
+        if queued.contains(&p.target) && !done.iter().any(|c| c.task_key == p.target) {
             store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
         }
     }

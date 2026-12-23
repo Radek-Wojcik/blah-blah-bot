@@ -390,6 +390,7 @@ pub fn run() {
             publish_commands::reexport_notion,
             publish_commands::publish_plan,
             publish_commands::publish_meeting,
+            publish_commands::send_status_changes,
             publish_commands::confirm_public_repo,
             publish_commands::outbox_state,
             publish_commands::retry_outbox_op,
