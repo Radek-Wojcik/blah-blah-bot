@@ -6,6 +6,10 @@ no longer approved) loses its passages, and the passages of a changed one are re
 new ones are made, so that newly excluded text is gone even when indexing fails afterwards.
 Passages the user excluded from a transcript are not in the export at all.
 
+An existing index is never built again here: that would drop every document until the next scan.
+Its model commit and splitting version are kept as they are, and the scan decides when to build
+it again. A new index gets the version the scan would give it, also without the search model.
+
 No vectors are computed here: a scan does that for every passage that has none, and until then
 the passages are found by their words.
 """
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -180,11 +185,59 @@ def sync(
         )
 
 
-def _tokenizer() -> Any:
+# The stand-in and the choice of version mirror `scan._ApproximateTokenizer` and
+# `scan._tokenizer`: both write the same index, so they have to agree.
+class _ApproximateTokenizer:
+    """Splits while the search model is not downloaded: search is by words only."""
+
+    @dataclass
+    class Encoding:
+        ids: list[int]
+        offsets: list[tuple[int, int]]
+
+    _PIECE = re.compile(r"\w{1,3}|[^\w\s]")
+
+    def encode(self, text: str) -> _ApproximateTokenizer.Encoding:
+        offsets = [(0, 0), *(m.span() for m in self._PIECE.finditer(text)), (0, 0)]
+        return self.Encoding([0] * len(offsets), offsets)
+
+
+def _model_tokenizer() -> Any | None:
     try:
         return chunk.load_tokenizer(models.local_path("search"))
-    except Exception:  # noqa: BLE001 - missing or broken, the user downloads it again
-        raise contracts.KbError("model_missing") from None
+    except Exception:  # noqa: BLE001 - a missing or broken model must not stop the indexing
+        return None
+
+
+def _index_versions(kb_dir: Path) -> tuple[str, str] | None:
+    """The model commit and splitting version of an index that can be read."""
+    try:
+        conn = db.open_reader(kb_dir)
+    except contracts.KbError as error:
+        if error.code == "newer_database":
+            raise
+        return None
+    try:
+        with db.reading():
+            found = db.meta(conn, "model_revision"), db.meta(conn, "chunker_version")
+    finally:
+        conn.close()
+    return found if all(found) else None
+
+
+def _index(kb_dir: Path, meetings: list[dict[str, Any]]) -> None:
+    versions = _index_versions(kb_dir)
+    if versions is None:
+        version = str(chunk.CHUNK_VERSION)
+        if _model_tokenizer() is None:
+            version += "-approx"
+        versions = models.MODELS["search"].revision, version
+    revision, version = versions
+    conn = db.open_writer(kb_dir, model_revision=revision, chunker_version=version, check=False)
+    try:
+        sync(conn, meetings, lambda: _model_tokenizer() or _ApproximateTokenizer())
+    finally:
+        conn.close()
 
 
 def run(request: contracts.Request) -> None:
@@ -192,13 +245,14 @@ def run(request: contracts.Request) -> None:
     kb_dir = Path(request["kb_dir"])
     if not meetings and not (kb_dir / db.DB_NAME).is_file():
         return
-    conn = db.open_writer(
-        kb_dir,
-        model_revision=models.MODELS["search"].revision,
-        chunker_version=str(chunk.CHUNK_VERSION),
-        check=False,
-    )
     try:
-        sync(conn, meetings, _tokenizer)
-    finally:
-        conn.close()
+        _index(kb_dir, meetings)
+    except PermissionError:
+        # A damaged index that a search still holds open cannot be replaced yet.
+        raise contracts.KbError("gpu_busy") from None
+    except sqlite3.OperationalError as error:
+        if not str(getattr(error, "sqlite_errorname", "")).startswith(
+            ("SQLITE_BUSY", "SQLITE_LOC")
+        ):
+            raise
+        raise contracts.KbError("gpu_busy") from None

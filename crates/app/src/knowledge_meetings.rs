@@ -5,19 +5,23 @@
 //! automatic rule of the project) has sent it to a target; an operation that was only
 //! cancelled does not count.
 //!
+//! The report is taken from the snapshot that was approved (`work/publish/<n>/meeting.json`),
+//! never from the draft, which stays editable while nothing has been sent. A transcript written
+//! after that snapshot (the meeting was processed again) is left out.
+//!
 //! Nothing here logs the content of a meeting.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
-use cycle_store::{CorrectionsFile, ItemType};
+use cycle_store::{CorrectionsFile, Draft, ItemType};
 use knowledge::meetings::{self, Correction, Export, Item, Meeting, Segment};
 use knowledge::paths;
 use knowledge::runner::{watched, Block};
 use knowledge::state::Knowledge;
-use queue::draft::DraftFiles;
 use queue::transcript::{TranscriptError, TranscriptFiles};
 use queue::worker::{self, KbOp};
 use serde_json::{json, Value};
@@ -29,48 +33,67 @@ use crate::state::AppState;
 /// How often the indexing looks whether the knowledge base is being deleted.
 const WATCH_EVERY: Duration = Duration::from_millis(200);
 
+/// One refresh of a project at a time, from reading the database to the end of the indexing:
+/// an earlier list of meetings never overwrites a later one.
+static REFRESHING: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+
 /// Refreshes the meeting export of a project before a scan or a question and returns the ids
 /// of the meetings an answer may use. The ids are read from the database on every call, so a
 /// deleted meeting is out of the answers at once, also before the index is rewritten.
 #[allow(dead_code)] // Called by the scan and ask commands once they are written.
 pub(crate) fn prepare(state: &AppState, cycle_id: &str) -> IpcResult<Vec<String>> {
-    let root = state.recordings_root()?;
-    let rows = state.with_store(|s| read_rows(s, &root, cycle_id))?;
-    let export = Export::new(rows.into_iter().filter_map(Row::load).collect());
     let cfg = state.processing().worker_config();
     let knowledge = state.knowledge();
-    index(knowledge, cycle_id, &export, |request, cancel| {
-        worker::run_kb(
-            None,
-            &cfg,
-            KbOp::Meetings,
-            request,
-            &paths::requests_dir(knowledge.root()),
-            cancel,
-            |_| {},
-        )
-    })?;
-    Ok(export.ids())
+    refresh(
+        knowledge,
+        cycle_id,
+        || {
+            let root = state.recordings_root()?;
+            let rows = state.with_store(|s| read_rows(s, &root, cycle_id))?;
+            Ok(Export::new(
+                rows.into_iter().filter_map(Row::load).collect(),
+            ))
+        },
+        |request, cancel| {
+            worker::run_kb(
+                None,
+                &cfg,
+                KbOp::Meetings,
+                request,
+                &paths::requests_dir(knowledge.root()),
+                cancel,
+                |_| {},
+            )
+        },
+    )
 }
 
-/// Hands the export to the indexer. Nothing is created for a project that has neither an
-/// approved meeting nor an index.
-fn index(
+/// Reads the meetings and hands them to the indexer; returns their ids. Nothing is created
+/// for a project that has neither an approved meeting nor an index.
+fn refresh(
     knowledge: &Knowledge,
     cycle_id: &str,
-    export: &Export,
+    read: impl FnOnce() -> IpcResult<Export>,
     run: impl FnOnce(&Value, &AtomicBool) -> Result<bool, queue::RunError>,
-) -> IpcResult<()> {
+) -> IpcResult<Vec<String>> {
     let dir = knowledge
         .project_dir(cycle_id)
         .map_err(|e| IpcError::new("invalid", e.to_string()))?;
+    let one = REFRESHING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(cycle_id.to_ascii_lowercase())
+        .or_default()
+        .clone();
+    let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
     let project = knowledge.project(cycle_id);
     let _read = project.read();
+    let export = read()?;
     if export.meetings.is_empty() && !dir.join(paths::INDEX_FILE).is_file() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Removed when this function returns, however it ends.
-    let file = meetings::write(knowledge.root(), export).map_err(|e| {
+    let file = meetings::write(knowledge.root(), &export).map_err(|e| {
         IpcError::new(
             "io",
             format!("the meetings could not be exported: {}", e.kind()),
@@ -85,7 +108,7 @@ fn index(
         || run(&request, &cancel),
     );
     let code = match result {
-        Ok(true) => return Ok(()),
+        Ok(true) => return Ok(export.ids()),
         Ok(false) => block.map_or("internal", Block::code),
         Err(e) => worker::KB_ERROR_CODES
             .into_iter()
@@ -99,10 +122,10 @@ fn index(
 struct Row {
     meeting: store::Meeting,
     folder: PathBuf,
+    /// The snapshot that was approved.
+    snapshot: PathBuf,
     voices: Vec<store::VoiceRow>,
     participants: Vec<store::ParticipantInfo>,
-    bundle: Option<crate::speaker_commands::MeetingSyncBundle>,
-    skip_tasks: bool,
     /// Ids of the items that are done.
     done: HashSet<String>,
 }
@@ -121,6 +144,12 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
         if ops.iter().all(|op| op.state == OpState::Cancelled) {
             continue;
         }
+        let Some(publication) = store.get_publication(&meeting.id)? else {
+            continue;
+        };
+        // A later update of the published report replaces what was approved first.
+        let snapshot =
+            publishers::update::baseline_snapshot(&ops).unwrap_or(publication.snapshot_dir);
         // Done in the app, or through the GitHub issue the item became.
         let mut done: HashSet<String> =
             publishers::flow::locally_done_items(store, cycle_id, &meeting.id)?
@@ -140,10 +169,9 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
         }
         rows.push(Row {
             folder: root.join(&meeting.dir),
+            snapshot: root.join(snapshot),
             voices: store.list_meeting_voices(&meeting.id)?,
             participants: store.list_participants()?,
-            bundle: crate::speaker_commands::collect_meeting_sync_bundle(store, &meeting.id, root),
-            skip_tasks: store.meeting_skip_tasks(&meeting.id)?,
             done,
             meeting,
         });
@@ -163,14 +191,16 @@ impl Row {
     }
 
     fn read_files(&self) -> Option<Meeting> {
-        let mut draft = DraftFiles::new(&self.folder).load().ok()?;
-        if let Some(bundle) = &self.bundle {
-            crate::speaker_commands::refresh_draft_from_bundle(bundle, &mut draft);
-        }
-        if self.skip_tasks {
-            queue::draft::filter_tasks_from_draft(&mut draft);
-        }
-        let transcript = match TranscriptFiles::new(&self.folder).view() {
+        let approved = self.snapshot.join("meeting.json");
+        let draft = Draft::from_json_str(&std::fs::read_to_string(&approved).ok()?).ok()?;
+        let reprocessed = modified(&self.folder.join("work/transcript.json"))
+            .is_some_and(|written| modified(&approved).is_none_or(|at| written > at));
+        let view = if reprocessed {
+            Err(TranscriptError::NotReady)
+        } else {
+            TranscriptFiles::new(&self.folder).view()
+        };
+        let transcript = match view {
             Ok(mut view) => {
                 let names = queue::voices::speaker_names(&self.voices, &self.participants);
                 queue::voices::apply_names(&mut view, &self.voices, &names);
@@ -251,6 +281,10 @@ impl Row {
     }
 }
 
+fn modified(file: &Path) -> Option<SystemTime> {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+}
+
 fn item_kind(kind: ItemType) -> &'static str {
     match kind {
         ItemType::Task => "task",
@@ -266,7 +300,8 @@ fn item_kind(kind: ItemType) -> &'static str {
 mod tests {
     use std::fs;
 
-    use store::{MeetingState, NewOp, OutboxKind, OutboxTarget, ReportSettings};
+    use queue::draft::DraftFiles;
+    use store::{MeetingState, NewOp, OutboxKind, OutboxTarget, Publication, ReportSettings};
 
     use super::*;
 
@@ -307,12 +342,40 @@ mod tests {
                     1,
                 )
                 .unwrap();
+            approve(store, id, "1");
         }
         let work = root.join(id).join("work");
-        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(work.join("publish/1")).unwrap();
         fs::write(work.join("draft.json"), DRAFT).unwrap();
         fs::write(work.join("transcript.json"), TRANSCRIPT).unwrap();
+        fs::write(work.join("publish/1/meeting.json"), DRAFT).unwrap();
+        written_at(&work.join("transcript.json"), 1000);
+        written_at(&work.join("publish/1/meeting.json"), 2000);
         work
+    }
+
+    fn approve(store: &Store, id: &str, n: &str) {
+        store
+            .put_publication(&Publication {
+                meeting_id: id.into(),
+                cycle_id: "NOMAD".into(),
+                folder: None,
+                repo_key: None,
+                commit_sha: None,
+                report_url: None,
+                snapshot_dir: format!("{id}/work/publish/{n}"),
+                published_unix_ms: None,
+            })
+            .unwrap();
+    }
+
+    fn written_at(file: &Path, seconds: u64) {
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
     }
 
     fn collect(store: &Store, root: &Path) -> Export {
@@ -392,6 +455,75 @@ mod tests {
         assert!(work.join("draft.json").is_file());
     }
 
+    #[test]
+    fn the_report_is_the_approved_one_and_not_a_replaced_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        let work = add_meeting(&store, &root, "m1", true);
+        let approved = collect(&store, &root).meetings.remove(0);
+        let op = store.list_ops(Some("m1")).unwrap().remove(0);
+        assert_eq!(store.claim_next_op(2, &[]).unwrap().unwrap().id, op.id);
+        store
+            .fail_op(op.id, store::Failure::Permanent, "offline", 3)
+            .unwrap();
+
+        let files = DraftFiles::new(&root.join("m1"));
+        let mut draft = files.load().unwrap();
+        draft.summary = "never approved".into();
+        draft.items.clear();
+        files.save(&draft).unwrap();
+        let after = collect(&store, &root).meetings.remove(0);
+        assert_eq!(after, approved);
+
+        // Processed again since the approval: the new transcript was approved by nobody.
+        written_at(&work.join("transcript.json"), 3000);
+        let after = collect(&store, &root).meetings.remove(0);
+        assert!(after.transcript.is_empty());
+        assert_eq!(after.items, approved.items);
+
+        // Without the approved snapshot there is nothing to take.
+        fs::remove_dir_all(work.join("publish")).unwrap();
+        assert!(collect(&store, &root).meetings.is_empty());
+    }
+
+    #[test]
+    fn a_second_refresh_reads_only_after_the_first_has_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = Knowledge::new(dir.path());
+        let steps = Mutex::new(Vec::new());
+        let step = |name: &'static str| steps.lock().unwrap().push(name);
+        let (started, running) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                refresh(
+                    &knowledge,
+                    "LOCKED",
+                    || Ok(export_of_one()),
+                    |_, _| {
+                        started.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(200));
+                        step("first indexed");
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            });
+            running.recv().unwrap();
+            refresh(
+                &knowledge,
+                "locked",
+                || {
+                    step("second read");
+                    Ok(export_of_one())
+                },
+                |_, _| Ok(true),
+            )
+            .unwrap();
+        });
+        assert_eq!(*steps.lock().unwrap(), ["first indexed", "second read"]);
+    }
+
     fn export_of_one() -> Export {
         Export::new(vec![Meeting {
             id: "m1".into(),
@@ -411,15 +543,22 @@ mod tests {
         for outcome in [Ok(true), Err(queue::RunError::new("model_missing"))] {
             let failed = outcome.is_err();
             let mut seen = PathBuf::new();
-            let result = index(&knowledge, "NOMAD", &export_of_one(), |request, _| {
-                seen = PathBuf::from(request["meetings_path"].as_str().unwrap());
-                assert!(seen.is_file());
-                outcome
-            });
-            assert_eq!(
-                result.map_err(|e| e.code),
-                if failed { Err("model_missing") } else { Ok(()) }
+            let result = refresh(
+                &knowledge,
+                "NOMAD",
+                || Ok(export_of_one()),
+                |request, _| {
+                    seen = PathBuf::from(request["meetings_path"].as_str().unwrap());
+                    assert!(seen.is_file());
+                    outcome
+                },
             );
+            let expected = if failed {
+                Err("model_missing")
+            } else {
+                Ok(vec!["m1".to_string()])
+            };
+            assert_eq!(result.map_err(|e| e.code), expected);
             assert!(!seen.exists());
         }
     }
@@ -428,10 +567,14 @@ mod tests {
     fn nothing_is_created_without_approved_meetings_and_an_index() {
         let dir = tempfile::tempdir().unwrap();
         let knowledge = Knowledge::new(dir.path());
-        index(&knowledge, "NOMAD", &Export::new(Vec::new()), |_, _| {
-            panic!("nothing to index")
-        })
+        let ids = refresh(
+            &knowledge,
+            "NOMAD",
+            || Ok(Export::new(Vec::new())),
+            |_, _| panic!("nothing to index"),
+        )
         .unwrap();
+        assert!(ids.is_empty());
         assert!(!knowledge.root().exists());
     }
 }

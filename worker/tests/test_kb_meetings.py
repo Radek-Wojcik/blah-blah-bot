@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import socket
+import sqlite3
 
 import pytest
 
@@ -176,3 +177,69 @@ def test_a_bad_export_is_one_code_without_its_content(tmp_path, export):
         meetings.run(_request(tmp_path, export))
     assert error.value.code == "bad_request"
     assert error.value.__cause__ is None and error.value.__suppress_context__
+
+
+def _document(kb_dir, revision, version):
+    conn = open_index(kb_dir, revision=revision, chunker=version)
+    db.replace_file(conn, "s1", "plan.txt", [db.NewPassage("gearbox plan", "line 1")])
+    conn.close()
+
+
+def _paths(kb_dir):
+    reader = db.open_reader(kb_dir)
+    paths = {row[0] for row in reader.execute("SELECT path FROM files")}
+    versions = db.meta(reader, "model_revision"), db.meta(reader, "chunker_version")
+    reader.close()
+    return paths, versions
+
+
+@pytest.mark.parametrize("found", [[], [meeting()]])
+@pytest.mark.parametrize(
+    ("revision", "version", "model"),
+    [
+        (models.MODELS["search"].revision, "1", False),
+        (models.MODELS["search"].revision, "1-approx", True),
+        ("older-commit", "0", True),
+    ],
+)
+def test_documents_survive_a_meetings_run(tmp_path, monkeypatch, found, revision, version, model):
+    def local_path(_key):
+        if not model:
+            raise models.ModelMissing("not downloaded")
+        return tmp_path
+
+    monkeypatch.setattr(models, "local_path", local_path)
+    monkeypatch.setattr(chunk, "load_tokenizer", lambda _dir: WORDS)
+    _document(tmp_path / "kb", revision, version)
+    meetings.run(_request(tmp_path, {"version": 1, "meetings": found}))
+    paths, versions = _paths(tmp_path / "kb")
+    assert "plan.txt" in paths
+    assert len(paths) == (3 if found else 1)
+    assert versions == (revision, version)
+
+
+def test_a_new_index_without_the_model_is_marked_approximate(tmp_path, monkeypatch):
+    def missing(_key):
+        raise models.ModelMissing("not downloaded")
+
+    monkeypatch.setattr(models, "local_path", missing)
+    meetings.run(_request(tmp_path, {"version": 1, "meetings": [meeting()]}))
+    paths, versions = _paths(tmp_path / "kb")
+    assert len(paths) == 2
+    assert versions[1] == f"{chunk.CHUNK_VERSION}-approx"
+
+
+@pytest.mark.parametrize("failure", ["denied", "SQLITE_BUSY", "SQLITE_LOCKED"])
+def test_a_busy_index_is_reported_as_busy(tmp_path, monkeypatch, failure):
+    def fail(*_args, **_kwargs):
+        if failure == "denied":
+            raise PermissionError("secret")
+        error = sqlite3.OperationalError("secret")
+        error.sqlite_errorname = failure
+        raise error
+
+    monkeypatch.setattr(db, "open_writer", fail)
+    monkeypatch.setattr(models, "local_path", lambda _key: tmp_path)
+    monkeypatch.setattr(chunk, "load_tokenizer", lambda _dir: WORDS)
+    with pytest.raises(contracts.KbError, match="gpu_busy"):
+        meetings.run(_request(tmp_path, {"version": 1, "meetings": [meeting()]}))
