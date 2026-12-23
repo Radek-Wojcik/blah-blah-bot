@@ -18,7 +18,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import MAX_PREC, Context, Decimal
 from typing import Any
 
 from ..kb import contracts, db
@@ -60,6 +60,9 @@ _NOT_NAMES = frozenset(_MONTH_OF) | frozenset(
     "monday tuesday wednesday thursday friday saturday sunday poniedziałek wtorek środa czwartek "
     "piątek sobota niedziela english polish".split()
 )
+
+# The default context rounds after 28 digits, which would take two long numbers for one.
+_EXACT = Context(prec=MAX_PREC)
 
 _ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 _DOTTED_DATE = re.compile(r"(?<![\d.])(\d{1,2})([./])(\d{1,2})\2(\d{4})(?!\d)")
@@ -137,7 +140,7 @@ def _readings(raw: str, unit: str | None) -> list[list[Decimal]]:
     "1.500" with a unit is one thing only: thousands of a currency, else a decimal.
     """
     raw = re.sub(r"\s", "", raw)
-    sign = -1 if raw.startswith("-") else 1
+    negative = raw.startswith("-")
     raw = raw.lstrip("-")
     if "." in raw and "," in raw:
         decimal = "." if raw.rfind(".") > raw.rfind(",") else ","
@@ -158,7 +161,10 @@ def _readings(raw: str, unit: str | None) -> list[list[Decimal]]:
             parts = [["".join(groups)]]
         else:  # a list without spaces
             parts = [[g] for g in groups]
-    return [[sign * Decimal(value) for value in part] for part in parts]
+    return [
+        [Decimal(value).copy_negate() if negative else Decimal(value) for value in part]
+        for part in parts
+    ]
 
 
 def _is_date(month: int, day: int) -> bool:
@@ -254,7 +260,7 @@ def tokens(text: str) -> Tokens:
             rest = rest[multiplier.end() :]
         unit = words.unit_of(text[: match.start()], rest)
         for values in _readings(match.group(), unit):
-            readings = frozenset(_canonical(v * factor) for v in values)
+            readings = frozenset(_canonical(_EXACT.multiply(v, Decimal(factor))) for v in values)
             # "2026 roku" is a date, not an amount of years.
             is_year = unit == "year" and all(1900 <= v <= 2100 for v in values)
             found.numbers.append((readings, None if is_year else unit))

@@ -92,6 +92,9 @@ fn refresh(
     let dir = knowledge
         .project_dir(cycle_id)
         .map_err(|e| IpcError::new("invalid", e.to_string()))?;
+    let project = knowledge.project(cycle_id);
+    // Taken before any wait: a deletion during the wait must not be undone.
+    let ticket = project.ticket();
     let one = REFRESHING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -99,8 +102,9 @@ fn refresh(
         .or_default()
         .clone();
     let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
-    let project = knowledge.project(cycle_id);
-    let _read = project.read();
+    let _read = project
+        .read_unless_removed(ticket)
+        .ok_or_else(|| IpcError::new(Block::Removal.code(), "the knowledge base was deleted"))?;
     let export = read()?;
     if export.meetings.is_empty() && !dir.join(paths::INDEX_FILE).is_file() {
         return Ok(Vec::new());
@@ -143,6 +147,8 @@ struct Row {
     folder: PathBuf,
     /// The snapshot that was approved.
     snapshot: PathBuf,
+    /// The snapshot that holds the approved transcript: an update freezes the report alone.
+    transcript_snapshot: PathBuf,
     voices: Vec<store::VoiceRow>,
     participants: Vec<store::ParticipantInfo>,
     /// Ids of the items that are done.
@@ -168,6 +174,7 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
         {
             continue;
         }
+        let transcript_snapshot = root.join(&publication.snapshot_dir);
         // A later update of the published report replaces what was approved first.
         let snapshot =
             publishers::update::baseline_snapshot(&ops).unwrap_or(publication.snapshot_dir);
@@ -191,6 +198,7 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
         rows.push(Row {
             folder: root.join(&meeting.dir),
             snapshot: root.join(snapshot),
+            transcript_snapshot,
             voices: store.list_meeting_voices(&meeting.id)?,
             participants: store.list_participants()?,
             done,
@@ -214,8 +222,11 @@ impl Row {
     fn read_files(&self) -> Option<Meeting> {
         let approved = self.snapshot.join("meeting.json");
         let draft = Draft::from_json_str(&std::fs::read_to_string(&approved).ok()?).ok()?;
-        let reprocessed = modified(&self.folder.join("work/transcript.json"))
-            .is_some_and(|written| modified(&approved).is_none_or(|at| written > at));
+        let reprocessed =
+            modified(&self.folder.join("work/transcript.json")).is_some_and(|written| {
+                modified(&self.transcript_snapshot.join("meeting.json"))
+                    .is_none_or(|at| written > at)
+            });
         let view = if reprocessed {
             Err(TranscriptError::NotReady)
         } else {
@@ -548,6 +559,38 @@ mod tests {
         row.published_unix_ms = Some(5);
         store.put_publication(&row).unwrap();
         assert_eq!(collect(&store, &root).ids(), ["m1"]);
+    }
+
+    #[test]
+    fn a_later_report_update_does_not_approve_a_new_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        let work = add_meeting(&store, &root, "m1", true);
+        // Processed again, then an update that froze the report alone.
+        written_at(&work.join("transcript.json"), 3000);
+        fs::create_dir_all(work.join("publish/2")).unwrap();
+        fs::write(work.join("publish/2/meeting.json"), DRAFT).unwrap();
+        written_at(&work.join("publish/2/meeting.json"), 4000);
+        store
+            .enqueue_op(
+                &NewOp {
+                    meeting_id: "m1".into(),
+                    target: OutboxTarget::Discord,
+                    kind: OutboxKind::PostDiscord,
+                    op_key: "discord-update:1".into(),
+                    payload: json!({ "snapshot": "m1/work/publish/2" }).to_string(),
+                    after_op_key: None,
+                },
+                5,
+            )
+            .unwrap();
+        let ops = store.list_ops(Some("m1")).unwrap();
+        assert_eq!(
+            publishers::update::baseline_snapshot(&ops).as_deref(),
+            Some("m1/work/publish/2")
+        );
+        assert!(collect(&store, &root).meetings[0].transcript.is_empty());
     }
 
     #[test]

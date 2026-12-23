@@ -12,7 +12,11 @@ from . import contracts
 _FENCE = re.compile(r"<{3,}|>{3,}")
 # The start of a chat control token ("<end_of_turn>", "<|im_end|>", "<|turn>", "<turn|>"),
 # which llama-server would read as the token itself, also inside a message.
-_TAG = re.compile(r"<(?=[^\s\d=<])|(?<=\|)(?=>)|\[(?=/?(?:INST|SYSTEM_PROMPT|TOOL_CALLS)\])")
+_TAG = re.compile(
+    # "<0x0A>" is a byte token, the only tag that starts with a digit.
+    r"<(?=[^\s\d=<]|0x[0-9A-Fa-f]{2}>)|(?<=\|)(?=>)"
+    r"|\[(?=/?(?:INST|SYSTEM_PROMPT|TOOL_CALLS|AVAILABLE_TOOLS|TOOL_RESULTS|THINK)\])"
+)
 
 
 def fence_safe(text: str) -> str:

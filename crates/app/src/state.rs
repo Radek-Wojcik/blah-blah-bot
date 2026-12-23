@@ -1,6 +1,6 @@
 //! Shared application state managed by Tauri.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use recorder::screenshot::Frame;
@@ -42,6 +42,18 @@ pub struct AppState {
     briefing: Arc<dyn BriefingSource>,
     knowledge: Arc<knowledge::state::Knowledge>,
     demo: bool,
+}
+
+/// A recordings folder the knowledge base has never seen would not be kept out of it once
+/// the settings name another one.
+fn keep_earlier_recordings(knowledge: &knowledge::state::Knowledge, before: &Path, after: &Path) {
+    if before != after
+        && knowledge
+            .remember_recordings(&[before.to_path_buf()])
+            .is_err()
+    {
+        tracing::warn!("could not remember the earlier recordings folder");
+    }
 }
 
 /// Keeps the stored participants of a cycle in step with `cycle.yaml`, locking the database
@@ -300,12 +312,14 @@ impl AppState {
             .map_err(|m| IpcError::new("invalid", m))?;
         new.validate_voice_samples_per_person()
             .map_err(|m| IpcError::new("invalid", m))?;
+        let recordings = self.recordings_root()?;
         let bridge = self.update_settings(|s| {
             new.check_new_locations(s)
                 .map_err(|p| IpcError::new("invalid", p.message))?;
             *s = new.keeping_managed_from(s);
             Ok(s.bridge.clone())
         })?;
+        keep_earlier_recordings(&self.knowledge, &recordings, &self.recordings_root()?);
         // Outside the settings lock: the bridge may report back into the settings.
         self.browser.apply(&bridge);
         Ok(())
@@ -341,5 +355,21 @@ impl AppState {
         Ok(self
             .settings()?
             .recordings_root(self.default_recordings.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_recordings_folder_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = knowledge::state::Knowledge::new(dir.path());
+        let (old, new) = (Path::new("old"), Path::new("new"));
+        keep_earlier_recordings(&knowledge, old, old);
+        assert!(!knowledge.root().exists());
+        keep_earlier_recordings(&knowledge, old, new);
+        assert_eq!(knowledge.remember_recordings(&[]).unwrap(), [old]);
     }
 }

@@ -5,12 +5,12 @@ from __future__ import annotations
 import itertools
 import re
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from . import contracts, db, rank
+from . import contracts, db, rank, walk
 from .embed import TextEmbedder
 
 TOP_K = 6
@@ -147,7 +147,9 @@ class Searcher:
     """Searches one index; the vectors are read once, so make a new one after writing.
 
     Passages of meetings and tasks are returned only when their meeting is in
-    `allowed_meetings`; this is checked again on every passage that leaves. Without an embedder,
+    `allowed_meetings`; this is checked again on every passage that leaves. With `sources`,
+    a document of a removed source or of an excluded file is left out at once, before a scan
+    takes it out of the index. Without an embedder,
     or while no vectors of its model commit exist, the search is by words only.
     """
 
@@ -157,9 +159,13 @@ class Searcher:
         embedder: TextEmbedder | None = None,
         *,
         allowed_meetings: Collection[str] = (),
+        sources: Sequence[contracts.Source] | None = None,
     ) -> None:
         self._conn = conn
         self._allowed = frozenset(allowed_meetings)
+        self._excluded = (
+            None if sources is None else {s["id"]: walk._excluded_names(s) for s in sources}
+        )
         with db.reading():
             self._blocked = self._find_blocked()
             self._boosts = dict(conn.execute("SELECT id, weight FROM chunks WHERE weight != 1.0"))
@@ -167,16 +173,25 @@ class Searcher:
             self._embedder = embedder if same_model else None
             self._ids, self._matrix = self._load_vectors() if self._embedder else (None, None)
 
-    def _allows(self, kind: str, meeting_id: str | None) -> bool:
-        return kind == "document" or meeting_id in self._allowed
+    def _allows(self, kind: str, meeting_id: str | None, source_id: str, path: str) -> bool:
+        if kind != "document":
+            return meeting_id in self._allowed
+        if self._excluded is None:
+            return True
+        names = self._excluded.get(source_id)
+        return names is not None and not walk.is_excluded(path, names)
 
     def _find_blocked(self) -> set[int]:
         """Passages that may not be found, so that they take no place among the candidates."""
-        rows = self._conn.execute(
-            "SELECT c.id, f.kind, f.meeting_id FROM files f JOIN chunks c ON c.file_id = f.id"
-            " WHERE f.kind != 'document'"
-        )
-        return {chunk_id for chunk_id, *file in rows if not self._allows(*file)}
+        files = self._conn.execute(
+            "SELECT id, kind, meeting_id, source_id, path FROM files"
+        ).fetchall()
+        blocked: set[int] = set()
+        for file_id, *file in files:
+            if not self._allows(*file):
+                rows = self._conn.execute("SELECT id FROM chunks WHERE file_id = ?", (file_id,))
+                blocked.update(chunk_id for (chunk_id,) in rows)
+        return blocked
 
     def _load_vectors(self) -> tuple[np.ndarray | None, np.ndarray | None]:
         total = self._conn.execute("SELECT count(*) FROM vectors").fetchone()[0]
@@ -287,14 +302,15 @@ class Searcher:
             if len(found) >= limit:
                 break
             row = self._conn.execute(
-                "SELECT f.kind, f.meeting_id, f.path, c.location, f.date, c.text FROM chunks c"
+                "SELECT f.kind, f.meeting_id, f.source_id, f.path, c.location, f.date, c.text"
+                " FROM chunks c"
                 " JOIN files f ON f.id = c.file_id WHERE c.id = ?",
                 (chunk_id,),
             ).fetchone()
             if not row:  # removed by a scan since the search
                 continue
-            kind, meeting_id, path, location, date, text = row
-            if self._allows(kind, meeting_id):
+            kind, meeting_id, source_id, path, location, date, text = row
+            if self._allows(kind, meeting_id, source_id, path):
                 found.append(
                     {"kind": kind, "file": path, "location": location, "date": date, "text": text}
                 )

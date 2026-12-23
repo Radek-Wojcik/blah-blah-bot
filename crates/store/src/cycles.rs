@@ -332,6 +332,15 @@ impl Store {
     // ----- per-project local preferences -----
 
     /// Read the local preferences for a project/cycle, returning defaults when none are stored.
+    /// The local save folders the projects name, whether or not saving is switched on.
+    pub fn list_local_save_dirs(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT local_save_dir FROM project_prefs WHERE local_save_dir != ''")?;
+        let dirs = stmt.query_map([], |r| r.get(0))?;
+        Ok(dirs.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn get_project_prefs(&self, cycle_id: &str) -> Result<ProjectPrefs> {
         let row = self
             .conn

@@ -94,11 +94,6 @@ class Fact:
 # ----- what may be summarised --------------------------------------------------------------------
 
 
-def _under(path: str, names: tuple[str, ...]) -> bool:
-    parts = path.casefold().split("/")
-    return any("/".join(parts[:n]) in names for n in range(1, len(parts) + 1))
-
-
 def _is_overview(path: str) -> bool:
     name = path.rsplit("/", 1)[-1].casefold()
     stem, suffix = os.path.splitext(name)
@@ -140,7 +135,7 @@ def documents(conn: sqlite3.Connection, request: contracts.Request) -> list[Docu
     for file_id, source_id, path, kind, meeting_id, date, index_only in rows:
         if kind == "document":
             source = sources.get(source_id)
-            if not source or source["index_only"] or _under(path, excluded[source_id]):
+            if not source or source["index_only"] or walk.is_excluded(path, excluded[source_id]):
                 continue
         elif meeting_id not in allowed:
             continue

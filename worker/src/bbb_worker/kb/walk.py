@@ -89,8 +89,24 @@ SECRET_PATTERNS = (
     ".npmrc",
     ".pypirc",
     ".htpasswd",
+    "appsettings*.json",
+    "local.settings.json",
+    "google-services.json",
 )
-SECRET_FOLDERS = frozenset((".ssh", ".gnupg", ".aws", ".azure", ".kube"))
+# The same words behind a prefix ("prod-secrets.json", "oauth_token.txt"), in settings and
+# plain files only: a document with such a name ("secret-santa.docx") stays readable.
+_SECRET_STEMS = (
+    "*[-_.]secret",
+    "*[-_.]secrets",
+    "*[-_.]credentials",
+    "*auth*token",
+    "*access[-_]token",
+    "*refresh[-_]token",
+    "*api[-_]token",
+)
+_SECRET_TYPES = ("cfg", "ini", "json", "toml", "txt", "xml", "yaml", "yml")
+SECRET_PATTERNS += tuple(f"{stem}.{kind}" for stem in _SECRET_STEMS for kind in _SECRET_TYPES)
+SECRET_FOLDERS = frozenset((".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"))
 # Folders of tools and of generated files that hold no documents of the project. To read one
 # anyway, the owner adds it as a source of its own: the root of a source is never skipped.
 IGNORED_FOLDERS = frozenset(
@@ -283,7 +299,8 @@ def _root_reason(root: Path, forbidden: Sequence[str]) -> str | None:
     real = Path(os.path.realpath(root))
     if real.parent == real or _inside(_key(root), forbidden):
         return "ignored"
-    if any(p.lower() in SECRET_FOLDERS for p in real.parts):
+    named_secret = real.is_dir() and is_secret(real.name)
+    if named_secret or any(p.lower() in SECRET_FOLDERS for p in real.parts):
         return "secret"
     return None
 
@@ -298,6 +315,12 @@ def _excluded_names(source: contracts.Source) -> tuple[str, ...]:
         if name:
             names.append(name)
     return tuple(names)
+
+
+def is_excluded(path: str, names: tuple[str, ...]) -> bool:
+    """Whether a file below its source, or a folder above it, is in `_excluded_names`."""
+    parts = path.casefold().split("/")
+    return any("/".join(parts[:n]) in names for n in range(1, len(parts) + 1))
 
 
 def walk(

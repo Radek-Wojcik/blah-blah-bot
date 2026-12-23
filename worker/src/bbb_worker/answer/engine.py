@@ -23,7 +23,10 @@ def _find(request: contracts.Request) -> list[contracts.Passage]:
     conn = db.open_reader(Path(request["kb_dir"]))
     try:
         searcher = search.Searcher(
-            conn, embed.load_embedder(), allowed_meetings=request["allowed_meetings"]
+            conn,
+            embed.load_embedder(),
+            allowed_meetings=request["allowed_meetings"],
+            sources=request.get("sources"),
         )
         return searcher.search(request["question"])
     finally:

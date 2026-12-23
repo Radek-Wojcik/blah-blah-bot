@@ -2960,14 +2960,24 @@ impl Processing {
 
     pub fn search_model_status(&self) -> SearchModelStatus {
         let cfg = self.worker_config();
-        let status = worker::model_cache_status(&cfg).ok().and_then(|states| {
-            states
-                .into_iter()
-                .find_map(|(key, state)| (key == SEARCH_KEY).then_some(state))
-        });
+        self.search_model_status_from(|| {
+            worker::model_cache_status(&cfg).ok().and_then(|states| {
+                states
+                    .into_iter()
+                    .find_map(|(key, state)| (key == SEARCH_KEY).then_some(state))
+            })
+        })
+    }
+
+    fn search_model_status_from(
+        &self,
+        query: impl FnOnce() -> Option<ModelCacheState>,
+    ) -> SearchModelStatus {
+        let downloading = self.search_download.lock().is_ok_and(|d| d.is_some());
         SearchModelStatus {
-            status,
-            downloading: self.search_download.lock().is_ok_and(|d| d.is_some()),
+            // The view asks again at every progress event, and each query starts a process.
+            status: if downloading { None } else { query() },
+            downloading,
             size_mb: SEARCH_SIZE_MB,
         }
     }
@@ -4322,6 +4332,8 @@ mod tests {
         // The flags the setup reads to decide whether a meeting can be processed stay clear.
         assert!(!proc.models_busy());
         assert!(proc.models_active_keys().is_empty());
+        let status = proc.search_model_status_from(|| panic!("no process during a download"));
+        assert!(status.downloading && status.status.is_none());
         let again = proc.start_search_download(|_, _| Ok(true));
         assert_eq!(again.unwrap_err().code, "busy");
 

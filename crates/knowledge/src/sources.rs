@@ -213,6 +213,52 @@ fn exclusions(entries: &[String]) -> Result<Vec<String>, SourceError> {
     Ok(out)
 }
 
+/// Excludes `folder` from a source that is around it.
+fn leave_out(source: &mut Source, folder: &Path) {
+    let path = Path::new(&source.path);
+    if !inside(folder, path) {
+        return;
+    }
+    let relative: Vec<String> = plain(folder)
+        .components()
+        .skip(parts(path).len())
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let relative = relative.join("/");
+    if !relative.is_empty() && !source.exclude.contains(&relative) {
+        source.exclude.push(relative);
+    }
+}
+
+/// Whether a folder holds meetings the application wrote: `<folder>/<date>/report.md`.
+fn holds_meetings(folder: &Path) -> bool {
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            ["report.md", "transcript.md"]
+                .iter()
+                .any(|name| e.path().join(name).is_file())
+        })
+    })
+}
+
+/// Leaves out of the sources around an export folder the meetings written there. They are
+/// copies of drafts, which nobody approved and which outlive a deleted meeting. Only the
+/// folders that hold meetings are left out: the owner's own documents there stay.
+pub fn leave_out_exports(sources: &mut [Source], exports: &[PathBuf]) {
+    for export in exports {
+        let Ok(entries) = fs::read_dir(resolved(export)) else {
+            continue;
+        };
+        for folder in entries.flatten().map(|e| e.path()) {
+            if holds_meetings(&folder) {
+                for source in sources.iter_mut() {
+                    leave_out(source, &folder);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
@@ -298,6 +344,19 @@ impl Sources {
         Ok(())
     }
 
+    /// Whether something that `before` let into the summary is not let in any more.
+    pub fn narrowed_from(&self, before: &Self) -> bool {
+        before.sources.iter().any(|old| {
+            self.sources
+                .iter()
+                .find(|s| s.id == old.id)
+                .is_none_or(|new| {
+                    (new.index_only && !old.index_only)
+                        || new.exclude.iter().any(|e| !old.exclude.contains(e))
+                })
+        })
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.sources.retain(|s| s.id != id);
     }
@@ -344,18 +403,7 @@ impl Sources {
                 }
             }
             for folder in &protected.left_out {
-                let folder = resolved(folder);
-                if inside(&folder, &path) {
-                    let relative: Vec<String> = plain(&folder)
-                        .components()
-                        .skip(parts(&path).len())
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect();
-                    let relative = relative.join("/");
-                    if !relative.is_empty() && !source.exclude.contains(&relative) {
-                        source.exclude.push(relative);
-                    }
-                }
+                leave_out(&mut source, &resolved(folder));
             }
             out.push(source);
         }
@@ -524,5 +572,33 @@ mod tests {
             list.for_request(&none),
             Err(SourceError::Unusable { id: failed, .. }) if failed == id
         ));
+    }
+
+    #[test]
+    fn exported_meetings_are_left_out_of_a_source_around_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = plain(&fs::canonicalize(dir.path()).unwrap());
+        let notes = root.join("Documents").join("notes");
+        for file in ["NOMAD/2026-12-01/report.md", "own/plan.md"] {
+            let file = notes.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+        }
+        let source = |path: &Path| Source {
+            id: "s1".into(),
+            path: path.to_str().unwrap().into(),
+            kind: SourceKind::Folder,
+            index_only: false,
+            exclude: Vec::new(),
+        };
+        let mut sources = [
+            source(&root.join("Documents")),
+            source(&notes),
+            source(&notes.join("own")),
+        ];
+        leave_out_exports(&mut sources, &[notes.clone(), root.join("missing")]);
+        assert_eq!(sources[0].exclude, ["notes/NOMAD"]);
+        assert_eq!(sources[1].exclude, ["NOMAD"]);
+        assert!(sources[2].exclude.is_empty());
     }
 }
