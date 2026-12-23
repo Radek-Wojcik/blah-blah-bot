@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useBackend } from "../../backend-context";
 import { BrowseButton } from "../../components/BrowseButton";
 import { HelpPopover } from "../../components/HelpPopover";
@@ -6,6 +6,7 @@ import { errorMessage } from "../../hooks";
 import type { DetectedModels, LlmKind, ModelStatus, ProcessingSettings } from "../../ipc/types";
 import { backendDetail, validateLlmSettings } from "../../llm";
 import { DRAFT_MODEL_KEY, isDraftDownloadEnd, keepDraftProgress, percent } from "../../processing";
+import { isBusyError } from "../firstRunProgress";
 import type { EditableTabProps } from "../Settings";
 
 function isModelsDirty(
@@ -84,13 +85,23 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
       .catch((err) => setMessage({ text: errorMessage(err), kind: "error" }));
   }, [backend]);
 
+  // Status checks are slow and may answer out of order: only the newest one counts.
+  const statusGeneration = useRef(0);
   const loadModelStatus = useCallback(() => {
-    void backend.modelStatus().then(setModels);
+    const generation = ++statusGeneration.current;
+    return backend.modelStatus().then(
+      (list) => {
+        if (generation === statusGeneration.current) setModels(list);
+      },
+      (err) => {
+        if (generation === statusGeneration.current) setDownloadError(errorMessage(err));
+      },
+    );
   }, [backend]);
 
   useEffect(() => {
     loadSettings();
-    loadModelStatus();
+    void loadModelStatus();
     let cancelled = false;
     const offs: Array<() => void> = [];
     const keep = (p: Promise<() => void>) =>
@@ -107,7 +118,20 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
             delete next[p.key];
             return next;
           });
-          loadModelStatus();
+          // The last known status is out of date now, also when the new check fails.
+          const finished = /^finished\b/i.test(p.message);
+          setModels((cur) =>
+            cur.map((m) =>
+              m.key !== p.key
+                ? m
+                : {
+                    ...m,
+                    downloading: false,
+                    ...(finished ? { cached: true, status: "ready" as const } : {}),
+                  },
+            ),
+          );
+          void loadModelStatus();
           return;
         }
         setProgress((cur) => ({ ...cur, [p.key]: { fraction: p.fraction, message: p.message } }));
@@ -115,7 +139,7 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
     );
     keep(
       backend.onModelsChanged(() => {
-        loadModelStatus();
+        void loadModelStatus();
         setProgress(keepDraftProgress);
       }),
     );
@@ -228,14 +252,30 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
 
   const download = (key: string) => {
     setDownloadError(null);
-    setProgress((cur) => ({ ...cur, [key]: { fraction: 0, message: "Starting" } }));
-    backend.downloadModels([key]).catch((e) => {
-      setDownloadError(errorMessage(e));
+    const starting = { fraction: 0, message: "Starting" };
+    setProgress((cur) => ({ ...cur, [key]: starting }));
+    const dropBar = () =>
       setProgress((cur) => {
         const next = { ...cur };
         delete next[key];
         return next;
       });
+    backend.downloadModels([key]).catch((e) => {
+      // "busy" for the speed-up model means that it is already being downloaded.
+      if (key === DRAFT_MODEL_KEY && isBusyError(e)) {
+        // The new status shows the running download; a bar with real progress is kept.
+        void loadModelStatus().then(() => {
+          setProgress((cur) => {
+            if (cur[key] !== starting) return cur;
+            const next = { ...cur };
+            delete next[key];
+            return next;
+          });
+        });
+        return;
+      }
+      setDownloadError(errorMessage(e));
+      dropBar();
     });
   };
 

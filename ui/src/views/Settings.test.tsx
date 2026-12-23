@@ -1150,4 +1150,57 @@ describe("Settings cards and compact Detection panel", () => {
     await flush();
     expect(cancel).toHaveBeenCalled();
   });
+
+  it("ignores an outdated status answer about the speed-up model", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const list = await backend.modelStatus();
+    const withDraft = (downloading: boolean) =>
+      list.map((m) => (m.key === "gemma-mtp" ? { ...m, downloading } : m));
+    let answerFirst: () => void = () => {};
+    vi.spyOn(backend, "modelStatus")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerFirst = () => resolve(withDraft(true));
+          }),
+      )
+      .mockResolvedValue(withDraft(false));
+    let progress: (p: ModelsProgress) => void = () => {};
+    vi.spyOn(backend, "onModelsProgress").mockImplementation(async (cb) => {
+      progress = cb;
+      return () => {};
+    });
+    await mount(backend, "models");
+
+    await act(async () => progress({ key: "gemma-mtp", fraction: 0, message: "Cancelled." }));
+    await flush();
+    await act(async () => answerFirst());
+    await flush();
+
+    expect(host.querySelector('button[aria-label^="Cancel download of Faster"]')).toBeNull();
+    expect(host.querySelector('button[aria-label^="Download Faster"]')).not.toBeNull();
+  });
+
+  it("shows the running download when the speed-up model is busy", async () => {
+    const backend = createMockBackend({ clockRate: 0 });
+    const list = await backend.modelStatus();
+    const status = vi.spyOn(backend, "modelStatus").mockResolvedValue(list);
+    vi.spyOn(backend, "downloadModels").mockImplementation(async () => {
+      status.mockResolvedValue(
+        list.map((m) => (m.key === "gemma-mtp" ? { ...m, downloading: true } : m)),
+      );
+      throw { code: "busy", message: "a download is already running" };
+    });
+    await mount(backend, "models");
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label^="Download Faster"]')!.click();
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("already running");
+    expect(
+      host.querySelector('[role="progressbar"][aria-label^="Download of Faster"]'),
+    ).not.toBeNull();
+  });
 });

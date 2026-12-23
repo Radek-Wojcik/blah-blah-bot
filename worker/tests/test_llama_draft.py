@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -278,3 +279,22 @@ def test_free_vram_is_unknown_without_a_number(monkeypatch, failure):
 
     monkeypatch.setattr(llama.subprocess, "run", answer)
     assert llama.free_vram_mib() is None
+
+
+@pytest.mark.parametrize(
+    "broken_answer", [http.client.IncompleteRead(b""), http.client.BadStatusLine("x")]
+)
+def test_a_server_that_dies_while_answering_is_retried_without_the_draft(
+    server, draft, monkeypatch, broken_answer
+):
+    def get(url, timeout=2.0):
+        if len(server.started) == 1:
+            server.started[0].returncode = 1
+            raise broken_answer
+        return b'{"status": "ok"}'
+
+    monkeypatch.setattr(llama, "_get", get)
+    run()
+    first, second = server.started
+    assert_draft_flags(first.cmd, draft)
+    assert second.cmd == plain_command()
