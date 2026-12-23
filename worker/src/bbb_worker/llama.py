@@ -50,7 +50,9 @@ def not_found_message(binary: str) -> str:
 
 
 def _get(url: str, timeout: float = 2.0) -> bytes:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    # The server is on this computer: a system proxy must not answer for it.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout) as resp:
         return resp.read()
 
 

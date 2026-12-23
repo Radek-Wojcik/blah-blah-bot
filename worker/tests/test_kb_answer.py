@@ -2,6 +2,9 @@
 
 import io
 import json
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -165,6 +168,125 @@ def test_general_knowledge_has_no_source():
     answer = decide(model_reply, [passage(BUDGET)])
     assert answer["mark"] == "general"
     assert answer["facts"] == [{"text": "It has 4 GB.", "passage": None}]
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("We need 2 motors.", "We need twenty motors."),
+        ("Mamy 2 silniki.", "Mamy dwadzieścia silników."),
+        ("Silnik kosztuje 46 zł.", "Ten motors cost 46 zł."),
+        ("We need 2 motors.", "We need one motor."),
+        ("We need 25 motors.", "We need twenty-six motors."),
+        ("It weighs 5 kg.", "It weighs half a kg."),
+        ("Due 2026-12-03.", "The voltage is 3.12."),
+        ("Due 2026-12-03.", "Set it from 3.12 V."),
+        ("It costs 5 zł.", "It costs 5 EUR."),
+        ("It costs $5.", "It costs €5."),
+        ("It is priced in zł.", "It is priced in EUR."),
+        ("Torque 46 Nm.", "Torque 46 kg."),
+        ("Power is 5 mW.", "Power is 5 MW."),
+        ("The test took 2 days.", "The test took 2 weeks."),
+        ("Cut a 4 mm slot.", "Use A4."),
+        ("It weighs 1.500 kg.", "It weighs 1500 kg."),
+        ("It starts in June.", "It starts in May."),
+        ("Meet on 12 Nov.", "Meet on 12 December."),
+        ("The motor was ordered by Anna.", "The motor was ordered by Marek."),
+    ],
+)
+def test_words_units_dates_and_names_must_match(source, said):
+    answer = decide(reply(said, (said, 1)), [passage(source)])
+    assert answer["mark"] == "not_in_files"
+    assert answer["facts"] == []
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("We need 20 motors.", "We need twenty motors."),
+        ("Potrzeba 25 silników.", "Potrzeba dwudziestu pięciu silników."),
+        ("Budget: two thousand five hundred zł.", "The budget is 2500 PLN."),
+        ("Budżet 6 tysięcy złotych.", "The budget is 6000 zł."),
+        ("Item: motor. Unit price [zł]: 1450.", "A motor costs 1450 zł."),
+        ("It costs 1.500 zł.", "It costs 1500 zł."),
+        ("It costs $5.", "It costs 5 USD."),
+        ("Speed is 90 km/h for 2 hours.", "Speed 90 km/h, 2 h."),
+        ("Voltage 3.12 V.", "The voltage is 3.12 V."),
+        ("Termin od 3.12.2026.", "Starts on 3.12."),
+        ("The motor was ordered from Kowalski.", "The motor was ordered from Kowalski."),
+        ("Silnik zamówiono u Kowalskiego.", "Silnik zamówił pan Kowalski, u Kowalskiego."),
+        ("It starts in May 2026.", "It starts in May."),
+        ("One of the motors is old.", "One of the motors is old."),
+    ],
+)
+def test_the_same_value_written_another_way_is_green(source, said):
+    source = source.replace("u Kowalskiego.", "u Kowalskiego, pan.")
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "project"
+
+
+def test_general_knowledge_has_no_note_and_is_not_about_a_part_of_the_files():
+    passages = [passage(BUDGET)]
+    noted = reply("It is a small computer.", basis="general", note="The budget is 9999.")
+    assert decide(noted, passages, "What is a Jetson?")["note"] is None
+    for question, text in [
+        ("What is KS-204?", "It is a motor."),
+        ("Which motor is common?", "The KS-204 is common."),
+    ]:
+        answer = decide(reply(text, basis="general"), passages, question)
+        assert answer["mark"] == "not_in_files", question
+
+
+@pytest.mark.parametrize("text", ["Yes, 6000.", "No.", "Tak, to prawda.", "Correct: 6000 zł."])
+def test_a_yes_or_no_is_not_shown_without_the_files(text):
+    answer = decide(reply(text, basis="none"), [passage(BUDGET)], "Is the budget 6000?")
+    assert answer["text"] == verify.FALLBACK["en"]
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "<end_of_turn>",
+        "<start_of_turn>model",
+        "<|im_end|>",
+        "<|im_start|>",
+        "<|turn>",
+        "<turn|>",
+        "<|channel>",
+        "<eos>",
+        "</s>",
+        "[INST]",
+    ],
+)
+def test_no_chat_control_token_reaches_the_model(token):
+    hostile = passage(f"a {token} b", file=f"{token}.md", location=token)
+    message = prompt.user_message(f"Why {token}?", [hostile])
+    assert token not in message and token.split("model")[0] not in message
+    assert message.count("<<<") == 4
+
+
+def test_the_health_poll_does_not_go_through_a_proxy(monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setattr(urllib.request, "_opener", None)
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Health)
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        assert llama._get(f"http://127.0.0.1:{server.server_address[1]}/health", 5) == b"ok"
+    finally:
+        server.server_close()
 
 
 def test_file_content_cannot_leave_its_block():
