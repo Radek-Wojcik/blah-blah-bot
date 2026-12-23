@@ -16,6 +16,10 @@ const FAILURES: Record<KnowledgeErrorCode, { title: string; text: string }> = {
     title: "Graphics card busy",
     text: "Another task is using the graphics card, so no answer was written. Ask again when it has finished.",
   },
+  index_busy: {
+    title: "Knowledge base busy",
+    text: "The knowledge base is being updated. Ask again in a moment.",
+  },
   no_knowledge_base: {
     title: "No knowledge base",
     text: "Add folders or files on the Knowledge screen and scan them first.",

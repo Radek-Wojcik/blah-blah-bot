@@ -17,6 +17,8 @@ use cycle_store::{
     NotionProperties, NotionTarget, Participant, ProjectStyle, PublishMode, Repo, ReportMode,
     Section, StyleSection, Template, TemplateSection, Topic, TopicStatus, ValidationIssue,
 };
+use knowledge::sources::SourceError;
+use knowledge::state::Knowledge;
 use queue::context::{CycleData, CycleSource};
 use queue::RunError;
 use serde::{Deserialize, Serialize};
@@ -2991,6 +2993,37 @@ pub fn finish_project_deletion(
     Ok(())
 }
 
+/// Deletes a project together with its knowledge base. `check` holds everything that can
+/// refuse, so that a refused deletion keeps the knowledge base. Then the scan of the project is
+/// stopped and the knowledge base removed; when that fails `commit` does not run and the
+/// project stays. The second value reports a knowledge base that a scan or a change of the
+/// sources brought back meanwhile and that could not be removed again.
+///
+/// Waits for the scan to end, which asks for the queue: call without the store locked.
+pub fn delete_with_knowledge<T>(
+    knowledge: &Knowledge,
+    cycle_id: &str,
+    check: impl FnOnce() -> IpcResult<()>,
+    commit: impl FnOnce() -> IpcResult<T>,
+) -> IpcResult<(T, IpcResult<()>)> {
+    let remove = |outcome: &str| {
+        knowledge.delete(cycle_id).map_err(|e| {
+            let why = match e {
+                SourceError::Io(kind) => kind.to_string(),
+                other => other.to_string(),
+            };
+            IpcError::new(
+                "io",
+                format!("{outcome}: its knowledge base could not be deleted: {why}"),
+            )
+        })
+    };
+    check()?;
+    remove("the project was not deleted")?;
+    let committed = commit()?;
+    Ok((committed, remove("the project was removed")))
+}
+
 // ----- tests -------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -4675,6 +4708,98 @@ targets:
             Ok(folder) => assert!(folder.is_none()),
             Err(_) => assert_eq!(lab.settings.cycle_repos, before),
         }
+    }
+
+    /// Knowledge bases of two projects and a folder of originals that one of them reads.
+    fn knowledge_lab() -> (test_tmp::TestDir, Knowledge) {
+        let dir = test_tmp::TestDir::new("cycles-knowledge");
+        let knowledge = Knowledge::new(dir.path());
+        for project in ["NOMAD", "OTHER"] {
+            let folder = knowledge.root().join(project);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("kb.sqlite"), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("original.txt"), "x").unwrap();
+        (dir, knowledge)
+    }
+
+    #[test]
+    fn deleting_a_project_stops_its_scan_and_removes_only_its_knowledge_base() {
+        let (dir, knowledge) = knowledge_lab();
+        let base = knowledge.root().join("NOMAD");
+        let slot = knowledge.scans().begin("NOMAD").unwrap();
+        std::thread::scope(|scope| {
+            let scan = scope.spawn(|| {
+                let slot = slot;
+                let started = std::time::Instant::now();
+                while !slot.cancel_flag().load(std::sync::atomic::Ordering::SeqCst) {
+                    assert!(started.elapsed().as_secs() < 10, "the scan was not stopped");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // Nothing is removed while the scan still runs.
+                assert!(base.join("kb.sqlite").is_file());
+            });
+            let (committed, again) = delete_with_knowledge(
+                &knowledge,
+                "NOMAD",
+                || Ok(()),
+                || {
+                    assert!(!base.exists(), "the knowledge base goes first");
+                    // As a scan started meanwhile would.
+                    std::fs::create_dir_all(&base).unwrap();
+                    Ok(1)
+                },
+            )
+            .unwrap();
+            assert_eq!(committed, 1);
+            again.unwrap();
+            scan.join().unwrap();
+        });
+        assert!(!base.exists());
+        assert!(knowledge.root().join("OTHER").join("kb.sqlite").is_file());
+        assert!(dir.path().join("original.txt").is_file());
+    }
+
+    #[test]
+    fn a_refused_deletion_keeps_the_knowledge_base() {
+        let (_dir, knowledge) = knowledge_lab();
+        let err = delete_with_knowledge(
+            &knowledge,
+            "NOMAD",
+            || Err(IpcError::new("busy", "Stop the recording first")),
+            || -> IpcResult<()> { panic!("nothing may be deleted") },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert!(knowledge.root().join("NOMAD").join("kb.sqlite").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_knowledge_base_that_cannot_be_removed_keeps_the_project() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (_dir, knowledge) = knowledge_lab();
+        // Open without sharing, so that the file cannot be removed.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(knowledge.root().join("NOMAD").join("kb.sqlite"))
+            .unwrap();
+        let err = delete_with_knowledge(
+            &knowledge,
+            "NOMAD",
+            || Ok(()),
+            || -> IpcResult<()> { panic!("the project must stay") },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "io");
+        assert!(
+            err.message.starts_with("the project was not deleted"),
+            "{}",
+            err.message
+        );
+        drop(held);
     }
 
     #[test]

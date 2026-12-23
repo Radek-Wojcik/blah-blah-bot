@@ -1,32 +1,50 @@
 //! IPC commands of the project knowledge base (`ui/src/ipc/types.ts`, `Knowledge*`).
 //!
-//! Sources, preview, scan, deletion and the search model work; the summary and the questions
-//! answer `not_implemented` until that code exists. Scan progress is the `knowledge-progress`
-//! event, the answer to a question the `knowledge-ask` event.
+//! Scan progress is the `knowledge-progress` event, the answer to a question the
+//! `knowledge-ask` event.
+//!
+//! A scan reads with the processor and makes way for a recording and for the job that runs or
+//! is next. The summary and the questions use the graphics card: they also make way for a job
+//! that waits for the card or is queued behind another one, so that no job is starved.
 //!
 //! Nothing here logs or reports a path or the content of a file.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use knowledge::paths;
-use knowledge::runner::{watched, Block, Progress, Slot};
+use knowledge::runner::{watched, Block, Card, Progress, Slot};
 use knowledge::sources::{Protected, Source, SourceError, SourceKind, Sources};
 use knowledge::state::Knowledge;
-use queue::worker::{self, KbOp, WorkerEvent};
+use knowledge::{brief, paths};
+use queue::worker::{self, KbOp, Secret, WorkerEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use store::LlmKind;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ipc::{background_task_error, IpcError, IpcResult};
+use crate::llm::{self, LlmSettings};
 use crate::processing::{JobState, JobView, SearchModelStatus};
 use crate::state::AppState;
+use crate::{knowledge_meetings, secrets};
 
 /// Progress of a scan.
 const EVENT_PROGRESS: &str = "knowledge-progress";
+
+/// The stages of an answer.
+const EVENT_ASK: &str = "knowledge-ask";
+
+/// The longest one question may take, loading the models included.
+const ASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// The longest question, as in `schemas/knowledge-request.schema.json`.
+const MAX_QUESTION: usize = 2000;
+
+/// The questions being answered, by ask id, with their cancel flags.
+static ASKS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = LazyLock::new(Mutex::default);
 
 /// How often a running operation looks whether it has to make way.
 const WATCH_EVERY: Duration = Duration::from_millis(500);
@@ -37,32 +55,6 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(72 * 3600);
 
 /// The last counts of each index, shown when they cannot be read right now.
 static LAST_INDEX: LazyLock<Mutex<HashMap<PathBuf, Index>>> = LazyLock::new(Mutex::default);
-
-fn not_implemented<T>() -> IpcResult<T> {
-    Err(IpcError::new(
-        "not_implemented",
-        "the project knowledge base is not available yet",
-    ))
-}
-
-macro_rules! stubs {
-    ($($name:ident($($arg:ident: $type:ty),*);)*) => {
-        $(
-            #[tauri::command]
-            pub async fn $name($($arg: $type),*) -> IpcResult<serde_json::Value> {
-                $(let _ = $arg;)*
-                not_implemented()
-            }
-        )*
-    };
-}
-
-stubs! {
-    knowledge_brief(cycle_id: String);
-    knowledge_save_brief(cycle_id: String, corrections: String);
-    knowledge_ask(cycle_id: String, ask_id: String, question: String);
-    knowledge_cancel_ask(ask_id: String);
-}
 
 // ----- what the user interface gets -------------------------------------------------------------
 
@@ -129,6 +121,31 @@ struct ScanEvent {
     error: Option<&'static str>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Brief {
+    generated: Option<String>,
+    corrections: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AskEvent {
+    ask_id: String,
+    cycle_id: String,
+    #[serde(flatten)]
+    stage: AskStage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+enum AskStage {
+    Searching,
+    Passages { passages: Value },
+    Answer { answer: Value },
+    Failed { error: &'static str },
+}
+
 // ----- errors -----------------------------------------------------------------------------------
 
 fn kb_code(message: &str) -> &'static str {
@@ -141,6 +158,7 @@ fn kb_code(message: &str) -> &'static str {
 fn kb_failure(code: &'static str) -> IpcError {
     let message = match code {
         "gpu_busy" => "wait until the recording or the processing has finished",
+        "index_busy" => "the knowledge base is busy; try again in a moment",
         "environment_not_ready" => "the processing environment is not ready",
         "newer_database" => "the knowledge base was written by a newer version",
         _ => "the knowledge base operation failed",
@@ -162,11 +180,27 @@ fn source_failure(error: SourceError) -> IpcError {
 
 // ----- making way -------------------------------------------------------------------------------
 
+/// What the summary and the questions have to make way for: every job that wants the card now,
+/// also one that waits for it to be free or is queued behind another. A job that is paused or
+/// scheduled for later does not count.
+fn gpu_block_of(recording: bool, jobs: &[JobView], environment_update: bool) -> Option<Block> {
+    let wanted = jobs.iter().any(|j| {
+        matches!(j.state, JobState::Running | JobState::Waiting)
+            || (j.state == JobState::Queued && j.queue_position.is_some())
+    });
+    if recording {
+        Some(Block::Recording)
+    } else if wanted {
+        Some(Block::Processing)
+    } else {
+        environment_update.then_some(Block::EnvironmentUpdate)
+    }
+}
+
 /// What a scan has to make way for. A job that waits for an idle graphics card, is paused or
 /// scheduled for later does not count; the one that runs or is next does.
 ///
-/// A scan uses the processor only. An operation that uses the graphics card (summary,
-/// questions) must not take this rule over: a waiting job is still there and wants the card.
+/// A scan uses the processor only; what uses the graphics card follows [`gpu_block_of`].
 fn block_of(recording: bool, jobs: &[JobView], environment_update: bool) -> Option<Block> {
     let active = jobs.iter().any(|j| {
         j.state == JobState::Running || (j.state == JobState::Queued && j.queue_position == Some(1))
@@ -180,14 +214,16 @@ fn block_of(recording: bool, jobs: &[JobView], environment_update: bool) -> Opti
     }
 }
 
-fn blocked(app: &AppHandle, env_dir: &Path) -> Option<Block> {
+type Rule = fn(bool, &[JobView], bool) -> Option<Block>;
+
+fn blocked(app: &AppHandle, env_dir: &Path, rule: Rule) -> Option<Block> {
     let state = app.state::<AppState>();
     let recording = state.recorder.is_recording();
     // A queue that cannot be read is taken to be busy.
     let Ok(queue) = state.processing().queue_state() else {
         return Some(Block::Processing);
     };
-    block_of(
+    rule(
         recording,
         &queue.jobs,
         queue::environment::env_updating(env_dir),
@@ -389,14 +425,116 @@ fn scan_config(mut cfg: worker::WorkerConfig) -> worker::WorkerConfig {
     cfg
 }
 
-/// The scan itself, from its first event to its last. The slot is released before the last
-/// one, so that a scan can be started again at once.
+/// The settings of the language model as a request carries them, and the key of an external
+/// server. What cannot be used is left to the worker to refuse, so that a question still finds
+/// its passages: `model_missing` without a model file, `llm_not_local` for anything else.
+fn llm_request(
+    settings: &LlmSettings,
+    key: impl Fn(&str) -> Option<String>,
+) -> (Value, Option<Secret>) {
+    let kind = settings.default_kind;
+    match settings.options_for(kind) {
+        Ok(options) if options.kind != LlmKind::Cloud => {
+            let mut llm = json!({ "kind": options.kind.as_str() });
+            for (name, value) in [
+                ("model_path", options.model_path.clone().map(Value::from)),
+                ("ctx", options.ctx.map(Value::from)),
+                ("base_url", options.base_url.clone().map(Value::from)),
+                ("model", options.model.clone().map(Value::from)),
+            ] {
+                if let Some(value) = value {
+                    llm[name] = value;
+                }
+            }
+            (llm, llm::key_for(&options, key))
+        }
+        _ if kind == LlmKind::Managed => (json!({ "kind": "managed" }), None),
+        _ => (json!({ "kind": "external" }), None),
+    }
+}
+
+/// The request's `llm` and a worker configuration that carries the key it needs.
+fn with_llm(state: &AppState, timeout: Duration) -> (Value, worker::WorkerConfig) {
+    let mut cfg = state.processing().worker_config();
+    cfg.step_timeout = timeout;
+    let settings = state.processing().llm_settings().unwrap_or_default();
+    let (llm, key) = llm_request(&settings, secrets::get);
+    cfg.llm_api_key = key;
+    (llm, cfg)
+}
+
+/// The language the project is written in, when it names one.
+fn language_of(state: &AppState, cycle_id: &str) -> Option<String> {
+    let located = crate::cycles::locate(&state.cycle_repos(), cycle_id).ok()??;
+    let output = located.entry.cycle?.languages.output;
+    match serde_json::to_value(output).ok()?.as_str()? {
+        language @ ("en" | "pl") => Some(language.to_string()),
+        _ => None,
+    }
+}
+
+/// The meetings of the project, indexed, as the ids an answer may use. Takes the read lock of
+/// the project itself: never call it while holding that lock.
+fn prepare(app: &AppHandle, cycle_id: &str) -> Result<Vec<String>, &'static str> {
+    knowledge_meetings::prepare(&app.state::<AppState>(), cycle_id).map_err(|e| kb_code(e.code))
+}
+
+/// One operation on the graphics card: not started, or stopped, when it has to make way. The
+/// error is the code of why it did not finish.
+fn on_card(
+    cancel: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send,
+    every: Duration,
+    run: impl FnOnce(&AtomicBool) -> Result<bool, queue::RunError>,
+) -> Result<(), &'static str> {
+    if let Some(block) = blocked() {
+        return Err(block.code());
+    }
+    let (result, block) = watched(cancel, blocked, every, || run(cancel));
+    match result {
+        Ok(true) => Ok(()),
+        // Without a reason it was stopped by whoever took the card over.
+        Ok(false) => Err(block.map_or("gpu_busy", Block::code)),
+        Err(e) => Err(kb_code(&e.message)),
+    }
+}
+
+/// The summary at the end of a scan; `stop` is the cancel flag of the scan.
+fn write_brief(
+    card: &Card,
+    stop: &AtomicBool,
+    blocked: impl Fn() -> Option<Block> + Send + Sync,
+    every: Duration,
+    run: impl FnOnce(&AtomicBool) -> Result<bool, queue::RunError>,
+) -> Result<(), &'static str> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let Some(_card) = card.try_claim(&cancel) else {
+        return Err("gpu_busy");
+    };
+    let watch = || {
+        if stop.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        blocked()
+    };
+    on_card(&cancel, watch, every, run)
+}
+
+type OnEvent<'a> = &'a mut dyn FnMut(&WorkerEvent);
+
+/// The scan itself, from its first event to its last: the meetings, the files, the meetings
+/// again (a rebuilt index has lost them) and the summary. The slot is released before the last
+/// event, so that a scan can be started again at once. A summary that could not be written
+/// leaves the scan `done`, with the reason as its error.
+#[allow(clippy::too_many_arguments)]
 fn run_scan(
     slot: Slot,
     cycle_id: &str,
     blocked: impl Fn() -> Option<Block> + Send,
     every: Duration,
-    run: impl FnOnce(&AtomicBool, &mut dyn FnMut(&WorkerEvent)) -> Result<bool, queue::RunError>,
+    meetings: impl Fn() -> Result<Vec<String>, &'static str>,
+    scan: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
+    summary: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<(), &'static str>,
     mut emit: impl FnMut(ScanEvent),
 ) {
     let event = |state, scan, error| ScanEvent {
@@ -412,30 +550,149 @@ fn run_scan(
     };
     slot.set_progress(start);
     emit(event("running", Some(start), None));
-    let (result, block) = watched(slot.cancel_flag(), blocked, every, || {
-        run(slot.cancel_flag(), &mut |worker_event| {
-            let WorkerEvent::Kb { kind, data } = worker_event else {
-                return;
-            };
-            if kind != "progress" {
-                return;
-            }
-            if let Ok(progress) = Progress::deserialize(data) {
-                slot.set_progress(progress);
-                emit(event("running", Some(progress), None));
-            }
-        })
-    });
-    drop(slot);
-    emit(match result {
-        Ok(true) => event("done", None, None),
-        Ok(false) => event("cancelled", None, block.map(Block::code)),
-        Err(e) => {
-            let code = kb_code(&e.message);
-            tracing::warn!(code, "a scan failed");
-            event("failed", None, Some(code))
+    let cancel = slot.cancel_flag();
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let mut progress = |worker_event: &WorkerEvent| {
+        let WorkerEvent::Kb { kind, data } = worker_event else {
+            return;
+        };
+        if kind != "progress" {
+            return;
         }
-    });
+        if let Ok(progress) = Progress::deserialize(data) {
+            slot.set_progress(progress);
+            emit(event("running", Some(progress), None));
+        }
+    };
+    let (state, error) = 'scan: {
+        let allowed = match meetings() {
+            Ok(allowed) => allowed,
+            Err(code) => break 'scan ("failed", Some(code)),
+        };
+        if cancelled() {
+            break 'scan ("cancelled", None);
+        }
+        let (result, block) = watched(cancel, blocked, every, || {
+            scan(&allowed, cancel, &mut progress)
+        });
+        match result {
+            Ok(true) if !cancelled() => {}
+            Ok(_) => break 'scan ("cancelled", block.map(Block::code)),
+            Err(e) => break 'scan ("failed", Some(kb_code(&e.message))),
+        }
+        let allowed = match meetings() {
+            Ok(allowed) => allowed,
+            Err(code) => break 'scan ("failed", Some(code)),
+        };
+        if cancelled() {
+            break 'scan ("cancelled", None);
+        }
+        let written = summary(&allowed, cancel, &mut progress);
+        if cancelled() {
+            ("cancelled", None)
+        } else {
+            ("done", written.err())
+        }
+    };
+    if let Some(code) = error {
+        tracing::warn!(code, state, "a scan did not finish all of its work");
+    }
+    drop(slot);
+    emit(event(state, None, error));
+}
+
+/// Answers one question, from its first event to its last. Nothing more is reported once the
+/// owner has cancelled it.
+fn run_ask(
+    card: &Card,
+    cancel: &Arc<AtomicBool>,
+    blocked: impl Fn() -> Option<Block> + Send + Sync,
+    every: Duration,
+    meetings: impl FnOnce() -> Result<Vec<String>, &'static str>,
+    run: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
+    mut emit: impl FnMut(AskStage),
+) {
+    emit(AskStage::Searching);
+    let mut answered = false;
+    let result = (|| {
+        if let Some(block) = blocked() {
+            return Err(block.code());
+        }
+        let allowed = meetings()?;
+        let Some(_card) = card.take_over(cancel) else {
+            return Ok(());
+        };
+        on_card(cancel, &blocked, every, |cancel| {
+            run(&allowed, cancel, &mut |worker_event| {
+                let WorkerEvent::Kb { kind, data } = worker_event else {
+                    return;
+                };
+                match kind.as_str() {
+                    "passages" => emit(AskStage::Passages {
+                        passages: data["passages"].clone(),
+                    }),
+                    "answer" => {
+                        answered = true;
+                        emit(AskStage::Answer {
+                            answer: data.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            })
+        })?;
+        if answered {
+            Ok(())
+        } else {
+            Err("internal")
+        }
+    })();
+    match result {
+        Err(error) if !answered => {
+            tracing::warn!(code = error, "a question was not answered");
+            emit(AskStage::Failed { error });
+        }
+        _ => {}
+    }
+}
+
+/// A question that can be cancelled by its id until this is dropped.
+struct Asking {
+    id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Asking {
+    fn register(ask_id: &str) -> IpcResult<Self> {
+        let mut asks = ASKS.lock().unwrap_or_else(PoisonError::into_inner);
+        if asks.contains_key(ask_id) {
+            return Err(IpcError::new(
+                "busy",
+                "this question is already being asked",
+            ));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        asks.insert(ask_id.to_string(), cancel.clone());
+        Ok(Self {
+            id: ask_id.to_string(),
+            cancel,
+        })
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+fn cancel_ask(ask_id: &str) {
+    let asks = ASKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cancel) = asks.get(ask_id) {
+        cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 // ----- commands ---------------------------------------------------------------------------------
@@ -548,13 +805,14 @@ pub async fn knowledge_preview(app: AppHandle, cycle_id: String) -> IpcResult<Pr
     .await
 }
 
-/// Starts the scan, or resumes one that was stopped.
+/// Starts the scan, or resumes one that was stopped. A project whose last source was removed
+/// is scanned too: that is what takes the text out of its index.
 #[tauri::command]
 pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult<()> {
     blocking(app, move |app, state| {
         project_exists(state, &cycle_id)?;
         let cfg = scan_config(state.processing().worker_config());
-        if let Some(block) = blocked(app, &cfg.env_dir) {
+        if let Some(block) = blocked(app, &cfg.env_dir, block_of) {
             return Err(kb_failure(block.code()));
         }
         let knowledge = state.knowledge().clone();
@@ -564,30 +822,48 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
             .begin(&cycle_id)
             .ok_or_else(|| IpcError::new("busy", "a scan is already running"))?;
         let sources = request_sources(app, state, &cycle_id)?;
-        if sources.is_empty() {
+        let dir = knowledge.project_dir(&cycle_id).map_err(source_failure)?;
+        if sources.is_empty() && !dir.join(paths::INDEX_FILE).is_file() {
             return Err(IpcError::new("invalid", "add a folder or a file first"));
         }
-        let dir = knowledge.project_dir(&cycle_id).map_err(source_failure)?;
-        let request = json!({ "kb_dir": dir, "sources": sources });
+        let (llm, llm_cfg) = with_llm(state, SCAN_TIMEOUT);
+        let mut request = json!({ "kb_dir": dir, "sources": sources });
+        if let Some(language) = language_of(state, &cycle_id) {
+            request["language"] = language.into();
+        }
         let app = app.clone();
         std::thread::Builder::new()
             .name("knowledge-scan".into())
             .spawn(move || {
                 let requests = paths::requests_dir(knowledge.root());
+                let kb = |cfg: &worker::WorkerConfig,
+                          op,
+                          request: &Value,
+                          cancel: &AtomicBool,
+                          on_event: OnEvent| {
+                    worker::run_kb(None, cfg, op, request, &requests, cancel, on_event)
+                };
                 run_scan(
                     slot,
                     &cycle_id,
-                    || blocked(&app, &cfg.env_dir),
+                    || blocked(&app, &cfg.env_dir, block_of),
                     WATCH_EVERY,
-                    |cancel, on_event| {
-                        worker::run_kb(
-                            None,
-                            &cfg,
-                            KbOp::Scan,
-                            &request,
-                            &requests,
-                            cancel,
-                            on_event,
+                    || prepare(&app, &cycle_id),
+                    |allowed, cancel, on_event| {
+                        let mut request = request.clone();
+                        request["allowed_meetings"] = json!(allowed);
+                        kb(&cfg, KbOp::Scan, &request, cancel, on_event)
+                    },
+                    |allowed, stop, on_event| {
+                        let mut request = request.clone();
+                        request["allowed_meetings"] = json!(allowed);
+                        request["llm"] = llm;
+                        write_brief(
+                            knowledge.card(),
+                            stop,
+                            || blocked(&app, &llm_cfg.env_dir, gpu_block_of),
+                            WATCH_EVERY,
+                            |cancel| kb(&llm_cfg, KbOp::Brief, &request, cancel, on_event),
                         )
                     },
                     |event| {
@@ -601,6 +877,122 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
             .map_err(|_| IpcError::new("internal", "could not start the scan"))
     })
     .await
+}
+
+fn read_brief(state: &AppState, cycle_id: &str) -> IpcResult<Brief> {
+    let dir = state
+        .knowledge()
+        .project_dir(cycle_id)
+        .map_err(source_failure)?;
+    Ok(Brief {
+        generated: brief::generated(&dir).map_err(source_failure)?,
+        corrections: brief::corrections(&dir).map_err(source_failure)?,
+    })
+}
+
+#[tauri::command]
+pub async fn knowledge_brief(app: AppHandle, cycle_id: String) -> IpcResult<Brief> {
+    blocking(app, move |_, state| read_brief(state, &cycle_id)).await
+}
+
+#[tauri::command]
+pub async fn knowledge_save_brief(
+    app: AppHandle,
+    cycle_id: String,
+    corrections: String,
+) -> IpcResult<Brief> {
+    blocking(app, move |_, state| {
+        project_exists(state, &cycle_id)?;
+        state
+            .knowledge()
+            .save_corrections(&cycle_id, &corrections)
+            .map_err(source_failure)?;
+        read_brief(state, &cycle_id)
+    })
+    .await
+}
+
+/// Starts answering; the stages arrive as `knowledge-ask` events with `ask_id`.
+#[tauri::command]
+pub async fn knowledge_ask(
+    app: AppHandle,
+    cycle_id: String,
+    ask_id: String,
+    question: String,
+) -> IpcResult<()> {
+    // Before anything is awaited, so that an early cancel is not lost.
+    let asking = Asking::register(&ask_id)?;
+    blocking(app, move |app, state| {
+        let question = question.trim().to_string();
+        if question.is_empty() || question.chars().count() > MAX_QUESTION {
+            return Err(IpcError::new(
+                "invalid",
+                "type a question of at most 2000 characters",
+            ));
+        }
+        project_exists(state, &cycle_id)?;
+        let dir = state
+            .knowledge()
+            .project_dir(&cycle_id)
+            .map_err(source_failure)?;
+        let (llm, cfg) = with_llm(state, ASK_TIMEOUT);
+        let mut request = json!({ "kb_dir": dir, "question": question, "llm": llm });
+        if let Some(language) = language_of(state, &cycle_id) {
+            request["language"] = language.into();
+        }
+        let knowledge = state.knowledge().clone();
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("knowledge-ask".into())
+            .spawn(move || {
+                let project = knowledge.project(&cycle_id);
+                run_ask(
+                    knowledge.card(),
+                    &asking.cancel,
+                    || {
+                        if project.removing() {
+                            Some(Block::Removal)
+                        } else {
+                            blocked(&app, &cfg.env_dir, gpu_block_of)
+                        }
+                    },
+                    WATCH_EVERY,
+                    || prepare(&app, &cycle_id),
+                    |allowed, cancel, on_event| {
+                        request["allowed_meetings"] = json!(allowed);
+                        let _read = project.read();
+                        worker::run_kb(
+                            None,
+                            &cfg,
+                            KbOp::Ask,
+                            &request,
+                            &paths::requests_dir(knowledge.root()),
+                            cancel,
+                            on_event,
+                        )
+                    },
+                    |stage| {
+                        let event = AskEvent {
+                            ask_id: asking.id.clone(),
+                            cycle_id: cycle_id.clone(),
+                            stage,
+                        };
+                        if let Err(e) = app.emit(EVENT_ASK, event) {
+                            tracing::warn!(error = %e, "could not emit a stage of an answer");
+                        }
+                    },
+                );
+            })
+            .map(|_| ())
+            .map_err(|_| IpcError::new("internal", "could not ask"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn knowledge_cancel_ask(ask_id: String) -> IpcResult<()> {
+    cancel_ask(&ask_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -678,8 +1070,6 @@ pub fn knowledge_cancel_model_download(state: State<'_, AppState>) -> IpcResult<
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use knowledge::runner::Scans;
 
     use super::*;
@@ -749,60 +1139,294 @@ mod tests {
         const { assert!(SCAN_TIMEOUT.as_secs() > 6 * 3600) };
     }
 
+    #[test]
+    fn work_on_the_card_makes_way_for_every_job_that_wants_it() {
+        for wanting in [
+            job(JobState::Running, Some(1)),
+            job(JobState::Waiting, Some(1)),
+            job(JobState::Queued, Some(1)),
+            job(JobState::Queued, Some(2)),
+        ] {
+            let block = gpu_block_of(false, &[wanting], false);
+            assert_eq!(block, Some(Block::Processing));
+        }
+        // Scheduled for later, paused or over.
+        let idle = [
+            job(JobState::Queued, None),
+            job(JobState::Paused, None),
+            job(JobState::Failed, None),
+            job(JobState::Done, None),
+        ];
+        assert_eq!(gpu_block_of(false, &idle, false), None);
+        assert_eq!(gpu_block_of(true, &idle, false), Some(Block::Recording));
+        assert_eq!(
+            gpu_block_of(false, &idle, true),
+            Some(Block::EnvironmentUpdate)
+        );
+    }
+
+    const EVERY: Duration = Duration::from_millis(5);
+
+    fn kb_event(kind: &str, data: Value) -> WorkerEvent {
+        WorkerEvent::Kb {
+            kind: kind.into(),
+            data,
+        }
+    }
+
+    fn until_cancelled(cancel: &AtomicBool) -> Result<bool, queue::RunError> {
+        let started = std::time::Instant::now();
+        while !cancel.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(10), "not cancelled");
+            std::thread::sleep(EVERY);
+        }
+        Ok(false)
+    }
+
     fn scan(
         blocked: impl Fn() -> Option<Block> + Send,
-        run: impl FnOnce(&AtomicBool, &mut dyn FnMut(&WorkerEvent)) -> Result<bool, queue::RunError>,
-    ) -> (Scans, Vec<Value>) {
+        run: impl FnOnce(&AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
+        summary: Result<(), &'static str>,
+    ) -> (Scans, Vec<Value>, Vec<String>) {
         let scans = Scans::default();
         let slot = scans.begin("a").unwrap();
         let mut events = Vec::new();
-        run_scan(slot, "a", blocked, Duration::from_millis(5), run, |e| {
-            events.push(serde_json::to_value(e).unwrap());
-        });
-        (scans, events)
+        let calls = std::cell::RefCell::new(Vec::new());
+        run_scan(
+            slot,
+            "a",
+            blocked,
+            EVERY,
+            || {
+                calls.borrow_mut().push("meetings".to_string());
+                Ok(vec!["m1".into()])
+            },
+            |allowed, cancel, on_event| {
+                calls.borrow_mut().push(format!("scan {allowed:?}"));
+                run(cancel, on_event)
+            },
+            |allowed, _, on_event| {
+                calls.borrow_mut().push(format!("brief {allowed:?}"));
+                on_event(&kb_event(
+                    "progress",
+                    json!({ "phase": "brief", "done": 0, "total": 1 }),
+                ));
+                summary
+            },
+            |e| events.push(serde_json::to_value(e).unwrap()),
+        );
+        (scans, events, calls.into_inner())
     }
 
     #[test]
-    fn a_scan_reports_its_progress_and_frees_the_project() {
-        let (scans, events) = scan(
+    fn a_scan_indexes_the_meetings_first_and_writes_the_summary_last() {
+        let (scans, events, calls) = scan(
             || None,
             |_, on_event| {
-                on_event(&WorkerEvent::Kb {
-                    kind: "progress".into(),
-                    data: json!({ "phase": "meaning", "done": 1, "total": 2 }),
-                });
+                on_event(&kb_event(
+                    "progress",
+                    json!({ "phase": "meaning", "done": 1, "total": 2 }),
+                ));
                 Ok(true)
             },
+            Ok(()),
+        );
+        assert_eq!(
+            calls,
+            ["meetings", r#"scan ["m1"]"#, "meetings", r#"brief ["m1"]"#]
         );
         assert_eq!(
             events[1],
             json!({ "cycleId": "a", "state": "running", "error": null,
                     "scan": { "phase": "meaning", "done": 1, "total": 2 } })
         );
-        assert_eq!(events[2]["state"], "done");
+        assert_eq!(events[2]["scan"]["phase"], "brief");
+        assert_eq!(events[3]["state"], "done");
+        assert_eq!(events[3]["error"], Value::Null);
         assert!(scans.begin("a").is_some());
+
+        // The files are indexed also when the summary cannot be written.
+        let (_, events, _) = scan(|| None, |_, _| Ok(true), Err("gpu_busy"));
+        let last = events.last().unwrap();
+        assert_eq!(
+            (&last["state"], &last["error"]),
+            (&json!("done"), &json!("gpu_busy"))
+        );
     }
 
     #[test]
     fn a_recording_stops_the_scan_with_a_reason_and_a_failure_keeps_only_the_code() {
-        let (scans, events) = scan(
+        let (scans, events, calls) = scan(
             || Some(Block::Recording),
-            |cancel, _| {
-                while !cancel.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok(false)
-            },
+            |cancel, _| until_cancelled(cancel),
+            Ok(()),
         );
         assert_eq!(events[1]["state"], "cancelled");
         assert_eq!(events[1]["error"], "gpu_busy");
+        assert_eq!(calls.len(), 2, "no summary after a stopped scan");
         assert!(scans.begin("a").is_some());
 
-        let (_, events) = scan(
+        let (_, events, _) = scan(
             || None,
             |_, _| Err(queue::RunError::new("C:/private/file.txt broke")),
+            Ok(()),
         );
         assert_eq!(events[1]["state"], "failed");
         assert_eq!(events[1]["error"], "internal");
+    }
+
+    #[test]
+    fn a_summary_needs_the_card_and_stops_with_the_scan() {
+        let card = Card::default();
+        let stop = AtomicBool::new(false);
+        let never = |_: &AtomicBool| -> Result<bool, queue::RunError> { panic!("started") };
+        let waiting = || gpu_block_of(false, &[job(JobState::Waiting, Some(1))], false);
+        assert_eq!(
+            write_brief(&card, &stop, waiting, EVERY, never),
+            Err("gpu_busy")
+        );
+        let asking = Arc::new(AtomicBool::new(false));
+        let held = card.try_claim(&asking);
+        assert_eq!(
+            write_brief(&card, &stop, || None, EVERY, never),
+            Err("gpu_busy")
+        );
+        drop(held);
+
+        // A job that gets queued while the summary is written stops it.
+        let queued = AtomicBool::new(false);
+        let result = write_brief(
+            &card,
+            &stop,
+            || queued.load(Ordering::SeqCst).then_some(Block::Processing),
+            EVERY,
+            |cancel| {
+                queued.store(true, Ordering::SeqCst);
+                until_cancelled(cancel)
+            },
+        );
+        assert_eq!(result, Err("gpu_busy"));
+
+        let result = write_brief(
+            &card,
+            &stop,
+            || None,
+            EVERY,
+            |cancel| {
+                stop.store(true, Ordering::SeqCst);
+                until_cancelled(cancel)
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    fn ask(
+        cancel: &Arc<AtomicBool>,
+        blocked: impl Fn() -> Option<Block> + Send + Sync,
+        run: impl FnOnce(&[String], &AtomicBool, OnEvent) -> Result<bool, queue::RunError>,
+    ) -> Vec<Value> {
+        let mut events = Vec::new();
+        run_ask(
+            &Card::default(),
+            cancel,
+            blocked,
+            EVERY,
+            || Ok(vec!["m1".into()]),
+            run,
+            |stage| {
+                let event = AskEvent {
+                    ask_id: "q".into(),
+                    cycle_id: "a".into(),
+                    stage,
+                };
+                events.push(serde_json::to_value(event).unwrap());
+            },
+        );
+        events
+    }
+
+    #[test]
+    fn a_question_sends_its_passages_then_the_answer() {
+        let flag = || Arc::new(AtomicBool::new(false));
+        let events = ask(
+            &flag(),
+            || None,
+            |allowed, _, on_event| {
+                assert_eq!(allowed, ["m1"]);
+                on_event(&kb_event("passages", json!({ "passages": [] })));
+                on_event(&kb_event("answer", json!({ "mark": "general" })));
+                Ok(true)
+            },
+        );
+        assert_eq!(
+            events,
+            [
+                json!({ "askId": "q", "cycleId": "a", "stage": "searching" }),
+                json!({ "askId": "q", "cycleId": "a", "stage": "passages", "passages": [] }),
+                json!({ "askId": "q", "cycleId": "a", "stage": "answer",
+                        "answer": { "mark": "general" } }),
+            ]
+        );
+
+        let events = ask(
+            &flag(),
+            || None,
+            |_, _, _| Err(queue::RunError::new("index_busy")),
+        );
+        assert_eq!(events[1]["error"], "index_busy");
+
+        let events = ask(
+            &flag(),
+            || Some(Block::Recording),
+            |_, _, _| panic!("started"),
+        );
+        assert_eq!(events[1]["error"], "gpu_busy");
+
+        // Nothing is said about a question the owner has cancelled.
+        let cancel = flag();
+        let events = ask(
+            &cancel,
+            || None,
+            |_, stop, _| {
+                cancel.store(true, Ordering::SeqCst);
+                until_cancelled(stop)
+            },
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+    }
+
+    #[test]
+    fn a_question_is_cancelled_by_its_id() {
+        let asking = Asking::register("cancel-me").unwrap();
+        assert!(Asking::register("cancel-me").is_err());
+        cancel_ask("other");
+        assert!(!asking.cancel.load(Ordering::SeqCst));
+        cancel_ask("cancel-me");
+        assert!(asking.cancel.load(Ordering::SeqCst));
+        drop(asking);
+        assert!(Asking::register("cancel-me").is_ok());
+    }
+
+    #[test]
+    fn a_request_names_the_report_model_and_carries_no_key() {
+        let mut settings = LlmSettings::default();
+        assert_eq!(
+            llm_request(&settings, |_| None).0,
+            json!({ "kind": "managed" })
+        );
+        settings.managed.model_path = "C:/models/gemma.gguf".into();
+        let (llm, key) = llm_request(&settings, |_| Some("secret".into()));
+        assert_eq!(llm["model_path"], "C:/models/gemma.gguf");
+        assert!(llm["ctx"].is_u64() && key.is_none());
+
+        settings.default_kind = LlmKind::External;
+        settings.external.base_url = "http://127.0.0.1:8080/v1".into();
+        settings.external.model = "local".into();
+        let (llm, key) = llm_request(&settings, |_| Some("secret".into()));
+        assert_eq!(
+            llm,
+            json!({ "kind": "external", "base_url": "http://127.0.0.1:8080/v1", "model": "local" })
+        );
+        assert!(key.is_some());
     }
 }

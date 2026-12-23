@@ -55,6 +55,7 @@ flowchart TB
         Q["queue<br/>jobs, GPU guard, supervisor"]
         ST[("store<br/>SQLite")]
         CS["cycle-store<br/>git clone, cycle files"]
+        KB["knowledge<br/>sources, scan control"]
         PUB["publishers<br/>GitHub, Discord, Notion"]
         SEC["secrets<br/>Windows Credential Manager"]
     end
@@ -70,6 +71,8 @@ flowchart TB
     APP --> REC
     APP --> Q
     APP --> CS
+    APP --> KB
+    KB -- "spawns per operation" --> W
     APP --> PUB
     EXT -- "PCM over WebSocket" --> BR --> REC
     REC --> ST
@@ -232,6 +235,16 @@ Each target has its own template and its own rule (`auto`, `on-approval`, `off`;
 
 - **Responsibility:** GitHub token, Discord webhook URLs and bot tokens, Notion integration tokens, cloud API keys, Hugging Face token. Stored in Windows Credential Manager. Configuration files hold references to entries, never values.
 - **Entries:** `github-token@<api host>` (found again only for that host), `target:<name>` for the secrets a cycle file refers to as `cred:<name>` (a Discord webhook `discord`, a Discord bot token `discord-bot` or a Notion integration token `notion`), and the Hugging Face and model keys as before. The `target:` namespace is separate, so a `cred:` reference written in a shared repository cannot reach an application secret. Each target secret is validated for its shape when saved (Discord host and `/api/webhooks/<id>/<token>` for a webhook, three dot-separated parts of 50–120 characters for a Discord bot token, `ntn_` or `secret_` prefix of 20–200 characters for a Notion token), shown only in masked form (`discord.com webhook 1234...5678`, `bot MTIz...`, `ntn_...6789`), never returned to the interface, and scrubbed from every stored or logged error text.
+
+### 4.12 `knowledge` (Rust) and the `kb` worker processes
+
+A project can have a knowledge base: an index of folders and files the owner chooses and of approved meetings, with a summary and questions answered from it ([ADR 0029](decisions/0029-project-knowledge-base.md)). The screens Knowledge and Ask are opened from the project screen.
+
+- **Storage:** `<local data>/knowledge/<cycle_id>/`: `sources.json`, written by the application, and `kb.sqlite`, written by the worker alone. Never in the recordings folder, which a cloud client may synchronise. The main database is not changed.
+- **Processes:** `python -m bbb_worker kb <op> --request FILE`. The question and the folders are only in the request file, which is removed when the process ends; leftovers are removed at start. No `kb` process gets a Hugging Face token. A scan makes way for a recording, for the job that runs or is next, and for an environment update; a project has one scan at a time.
+- **Sources:** absolute paths on a local drive. The system folders, application data and every recordings folder are refused or left out, links are not followed, and files that look like secrets are never read. The originals are only read.
+- **Search and answers:** words (FTS5) as soon as the files are read, meaning once the vectors are computed. The search model is optional and downloaded from the Knowledge screen. Answers come from a model on this computer only, and file content is handled as data, never as instructions.
+- **Deleting a project:** after the checks that can refuse the deletion, the scan is stopped and the folder of the knowledge base is removed, permanently. When that fails the project is kept and the error is shown. Only that folder is touched, so the originals and the knowledge bases of other projects stay.
 
 ## 5. Model loading order on a 12 GB GPU
 

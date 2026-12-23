@@ -160,6 +160,63 @@ impl Scans {
     }
 }
 
+/// The graphics card, for one knowledge operation (summary, question) at a time.
+#[derive(Debug, Default)]
+pub struct Card {
+    /// The cancel flag of the operation that has it.
+    holder: Mutex<Option<Arc<AtomicBool>>>,
+    released: Condvar,
+}
+
+/// The card, held until dropped.
+#[derive(Debug)]
+pub struct CardSlot<'a>(&'a Card);
+
+impl Drop for CardSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.holder() = None;
+        self.0.released.notify_all();
+    }
+}
+
+impl Card {
+    fn holder(&self) -> MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.holder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` while another operation has the card. `cancel` stops the one that gets it.
+    pub fn try_claim(&self, cancel: &Arc<AtomicBool>) -> Option<CardSlot<'_>> {
+        let mut holder = self.holder();
+        if holder.is_some() {
+            return None;
+        }
+        *holder = Some(cancel.clone());
+        Some(CardSlot(self))
+    }
+
+    /// Stops whoever has the card and waits for it: a question the owner is waiting for goes
+    /// before a summary or an older question. `None` when `cancel` is set meanwhile.
+    pub fn take_over(&self, cancel: &Arc<AtomicBool>) -> Option<CardSlot<'_>> {
+        let mut holder = self.holder();
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            let Some(other) = holder.as_ref() else {
+                break;
+            };
+            other.store(true, Ordering::SeqCst);
+            holder = self
+                .released
+                .wait_timeout(holder, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *holder = Some(cancel.clone());
+        Some(CardSlot(self))
+    }
+}
+
 /// Runs `run` while looking every `every` whether it has to make way; if so, sets `cancel`
 /// and returns the reason along with the result.
 pub fn watched<T>(
@@ -235,6 +292,31 @@ mod tests {
             assert!(ended.load(Ordering::SeqCst));
             assert!(scans.begin("a").is_none());
         });
+    }
+
+    #[test]
+    fn one_operation_has_the_card_and_a_question_takes_it_over() {
+        let card = Card::default();
+        let flag = || Arc::new(AtomicBool::new(false));
+        let (summary, question) = (flag(), flag());
+        let slot = card.try_claim(&summary).unwrap();
+        assert!(card.try_claim(&flag()).is_none());
+
+        let cancelled = flag();
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(card.take_over(&cancelled).is_none());
+        assert!(!summary.load(Ordering::SeqCst));
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for(&summary);
+                drop(slot);
+            });
+            let taken = card.take_over(&question);
+            assert!(taken.is_some());
+            assert!(card.try_claim(&flag()).is_none());
+        });
+        assert!(card.try_claim(&flag()).is_some());
     }
 
     #[test]

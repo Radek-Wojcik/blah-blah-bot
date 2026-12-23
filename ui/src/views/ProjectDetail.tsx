@@ -338,6 +338,8 @@ export interface ProjectDetailViewProps {
   cycleId: string;
   onBack: () => void;
   onOpenMeeting: (meetingId: string) => void;
+  onOpenKnowledge?: (cycleId: string) => void;
+  onOpenAsk?: (cycleId: string) => void;
   onContinueMeeting?: (target: ContinueTarget) => void;
   onOpenSetup?: (step?: StepId, reason?: string | null) => void;
 }
@@ -347,6 +349,8 @@ export function ProjectDetailView({
   cycleId,
   onBack,
   onOpenMeeting,
+  onOpenKnowledge,
+  onOpenAsk,
   onContinueMeeting,
   onOpenSetup,
 }: ProjectDetailViewProps) {
@@ -692,6 +696,20 @@ export function ProjectDetailView({
           </h2>
         </div>
         <span className="head-actions">
+          {onOpenKnowledge && (
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() => onOpenKnowledge(cycleId)}
+            >
+              Knowledge
+            </button>
+          )}
+          {onOpenAsk && (
+            <button type="button" className="btn btn-small" onClick={() => onOpenAsk(cycleId)}>
+              Ask
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-small"

@@ -6,6 +6,7 @@ cuts them into passages that know where they are in the file.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -68,6 +69,26 @@ def load_tokenizer(model_dir: Path) -> Any:
     tokenizer.no_truncation()
     tokenizer.no_padding()
     return tokenizer
+
+
+PIECE = re.compile(r"\w{1,3}|[^\w\s]")
+
+
+class ApproximateTokenizer:
+    """Stands in while the search model is not downloaded: search is by words only.
+
+    It counts more tokens than the model does for ordinary text, so passages stay within the
+    limit. The index is built again with the real one once the model is there.
+    """
+
+    @dataclass
+    class Encoding:
+        ids: list[int]
+        offsets: list[tuple[int, int]]
+
+    def encode(self, text: str) -> ApproximateTokenizer.Encoding:
+        offsets = [(0, 0), *(m.span() for m in PIECE.finditer(text)), (0, 0)]
+        return self.Encoding([0] * len(offsets), offsets)
 
 
 def count_tokens(tokenizer: Any, text: str) -> int:

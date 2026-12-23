@@ -1,1 +1,456 @@
-"""Deciding the mark of an answer: every number must be in its source."""
+"""Deciding the mark of an answer: every number must be in its source.
+
+The model proposes; this code decides. A checkable token is a number (in digits or words) with
+its unit or currency, a date, a month name, a part number or other word with digits, a version,
+a time, an all-capitals code or a capitalised name inside a sentence. An answer is marked
+`project` only when each of its facts names a passage that holds all of the fact's tokens and
+the sentence above them adds none of its own.
+
+What is not checked: a name that only starts a sentence, ordinary words, and whether the passage
+really says what the fact says about its numbers.
+"""
+
+# ruff: noqa: SIM905  (word lists are written as one string and split)
+from __future__ import annotations
+
+import itertools
+import re
+import unicodedata
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+from ..kb import contracts, db
+from . import words
+
+FALLBACK = {
+    "en": "Your files do not confirm this. Check it and come back with an answer.",
+    "pl": "Pliki projektu tego nie potwierdzają. Warto to sprawdzić i wrócić z odpowiedzią.",
+}
+
+_MONTHS = {
+    1: "january styczeń stycznia styczniu styczniem",
+    2: "february luty lutego lutym",
+    3: "march marzec marca marcu marcem",
+    4: "april kwiecień kwietnia kwietniu kwietniem",
+    5: "may maj maja maju majem",
+    6: "june czerwiec czerwca czerwcu czerwcem",
+    7: "july lipiec lipca lipcu lipcem",
+    8: "august sierpień sierpnia sierpniu sierpniem",
+    9: "september wrzesień września wrześniu wrześniem",
+    10: "october październik października październiku październikiem",
+    11: "november listopad listopada listopadzie listopadem",
+    12: "december grudzień grudnia grudniu grudniem",
+}
+# Read only next to a day.
+_SHORT_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+_MONTH_OF = {name: month for month, names in _MONTHS.items() for name in names.split()}
+_MONTH_OF |= {name: month for month, name in enumerate(_SHORT_MONTHS, 1)} | {"sept": 9}
+_MONTH = "|".join(sorted(_MONTH_OF, key=len, reverse=True))
+# "may" alone is a verb far more often than a month, and short forms are other words.
+_LONE_MONTH = "|".join(
+    sorted((n for n in _MONTH_OF if len(n) > 3 and n != "sept"), key=len, reverse=True)
+)
+_MAY = re.compile(
+    r"\b(?:in|by|until|since|during|next|last|early|late|mid|of)[ -](may)\b", re.IGNORECASE
+)
+# Capitalised words that are translated rather than copied.
+_NOT_NAMES = frozenset(_MONTH_OF) | frozenset(
+    "monday tuesday wednesday thursday friday saturday sunday poniedziałek wtorek środa czwartek "
+    "piątek sobota niedziela english polish".split()
+)
+
+_ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+_DOTTED_DATE = re.compile(r"(?<![\d.])(\d{1,2})([./])(\d{1,2})\2(\d{4})(?!\d)")
+_DAY_MONTH = re.compile(
+    rf"(?<![\d.,])(\d{{1,2}})(?:st|nd|rd|th)?[ -](?:of )?({_MONTH})\b\.?(?: (\d{{4}})(?!\d))?",
+    re.IGNORECASE,
+)
+_MONTH_DAY = re.compile(
+    rf"\b({_MONTH})\.? (\d{{1,2}})(?:st|nd|rd|th)?(?![\w]|[.,]\d)(?:,? (\d{{4}})(?!\d))?",
+    re.IGNORECASE,
+)
+_MONTH_ALONE = re.compile(rf"\b({_LONE_MONTH})\b", re.IGNORECASE)
+# "3.12" is a date only after a word that takes one.
+_SHORT_DATE = re.compile(
+    r"(?<![^\W_])((?i:on|by|until|since|from|before|after|date|dated|deadline|termin\w*|dnia|dniu"
+    r"|od|do|przed|po|spotkani\w+|meeting(?: of)?)(?: is| to| na)?:? )(\d{1,2})\.(\d{2})"
+    + words.NOT_A_DATE
+)
+_NAME = re.compile(r"[^\W\d_]+")
+
+_CLOCK = re.compile(r"(?<![\w:.])\d{1,2}:\d{2}(?::\d{2})?(?![\w:])")
+_TOKEN = re.compile(r"[^\W_]+(?:[-./_][^\W_]+)*")
+# "46Nm", "3.5mm", "12th": the number is checked, the unit is not.
+_WITH_UNIT = re.compile(r"\d+(?:\.\d+)?[^\W\d_]{1,4}")
+# "24-hour", "12-miesięczny": a number in a compound word.
+_WITH_WORD = re.compile(r"\d+-[^\W\d_]{3,}")
+_CODE = re.compile(r"(?<![^\W_])[A-ZĄĆĘŁŃÓŚŹŻ]{2,}(?=s?(?![^\W_]))")
+_NOT_CODES = frozenset({"OK"})
+_NUMBER = re.compile(
+    r"(?:(?<![\w.,])-)?"
+    r"(?:(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?![\d])(?:[.,]\d+)?|\d+(?:[.,]\d+)*)"
+)
+_MULTIPLIER = re.compile(
+    r"(?:k\b| ?(?:(tys\b\.?|tysi[ąaę]c\w*|thousand\b)|(mln\b|milion\w*|millions?\b)"
+    r"|(mld\b|miliard\w*|billion\b)|(hundred\b)))"
+)
+_DIGITS_OR_LETTERS = re.compile(r"\d+|[^\W\d_]+")
+
+_VERDICT = re.compile(
+    r"\s*(?:yes|no|tak|nie|correct|indeed|exactly|owszem|zgadza się)\b\s*(?:[,.!:;—–-]|$)",
+    re.IGNORECASE,
+)
+
+Date = tuple[int | None, int, int]
+
+
+@dataclass
+class Tokens:
+    """What can be checked in one piece of text."""
+
+    # Each number as written: its possible readings and its unit or currency.
+    numbers: list[tuple[frozenset[str], str | None]] = field(default_factory=list)
+    dates: list[Date] = field(default_factory=list)
+    months: list[int] = field(default_factory=list)
+    symbols: list[str] = field(default_factory=list)
+    codes: list[str] = field(default_factory=list)
+    names: list[str] = field(default_factory=list)
+    # Amounts in words that are not worked out.
+    unreadable: list[str] = field(default_factory=list)
+
+
+def _normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
+    return re.sub(r"[‐-―−]", "-", text)
+
+
+def _canonical(value: Decimal) -> str:
+    plain = format(value, "f")
+    return plain.rstrip("0").rstrip(".") if "." in plain else plain
+
+
+def _readings(raw: str, unit: str | None) -> list[list[Decimal]]:
+    """The numbers of one match, each with every way it can be read ("1,500": 1500 or 1.5).
+
+    "1.500" with a unit is one thing only: thousands of a currency, else a decimal.
+    """
+    raw = re.sub(r"\s", "", raw)
+    sign = -1 if raw.startswith("-") else 1
+    raw = raw.lstrip("-")
+    if "." in raw and "," in raw:
+        decimal = "." if raw.rfind(".") > raw.rfind(",") else ","
+        thousands = "," if decimal == "." else "."
+        whole, _, part = raw.replace(thousands, "").rpartition(decimal)
+        parts = [[f"{whole.replace(decimal, '')}.{part}"]]
+    else:
+        groups = re.split(r"[.,]", raw)
+        grouped = len(groups) > 1 and groups[0] != "0" and all(len(g) == 3 for g in groups[1:])
+        if len(groups) == 1:
+            parts = [[raw]]
+        elif len(groups) == 2:
+            both = [".".join(groups), *(["".join(groups)] if grouped else [])]
+            if grouped and unit and "." in raw:
+                both = [both[1] if unit in words.CURRENCIES else both[0]]
+            parts = [both]
+        elif grouped:
+            parts = [["".join(groups)]]
+        else:  # a list without spaces
+            parts = [[g] for g in groups]
+    return [[sign * Decimal(value) for value in part] for part in parts]
+
+
+def _is_date(month: int, day: int) -> bool:
+    return 1 <= month <= 12 and 1 <= day <= 31
+
+
+def _take_dates(text: str, found: Tokens) -> str:
+    """Collect the dates of `text` and return it without them."""
+
+    def take(year: str | None, month: int, day: str, match: re.Match[str]) -> str:
+        if not _is_date(month, int(day)):
+            return match.group()
+        found.dates.append((int(year) if year else None, month, int(day)))
+        return " ; "
+
+    text = _ISO_DATE.sub(lambda m: take(m[1], int(m[2]), m[3], m), text)
+    text = _DOTTED_DATE.sub(lambda m: take(m[4], int(m[3]), m[1], m), text)
+
+    def short(match: re.Match[str]) -> str:
+        if not _is_date(int(match[3]), int(match[2])):
+            return match.group()
+        found.dates.append((None, int(match[3]), int(match[2])))
+        return f"{match[1]}; "
+
+    text = _SHORT_DATE.sub(short, text)
+    text = _DAY_MONTH.sub(lambda m: take(m[3], _MONTH_OF[m[2].lower()], m[1], m), text)
+    text = _MONTH_DAY.sub(lambda m: take(m[3], _MONTH_OF[m[1].lower()], m[2], m), text)
+
+    def month_alone(match: re.Match[str]) -> str:
+        found.months.append(_MONTH_OF[match[1].lower()])
+        return " ; "
+
+    text = _MONTH_ALONE.sub(month_alone, text)
+    found.months += [5] * len(_MAY.findall(text))
+    return text
+
+
+def _names(text: str) -> list[str]:
+    """Capitalised words that do not start a sentence: most likely names."""
+    found = []
+    for match in _NAME.finditer(text):
+        word = match.group()
+        before = text[: match.start()].rstrip(" \t\"'„”(")
+        if (
+            len(word) >= 3
+            and word[0].isupper()
+            and word[1:].islower()
+            and word.lower() not in _NOT_NAMES
+            and before
+            and before[-1] not in ".!?:;•-\n|["
+            and not re.match(r"[-./_]?\d", text[match.end() :])
+        ):
+            found.append(word)
+    return found
+
+
+def tokens(text: str) -> Tokens:
+    found = Tokens()
+    text = _normalize(text)
+    found.codes = [c for c in _CODE.findall(text) if c not in _NOT_CODES]
+    found.names = _names(text)
+    found.unreadable = [w.lower() for w in words.UNREADABLE.findall(text)]
+    text = words.to_digits(text)
+    text = _take_dates(text, found)
+
+    def clock(match: re.Match[str]) -> str:
+        found.symbols.append(match.group())
+        return " ; "
+
+    text = _CLOCK.sub(clock, text)
+
+    def symbol(match: re.Match[str]) -> str:
+        word = match.group()
+        digits = any(c.isdigit() for c in word)
+        letters = any(c.isalpha() for c in word)
+        version = re.fullmatch(r"\d+(?:\.\d+){2,}", word) and not re.fullmatch(
+            r"[1-9]\d{0,2}(?:\.\d{3})+", word
+        )
+        if not (digits and (letters or version)):
+            return word
+        if _WITH_UNIT.fullmatch(word) or _WITH_WORD.fullmatch(word):
+            return word
+        found.symbols.append(word)
+        return " ; "
+
+    text = _TOKEN.sub(symbol, text)
+    for match in _NUMBER.finditer(text):
+        rest = text[match.end() :]
+        multiplier = _MULTIPLIER.match(rest)
+        factor = 1
+        if multiplier:
+            factor = (1000, 10**6, 10**9, 100)[(multiplier.lastindex or 1) - 1]
+            rest = rest[multiplier.end() :]
+        unit = words.unit_of(text[: match.start()], rest)
+        for values in _readings(match.group(), unit):
+            readings = frozenset(_canonical(v * factor) for v in values)
+            # "2026 roku" is a date, not an amount of years.
+            is_year = unit == "year" and all(1900 <= v <= 2100 for v in values)
+            found.numbers.append((readings, None if is_year else unit))
+    return found
+
+
+def _symbol_pattern(symbol: str) -> re.Pattern[str] | None:
+    """The symbol as a source may write it: "KS 204" for "KS-204", never "KS-2041"."""
+    parts = _DIGITS_OR_LETTERS.findall(db.fold(symbol))
+    if not parts:
+        return None
+    pattern = re.escape(parts[0])
+    for before, part in itertools.pairwise(parts):
+        optional = "" if before.isdigit() and part.isdigit() else "?"
+        # "A4" is not the words "a 4".
+        lone = any(len(p) == 1 and p.isalpha() for p in (before, part))
+        separators = "[-_./]" if lone else "[-_./: ]"
+        pattern += rf"{separators}{optional}{re.escape(part)}"
+    return re.compile(rf"(?<![^\W_])(?<!\d[-./]){pattern}(?![^\W_])(?![-./]\d)")
+
+
+class Evidence:
+    """The tokens that a set of passages supports.
+
+    The date of a meeting or task is when it was said, so it counts; the date of a document is
+    only that of its file, and counts where the answer compares sources (`document_dates`).
+    """
+
+    def __init__(
+        self, passages: Iterable[contracts.Passage], *, document_dates: bool = False
+    ) -> None:
+        self.numbers: set[str] = set()
+        # Numbers written without a unit, and with one.
+        self.bare: set[str] = set()
+        self.measured: set[tuple[str, str]] = set()
+        self.units: set[str] = set()
+        self.dates: set[Date] = set()
+        self.months: set[int] = set()
+        texts: list[str] = []
+        for passage in passages:
+            found = tokens(passage["text"])
+            for readings, unit in found.numbers:
+                self.numbers |= readings
+                if unit:
+                    self.measured.update((r, unit) for r in readings)
+                    self.units.add(unit)
+                else:
+                    self.bare |= readings
+            self.units |= words.mentioned_units(passage["text"])
+            dated = passage["kind"] != "document" or document_dates
+            when = tokens(passage["date"] or "").dates if dated else []
+            self.dates.update(found.dates, when)
+            self.months.update(found.months, (month for _, month, _ in [*found.dates, *when]))
+            years = {str(y) for y, _, _ in [*found.dates, *when] if y}
+            self.numbers |= years
+            self.bare |= years
+            texts += [passage["text"], passage["file"], passage["location"]]
+        self._raw = _normalize("\n".join(texts))
+        self._folded = db.fold(self._raw)
+
+    def has_symbol(self, symbol: str) -> bool:
+        pattern = _symbol_pattern(symbol)
+        return pattern is not None and bool(pattern.search(self._folded))
+
+    def _has_code(self, code: str) -> bool:
+        return bool(re.search(rf"(?<![^\W_]){code}(?=s?(?![^\W_]))", self._raw))
+
+    def _has_date(self, date: Date) -> bool:
+        year, month, day = date
+        for known_year, known_month, known_day in self.dates:
+            if (month, day) != (known_month, known_day):
+                continue
+            if year is None or year == known_year:
+                return True
+            if known_year is None and str(year) in self.numbers:
+                return True
+        return False
+
+    def _has_number(self, readings: frozenset[str], unit: str | None) -> bool:
+        """A number with a unit needs the same pair, or a bare number (a table cell) in a
+        passage that names the unit."""
+        if unit is None:
+            return bool(readings & self.numbers)
+        if any((r, unit) in self.measured for r in readings):
+            return True
+        return unit in self.units and bool(readings & self.bare)
+
+    def _has_name(self, name: str) -> bool:
+        """The name or an inflected form of it."""
+        stem = db.fold(name)
+        stem = stem[:-2] if len(stem) >= 6 else stem[:-1] if len(stem) == 5 else stem
+        return bool(re.search(rf"(?<![^\W_]){re.escape(stem)}", self._folded))
+
+    def shares_a_symbol(self, text: str) -> bool:
+        """Whether `text` names a part number or code that is here; units do not count."""
+        found = tokens(text)
+        return any(self.has_symbol(s) for s in found.symbols) or any(
+            self._has_code(c) for c in found.codes if c not in words.CODE_UNITS
+        )
+
+    def supports(self, text: str, *, also: Evidence | None = None, question: str = "") -> bool:
+        """Whether every token of `text` is here.
+
+        `question` alone also allows its own tokens: repeating them invents nothing. With `also`
+        it allows only the symbols of the question that a passage of `also` holds, such as the
+        name of the project, so that "yes, 6000" is not confirmed by asking for 6000.
+        """
+        found = tokens(text)
+        asked = tokens(question)
+        known = {s.lower() for s in (*asked.symbols, *asked.codes, *asked.names)}
+        if also is not None:
+            asked = Tokens()
+        asked_numbers = set().union(*(r for r, _ in asked.numbers))
+
+        def allowed(symbol: str) -> bool:
+            if symbol.lower() not in known:
+                return False
+            return also is None or also.has_symbol(symbol)
+
+        return (
+            all(self._has_number(r, u) or r & asked_numbers for r, u in found.numbers)
+            and all(self._has_date(d) or d in asked.dates for d in found.dates)
+            and all(m in self.months or m in asked.months for m in found.months)
+            and all(self.has_symbol(s) or allowed(s) for s in found.symbols)
+            and all(
+                self._has_code(c) or words.CODE_UNITS.get(c) in self.units or allowed(c)
+                for c in found.codes
+            )
+            and all(self._has_name(n) or allowed(n) for n in found.names)
+            and all(w in self._folded or db.fold(w) in self._folded for w in found.unreadable)
+        )
+
+
+def _clean(text: str) -> str:
+    return db.storable(text).strip()
+
+
+def decide(
+    reply: dict[str, Any],
+    passages: Sequence[contracts.Passage],
+    question: str,
+    language: str,
+) -> contracts.Answer:
+    """The answer to show for the reply of the model to `passages` (numbered from 1 there).
+
+    Facts that their passage does not support are dropped, so no source is shown that does not
+    hold what is said. A sentence with a number that is in no passage is replaced.
+    """
+    text = _clean(reply["answer"])
+    note = _clean(reply["note"] or "") or None
+    basis = reply["basis"]
+
+    everywhere = Evidence(passages)
+    if basis == "general":
+        facts: list[contracts.Fact] = [
+            {"text": t, "passage": None} for f in reply["facts"] if (t := _clean(f["text"]))
+        ]
+        # A part number or code of the files means the question is about the project.
+        said_all = " . ".join([question, text, *(f["text"] for f in facts)])
+        if text and not everywhere.shares_a_symbol(said_all):
+            # No note: a comparison of sources has no place in common knowledge.
+            return {"mark": "general", "text": text, "facts": facts, "note": None}
+        note = None
+
+    facts = []
+    cited: set[int] = set()
+    all_sourced = True
+    for fact in reply["facts"]:
+        said = _clean(fact["text"])
+        if not said:
+            continue
+        source = fact["source"]
+        index = source - 1 if source is not None and 1 <= source <= len(passages) else None
+        if index is not None and Evidence([passages[index]]).supports(said):
+            facts.append({"text": said, "passage": index})
+            cited.add(index)
+            continue
+        all_sourced = False
+        if index is None and everywhere.supports(said, question=question):
+            facts.append({"text": said, "passage": None})
+
+    if note and not Evidence(passages, document_dates=True).supports(note, question=question):
+        note = None
+
+    if (
+        basis == "files"
+        and text
+        and facts
+        and all_sourced
+        and Evidence(passages[i] for i in sorted(cited)).supports(
+            text, also=everywhere, question=question
+        )
+    ):
+        return {"mark": "project", "text": text, "facts": facts, "note": note}
+
+    # A "yes" or "no" would confirm what the files do not.
+    if not text or _VERDICT.match(text) or not everywhere.supports(text, question=question):
+        text = FALLBACK.get(language, FALLBACK["en"])
+    return {"mark": "not_in_files", "text": text, "facts": facts, "note": note}
