@@ -1414,7 +1414,8 @@ pub async fn save_meeting_note_as(
 ) -> IpcResult<String> {
     let dir = meeting_dir(&state, &meeting_id)?;
     let repos = state.cycle_repos();
-    let snap = state.with_store_ipc(|s| local_export::collect_export_snapshot(s, &meeting_id))?;
+    let snap =
+        state.with_store_ipc(|s| local_export::collect_note_snapshot(s, &meeting_id, &dir))?;
     tauri::async_runtime::spawn_blocking(move || {
         local_export::save_meeting_note_as_from_snapshot(&repos, &snap, &dir, &dest_path)
     })

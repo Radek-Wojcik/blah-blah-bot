@@ -314,12 +314,41 @@ describe("report rendering", () => {
   it("renders the sections of the draft under the default template", async () => {
     const view = await backend().getDraft("m5");
     expect(view.reportMarkdown).toMatch(
-      /^# Meeting NOMAD 2026-11-13\n\n2026-11-13 · Alex Demo, Jan Demo, Kasia Demo, Piotr Demo\n\n## Summary\n\n/,
+      /^# Meeting NOMAD 2026-11-13\n\n2026-11-13 · Alex Demo, Speaker 2, Speaker 3, Speaker 4\n\n## Summary\n\n/,
     );
     expect(view.reportMarkdown).toContain("## Thruster tests\n\n- The last thruster firing");
     expect(view.reportMarkdown).toContain("## Budget and procurement");
     expect(view.reportMarkdown.endsWith("---\n[Full transcript](transcript.md)\n")).toBe(true);
     expect(view.reportWarning).toBeNull();
+  });
+
+  it("lists the detected people in the header and follows the naming of a voice", async () => {
+    const b = backend();
+    const header = async () => (await b.getDraft("m5")).reportMarkdown.split("\n")[2];
+    const changed: string[] = [];
+    await b.onDraftChanged((id) => changed.push(id));
+    expect((await b.getDraft("m5")).recorderUnnamed).toBe(true);
+
+    const { participants } = await b.getMeetingVoices("m5");
+    const kasia = participants.find((p) => p.name === "Kasia Demo")!;
+    await b.assignVoice("m5", "v1", kasia.id);
+    expect(changed).toEqual(["m5"]);
+    expect(await header()).toBe("2026-11-13 · Alex Demo, Kasia Demo, Speaker 3, Speaker 4");
+
+    await b.setOwnerVoiceProfile(participants.find((p) => p.name === "Jan Demo")!.id);
+    const view = await b.getDraft("m5");
+    expect(view.recorderUnnamed).toBe(false);
+    expect(changed).toEqual(["m5", "m5"]);
+    expect(view.headerPeople).toEqual([
+      "Jan Demo",
+      "Alex Demo",
+      "Kasia Demo",
+      "Speaker 3",
+      "Speaker 4",
+    ]);
+
+    await b.undoVoiceDecision("m5", "v1");
+    expect(await header()).toBe("2026-11-13 · Jan Demo, Alex Demo, Speaker 2, Speaker 3, Speaker 4");
   });
 
   it("uses the built-in sections, in the report language, in fixed mode", () => {

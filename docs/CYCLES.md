@@ -289,7 +289,7 @@ sections:
 |---|---|
 | `{title}` | Meeting title. |
 | `{date}` | Meeting date, `YYYY-MM-DD`. |
-| `{participants}` | Names of the project's participants, comma separated. |
+| `{participants}` | The people detected in the meeting, comma separated; see [Report header](#report-header). |
 | `{summary}` | The meeting summary as bare text. |
 | `{summary_section}` | The summary under a localised heading, `## Summary` or `## Podsumowanie` (by the language of the draft); nothing at all, heading included, when the summary is empty. |
 | `{sections}` | Every non-empty section as a `## Title` heading followed by its list of items. |
@@ -302,6 +302,18 @@ sections:
 * An unknown or malformed placeholder is an error when the template is saved or rendered; it is never dropped silently. When the front matter declares sections, `{section:<id>}` must name one of them.
 * After substitution, headings of level 2 and deeper with nothing under them are removed, so empty sections never appear. A heading that is followed only by placeholders that came out empty is removed too, even when other text follows after a blank line (`## Tasks`, `{tasks}`, then `[Full report]({report_link})`: a meeting without tasks has no `## Tasks` heading in the Discord message). Put two placeholders under one heading on lines of one block (no blank line between them) so that either of them keeps the heading. The report then has exactly one blank line between blocks (every heading has one before and after it), no trailing spaces and a single final newline.
 * Projects created before `{summary_section}` existed keep their own `default.md` (with `## Summary` and `{summary}`); it is not migrated. A report from such a template has an English summary heading in Polish too; replace those two lines with `{summary_section}` to localise it.
+
+### Report header
+
+`{participants}` in the report lists the people detected in the meeting, not the project:
+
+* Everyone with at least one transcript segment that is not excluded, in order of first appearance.
+* A detected voice is listed by its assigned name, otherwise by its transcript label (`Speaker 1`). A suggested match that was not accepted stays unnamed.
+* The person recording (the microphone) is listed by the name of the voice profile marked **This is me (owner)**, and left out when no profile is marked.
+* `Unknown` speakers and application names are left out. Merged voices and one person on two tracks appear once.
+* Without a readable transcript the named voices are listed. When nobody is found (no speaker detection, or only an unmarked microphone) the header lists the project's participants.
+
+Somebody who has a task but did not speak is not in the header; the task still shows the name. A report that was edited by hand keeps its text. Discord messages built from a custom template are not covered by this rule.
 
 ### Item lines
 
@@ -317,7 +329,7 @@ Every item is a bullet. Tasks carry their assignee and due date:
 * A trailing `?` marks a value the model inferred; `@?` and `due ?` mark an unknown assignee or due date.
 * `(unverified quote)` is appended when the quote of the item was not found in the transcript. Items added by hand have no marker.
 * An assignee is shown by the participant's name. Tasks assigned to several people keep all of them on a single item (`assignees` list for project participants, comma-separated names for spoken names outside `cycle.yaml`), and compound names like `"Aleks i Paulina"` are split into separate participants.
-* Naming or renaming any speaker in the Speakers tab updates the draft's summary, auto-generated title, non-edited item text, and speaker-owned task assignees (and clears resolved `assignee_unknown` warnings) without overwriting hand-edited titles or approved/published drafts.
+* Naming or renaming any speaker in the Speakers tab updates the draft's summary, auto-generated title, non-edited item text, and speaker-owned task assignees (and clears resolved `assignee_unknown` warnings) without overwriting hand-edited titles or approved/published drafts. The [report header](#report-header) follows the same change.
 * For Discord and Notion the `[ ]` checkbox is left out.
 * The words `due` and `unverified quote` are the same in every report language, so item lines stay machine-friendly; only the built-in headings are localised.
 * In a Discord message an assignee whose participant has `discord.user_id` or `discord.role_id` is written as a mention of that user or role instead of the name. Only those ids from `cycle.yaml` can notify anybody: the message sends an explicit `allowed_mentions` list, never `@everyone`, `@here` or other mention syntax from the transcript. Without `targets.discord.template` the built-in short message is used (title, date, summary, decisions, tasks and a link to the full report; decisions or tasks that the meeting does not have get no heading). **Discord messages stay short:** the built-in message is always one message of at most 2000 characters (counted in UTF-16 units). When a long meeting would make it longer, the lists of decisions and tasks are cut at a line, the note "shortened, the rest is in the full report" says so, and the link to the full report on GitHub stays at the end, followed by as many issue links as fit. A template of your own is not cut: it is split into several messages at 2000 characters, at a line, then at a word. Screenshots are attached in batches of at most 10 files and 8 MiB (a conservative cap: Discord documents 20 MiB per file and no total).

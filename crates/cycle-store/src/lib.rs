@@ -69,8 +69,8 @@ pub use publish::{
     PublishErrorKind, PublishFile, PublishRequest, Published, TopicsPreview, UpdateMeetingRequest,
 };
 pub use render::{
-    defuse_discord_mentions, is_discord_id, item_line, item_line_with, neutralise_mentions, render,
-    BuiltinSection, RenderOptions, Variant,
+    dedupe_participant_names, defuse_discord_mentions, is_discord_id, item_line, item_line_with,
+    neutralise_mentions, render, BuiltinSection, RenderOptions, Variant,
 };
 pub use repo::{
     check_remote_url, CycleEntry, PullOutcome, PullReport, Repo, RepoState, RepoStatus,

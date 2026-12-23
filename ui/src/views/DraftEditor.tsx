@@ -2191,7 +2191,9 @@ function ReportPane({
     }, REPORT_AUTOSAVE_DEBOUNCE_MS);
   };
 
-  const chatKey = `${meetingId}\n${markdown}`;
+  // The chat version is generated even when the Markdown report is hand-edited and stays the
+  // same, so the people in its header are part of the key.
+  const chatKey = `${meetingId}\n${view.headerPeople.join(", ")}\n${markdown}`;
   useEffect(() => {
     if (reportKind !== "classic" || variant !== "chat") return;
     let cancelled = false;
@@ -2444,10 +2446,18 @@ function ReportPane({
           </button>
         </div>
       </div>
+      {reportKind === "classic" && view.recorderUnnamed && (
+        <p className="section-hint recorder-unnamed-hint">
+          You are not listed in the report header. To be listed, mark your voice profile as "This is
+          me (owner)" in Settings, under Voice Profiles.
+        </p>
+      )}
       {reportKind === "classic" && view.reportEdited && (
         <p className="section-hint report-edited-note">
           You edited this report by hand, so it no longer updates automatically when you change
           items or sections. Use "Reset to generated report" to go back to the automatic version.{" "}
+          {view.headerPeople.length > 0 &&
+            `People detected in this meeting now: ${view.headerPeople.join(", ")}. `}
           {confirmingReset ? (
             <>
               Discard your edits?{" "}
