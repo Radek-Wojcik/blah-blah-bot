@@ -1319,6 +1319,25 @@ describe("W8: unlocked published meetings, update everywhere, and plan preview",
     expect(disconnected.discordPreview).toBeNull();
   });
 
+  it("counts a speaker named after publishing as an unsent change of the report only", async () => {
+    const b = fresh();
+    await publishAll(b);
+    await settled(b);
+    const posted = hooks().discordPosts().length;
+    const person = (await b.listParticipants()).find((p) => p.name === "Kasia Demo")!;
+    await b.assignVoice("m5", "v1", person.id);
+
+    const update = (await b.publishPlan("m5")).update!;
+    expect(update.diff.peopleChanged).toBe(true);
+    expect(update.unsentChanges).toBe(true);
+    expect(update.lines.map((l) => l.target)).toEqual(["github"]);
+
+    expect((await b.publishMeetingUpdate("m5")).queued).toBe(1);
+    await settled(b);
+    expect(hooks().discordPosts()).toHaveLength(posted);
+    expect((await b.publishPlan("m5")).update?.unsentChanges).toBe(false);
+  });
+
   it("plans and fans out meeting updates across GitHub report, issues, and Discord without reusing ids", async () => {
     const b = fresh();
     await publishAll(b);

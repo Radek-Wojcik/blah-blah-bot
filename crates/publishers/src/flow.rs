@@ -10,6 +10,9 @@
 //! operation reads from there, so a retry days later publishes what the user approved, not
 //! what the draft looks like by then. The draft files of Stage 4 are not touched.
 //!
+//! The snapshot also keeps the people the report header lists (`people.json`, see
+//! [`PEOPLE_FILE`]). It is for the application only: it is neither committed nor attached.
+//!
 //! # The lock
 //!
 //! From the moment an operation of a meeting is running or done (something was sent), the
@@ -42,6 +45,11 @@ use crate::update::{self, BusyReason, UpdatePlan, UpdatePlanInput};
 
 /// Folder of the snapshots below the meeting folder.
 pub const SNAPSHOT_DIR: &str = "work/publish";
+
+/// The names of the people detected in the meeting, as the report header lists them, inside a
+/// snapshot. An empty list means nobody was detected and the header fell back to the project's
+/// participants; a snapshot without the file was made before the list was kept.
+pub const PEOPLE_FILE: &str = "people.json";
 
 /// What goes into a snapshot.
 pub struct SnapshotInput<'a> {
@@ -133,7 +141,32 @@ pub fn freeze(meeting_dir: &Path, input: &SnapshotInput<'_>) -> io::Result<Froze
     Ok(Frozen { n, dir, files })
 }
 
-/// The files of a snapshot, relative and sorted, with `/` separators.
+/// [`freeze`] that also records the detected people of the report header ([`PEOPLE_FILE`]).
+pub fn freeze_with_people(
+    meeting_dir: &Path,
+    input: &SnapshotInput<'_>,
+    header_people: &[String],
+) -> io::Result<Frozen> {
+    let frozen = freeze(meeting_dir, input)?;
+    let written = serde_json::to_vec(header_people)
+        .map_err(io::Error::other)
+        .and_then(|json| write(&frozen.dir.join(PEOPLE_FILE), &json));
+    if let Err(e) = written {
+        let _ = fs::remove_dir_all(&frozen.dir);
+        return Err(e);
+    }
+    Ok(frozen)
+}
+
+/// The detected people a snapshot recorded; `None` when it recorded none (an older snapshot)
+/// or the file cannot be read.
+pub fn read_people(snapshot: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(snapshot.join(PEOPLE_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The files of a snapshot that go out, relative and sorted, with `/` separators:
+/// [`PEOPLE_FILE`] is left out.
 pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
@@ -142,6 +175,9 @@ pub fn list_files(dir: &Path) -> io::Result<Vec<String>> {
             if entry.file_type()?.is_dir() {
                 walk(root, &path, out)?;
             } else if let Ok(rel) = path.strip_prefix(root) {
+                if rel == Path::new(PEOPLE_FILE) {
+                    continue;
+                }
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
@@ -316,6 +352,8 @@ pub struct Prepared<'a> {
     pub ctx: &'a RepoContext,
     /// The report rendered for GitHub.
     pub report_md: &'a str,
+    /// The detected people the report header lists; empty when nobody was detected.
+    pub header_people: &'a [String],
     pub transcript_md: Option<&'a str>,
     /// `(name below img/, source file)`, the screenshots that may be published.
     pub images: &'a [(String, PathBuf)],
@@ -708,7 +746,7 @@ pub fn publish_with_visibility(
     let (mut snapshot, mut fresh) = match (live, &publication) {
         (true, Some(row)) => (reuse(row)?, None),
         _ => {
-            let frozen = freeze(
+            let frozen = freeze_with_people(
                 &root.join(p.meeting_rel),
                 &SnapshotInput {
                     draft: p.draft,
@@ -716,6 +754,7 @@ pub fn publish_with_visibility(
                     transcript_md: p.transcript_md,
                     images: p.images,
                 },
+                p.header_people,
             )
             .map_err(|e| StartError::Files(e.to_string()))?;
             (
@@ -826,7 +865,7 @@ pub fn reexport_notion_with_visibility(
             )
         }
         _ => {
-            let frozen = freeze(
+            let frozen = freeze_with_people(
                 &root.join(p.meeting_rel),
                 &SnapshotInput {
                     draft: p.draft,
@@ -834,6 +873,7 @@ pub fn reexport_notion_with_visibility(
                     transcript_md: p.transcript_md,
                     images: p.images,
                 },
+                p.header_people,
             )
             .map_err(|e| StartError::Files(e.to_string()))?;
             (
@@ -1126,6 +1166,8 @@ pub struct PreparedMeetingUpdate<'a> {
     pub ctx: &'a RepoContext,
     /// The current rendered GitHub report (override or generated).
     pub report_md: &'a str,
+    /// The detected people the report header lists; empty when nobody was detected.
+    pub header_people: &'a [String],
     /// Anchor in the published transcript, by item id.
     pub anchors: &'a BTreeMap<String, String>,
     /// The report is a hand edit (the report override exists).
@@ -1160,6 +1202,8 @@ struct UpdateBaseline {
     report: String,
     original_date: String,
     original_snapshot: String,
+    /// The detected people of the baseline snapshot; `None` when it did not record them.
+    people: Option<Vec<String>>,
 }
 
 /// Reads the files of the baseline of an update (no store: `publication` is its row).
@@ -1180,6 +1224,7 @@ fn load_update_baseline(
     let orig_report = fs::read_to_string(orig_dir.join("report.md")).unwrap_or_default();
     let original_date = orig_draft.date.clone();
     let original_snapshot = pub_row.snapshot_dir;
+    let original_people = read_people(&orig_dir);
 
     let legacy = update::legacy_report_baseline_op(existing);
     if let Some((snap_id, snap_rel)) = update::baseline_snapshot_op(existing) {
@@ -1200,6 +1245,7 @@ fn load_update_baseline(
             report,
             original_date,
             original_snapshot,
+            people: read_people(&snap_dir),
         });
     }
 
@@ -1209,6 +1255,7 @@ fn load_update_baseline(
         report,
         original_date,
         original_snapshot,
+        people: original_people,
     })
 }
 
@@ -1312,6 +1359,13 @@ fn build_update_plan(
         locally_done,
         report_edited: p.report_edited,
         report_only: p.report_only,
+        // Only when the report text differs too: a template without the list has nothing
+        // new to send.
+        people_changed: baseline
+            .people
+            .as_deref()
+            .is_some_and(|before| before != p.header_people)
+            && baseline.report != p.report_md,
     })
 }
 
@@ -1416,7 +1470,7 @@ pub fn publish_meeting_update_with_visibility(
     let (plan, frozen_dir, snapshot_rel) = if p.report_only {
         (preview, None, String::new())
     } else {
-        let frozen = freeze(
+        let frozen = freeze_with_people(
             &env.snapshot_root().join(p.meeting_rel),
             &SnapshotInput {
                 draft: p.draft,
@@ -1424,6 +1478,7 @@ pub fn publish_meeting_update_with_visibility(
                 transcript_md: None,
                 images: &[],
             },
+            p.header_people,
         )
         .map_err(|e| StartError::Files(e.to_string()))?;
         let snapshot_rel = format!(

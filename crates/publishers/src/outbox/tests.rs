@@ -691,6 +691,7 @@ fn publish_update_in_lab(
             draft: updated_draft,
             ctx: &ctx,
             report_md,
+            header_people: &[],
             anchors: &anchors(),
             report_edited: true,
             report_only: false,

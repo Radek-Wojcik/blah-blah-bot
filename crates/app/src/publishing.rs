@@ -560,6 +560,8 @@ struct Loaded {
 /// The files and anchors the snapshot is made of.
 struct Material {
     report_md: String,
+    /// The detected people the report header lists; empty when nobody was detected.
+    header_people: Vec<String>,
     transcript_md: Option<String>,
     images: Vec<(String, PathBuf)>,
     anchors: BTreeMap<String, String>,
@@ -877,8 +879,14 @@ impl Publishing {
                 Some((name, loaded.dir.join(&s.file)))
             })
             .collect();
+        let header_people = cycle_store::dedupe_participant_names(queue::voices::meeting_people(
+            view,
+            &loaded.people.voices,
+            &loaded.people.profiles,
+        ));
         Ok(Material {
             report_md,
+            header_people,
             transcript_md,
             images,
             anchors,
@@ -899,6 +907,7 @@ impl Publishing {
             draft: &loaded.draft,
             ctx: &loaded.ctx,
             report_md: &material.report_md,
+            header_people: &material.header_people,
             transcript_md: material.transcript_md.as_deref(),
             images: &material.images,
             anchors: &material.anchors,
@@ -978,6 +987,7 @@ impl Publishing {
         plan: &PublishPlan,
         ops: &[OutboxOp],
         report_url: &str,
+        header_people: &[String],
         notes: &mut Vec<String>,
     ) -> Option<DiscordPreviewDto> {
         if !plan.summary.discord
@@ -1047,6 +1057,7 @@ impl Publishing {
         let spec = publishers::discord::TextSpec {
             draft: &loaded.draft,
             participants: &loaded.ctx.cycle.participants,
+            header_people,
             template_body: template_body.as_deref(),
             title: &title,
             report_link,
@@ -1116,7 +1127,14 @@ impl Publishing {
             .collect();
         let report_url = publication.and_then(|p| p.report_url).unwrap_or_default();
         let mut notes = plan.notes.clone();
-        let discord_preview = self.discord_preview(loaded, plan, &ops, &report_url, &mut notes);
+        let discord_preview = self.discord_preview(
+            loaded,
+            plan,
+            &ops,
+            &report_url,
+            &material.header_people,
+            &mut notes,
+        );
         Ok(PlanDto {
             meeting_id,
             cycle_id: loaded.ctx.cycle.id.clone(),
@@ -1153,6 +1171,7 @@ impl Publishing {
             draft: &loaded.draft,
             ctx: &loaded.ctx,
             report_md: &material.report_md,
+            header_people: &material.header_people,
             anchors: &material.anchors,
             report_edited: crate::draft_commands::load_report_override(&loaded.dir)
                 .map(|o| o.is_some())

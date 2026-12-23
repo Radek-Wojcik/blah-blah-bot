@@ -152,6 +152,7 @@ fn build_with(
         locally_done: &[],
         report_edited: true,
         report_only: false,
+        people_changed: false,
     })
 }
 
@@ -814,6 +815,7 @@ fn skipped_tasks_leave_a_note() {
         locally_done: &input_locally_done,
         report_edited: true,
         report_only: false,
+        people_changed: false,
     });
     let k = keys(&plan);
     assert!(!k.contains(&"notion:i1:r2"), "{k:?}");
@@ -892,6 +894,7 @@ fn plan_with(
         locally_done: &[],
         report_edited,
         report_only,
+        people_changed: false,
     })
 }
 
@@ -1214,4 +1217,67 @@ fn a_failed_data_only_update_is_carried_without_creating_a_report_file() {
     // A report-only update cannot write meeting.json: that work stays where it is.
     let report_only = plan_with(&cycle, &existing, &base, &base, "# Edited", true, true);
     assert!(!report_only.cancel_ids.contains(&20));
+}
+
+fn plan_people(existing: &[OutboxOp], report_edited: bool, report_only: bool) -> UpdatePlan {
+    let cycle = full_cycle();
+    let repo = repo_facts(RepoVisibility::NotPublic, false);
+    let base = base_draft();
+    build(&UpdatePlanInput {
+        meeting_id: MEETING,
+        cycle: &cycle,
+        global_rules: GlobalPublishRules::default(),
+        repo: &repo,
+        discord_webhook_set: true,
+        discord_bot_token_set: true,
+        notion_token_set: true,
+        existing,
+        existing_refs: &[],
+        baseline_draft: &base,
+        baseline_report: "# Old\n",
+        original_date: Some(&base.date),
+        original_snapshot: Some("x/work/publish/0"),
+        current_draft: &base,
+        current_report: "# New\n",
+        snapshot_dir: "x/work/publish/2",
+        out_dir: "x/out",
+        in_repository: true,
+        anchors: &BTreeMap::new(),
+        locally_done: &[],
+        report_edited,
+        report_only,
+        people_changed: true,
+    })
+}
+
+#[test]
+fn changed_people_alone_add_a_report_file_and_no_discord_notion_or_issue_operation() {
+    let plan = plan_people(&published_ops(), false, false);
+    assert!(plan.diff.people_changed);
+    assert!(plan.diff.has_changes());
+    assert!(!plan.diff.differs());
+    assert_eq!(keys(&plan), ["report-update:1"]);
+
+    // A hand-edited report keeps its own text, and the report-only command never follows them.
+    assert!(
+        !plan_people(&published_ops(), true, false)
+            .diff
+            .people_changed
+    );
+    assert!(plan_people(&published_ops(), false, true).ops.is_empty());
+}
+
+#[test]
+fn changed_people_take_over_the_unsent_work_of_an_earlier_update() {
+    for state in [OpState::Queued, OpState::Failed] {
+        let mut existing = published_ops();
+        existing.extend(group1(state));
+        let plan = plan_people(&existing, false, false);
+        let mut planned = keys(&plan);
+        planned.sort_unstable();
+        assert!(planned.contains(&"report-update:2"), "{planned:?}");
+        assert!(planned.contains(&"issue-update:2:i1"), "{planned:?}");
+        assert!(planned.contains(&"discord-update:2"), "{planned:?}");
+        assert_eq!(plan.cancel_ids.len(), 4, "{planned:?}");
+    }
 }

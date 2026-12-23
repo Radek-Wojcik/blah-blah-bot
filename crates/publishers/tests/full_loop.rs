@@ -450,6 +450,7 @@ fn update(lab: &Lab, draft: &Draft) -> flow::UpdateOutcome {
             draft,
             ctx: &ctx,
             report_md: "# Report\n",
+            header_people: &[],
             anchors: &anchors(),
             report_edited: false,
             report_only: false,
@@ -604,4 +605,148 @@ fn a_version_of_an_earlier_update_is_replaced_even_when_that_update_did_not_writ
     update(&lab, &draft);
     lab.run_until_settled(5);
     assert_eq!(meeting_json_result(&lab, "report-update:2"), "updated");
+}
+
+// ----- the people of the report header ------------------------------------------------------
+
+/// Updates the published meeting of `lab` with the detected people `people`.
+fn update_people(
+    lab: &Lab,
+    draft: &Draft,
+    people: &[&str],
+    report_edited: bool,
+) -> flow::UpdateOutcome {
+    let ctx = lab.env.context("NOMAD").unwrap();
+    let store = lab.store.lock().unwrap();
+    let people: Vec<String> = people.iter().map(|p| p.to_string()).collect();
+    let report = format!("# Report\n\n{}\n", people.join(", "));
+    flow::publish_meeting_update(
+        lab.env.as_ref(),
+        &store,
+        &flow::PreparedMeetingUpdate {
+            meeting_id: MEETING,
+            meeting_rel: MEETING,
+            draft,
+            ctx: &ctx,
+            report_md: &report,
+            header_people: &people,
+            anchors: &anchors(),
+            report_edited,
+            report_only: false,
+        },
+    )
+    .expect("publish the update")
+}
+
+fn published_with_people(people: &[&str]) -> (Lab, Draft) {
+    let mut lab = Lab::new(LabOptions::default());
+    lab.header_people = people.iter().map(|p| p.to_string()).collect();
+    let draft = lab_draft(
+        vec![task("i1", "Design the mount", Some("alex"), None)],
+        vec![],
+    );
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    (lab, draft)
+}
+
+#[test]
+fn a_name_given_after_publishing_sends_one_new_report_file_and_nothing_else() {
+    let (lab, draft) = published_with_people(&["Speaker 1"]);
+    let report = lab.remote_show("meetings/NOMAD/2026-11-13/report.md");
+    let commits = lab.remote_commits();
+    let posted = lab.discord.messages().len();
+
+    let outcome = update_people(&lab, &draft, &["Ola"], false);
+    assert!(outcome.plan.diff.people_changed);
+    let keys: Vec<&str> = outcome.ops.iter().map(|(o, _)| o.op_key.as_str()).collect();
+    assert_eq!(keys, ["report-update:1"]);
+    lab.run_until_settled(5);
+
+    assert_eq!(lab.remote_commits(), commits + 1);
+    assert_eq!(meeting_json_result(&lab, "report-update:1"), "unchanged");
+    assert!(lab
+        .remote_show("meetings/NOMAD/2026-11-13/report-update.md")
+        .contains("Ola"));
+    assert_eq!(
+        lab.remote_show("meetings/NOMAD/2026-11-13/report.md"),
+        report
+    );
+    assert_eq!(lab.discord.messages().len(), posted);
+    assert!(
+        !lab.remote_paths()
+            .iter()
+            .any(|p| p.ends_with("people.json")),
+        "{:?}",
+        lab.remote_paths()
+    );
+    assert!(!lab
+        .discord
+        .messages()
+        .iter()
+        .flat_map(|m| &m.files)
+        .any(|f| f.filename == "people.json"));
+
+    let again = update_people(&lab, &draft, &["Ola"], false);
+    assert!(!again.plan.diff.has_changes());
+    assert!(again.ops.is_empty());
+}
+
+#[test]
+fn a_hand_edited_report_is_not_flagged_for_the_people() {
+    let (lab, draft) = published_with_people(&["Speaker 1"]);
+    let edited = update_people(&lab, &draft, &["Ola"], true);
+    assert!(!edited.plan.diff.people_changed);
+}
+
+#[test]
+fn a_meeting_published_before_the_list_was_kept_is_not_flagged() {
+    let (lab, draft) = published_with_people(&["Speaker 1"]);
+    let row = lab
+        .store
+        .lock()
+        .unwrap()
+        .get_publication(MEETING)
+        .unwrap()
+        .unwrap();
+    let file = lab
+        .env
+        .snapshot_root()
+        .join(row.snapshot_dir)
+        .join(flow::PEOPLE_FILE);
+    std::fs::remove_file(file).unwrap();
+    let old = update_people(&lab, &draft, &["Ola"], false);
+    assert!(!old.plan.diff.people_changed);
+    assert!(old.ops.is_empty());
+}
+
+#[test]
+fn a_custom_discord_template_lists_only_the_detected_people() {
+    let mut lab = Lab::new(LabOptions::default());
+    lab.header_people = vec!["Ola".into()];
+    let mut cycle = lab.cycle();
+    cycle.targets.discord.as_mut().unwrap().template = Some("people".into());
+    lab.repo().save_cycle(&cycle).unwrap();
+    lab.repo()
+        .write_template(
+            "NOMAD",
+            &cycle_store::Template {
+                name: "people".into(),
+                sections: Vec::new(),
+                body: "Present: {participants}".into(),
+            },
+        )
+        .unwrap();
+    let draft = lab_draft(vec![], vec![]);
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    lab.run_until_settled(5);
+    let messages = lab.discord.messages();
+    assert!(
+        messages[0].content.starts_with("Present: Ola"),
+        "{}",
+        messages[0].content
+    );
+    assert!(!messages[0].content.contains("Alex"));
 }

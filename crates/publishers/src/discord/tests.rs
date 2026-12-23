@@ -73,6 +73,7 @@ fn spec<'a>(d: &'a Draft, people: &'a [Participant], report_link: &'a str) -> Te
     TextSpec {
         draft: d,
         participants: people,
+        header_people: &[],
         template_body: None,
         title: "Weekly sync",
         report_link,
@@ -1451,4 +1452,17 @@ fn split_does_not_cut_inside_links_or_emoji() {
             "tone {lead}"
         );
     }
+}
+
+#[test]
+fn the_detected_people_replace_the_project_list_in_a_template() {
+    let d = draft("20261113-140501", vec![], vec![]);
+    let project = cycle(None, None).participants;
+    let detected = ["Ola".to_string()];
+    let mut s = spec(&d, &project, "");
+    s.template_body = Some("{participants}");
+    let without = render_text(&s).unwrap();
+    s.header_people = &detected;
+    assert_eq!(render_text(&s).unwrap().trim(), "Ola");
+    assert_ne!(without.trim(), "Ola");
 }

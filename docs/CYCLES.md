@@ -313,7 +313,9 @@ sections:
 * `Unknown` speakers and application names are left out. Merged voices and one person on two tracks appear once.
 * Without a readable transcript the named voices are listed. When nobody is found (no speaker detection, or only an unmarked microphone) the header lists the project's participants.
 
-Somebody who has a task but did not speak is not in the header; the task still shows the name. A report that was edited by hand keeps its text. Discord messages built from a custom template are not covered by this rule.
+Somebody who has a task but did not speak is not in the header; the task still shows the name. A report that was edited by hand keeps its text. `{participants}` in a custom Discord template lists the same detected people (the project's participants when nobody was detected, and for meetings published before the list was kept); mentions still follow the project's participants.
+
+After publishing, a change of the detected people (a speaker named or renamed) is an unsent change. **Update published...** sends it as a new report file only, with no Discord message, Notion task or issue change. Meetings published by an earlier version and hand-edited reports are not marked. The publication snapshot keeps the list in `work/publish/<n>/people.json`, which is neither committed nor attached.
 
 ### Item lines
 

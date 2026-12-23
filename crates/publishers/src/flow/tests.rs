@@ -681,3 +681,23 @@ mod visibility_cache {
         assert_eq!(calls.get(), 2);
     }
 }
+
+#[test]
+fn the_detected_people_are_kept_beside_the_snapshot_and_never_listed_to_be_sent() {
+    let tmp = test_tmp::TestDir::new("flow-tests");
+    let meeting = tmp.path().join(MEETING);
+    let d = draft(MEETING, vec![], vec![]);
+    let input = SnapshotInput {
+        draft: &d,
+        report_md: "# Report\n",
+        transcript_md: None,
+        images: &[],
+    };
+    let people = ["Ola".to_string()];
+    let frozen = freeze_with_people(&meeting, &input, &people).unwrap();
+    assert_eq!(frozen.files, ["meeting.json", "report.md"]);
+    assert_eq!(list_files(&frozen.dir).unwrap(), frozen.files);
+    assert_eq!(read_people(&frozen.dir), Some(people.to_vec()));
+    let old = freeze(&meeting, &input).unwrap();
+    assert_eq!(read_people(&old.dir), None);
+}

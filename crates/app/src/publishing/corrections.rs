@@ -467,6 +467,7 @@ impl Publishing {
             draft: &loaded.draft,
             ctx: &loaded.ctx,
             report_md: &material.report_md,
+            header_people: &material.header_people,
             anchors: &material.anchors,
             report_edited: crate::draft_commands::load_report_override(&loaded.dir)?.is_some(),
             report_only,

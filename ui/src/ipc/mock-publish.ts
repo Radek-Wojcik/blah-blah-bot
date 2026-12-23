@@ -322,6 +322,7 @@ interface Snapshot {
   api: string | null;
   markdown: string;
   chat: string;
+  headerPeople: string[];
   screenshots: number;
 }
 
@@ -1798,7 +1799,12 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
     const superseded = mine.filter(
       (o) => isUpdateOpRecord(o) && (o.state === "queued" || o.state === "failed"),
     );
-    const carry = differs || superseded.some((o) => o.state === "failed");
+    // Only the report file follows the people, as in the real `update::build`.
+    const peopleChanged =
+      !view.reportEdited &&
+      baselineReport !== view.reportMarkdown &&
+      JSON.stringify(baselineSnap.headerPeople) !== JSON.stringify(view.headerPeople);
+    const carry = differs || peopleChanged || superseded.some((o) => o.state === "failed");
     const carried = {
       report: false,
       discord: false,
@@ -1837,6 +1843,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       tasksAdded,
       tasksRemoved,
       otherChanged,
+      peopleChanged,
       pendingOps,
     };
 
@@ -1865,7 +1872,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       if (!targetsOut.includes(t)) targetsOut.push(t);
     };
 
-    const hasChanges = differs || pendingOps;
+    const hasChanges = differs || peopleChanged || pendingOps;
     if (!hasChanges) {
       return {
         preview: {
@@ -1912,7 +1919,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       notes.push(
         "GitHub was not published: retry or cancel it in the outbox first (a retry sends the version approved at Publish)",
       );
-    } else if (commitDone && (reportChanged || tasksAffected || otherChanged || carried.report)) {
+    } else if (commitDone && (reportChanged || tasksAffected || otherChanged || peopleChanged || carried.report)) {
       if (!ghView.available) {
         notes.push(
           ghView.configured
@@ -2261,6 +2268,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
       github: info.github,
       api: info.api,
       markdown: view.reportMarkdown,
+      headerPeople: view.headerPeople,
       chat: await drafts.methods.renderReport(meetingId, "chat"),
       screenshots: 0,
     });
@@ -2715,6 +2723,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         github: info.github,
         api: info.api,
         markdown: view.reportMarkdown,
+        headerPeople: view.headerPeople,
         chat: await drafts.methods.renderReport(meetingId, "chat"),
         screenshots: deps.screenshotCount(meetingId),
       });
@@ -2825,6 +2834,7 @@ export function createMockPublishing(deps: PublishDeps): MockPublishing {
         github: info.github,
         api: info.api,
         markdown: view.reportMarkdown,
+        headerPeople: view.headerPeople,
         chat: await drafts.methods.renderReport(meetingId, "chat"),
         screenshots: deps.screenshotCount(meetingId),
       });

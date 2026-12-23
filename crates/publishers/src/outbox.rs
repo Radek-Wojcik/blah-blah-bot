@@ -214,6 +214,17 @@ impl From<store::StoreError> for OpError {
 
 type OpResult = Result<Value, OpError>;
 
+/// What a Discord message is rendered from, read from a snapshot and the publication.
+struct DiscordInputs {
+    draft: Draft,
+    /// Body of the cycle template, when the target names one.
+    template: Option<String>,
+    report_link: String,
+    title: String,
+    /// The detected people of the snapshot; empty when it has none.
+    header_people: Vec<String>,
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1448,7 +1459,7 @@ impl Dispatcher {
         cycle: &str,
         snapshot_rel: &str,
         template_name: Option<&str>,
-    ) -> Result<(Draft, Option<String>, String, String), OpError> {
+    ) -> Result<DiscordInputs, OpError> {
         let snapshot = self.env.snapshot_root().join(snapshot_rel);
         let draft_text = std::fs::read_to_string(snapshot.join("meeting.json"))
             .map_err(|e| OpError::permanent(format!("the snapshot of the meeting is gone: {e}")))?;
@@ -1470,7 +1481,13 @@ impl Dispatcher {
             .and_then(|r| r.report_url)
             .unwrap_or_default();
         let title = discord::meeting_title(&draft);
-        Ok((draft, template, report_link, title))
+        Ok(DiscordInputs {
+            header_people: crate::flow::read_people(&snapshot).unwrap_or_default(),
+            draft,
+            template,
+            report_link,
+            title,
+        })
     }
 
     fn post_discord(&self, op: &OutboxOp) -> OpResult {
@@ -1491,8 +1508,13 @@ impl Dispatcher {
             .with_secret(&hook.url())
             .with_secret(hook.token());
 
-        let (draft, template, report_link, title) =
-            self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
+        let DiscordInputs {
+            draft,
+            template,
+            report_link,
+            title,
+            header_people,
+        } = self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
         let snapshot = self.env.snapshot_root().join(&p.snapshot);
         let links = self.issue_links(&op.meeting_id)?;
         let mut files = Vec::new();
@@ -1514,6 +1536,7 @@ impl Dispatcher {
             &discord::TextSpec {
                 draft: &draft,
                 participants: &ctx.cycle.participants,
+                header_people: &header_people,
                 template_body: template.as_deref(),
                 title: &title,
                 report_link: &report_link,
@@ -1582,8 +1605,13 @@ impl Dispatcher {
             )
         })?;
         let bot = self.discord_bot(&token)?;
-        let (draft, template, report_link, title) =
-            self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
+        let DiscordInputs {
+            draft,
+            template,
+            report_link,
+            title,
+            header_people,
+        } = self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
         let snapshot = self.env.snapshot_root().join(&p.snapshot);
         let links = self.issue_links(&op.meeting_id)?;
         let mut files = Vec::new();
@@ -1605,6 +1633,7 @@ impl Dispatcher {
             &discord::TextSpec {
                 draft: &draft,
                 participants: &ctx.cycle.participants,
+                header_people: &header_people,
                 template_body: template.as_deref(),
                 title: &title,
                 report_link: &report_link,
@@ -1785,7 +1814,13 @@ impl Dispatcher {
                     )
                 })?,
         };
-        let (draft, template, report_link, title) = self.load_discord_inputs(
+        let DiscordInputs {
+            draft,
+            template,
+            report_link,
+            title,
+            header_people,
+        } = self.load_discord_inputs(
             op,
             &ctx,
             &p.cycle,
@@ -1800,6 +1835,7 @@ impl Dispatcher {
         let rendered = discord::render_text(&discord::TextSpec {
             draft: &draft,
             participants: &ctx.cycle.participants,
+            header_people: &header_people,
             template_body: template.as_deref(),
             title: &title,
             report_link: &report_link,
@@ -1901,8 +1937,13 @@ impl Dispatcher {
                 "skipped": "this project has no Discord target",
             }));
         };
-        let (draft, template, pub_report_link, default_title) =
-            self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
+        let DiscordInputs {
+            draft,
+            template,
+            report_link: pub_report_link,
+            title: default_title,
+            header_people,
+        } = self.load_discord_inputs(op, &ctx, &p.cycle, &p.snapshot, p.template.as_deref())?;
         let all_ops = self.with_store(|s| s.list_ops(Some(&op.meeting_id)))?;
         let task_ids: std::collections::HashSet<String> = draft
             .items
@@ -1993,6 +2034,7 @@ impl Dispatcher {
                     let rendered = discord::render_text(&discord::TextSpec {
                         draft: &draft,
                         participants: &ctx.cycle.participants,
+                        header_people: &header_people,
                         template_body: template.as_deref(),
                         title: &default_title,
                         report_link: &report_link,
@@ -2202,6 +2244,7 @@ impl Dispatcher {
                         let summary_rendered = discord::render_text(&discord::TextSpec {
                             draft: &draft,
                             participants: &ctx.cycle.participants,
+                            header_people: &header_people,
                             template_body: template.as_deref(),
                             title: &default_title,
                             // The summary is the message of the published report.

@@ -3672,6 +3672,7 @@ fn the_preview_uses_the_real_message_builder_with_issue_links_and_a_pending_repo
         &publishers::discord::TextSpec {
             draft: &d,
             participants: &participants,
+            header_people: &[],
             template_body: None,
             title: &publishers::discord::meeting_title(&d),
             report_link: "",
@@ -3758,4 +3759,68 @@ fn a_long_message_is_split_like_the_real_post() {
         preview.messages.len()
     );
     assert_eq!(json["discordPreview"]["reportLinkPending"], false);
+}
+
+#[test]
+fn renaming_a_speaker_of_a_published_meeting_is_an_unsent_change_of_the_report_only() {
+    let (rig, lab) = gated(Visibility::Private);
+    std::fs::write(
+        rig.meeting_dir().join("work").join("transcript.json"),
+        serde_json::json!({
+            "version": 1,
+            "meeting_id": MEETING,
+            "language": "en",
+            "speakers": [
+                { "id": "system:SPEAKER_01", "label": "Speaker 1", "kind": "voice", "track": "system" }
+            ],
+            "segments": [
+                { "id": 1, "start_ms": 0, "end_ms": 3000, "track": "system", "speaker": "system:SPEAKER_01", "text": "Hello.", "words": [] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let s = rig.store.lock().unwrap();
+        s.create_participant("p-ola", "Ola", 1).unwrap();
+        s.put_meeting_voices(
+            MEETING,
+            &[store::VoiceRow {
+                voice_id: "system:SPEAKER_01".into(),
+                track: "system".into(),
+                label: "SPEAKER_01".into(),
+                embedding: vec![1.0],
+                speech_ms: 3_000,
+                decision: store::VoiceDecision::Auto,
+                score: Some(0.92),
+                matched_participant: Some("p-ola".into()),
+                assigned_participant: Some("p-ola".into()),
+                confirmed: true,
+                auto_confirmed: false,
+                merged_into: None,
+            }],
+        )
+        .unwrap();
+    }
+    rig.save_draft(&draft());
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(rig.tick().done, 2);
+
+    assert!(rig
+        .store
+        .lock()
+        .unwrap()
+        .rename_participant("p-ola", "Ola Nowak")
+        .unwrap());
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    let update = plan.update.expect("update preview");
+    assert!(update.unsent_changes);
+    assert!(update.diff.people_changed);
+
+    let sent = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(sent.queued, 1);
+    assert_eq!(rig.tick().done, 1);
+    assert!(remote_file(&lab, "report-update.md").contains("Ola Nowak"));
+    let plan = rig.publishing.plan(MEETING, &[]).unwrap();
+    assert!(!plan.update.expect("update preview").unsent_changes);
 }

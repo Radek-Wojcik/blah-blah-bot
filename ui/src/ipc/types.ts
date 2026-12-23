@@ -1576,6 +1576,8 @@ export interface UpdateDiff {
   tasksAdded: string[];
   tasksRemoved: string[];
   otherChanged: boolean;
+  /** The people in the report header differ from the published ones: only the report follows. */
+  peopleChanged: boolean;
   /** Operations of an earlier update that never went out and are carried into the next update. */
   pendingOps: boolean;
 }
