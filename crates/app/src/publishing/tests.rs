@@ -38,6 +38,15 @@ struct Rig {
 
 impl Rig {
     fn new(root: PathBuf, repos: Vec<CycleRepoSetting>, keep: Option<test_tmp::TestDir>) -> Rig {
+        Rig::with_notion_api(root, repos, keep, None)
+    }
+
+    fn with_notion_api(
+        root: PathBuf,
+        repos: Vec<CycleRepoSetting>,
+        keep: Option<test_tmp::TestDir>,
+        notion_api: Option<String>,
+    ) -> Rig {
         std::fs::create_dir_all(root.join(MEETING).join("work")).unwrap();
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         store
@@ -57,14 +66,16 @@ impl Rig {
         let (r, root2) = (repos.clone(), root.clone());
         let global = Arc::new(Mutex::new(publishers::rules::GlobalPublishRules::default()));
         let g = global.clone();
-        let env = Arc::new(
-            AppEnv::new(
-                move || r.lock().unwrap().clone(),
-                move || root2.clone(),
-                secrets.clone(),
-            )
-            .with_global_rules(move || *g.lock().unwrap()),
-        );
+        let mut env = AppEnv::new(
+            move || r.lock().unwrap().clone(),
+            move || root2.clone(),
+            secrets.clone(),
+        )
+        .with_global_rules(move || *g.lock().unwrap());
+        if let Some(api) = notion_api {
+            env = env.with_notion_api(api);
+        }
+        let env = Arc::new(env);
         let publishing = Publishing::new(store.clone(), env);
         Rig {
             _keep: keep,
@@ -630,55 +641,71 @@ fn cancelling_a_failed_status_change_takes_its_tick_back() {
 }
 
 #[test]
-fn cancelling_the_report_of_an_update_does_not_strand_its_status_changes() {
-    let (rig, lab, _gone, done) = auto_published();
-    rig.publishing.publish_meeting_update(MEETING).unwrap();
-    let report = rig
-        .ops()
-        .into_iter()
-        .find(|o| o.op_key == "report-update:1")
-        .unwrap();
+fn cancelling_the_report_of_an_update_sends_nothing_and_offers_its_status_changes_again() {
+    let (rig, lab) = gated_with(LabOptions {
+        notion: Some(PublishMode::OnApproval),
+        ..LabOptions::default()
+    });
+    for (entry, secret) in [
+        ("cred:discord/nomad", lab.discord.webhook_url()),
+        ("cred:notion/nomad", lab.notion.token().to_string()),
+    ] {
+        rig.secrets
+            .set(&crate::secrets::target_entry(entry).unwrap(), &secret)
+            .unwrap();
+    }
+    let number = lab.github.add_issue(REPO, "Mount the camera", &[]);
+    let key = format!("#{number}");
+    let mut d = draft();
+    d.status_proposals = vec![proposal(
+        "s1",
+        &key,
+        ProposedStatus::Done,
+        Decision::Proposed,
+    )];
+    rig.save_draft(&d);
+    let all = ["github", "discord", "notion"].map(String::from);
+    rig.publishing.publish(MEETING, &all).unwrap();
+    rig.tick();
+    rig.tick();
+    let told = || {
+        (
+            lab.discord.messages().len(),
+            format!("{:?}", lab.notion.pages()),
+        )
+    };
+    let before = told();
+    assert!(before.0 > 0 && !lab.notion.pages().is_empty());
 
-    rig.publishing.cancel(report.id).unwrap();
-    // The topic travelled with the report, the issue has its own operation.
-    assert!(!ticked(&rig, "t-1"));
-    assert!(ticked(&rig, &format!("#{done}")));
-    rig.tick();
-    assert_eq!(status_update_op(&rig, ":s2").state, OpState::Done);
-    assert!(!lab.github.issue(REPO, done).unwrap().open);
-}
-
-#[test]
-fn cancelling_a_report_update_keeps_discord_quiet_and_the_report_on_offer() {
-    let (rig, lab) = gated_with_discord();
-    let posts = || lab.discord.messages().len();
-    rig.save_draft(&draft());
-    rig.publishing
-        .publish(MEETING, &["github".to_string(), "discord".to_string()])
-        .unwrap();
-    rig.tick();
-    rig.tick();
-    let sent = posts();
+    click(&rig, Decision::Approved);
     edit_report(&rig, "# Report\n\nA corrected line.\n");
     rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
     let report = rig
         .ops()
         .into_iter()
         .find(|o| o.op_key == "report-update:1")
         .unwrap();
-    assert!(rig.ops().iter().any(|o| o.op_key == "discord-update:1"));
 
     rig.publishing.cancel(report.id).unwrap();
+    assert_eq!(status_update_op(&rig, ":s1").state, OpState::Cancelled);
+    assert!(!ticked(&rig, &key));
     rig.tick();
     rig.tick();
-    assert_eq!(posts(), sent, "nothing links to a report that was not sent");
+    assert_eq!(
+        told(),
+        before,
+        "nothing tells about a report that was not sent"
+    );
+    assert!(lab.github.issue(REPO, number).unwrap().open);
+
     let update = rig.publishing.plan(MEETING, &[]).unwrap().update.unwrap();
     assert!(update.unsent_changes);
     rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert!(ticked(&rig, &key));
     rig.tick();
     rig.tick();
-    assert!(remote_file(&lab, "report-update-2.md").contains("A corrected line."));
-    assert!(posts() > sent);
+    assert!(!lab.github.issue(REPO, number).unwrap().open);
 }
 
 #[test]
@@ -1193,18 +1220,6 @@ fn gated(visibility: Visibility) -> (Rig, PublishLab) {
     })
 }
 
-/// A private repository and a project that also posts to a Discord webhook.
-fn gated_with_discord() -> (Rig, PublishLab) {
-    let (rig, lab) = gated_with(LabOptions::default());
-    rig.secrets
-        .set(
-            &crate::secrets::target_entry("cred:discord/nomad").unwrap(),
-            &lab.discord.webhook_url(),
-        )
-        .unwrap();
-    (rig, lab)
-}
-
 fn gated_with(options: LabOptions) -> (Rig, PublishLab) {
     let lab = PublishLab::new(options);
     let setting = CycleRepoSetting {
@@ -1224,7 +1239,7 @@ fn gated_with(options: LabOptions) -> (Rig, PublishLab) {
     )
     .unwrap();
     let root = lab.tmp.path().join("recordings-app");
-    let rig = Rig::new(root, repos, None);
+    let rig = Rig::with_notion_api(root, repos, None, Some(lab.notion.api_base()));
     crate::publish_secrets::set_github_token(
         rig.secrets.as_ref(),
         Some(&lab.github.api_base()),

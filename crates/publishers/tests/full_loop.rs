@@ -1503,6 +1503,73 @@ fn a_topic_approved_again_after_a_refused_push_is_sent() {
 }
 
 #[test]
+fn a_topic_approved_again_after_a_refused_and_a_lost_push_is_sent() {
+    let lab = Lab::new(LabOptions::default());
+    let mut draft = topic_draft();
+    lab.publish(&draft, Trigger::Explicit, &BOTH, &anchors())
+        .unwrap();
+    refuse_the_next_push(&lab);
+    lab.tick();
+    assert_ne!(lab.op("commit").state, OpState::Done);
+    lab.remote_online();
+    let refused: Value = serde_json::from_str(lab.op("commit").result.as_deref().unwrap()).unwrap();
+    let refused = refused["pushes"][0]["commit"].as_str().unwrap().to_string();
+
+    // Withdrawn: the next push carries no topic. It arrives and its answer is lost.
+    let (clone, remote) = (lab.clone_dir.clone(), lab.remote.clone());
+    let mut done = false;
+    *lab.env.push_hook.lock().unwrap() = Some(Box::new(move |_| {
+        if done {
+            return;
+        }
+        done = true;
+        let known = git(&clone, &["rev-list", "--all"]);
+        let objects = git(
+            &clone,
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objecttype) %(objectname)",
+            ],
+        );
+        let commit = objects
+            .lines()
+            .filter_map(|l| l.strip_prefix("commit "))
+            .find(|c| *c != refused && !known.contains(c))
+            .expect("the commit that is about to be pushed");
+        git(
+            &clone,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                &format!("{commit}:refs/heads/main"),
+            ],
+        );
+        std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    }));
+    draft.status_proposals[0].decision = Decision::Rejected;
+    {
+        let store = lab.store.lock().unwrap();
+        let now = lab.env.clock();
+        flow::cancel_outdated_status_ops(&store, MEETING, "s1", "t-2", None, now).unwrap();
+        store.retry_all_ops(now).unwrap();
+    }
+    lab.tick();
+    assert_ne!(lab.op("commit").state, OpState::Done);
+    lab.remote_online();
+    lab.run_until_settled(20);
+    assert_eq!(lab.op("commit").state, OpState::Done);
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Open);
+
+    draft.status_proposals[0].decision = Decision::Approved;
+    let outcome = update(&lab, &draft);
+    lab.run_until_settled(8);
+    assert!(lines(&outcome).contains(&"Close topic t-2"));
+    assert_eq!(remote_topic(&lab, "t-2").status, TopicStatus::Closed);
+}
+
+#[test]
 fn a_topic_approved_after_the_answer_of_the_commit_was_lost_is_sent() {
     let lab = Lab::new(LabOptions::default());
     let mut draft = topic_draft();

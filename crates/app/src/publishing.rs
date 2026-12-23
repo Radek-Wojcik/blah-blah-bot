@@ -1511,17 +1511,32 @@ impl Publishing {
         let draft = self.load(&op.meeting_id).ok().map(|l| l.draft);
         self.with_store(|s| {
             let now = self.env.now_ms();
-            // The status changes of an update must not wait forever for its cancelled report.
-            // What tells people about that report (Discord, issue texts) stays held back.
-            if publishers::correction::is_report_update_key(&op.op_key) {
-                s.cancel_op_releasing_kind(id, OutboxKind::SetIssueState, now)?;
+            // The status changes of an update wait for its report. They are cancelled with it,
+            // so that the next update offers them again. What tells people about the report
+            // (Discord, issue texts, Notion) stays held back.
+            let waiting: Vec<OutboxOp> = if publishers::correction::is_report_update_key(&op.op_key)
+            {
+                s.list_ops(Some(&op.meeting_id))?
+                    .into_iter()
+                    .filter(|o| {
+                        o.kind == OutboxKind::SetIssueState
+                            && o.after_id == Some(op.id)
+                            && matches!(o.state, OpState::Queued | OpState::Failed)
+                    })
+                    .collect()
             } else {
-                s.cancel_op(id, now)?;
+                Vec::new()
+            };
+            let cancelled: Vec<&OutboxOp> = std::iter::once(&op).chain(&waiting).collect();
+            for op in &cancelled {
+                s.cancel_op(op.id, now)?;
             }
-            match &draft {
-                Some(draft) => forget_cancelled_completions(s, draft, &op),
-                None => Ok(()),
+            if let Some(draft) = &draft {
+                for op in &cancelled {
+                    forget_cancelled_completions(s, draft, op)?;
+                }
             }
+            Ok(())
         })?;
         self.env.outbox_changed();
         self.state()
