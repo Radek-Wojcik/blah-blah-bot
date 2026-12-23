@@ -62,14 +62,14 @@ _REPORT_WORDS = frozenset(
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 _THOUSANDS = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))")
 _DIGITS = re.compile(r"\d+")
-# An absolute path: of a drive, of a share, of the home folder (replaced by NUL before) or below
-# a usual Unix root. A folder name may hold spaces; after "/" only before a capital or a digit,
-# so that "run.log and/or" stays text.
+# An absolute path: of a drive, of a share, of the home folder (replaced by NUL before) or below a
+# Unix root that holds the folders of users. A folder name may hold spaces only before a capital
+# or a digit, so that "C:\logs or use src\main" stays text. A backslash may be written twice.
 _ABSOLUTE_PATH = re.compile(
     r"(?:file:/{2,3})?"
-    r"(?:(?<![A-Za-z])[A-Za-z]:(?:(?P<back>\\)|(?P<slash>/))|(?<!\\)\\\\(?=\w)|\x00[\\/]"
-    r"|(?<![\w.:/~-])/(?=(?:home|Users|mnt|media|opt|var|tmp|etc|usr|root|srv|Volumes)/))"
-    r"(?:(?:[^\\/:*?\"<>|\n,;()\[\] ]|(?(slash) (?=[A-Z0-9])| )){1,80}(?(back)\\|[\\/]))*"
+    r"(?:(?<![A-Za-z])[A-Za-z]:(?:\\{1,2}|/)|(?<!\\)\\\\(?=\w)|\x00(?:\\{1,2}|/)"
+    r"|(?<![\w.:/~-])/(?=(?:home|Users|Volumes|mnt/[a-z])/))"
+    r"(?:(?:[^\\/:*?\"<>|\n,;()\[\] ]| (?=[A-ZĄĆĘŁŃÓŚŹŻ0-9])){1,80}(?:\\{1,2}|/))*"
     r"[^\\/:*?\"<>|\s,;()\[\]]*"
 )
 

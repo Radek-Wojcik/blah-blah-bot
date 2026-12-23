@@ -581,6 +581,10 @@ def test_a_unit_that_the_code_names_counts(source, said):
         ("TIMEOUT_MS = 10\nRETRIES = 4", "It waits 4 ms."),
         ("TEMP_MIN = 5", "It takes 5 minutes."),
         ("ITEMS = 2500", "The timeout is 2500 ms."),
+        ("const TIMEOUT_MS = 5,000;", "The timeout is 5 ms."),
+        ("const TIMEOUT_MS = 5'000;", "The timeout is 5 ms."),
+        ("TIMEOUT_MS = 5 000", "The timeout is 5 ms."),
+        ("if (millis() < 5'000) return;", "It waits for 5 ms."),
         ("if (count < 3000) return;", "It waits for 3000 ms."),
     ],
 )
@@ -598,26 +602,9 @@ def test_an_acronym_of_the_question_may_come_from_the_file_name():
     assert decide(model_reply, [other], "How often is GPS read?")["mark"] == "not_in_files"
 
 
-def test_one_wrongly_attributed_side_fact_is_left_out():
-    passages = [passage("The budget is 5000."), passage("Motors cost 1450.")]
-    main = ("The budget is 5000.", 1)
-    side = ("Motors cost 1450.", 1)
-    answer = decide(reply("The budget is 5000.", main, side), passages)
-    assert answer["mark"] == "project"
-    assert answer["facts"] == [{"text": main[0], "passage": 0}]
-
-
-@pytest.mark.parametrize(
-    ("said", "sides"),
-    [
-        # An invented number is no wrong attribution.
-        ("The budget is 5000.", [("Motors cost 1999.", 1)]),
-        # The sentence says what only the dropped fact says.
-        ("The budget is 5000 and motors are cheap.", [("Cheap motors cost 1450.", 1)]),
-        ("The budget is 5000.", [("Motors cost 1450.", 1), ("Each motor is 1450.", None)]),
-    ],
-)
-def test_a_side_fact_that_matters_still_takes_the_mark(said, sides):
-    passages = [passage("The budget is 5000."), passage("Motors cost 1450.")]
-    model_reply = reply(said, ("The budget is 5000.", 1), *sides)
-    assert decide(model_reply, passages)["mark"] == "not_in_files"
+@pytest.mark.parametrize("said", ["The pump voltage is 24 V.", "It is 24 V."])
+def test_one_false_fact_takes_the_mark_even_when_another_holds_its_number(said):
+    passages = [passage("The motor is rated 24 V."), passage("The pump voltage is 12 V.")]
+    facts = [("The motor is rated 24 V.", 1), (said, 2)]
+    answer = decide(reply(said, *facts), passages, "What is the pump voltage?")
+    assert answer["mark"] == "not_in_files"

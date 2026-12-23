@@ -279,3 +279,27 @@ def test_a_readme_keeps_its_passages_and_notes(tmp_path, index, events):
         asked = [str(r) for r in llm.requests if "<<<PASSAGE" in str(r)]
     assert sum(r.count("BEGIN>>>\\nlocation") for r in asked) == 30
     assert all(f"'maxItems': {brief_prompts.MAX_NOTES}" in r for r in asked)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use /etc/hosts and/or DNS.",
+        "Call GET /media/list first.",
+        "See https://example.org/home/page today.",
+    ],
+)
+def test_ordinary_text_is_not_taken_for_a_path(text):
+    assert brief._without_paths(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "left"),
+    [
+        (r"Write to C:\logs or use src\main today.", r"Write to logs or use src\main today."),
+        ("Read /home/carol/notes and/or ask.", "Read notes and/or ask."),
+        (r'{"dir": "C:\\Users\\bob\\data"}', '{"dir": "data"}'),
+    ],
+)
+def test_a_path_is_cut_without_the_text_around_it(text, left):
+    assert brief._without_paths(text) == left

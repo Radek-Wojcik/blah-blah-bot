@@ -126,7 +126,7 @@ _NAME_UNITS = {
     "pct": "%",
 }
 # A whole literal only: in "5 * 1000" neither number is the value of the constant.
-_LITERAL = r"(?P<value>\d+(?:\.\d+)?)[uUlLfF]{0,3}(?![\w.])(?![ \t]*[-+*/%<])"
+_LITERAL = r"(?P<value>\d+(?:\.\d+)?)[uUlLfF]{0,3}(?![\w.]|[,'’]\d|[ \u00a0\u202f]\d{3}(?!\d))(?![ \t]*[-+*/%<])"
 _COMPARE = r"(?:<=|>=|==|<|>)"
 _UNIT_NAME = "|".join(sorted(_NAME_UNITS, key=len, reverse=True))
 _CAMEL_UNIT = "|".join(sorted((u.capitalize() for u in _NAME_UNITS), key=len, reverse=True))
@@ -457,17 +457,6 @@ class Evidence:
         )
 
 
-def _stems(text: str) -> set[str]:
-    """The starts of the longer words, so that inflected forms are the same word."""
-    return {w[:5] for w in re.findall(r"[^\W\d_]{4,}", db.fold(text))}
-
-
-def _is_side_fact(said: str, text: str, facts: Sequence[contracts.Fact], question: str) -> bool:
-    """Whether the sentence takes nothing from `said` that the kept facts do not also say."""
-    own = _stems(said) - _stems(" ".join([question, *(f["text"] for f in facts)]))
-    return not own & _stems(text)
-
-
 def _clean(text: str) -> str:
     return db.storable(text).strip()
 
@@ -501,8 +490,7 @@ def decide(
 
     facts = []
     cited: set[int] = set()
-    # What was said without a passage that holds it.
-    unsourced: list[str] = []
+    all_sourced = True
     for fact in reply["facts"]:
         said = _clean(fact["text"])
         if not said:
@@ -513,32 +501,23 @@ def decide(
             facts.append({"text": said, "passage": index})
             cited.add(index)
             continue
-        unsourced.append(said)
+        all_sourced = False
         if index is None and everywhere.supports(said, question=question):
             facts.append({"text": said, "passage": None})
 
     if note and not Evidence(passages, document_dates=True).supports(note, question=question):
         note = None
 
-    sourced = [f for f in facts if f["passage"] is not None]
-    # One side fact with a wrong source is left out; it does not take the mark from the rest.
-    # It must be in the files all the same: an invented number still does.
-    harmless = not unsourced or (
-        len(unsourced) == 1
-        and everywhere.supports(unsourced[0], question=question)
-        and _is_side_fact(unsourced[0], text, sourced, question)
-    )
-
     if (
         basis == "files"
         and text
-        and sourced
-        and harmless
+        and facts
+        and all_sourced
         and Evidence(passages[i] for i in sorted(cited)).supports(
             text, also=everywhere, question=question
         )
     ):
-        return {"mark": "project", "text": text, "facts": sourced, "note": note}
+        return {"mark": "project", "text": text, "facts": facts, "note": note}
 
     # A "yes" or "no" would confirm what the files do not.
     if not text or _VERDICT.match(text) or not everywhere.supports(text, question=question):
