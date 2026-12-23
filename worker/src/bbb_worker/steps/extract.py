@@ -27,6 +27,9 @@ MAX_TOKENS = 8192
 MIN_TOKENS = 1024
 CONTEXT_RESERVE = 512
 CHARS_PER_TOKEN = 3
+# For the check whether a prompt fits at all: transcript lines in Polish take as little as
+# 1.6 characters per token, the English instructions of the system prompt about 3 or more.
+MIN_USER_CHARS_PER_TOKEN = 1.6
 MAX_SPLIT_DEPTH = 2
 TEMPLATE_MODES = ("template", "by-type")
 
@@ -171,6 +174,15 @@ def output_budget(prompt_chars: int, ctx: int | None) -> int:
     return max(MIN_TOKENS, min(MAX_TOKENS, ctx - estimated_prompt - CONTEXT_RESERVE))
 
 
+def fits_context(system: str, user: str, ctx: int | None) -> bool:
+    """Whether a conservative estimate of the prompt leaves room for the shortest answer.
+    True when the context size is not known."""
+    if not ctx:
+        return True
+    estimated = len(system) / CHARS_PER_TOKEN + len(user) / MIN_USER_CHARS_PER_TOKEN
+    return estimated + MIN_TOKENS + CONTEXT_RESERVE <= ctx
+
+
 def _empty_result(window: windows.Window) -> dict[str, Any]:
     return {
         "index": window.index,
@@ -231,13 +243,28 @@ def extract_window(
     language: str,
     notify: Callable[[str], None] = lambda _message: None,
 ) -> dict[str, Any]:
-    """Run the model on one window. An answer that hit the token limit is not asked for
-    again: the window is halved (at most MAX_SPLIT_DEPTH times) and the halves are merged
-    into one record. A window that stays invalid is recorded as skipped."""
+    """Run the model on one window. A window is halved (at most MAX_SPLIT_DEPTH times) when
+    its prompt is estimated not to fit the context, when the server says so, or when the
+    answer hit the token limit; the halves are merged into one record. A window that cannot
+    be halved any further and stays without a valid answer is recorded as skipped."""
     system = prompts.extract_system(language, prompts.detail_of(context))
-    user = prompts.extract_user(
-        context, windows.render_window(window), windows.roster(window.lines)
-    )
+    speakers = windows.roster(window.lines)
+    user = prompts.extract_user(context, windows.render_window(window), speakers)
+    halves = windows.split_in_two(window) if len(window.part) < MAX_SPLIT_DEPTH else None
+
+    def in_halves(spent: dict[str, Any], reason: str) -> dict[str, Any]:
+        assert halves is not None
+        notify(f"window {window.index + 1} is too long for {reason}, splitting it")
+        parts = [extract_window(backend, half, context, language, notify) for half in halves]
+        return merge_results(window, spent, parts)
+
+    # Halving does not help when the prompt is too large even without any transcript.
+    if (
+        halves is not None
+        and not fits_context(system, user, backend.ctx)
+        and fits_context(system, prompts.extract_user(context, "", speakers), backend.ctx)
+    ):
+        return in_halves(_empty_result(window), "the model context")
     try:
         done = llm_client.complete_json(
             backend,
@@ -247,14 +274,11 @@ def extract_window(
             name="extraction",
             max_tokens=output_budget(len(system) + len(user), backend.ctx),
         )
-    except llm_client.TruncatedOutputError as e:
-        halves = windows.split_in_two(window) if len(window.part) < MAX_SPLIT_DEPTH else None
+    except (llm_client.TruncatedOutputError, llm_client.ContextSizeError) as e:
         if halves is None:
             return _skip(window, e)
-        notify(f"window {window.index + 1} is too long for one answer, splitting it")
-        failed = _skip(window, e)
-        parts = [extract_window(backend, half, context, language, notify) for half in halves]
-        return merge_results(window, failed, parts)
+        too_large = isinstance(e, llm_client.ContextSizeError)
+        return in_halves(_skip(window, e), "the model context" if too_large else "one answer")
     except llm_client.InvalidOutputError as e:
         return _skip(window, e)
     result = _empty_result(window)
@@ -391,5 +415,6 @@ def run(manifest: Manifest) -> None:
         # meeting without items; failing lets the stage be retried (windows.json stays).
         raise llm_client.LlmError(
             f"the model gave no usable answer for any of the {len(results)} windows "
-            "(rate limit, outage or invalid output); retry the stage"
+            "(rate limit, outage, invalid output or a prompt too large for the context); "
+            "retry the stage"
         )

@@ -21,6 +21,10 @@ class Truncated(str):
     """An answer cut off at the token limit: sent with finish_reason "length"."""
 
 
+class RawBody(dict):
+    """A response body sent as it is (an error), not wrapped in a chat completion."""
+
+
 class FakeLlm:
     """Records every request; answers with whatever the handler returns."""
 
@@ -54,6 +58,8 @@ class FakeLlm:
                         "usage": {"prompt_tokens": 10, "completion_tokens": 5},
                     }
                 ).encode("utf-8")
+                if isinstance(answer, RawBody):
+                    payload = content.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
