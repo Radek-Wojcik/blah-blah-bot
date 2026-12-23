@@ -1281,3 +1281,75 @@ fn changed_people_take_over_the_unsent_work_of_an_earlier_update() {
         assert_eq!(plan.cancel_ids.len(), 4, "{planned:?}");
     }
 }
+
+fn described(existing: &[OutboxOp], cycle: &Cycle, repo: &RepoFacts, edit: &Draft) -> UpdatePlan {
+    let base = base_draft();
+    build_with(cycle, repo, existing, &base, "# R", edit, "# R")
+}
+
+#[test]
+fn a_description_alone_updates_the_issue_and_meeting_json_only() {
+    let cycle = full_cycle();
+    let repo = repo_facts(RepoVisibility::Public, true);
+    let mut edited = base_draft();
+    edited.items[0].details = Some("Four 40x40 profiles.".into());
+    let plan = described(&published_ops(), &cycle, &repo, &edited);
+    assert_eq!(plan.diff.task_details_changed, ["i1"]);
+    assert!(plan.diff.has_changes());
+    assert!(!plan.diff.differs() && !plan.diff.tasks_affected());
+    assert_eq!(keys(&plan), ["report-update:1", "issue-update:1:i1"]);
+    let report: ReportUpdatePayload = serde_json::from_str(&plan.ops[0].payload).unwrap();
+    assert!(!report.write_report && report.meeting_json);
+    assert!(plan
+        .notes
+        .iter()
+        .any(|n| n == "1 issue includes a description from the meeting"));
+    assert_eq!(
+        serde_json::to_value(&plan.diff).unwrap()["taskDetailsChanged"],
+        serde_json::json!(["i1"])
+    );
+
+    // A removed description is a change too: the issue loses it.
+    let removed = build_with(
+        &cycle,
+        &repo,
+        &published_ops(),
+        &edited,
+        "# R",
+        &base_draft(),
+        "# R",
+    );
+    assert_eq!(keys(&removed), ["report-update:1", "issue-update:1:i1"]);
+    let issue: serde_json::Value = serde_json::from_str(&removed.ops[1].payload).unwrap();
+    assert!(issue.get("details").is_none());
+
+    // Without issues only `meeting.json` changes.
+    let mut no_issues = full_cycle();
+    no_issues.targets.github.as_mut().unwrap().issues = false;
+    let plan = described(&published_ops(), &no_issues, &repo, &edited);
+    assert_eq!(keys(&plan), ["report-update:1"]);
+
+    // Never published to the repository: a note and nothing sent.
+    let plan = described(&[done_discord(1)], &cycle, &repo, &edited);
+    assert!(plan.ops.is_empty(), "{:?}", keys(&plan));
+    assert!(plan
+        .notes
+        .iter()
+        .any(|n| n.contains("GitHub was not published yet")));
+}
+
+#[test]
+fn a_description_takes_over_the_unsent_work_of_an_earlier_update() {
+    let cycle = full_cycle();
+    let repo = repo_facts(RepoVisibility::NotPublic, false);
+    let mut edited = base_draft();
+    edited.items[1].details = Some("Six wheels.".into());
+    let mut existing = published_ops();
+    existing.extend(group1(OpState::Queued));
+    let plan = described(&existing, &cycle, &repo, &edited);
+    let mut planned = keys(&plan);
+    planned.sort_unstable();
+    assert!(planned.contains(&"issue-update:2:i1"), "{planned:?}");
+    assert!(planned.contains(&"issue-update:2:i2"), "{planned:?}");
+    assert_eq!(plan.cancel_ids.len(), 4, "{planned:?}");
+}

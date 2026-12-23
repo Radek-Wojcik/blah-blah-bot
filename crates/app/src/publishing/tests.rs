@@ -407,6 +407,79 @@ fn an_auto_cycle_publishes_a_finished_draft_by_itself_but_never_a_status_change(
 }
 
 #[test]
+fn publishing_records_the_finished_tasks_of_approved_changes_and_auto_publishing_does_not() {
+    let (rig, _lab) = Rig::with_local_remote(Some(fixture_cycle(Some(PublishMode::Auto), None)));
+    let mut d = draft();
+    let mut automatic = proposal("s1", "#12", ProposedStatus::Done, Decision::Approved);
+    automatic.auto_approved = true;
+    d.status_proposals = vec![
+        automatic,
+        proposal("s2", "#13", ProposedStatus::Done, Decision::Proposed),
+        proposal("s3", "#14", ProposedStatus::Open, Decision::Approved),
+        proposal("s4", "#15", ProposedStatus::Done, Decision::Approved),
+    ];
+    rig.save_draft(&d);
+    let completions = || {
+        let mut list: Vec<_> = rig
+            .store
+            .lock()
+            .unwrap()
+            .list_task_completions("NOMAD")
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.task_key, c.closed_by_meeting, c.updated_unix_ms == 5))
+            .collect();
+        list.sort();
+        list
+    };
+    // The one approved by hand was recorded by the click.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_task_done("NOMAD", "#15", true, Some("2026-11-13"), 5)
+        .unwrap();
+    let clicked = ("#15".to_string(), Some("2026-11-13".to_string()), true);
+
+    rig.publishing.auto_publish(MEETING).unwrap();
+    assert_eq!(completions(), std::slice::from_ref(&clicked));
+
+    rig.publishing.publish(MEETING, &github_only()).unwrap();
+    assert_eq!(
+        completions(),
+        [
+            ("#12".to_string(), Some("2026-11-13".to_string()), false),
+            clicked
+        ]
+    );
+}
+
+#[test]
+fn a_description_added_after_publishing_is_one_issue_change_and_one_commit() {
+    let (rig, lab) = published_rig();
+    let commits = || git(&lab.remote, &["rev-list", "--count", "main"]);
+    let before: u32 = commits().trim().parse().unwrap();
+    lab.github.clear_requests();
+
+    let mut edited = draft();
+    edited.items[0].details = Some("Four 40x40 profiles.".into());
+    rig.save_draft(&edited);
+    let updated = rig.publishing.publish_meeting_update(MEETING).unwrap();
+    assert_eq!(updated.queued, 2);
+    assert_eq!(rig.tick().done, 2);
+
+    let patches = lab
+        .github
+        .requests_to("PATCH", &format!("/repos/{REPO}/issues/"));
+    assert_eq!(patches.len(), 1);
+    assert!(lab.github.issues(REPO)[0]
+        .body
+        .starts_with("Four 40x40 profiles.\n\n"));
+    assert_eq!(commits().trim().parse::<u32>().unwrap(), before + 1);
+    assert!(remote_file(&lab, "meeting.json").contains("Four 40x40 profiles."));
+    assert!(!remote_paths(&lab).contains("report-update"));
+}
+
+#[test]
 fn a_cycle_on_approval_waits_for_the_user_and_a_pending_draft_stops_the_auto_rule() {
     let (rig, _lab) = Rig::local(None);
     rig.save_draft(&draft());
@@ -2444,6 +2517,7 @@ fn sync_task_done_does_not_cross_match_create_issue_from_another_cycle() {
             time_ms: None,
             quote: None,
             anchor: None,
+            details: None,
         })
         .unwrap();
         let (op, _) = s

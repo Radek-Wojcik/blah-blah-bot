@@ -767,6 +767,7 @@ impl Dispatcher {
             transcript_anchor: p.anchor.clone(),
             time_ms: p.time_ms,
             quote: p.quote.clone(),
+            details: p.details.clone(),
         };
         // Always look for the issue first: a crash or a lost answer may have created it. The
         // number of a created issue is kept as progress at once, so a retry fetches that issue

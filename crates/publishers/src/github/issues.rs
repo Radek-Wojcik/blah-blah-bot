@@ -154,6 +154,8 @@ pub struct IssueSpec {
     /// Where in the recording the item was said.
     pub time_ms: Option<u64>,
     pub quote: Option<String>,
+    /// Description of the task, written at the top of the body.
+    pub details: Option<String>,
 }
 
 impl IssueSpec {
@@ -167,6 +169,13 @@ impl IssueSpec {
     }
 }
 
+/// The description of a task as it goes into an issue: nobody is notified by it, and no
+/// HTML comment in it can pose as the marker of an item (the first marker of a body counts).
+/// Line breaks are kept.
+fn details_block(details: &str) -> String {
+    defuse_mentions(details.trim()).replace("<!--", "<\u{200b}!--")
+}
+
 /// The body of an issue. `due_line` writes the due date as `Due: YYYY-MM-DD` (when the date
 /// goes to an issue field it is left out).
 pub fn issue_body(spec: &IssueSpec, due_line: bool) -> Result<String, HttpError> {
@@ -175,6 +184,14 @@ pub fn issue_body(spec: &IssueSpec, due_line: bool) -> Result<String, HttpError>
         .to_comment()
         .ok_or_else(|| invalid("the item cannot be linked to an issue: an id is not usable"))?;
     let mut parts: Vec<String> = Vec::new();
+    if let Some(details) = spec
+        .details
+        .as_deref()
+        .map(details_block)
+        .filter(|d| !d.is_empty())
+    {
+        parts.push(details);
+    }
     if let (true, Some(due)) = (due_line, &spec.due) {
         parts.push(format!("Due: {due}"));
     }

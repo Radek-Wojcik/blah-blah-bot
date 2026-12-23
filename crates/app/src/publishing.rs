@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use cycle_store::issues::IssueCache;
 use cycle_store::time::{format_utc_date, now_unix_ms};
-use cycle_store::{Draft, Variant};
+use cycle_store::{Decision, Draft, ProposedStatus, Variant};
 use publishers::flow::{self, Prepared, StartError, VisibilityCache};
 use publishers::gate::RepoVisibility;
 use publishers::http::HttpClient;
@@ -1260,10 +1260,16 @@ impl Publishing {
             )
             .map_err(start_error)?
         };
+        let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
+        // Pressing Publish is what confirms an automatic approval, also when an automatic
+        // publication has queued everything already.
+        let now = self.env.now_ms();
+        if let Err(e) = self.with_store(|s| record_status_completions(s, &loaded.draft, now)) {
+            tracing::warn!(error = %e.message, "could not record the completed tasks");
+        }
         self.learn_project_style(&loaded);
         self.wake();
         self.env.outbox_changed();
-        let queued = outcome.ops.iter().filter(|(_, created)| *created).count();
         Ok(PublishResultDto {
             plan: self.plan_dto(&loaded, &material, &outcome.plan, &facts)?,
             queued,
@@ -1711,6 +1717,22 @@ impl Publishing {
         }
         Ok(inserted)
     }
+}
+
+/// Records as done every task or topic whose approved change says it is finished, as approving
+/// it by hand does. A completion that is there already is left as it is.
+fn record_status_completions(store: &Store, draft: &Draft, now: i64) -> store::Result<()> {
+    let done = store.list_task_completions(&draft.cycle)?;
+    for p in draft
+        .status_proposals
+        .iter()
+        .filter(|p| p.decision == Decision::Approved && p.status == ProposedStatus::Done)
+    {
+        if !done.iter().any(|c| c.task_key == p.target) {
+            store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves the open issues the user ticked off in the application (kept in

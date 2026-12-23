@@ -105,6 +105,9 @@ pub struct IssuePayload {
     /// Only a quote that was found in the transcript.
     pub quote: Option<String>,
     pub anchor: Option<String>,
+    /// Description of the task. It goes to the GitHub issue only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +255,8 @@ pub struct PlannedIssue {
     pub title: String,
     pub assignee: Option<String>,
     pub due: Option<String>,
+    /// The issue includes the description of the task.
+    pub has_details: bool,
 }
 
 /// One task that exporting to Notion creates a page for, or updates when it is already there.
@@ -559,7 +564,20 @@ pub(crate) fn issue_payload(
         time_ms: source.map(|s| s.t_start_ms),
         quote: source.filter(|s| s.verified).map(|s| s.quote.clone()),
         anchor,
+        details: item.details.clone(),
     }
+}
+
+/// The note shown before descriptions from the meeting go to a repository everybody may see.
+pub(crate) fn description_note(count: usize, visibility: RepoVisibility) -> Option<String> {
+    let subject = match count {
+        0 => return None,
+        1 => "1 issue includes".to_string(),
+        n => format!("{n} issues include"),
+    };
+    visibility
+        .needs_confirmation()
+        .then(|| format!("{subject} a description from the meeting"))
 }
 
 /// The payload of the Notion page of one task. Shared by publishing, the re-export and meeting
@@ -813,11 +831,13 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                 );
                 let title = payload.title.clone();
                 let assignee = payload.assignee.clone();
+                let has_details = payload.details.is_some();
                 plan.summary.issues.push(PlannedIssue {
                     item_id: item.id.clone(),
                     title,
                     assignee,
                     due: item.due.clone(),
+                    has_details,
                 });
                 plan.ops.push(NewOp {
                     meeting_id: input.meeting_id.to_string(),
@@ -828,6 +848,9 @@ pub fn build(input: &PlanInput<'_>) -> PublishPlan {
                     after_op_key: after_commit.clone(),
                 });
             }
+            let described = plan.summary.issues.iter().filter(|i| i.has_details).count();
+            plan.notes
+                .extend(description_note(described, input.repo.visibility));
             if explicit {
                 for p in draft
                     .status_proposals

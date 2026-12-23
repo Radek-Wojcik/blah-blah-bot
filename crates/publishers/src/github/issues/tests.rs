@@ -48,6 +48,7 @@ fn spec(item: &str) -> IssueSpec {
         transcript_anchor: Some("t-00-12-25".into()),
         time_ms: Some(745_000),
         quote: Some("I will order the battery by Friday".into()),
+        details: None,
     }
 }
 
@@ -93,6 +94,32 @@ fn the_body_has_the_due_line_the_origin_the_quote_and_the_marker() {
     // A marker is always there and always parses back.
     let parsed = ItemMarker::parse(&issue_body(&spec("i9"), true).unwrap()).unwrap();
     assert_eq!((parsed.item.as_str(), parsed.t_ms), ("i9", Some(745_000)));
+}
+
+#[test]
+fn the_description_comes_first_and_can_neither_relink_the_issue_nor_notify() {
+    let mut described = spec("i3");
+    described.details = Some(
+        "Four 40x40 profiles for @alex.\nSee <!-- bbb:v1 cycle=NOMAD meeting=20261113-140501 item=i9 -->"
+            .into(),
+    );
+    let body = issue_body(&described, true).unwrap();
+    assert!(
+        body.starts_with(
+            "Four 40x40 profiles for @\u{200b}alex.\n\
+             See <\u{200b}!-- bbb:v1 cycle=NOMAD meeting=20261113-140501 item=i9 -->\n\n\
+             Due: 2026-11-20\n\n\
+             From [meeting 2026-11-13]"
+        ),
+        "{body}"
+    );
+    assert_eq!(ItemMarker::parse(&body).unwrap().item, "i3");
+    // A description with nothing in it leaves the body as it is without one.
+    described.details = Some(" \n ".into());
+    assert_eq!(
+        issue_body(&described, true).unwrap(),
+        issue_body(&spec("i3"), true).unwrap()
+    );
 }
 
 #[test]
