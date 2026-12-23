@@ -30,7 +30,8 @@ def _make(root, *names):
 
 def test_secrets_win_over_extensions_and_tool_folders_are_left_out(tmp_path):
     secrets = [".env", ".env.local.txt", "a.pem", "b.KEY", "c.pfx", "id_rsa.txt"]
-    secrets += ["Credentials.json", "secrets.yaml"]
+    secrets += ["Credentials.json", "secrets.yaml", "client_secret_1234.json", "token.json"]
+    secrets += ["service-account-prod.json", "aws_credentials.csv", "secret.txt"]
     _make(tmp_path, *secrets, "readme.md", "sub/code.py", "photo.jpg", "~$draft.docx")
     _make(tmp_path, ".git/config.txt", "node_modules/a.js", ".ssh/config.txt")
     found, skipped = _walk(_source(tmp_path))
@@ -59,6 +60,14 @@ def test_exclusions_and_limits(tmp_path, monkeypatch):
     monkeypatch.setattr(walk, "MAX_FILES", 1)
     with pytest.raises(walk.FileLimit):
         _walk(_source(tmp_path))
+
+
+def test_an_exclusion_covers_a_single_file_source(tmp_path):
+    _make(tmp_path, "notes.txt")
+    path = tmp_path / "notes.txt"
+    for entry in ("Notes.txt", str(path)):
+        source = _source(path, kind="file", exclude=[entry])
+        assert _walk(source) == ([], {"notes.txt": "excluded"})
 
 
 def test_an_unreachable_source_is_not_an_empty_one(tmp_path):

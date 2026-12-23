@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 from .chunk import Block
 from .parse_table import table_blocks
@@ -19,6 +21,10 @@ _RATIO_FROM_BYTES = 20 * 1024 * 1024
 MAX_RATIO = 100
 _ENCODING = re.compile(rb"<\?xml[^>]*?encoding\s*=\s*[\"']([^\"']*)")
 _ENCODINGS = (b"utf-8", b"utf-16", b"us-ascii", b"ascii")
+_MACRO_DOCUMENT = "application/vnd.ms-word.document.macroEnabled.main+xml"
+_MEDIA_TYPES = ("image/", "audio/", "video/")
+# The last word of a relationship type whose target is shown or played, never parsed.
+_MEDIA_RELATIONS = ("image", "media", "video", "audio", "hdphoto")
 
 
 def check_package(path: Path) -> None:
@@ -41,9 +47,61 @@ def check_package(path: Path) -> None:
             or (unpacked > _RATIO_FROM_BYTES and unpacked > packed * MAX_RATIO)
         ):
             raise ReadError("too_large")
-        # A part is XML because of its declared content type, not its name: check them all.
-        for entry in entries:
+        # A part is XML because of its content type or a relationship, not its name.
+        # First the parts that say what the others are, then everything that may be parsed.
+        described = [e for e in entries if _describes(e.filename)]
+        for entry in described:
             _check_xml(package, entry)
+        media = _media_entries(package, entries)
+        for entry in entries:
+            if entry not in described and entry.filename not in media:
+                _check_xml(package, entry)
+
+
+def _describes(name: str) -> bool:
+    return name.casefold() == "[content_types].xml" or name.casefold().endswith(".rels")
+
+
+def _media_entries(package: zipfile.ZipFile, entries: list[zipfile.ZipInfo]) -> set[str]:
+    """Pictures and sounds in a media folder that nothing reads as XML (an SVG has a DTD).
+
+    All three must hold: the folder, the declared content type, and only media relationships.
+    """
+    defaults: dict[str, str] = {}
+    overrides: dict[str, str] = {}
+    relations: dict[str, set[str]] = {}
+    for entry in entries:
+        if not _describes(entry.filename):
+            continue
+        root = ElementTree.fromstring(package.read(entry))
+        if not entry.filename.casefold().endswith(".rels"):
+            for item in root:
+                kind = item.get("ContentType", "").casefold()
+                if item.get("Extension"):
+                    defaults[item.get("Extension").casefold()] = kind
+                elif item.get("PartName"):
+                    overrides[item.get("PartName").lstrip("/").casefold()] = kind
+            continue
+        # "word/_rels/document.xml.rels" holds targets relative to "word".
+        base = posixpath.dirname(posixpath.dirname(entry.filename))
+        for item in root:
+            if item.get("TargetMode") == "External":
+                continue
+            target = item.get("Target", "")
+            full = target if target.startswith("/") else posixpath.join("/", base, target)
+            name = posixpath.normpath(full).lstrip("/").casefold()
+            relations.setdefault(name, set()).add(item.get("Type", "").rsplit("/", 1)[-1])
+    media = set()
+    for entry in entries:
+        name = entry.filename.casefold()
+        kind = overrides.get(name) or defaults.get(name.rsplit(".", 1)[-1], "")
+        if (
+            "/media/" in f"/{name}"
+            and kind.startswith(_MEDIA_TYPES)
+            and relations.get(name, set()) <= set(_MEDIA_RELATIONS)
+        ):
+            media.add(entry.filename)
+    return media
 
 
 def _check_xml(package: zipfile.ZipFile, entry: zipfile.ZipInfo) -> None:
@@ -73,16 +131,32 @@ def _cells(table) -> list[tuple[int, list[str]]]:
     return [(number, [cell.text for cell in row.cells]) for number, row in enumerate(table.rows, 1)]
 
 
+def _word_document(path: Path):
+    """Like `docx.Document`, which refuses the content type of a macro-enabled file.
+
+    Only the text is read; a macro is never run.
+    """
+    from docx.opc.constants import CONTENT_TYPE
+    from docx.opc.part import PartFactory
+    from docx.package import Package
+    from docx.parts.document import DocumentPart
+
+    PartFactory.part_type_for[_MACRO_DOCUMENT] = DocumentPart
+    part = Package.open(str(path)).main_document_part
+    if part.content_type not in (CONTENT_TYPE.WML_DOCUMENT_MAIN, _MACRO_DOCUMENT):
+        raise ReadError("unsupported")
+    return part.document
+
+
 def read_docx(path: Path) -> Blocks:
     """Paragraphs and tables in document order, under their headings."""
-    from docx import Document
     from docx.table import Table
 
     check_package(path)
     blocks = Blocks()
     headings: list[tuple[int, str]] = []
     paragraph = tables = 0
-    for item in Document(str(path)).iter_inner_content():
+    for item in _word_document(path).iter_inner_content():
         section = " > ".join(title for _, title in headings)
         if isinstance(item, Table):
             tables += 1

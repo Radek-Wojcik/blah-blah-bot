@@ -20,6 +20,8 @@ def table_blocks(blocks: Blocks, rows: Iterable[tuple[int, Sequence[str]]], sect
     header_number = 0
     written = False
     for number, row in rows:
+        if blocks.full:
+            break
         values = [" ".join(value.split()) for value in row[:MAX_COLUMNS]]
         if not any(values):
             continue

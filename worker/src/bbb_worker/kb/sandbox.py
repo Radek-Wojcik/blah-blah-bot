@@ -88,7 +88,7 @@ class Sandbox:
             if reply["reason"] == "memory":
                 self.close()
             raise ReadError(reply["reason"])
-        return [Block(*b[:5], cells=tuple(map(tuple, b[5]))) for b in reply["blocks"]]
+        return [Block(*b[:5], cells=tuple(map(tuple, b[5])), last=b[6]) for b in reply["blocks"]]
 
     def close(self) -> None:
         process, self._process = self._process, None
@@ -126,6 +126,9 @@ class Sandbox:
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            # The numeric library that a parser pulls in would otherwise reserve hundreds of
+            # megabytes for its threads, out of the memory limit of the reader.
+            env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
             # Library warnings can quote the file.
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -234,6 +237,30 @@ def _limit_memory(limit: int) -> None:
         raise OSError(ctypes.get_last_error(), "cannot limit the memory of the reader")
 
 
+_LIBRARIES = (
+    "lxml.etree",
+    "PIL.Image",
+    "pypdfium2",
+    "pdfplumber",
+    "docx",
+    "pptx",
+    "openpyxl",
+)
+
+
+def _preload() -> None:
+    """Load the parsers and their DLLs while memory is not limited yet.
+
+    A DLL that cannot load under the limit would look like a broken installation and end the
+    whole scan. A library that is really missing is reported by the file that needs it.
+    """
+    for name in (*_LIBRARIES, "bbb_worker.kb.parse_office", "bbb_worker.kb.parse_pdf"):
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            pass
+
+
 def child_main(memory_limit: int, reader: str) -> None:
     """Answer one JSON line per requested file until the input closes."""
     import faulthandler
@@ -250,6 +277,7 @@ def child_main(memory_limit: int, reader: str) -> None:
 
     module, function = reader.split(":")
     read = getattr(importlib.import_module(module), function)
+    _preload()
     _limit_memory(memory_limit)
     send({"pid": os.getpid()})
     for line in sys.stdin.buffer:
@@ -268,6 +296,7 @@ def child_main(memory_limit: int, reader: str) -> None:
                             b.number,
                             b.start,
                             [(_clean(n), _clean(v)) for n, v in b.cells],
+                            b.last,
                         )
                         for b in blocks
                     ]

@@ -1,12 +1,17 @@
 """Misbehaving readers for the tests of the reading sandbox."""
 
 import os
+import sys
 import time
 
 from bbb_worker.kb import sandbox
+from bbb_worker.kb.chunk import Block
 
 
 def read(root, path):
+    if path.name.startswith("modules"):
+        missing = [name for name in sandbox._LIBRARIES if name not in sys.modules]
+        return [Block(" ".join(missing) or "all loaded")]
     if path.name.startswith("hang"):
         time.sleep(600)
     if path.name.startswith("hog"):

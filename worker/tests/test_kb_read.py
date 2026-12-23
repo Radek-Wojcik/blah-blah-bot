@@ -1,13 +1,14 @@
 """Reading each kind of file, and surviving the bad ones."""
 
 import os
+import shutil
 import time
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from bbb_worker.kb import contracts, sandbox, walk
+from bbb_worker.kb import contracts, parse_pdf, parse_table, parse_text, sandbox, walk
 from bbb_worker.kb.parse_text import ReadError
 
 STUBS = {"reader": "kb_reader_stubs:read", "import_paths": [str(Path(__file__).parent)]}
@@ -248,3 +249,128 @@ def test_a_secret_is_not_read_even_when_asked_for(tmp_path, reader):
     path.write_text("password", "utf-8")
     assert _reason(reader, path) == "secret"
     assert walk.is_secret("Server.PEM")
+
+
+def _rewrite(path, change, extra=()):
+    """Change the entries of an Office package and add some."""
+    original = path.with_suffix(".orig")
+    shutil.copy(path, original)
+    with zipfile.ZipFile(original) as source, zipfile.ZipFile(path, "w") as target:
+        for entry in source.infolist():
+            target.writestr(entry.filename, change(entry.filename, source.read(entry)))
+        for name, data in extra:
+            target.writestr(name, data)
+
+
+def _document(path, text="Macro text"):
+    from docx import Document
+
+    document = Document()
+    document.add_paragraph(text)
+    document.save(str(path))
+
+
+@pytest.mark.parametrize("suffix", ["docm", "pptm", "xlsm"])
+def test_macro_enabled_office_files_are_read(tmp_path, reader, suffix):
+    path = tmp_path / f"macro.{suffix}"
+    if suffix == "docm":
+        _document(path)
+        plain = "wordprocessingml.document.main+xml"
+        macro = "application/vnd.ms-word.document.macroEnabled.main+xml"
+    elif suffix == "pptm":
+        from pptx import Presentation
+
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+        slide.shapes.title.text = "Macro text"
+        presentation.save(str(path))
+        plain = "presentationml.presentation.main+xml"
+        macro = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
+    else:
+        from openpyxl import Workbook
+
+        book = Workbook()
+        book.active.append(["Macro text"])
+        book.save(path)
+        plain = "spreadsheetml.sheet.main+xml"
+        macro = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+    old = f"application/vnd.openxmlformats-officedocument.{plain}".encode()
+
+    def change(name, data):
+        return data.replace(old, macro.encode()) if name == "[Content_Types].xml" else data
+
+    _rewrite(path, change)
+    assert "Macro text" in _read(reader, path)[0].text
+
+
+def test_repeated_column_names_do_not_count_against_the_limit(tmp_path, monkeypatch):
+    path = tmp_path / "wide.csv"
+    names = [f"a rather long column name {n}" for n in range(5)]
+    path.write_text(",".join(names) + "\n" + "1,2,3,4,5\n" * 200, "utf-8")
+    monkeypatch.setattr(parse_text.Blocks, "MAX_CHARS", 2000)
+    blocks = parse_table.read_csv(path)
+    assert blocks[-1].number == 201
+    # Past the cap of the expanded text the rows read so far are kept.
+    monkeypatch.setattr(parse_text.Blocks, "MAX_EXPANDED_CHARS", 5000)
+    kept = parse_table.read_csv(path)
+    assert kept and kept[-1].number < 201
+
+
+def test_many_short_lines_become_few_blocks(tmp_path, reader):
+    path = tmp_path / "short.txt"
+    path.write_text("ab\n\ncd\n" * 40_000, "utf-8")
+    blocks = _read(reader, path)
+    assert len(blocks) < 51_000
+    assert (blocks[0].number, blocks[-1].last) == (1, 120_000)
+
+
+def test_slow_tables_give_way_to_plain_text(tmp_path, monkeypatch):
+    lines = "".join(f"{x} 600 m {x} 660 l S\n" for x in (50, 200, 350, 500))
+    path = tmp_path / "long.pdf"
+    _pdf(path, [lines + _text(60, 700, f"page{n}") for n in range(5)])
+    calls = []
+
+    def slow(page, plain):
+        calls.append(1)
+        time.sleep(0.1)
+        return plain, []
+
+    monkeypatch.setattr(parse_pdf, "TABLE_SECONDS", 0.05)
+    monkeypatch.setattr(parse_pdf, "_with_tables", slow)
+    blocks = parse_pdf.read(path)
+    assert len(calls) == 1
+    assert [b.text for b in blocks] == [f"page{n}" for n in range(5)]
+
+
+_SVG = '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x"><svg/>'
+
+
+@pytest.mark.parametrize(("relation", "reason"), [("image", None), ("officeDocument", "corrupt")])
+def test_a_doctype_in_a_picture_is_no_attack(tmp_path, reader, relation, reason):
+    path = tmp_path / "svg.docx"
+    _document(path)
+    link = (
+        '<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        f'relationships/{relation}" Target="media/image1.svg"/></Relationships>'
+    )
+
+    def change(name, data):
+        if name == "[Content_Types].xml":
+            svg = b'<Default Extension="svg" ContentType="image/svg+xml"/></Types>'
+            return data.replace(b"</Types>", svg)
+        if name == "word/_rels/document.xml.rels":
+            return data.replace(b"</Relationships>", link.encode())
+        return data
+
+    _rewrite(path, change, [("word/media/image1.svg", _SVG)])
+    if reason:
+        assert _reason(reader, path) == reason
+    else:
+        assert _read(reader, path)[0].text == "Macro text"
+
+
+def test_the_parsers_are_loaded_before_the_first_file(tmp_path):
+    (tmp_path / "modules.txt").write_text("x", "utf-8")
+    with sandbox.Sandbox(**STUBS) as box:
+        (block,) = _read(box, tmp_path / "modules.txt")
+    assert block.text == "all loaded"

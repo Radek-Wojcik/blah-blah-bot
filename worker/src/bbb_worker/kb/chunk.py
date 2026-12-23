@@ -7,7 +7,7 @@ cuts them into passages that know where they are in the file.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,8 @@ class Block:
     start: bool = False
     # A table row as (column name, value); `text` is then built from it.
     cells: tuple[tuple[str, str], ...] = ()
+    # The last number when neighbours were joined into one block; 0 for a single one.
+    last: int = 0
 
 
 @dataclass(frozen=True)
@@ -53,7 +55,7 @@ def row_block(
     cells: Iterable[tuple[str, str]], section: str, number: int, start: bool = False
 ) -> Block:
     """A table row that carries the names of its columns."""
-    kept = tuple((name, value) for name, value in cells if value)
+    kept = tuple((name[:_MAX_HEADER_CHARS], value) for name, value in cells if value)
     text = "; ".join(f"{name}: {value}" if name else value for name, value in kept)
     return Block(text, section=section, unit="row", number=number, start=start, cells=kept)
 
@@ -107,10 +109,11 @@ def _location(blocks: list[Block]) -> str:
     first, last = blocks[0], blocks[-1]
     parts = [first.section[:_MAX_SECTION_CHARS]] if first.section else []
     if first.unit:
-        if first.number == last.number:
+        end = last.last or last.number
+        if first.number == end:
             parts.append(f"{first.unit} {first.number}")
         else:
-            parts.append(f"{first.unit}s {first.number}-{last.number}")
+            parts.append(f"{first.unit}s {first.number}-{end}")
     return ", ".join(parts)
 
 
@@ -122,17 +125,14 @@ def _parts(tokenizer: Any, block: Block) -> Iterable[tuple[Block, int]]:
             yield block, tokens
             return
     for text in _split_row(tokenizer, block) if block.cells else _fit(tokenizer, block.text):
-        yield (
-            Block(text, block.section, block.unit, block.number, block.start),
-            count_tokens(tokenizer, text),
-        )
+        yield replace(block, text=text, cells=()), count_tokens(tokenizer, text)
 
 
 def _split_row(tokenizer: Any, block: Block) -> Iterable[str]:
     """Cut a long row between cells; a long cell repeats its column name on every piece."""
     line = ""
     for name, value in block.cells:
-        prefix = f"{name[:_MAX_HEADER_CHARS]}: " if name else ""
+        prefix = f"{name}: " if name else ""
         room = TARGET_TOKENS - (count_tokens(tokenizer, prefix) if prefix else 0)
         for piece in _fit(tokenizer, value, max(room, 32)):
             cell = prefix + piece

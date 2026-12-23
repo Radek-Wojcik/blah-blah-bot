@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from .chunk import Block
@@ -11,6 +12,9 @@ from .parse_text import Blocks, ReadError
 MAX_PAGES = 2000
 # A page with fewer drawn paths than this cannot hold a ruled table.
 _TABLE_MIN_PATHS = 4
+# Time for tables in one file; the pages after it give their plain text only, well inside the
+# time limit of the whole file.
+TABLE_SECONDS = 60.0
 
 
 def read(path: Path) -> Blocks:
@@ -23,6 +27,7 @@ def read(path: Path) -> Blocks:
         raise ReadError("encrypted" if "password" in str(error).lower() else "corrupt") from None
     blocks = Blocks()
     plumber = None
+    table_seconds = 0.0
     try:
         if len(document) > MAX_PAGES:
             raise ReadError("too_large")
@@ -36,8 +41,9 @@ def read(path: Path) -> Blocks:
             page.close()
             section = f"page {index + 1}"
             tables: list[list[list[str]]] = []
-            if ruled:
+            if ruled and table_seconds < TABLE_SECONDS:
                 # The second reader is slow, so it only sees pages that may hold a table.
+                started = time.monotonic()
                 try:
                     if plumber is None:
                         import pdfplumber
@@ -48,6 +54,7 @@ def read(path: Path) -> Blocks:
                     raise
                 except Exception:  # noqa: BLE001 - keep the plain text of the page
                     tables = []
+                table_seconds += time.monotonic() - started
             start = True
             for line in text.splitlines():
                 if line.strip():

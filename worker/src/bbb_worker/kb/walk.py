@@ -78,6 +78,11 @@ SECRET_PATTERNS = (
     "id_ecdsa*",
     "id_ed25519*",
     "credentials*",
+    "aws_credentials*",
+    "client_secret*.json",
+    "service-account*.json",
+    "token.json",
+    "secret.txt",
     "secrets.*",
     ".netrc",
     "_netrc",
@@ -273,6 +278,10 @@ def walk(
     if source["kind"] == "file":
         # The real name, so that a short 8.3 name does not hide a secret.
         reason = file_reason(Path(os.path.realpath(root)).name, info)
+        full = source["path"].replace("\\", "/").rstrip("/").casefold()
+        names = _excluded_names(source)
+        if not reason and (root.name.casefold() in names or full in names):
+            reason = "excluded"
         yield Skipped(source_id, root.name, reason) if reason else found(root, root.name, info)
         return
     if not stat.S_ISDIR(info.st_mode):
