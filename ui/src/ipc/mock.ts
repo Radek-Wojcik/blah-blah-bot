@@ -1809,7 +1809,8 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
           world.knownFiles.add(DEMO_LLM);
           // Like the real application: the speed-up model follows the default model.
           const draft = models.find((m) => m.key === "gemma-mtp");
-          if (world.workerEnv && !draftDeclined && draft && !draft.cached) {
+          const running = activeModelDownloads.some((d) => d.key === "gemma-mtp");
+          if (!draftDeclined && draft && !draft.cached && !running) {
             void backend.downloadModels(["gemma-mtp"]);
           }
         },
@@ -1861,10 +1862,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       draftDeclined = true;
       entry.stop();
       activeModelDownloads = activeModelDownloads.filter((d) => d !== entry);
+      // Like the real application: the draft ends with a message of its own.
       progressListeners.forEach((l) =>
         l.cb({ key: "gemma-mtp", fraction: 0, message: "Cancelled." }),
       );
-      modelsListeners.forEach((l) => l.cb());
     },
     setFirstRunDone: async (done = true) => void (processing.firstRunDone = done),
     dismissLegacyVenvNotice: async () => void (world.legacyVenvNotice = null),
@@ -1920,7 +1921,11 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
               model.cached = true;
               model.status = "ready";
             }
-            modelsListeners.forEach((l) => l.cb());
+            if (key === "gemma-mtp") {
+              progressListeners.forEach((l) => l.cb({ key, fraction: 1, message: "Finished" }));
+            } else {
+              modelsListeners.forEach((l) => l.cb());
+            }
           }
         }, setupMs);
         activeModelDownloads.push(entry);

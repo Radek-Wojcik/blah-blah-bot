@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from bbb_worker import llama, models
+from bbb_worker import llama
 
 MODEL = Path("gemma-4-12B-it-Q4_K_M.gguf")
 SIZE = 16
@@ -70,17 +70,14 @@ def server(monkeypatch) -> Server:
 
 @pytest.fixture
 def draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A cached draft of the expected size on a GPU with enough free memory."""
+    """A downloaded draft of the expected size on a GPU with enough free memory."""
     monkeypatch.delenv("BBB_LLAMA_DRAFT", raising=False)
     monkeypatch.delenv("BBB_LLAMA_SERVER", raising=False)
-    monkeypatch.setenv("BBB_MODELS_DIR", str(tmp_path))
     monkeypatch.setattr(llama, "DRAFT_SIZE", SIZE)
     monkeypatch.setattr(llama, "free_vram_mib", lambda: llama.DRAFT_MIN_FREE_MIB)
-    spec = models.MODELS["gemma-mtp"]
-    snapshot = tmp_path / f"models--{spec.repo.replace('/', '--')}" / "snapshots" / spec.revision
-    snapshot.mkdir(parents=True)
-    path = snapshot / models.DRAFT_FILE
+    path = tmp_path / "mtp-draft.gguf"
     path.write_bytes(b"x" * SIZE)
+    monkeypatch.setenv("BBB_LLAMA_DRAFT_FILE", str(path))
     return path
 
 
@@ -120,7 +117,18 @@ def test_the_model_name_is_compared_without_case(server, draft):
 
 @pytest.mark.parametrize(
     "broken",
-    ["name", "mmproj", "slots", "ctx", "missing", "size", "low vram", "unknown vram", "off"],
+    [
+        "name",
+        "mmproj",
+        "slots",
+        "ctx",
+        "no path",
+        "missing",
+        "size",
+        "low vram",
+        "unknown vram",
+        "off",
+    ],
 )
 def test_one_broken_condition_gives_the_plain_command(server, draft, monkeypatch, capsys, broken):
     model, kwargs, expected = MODEL, {}, plain_command()
@@ -136,6 +144,8 @@ def test_one_broken_condition_gives_the_plain_command(server, draft, monkeypatch
     elif broken == "ctx":
         kwargs = {"ctx": 32768}
         expected = plain_command(ctx=32768)
+    elif broken == "no path":
+        monkeypatch.delenv("BBB_LLAMA_DRAFT_FILE")
     elif broken == "missing":
         draft.unlink()
     elif broken == "size":
@@ -209,12 +219,36 @@ def test_a_binary_that_cannot_be_run_is_tried_once(draft, monkeypatch, error):
     assert len(calls) == 1
 
 
-def test_the_draft_is_optional_and_pinned():
-    spec = models.MODELS["gemma-mtp"]
-    assert spec.patterns == ("mtp-gemma-4-12B-it-Q8_0.gguf",)
-    assert not spec.gated
+def test_the_expected_size_is_the_one_of_the_pinned_download():
     assert llama.DRAFT_SIZE == 465_109_152
-    assert all("gemma-mtp" not in keys for keys in models.STEP_MODELS.values())
+
+
+def test_an_answer_that_is_never_ok_times_out(server, monkeypatch):
+    calls = []
+
+    def loading(url, timeout=2.0):
+        calls.append(url)
+        assert len(calls) < 1_000_000, "the wait never ends"
+        return b'{"status": "loading"}'
+
+    monkeypatch.delenv("BBB_LLAMA_SERVER", raising=False)
+    monkeypatch.setattr(llama, "_get", loading)
+    with pytest.raises(TimeoutError):
+        run(Path("other.gguf"))
+    assert server.started[0].terminated
+
+
+@pytest.mark.parametrize("plan", [["ok"], ["exit", "ok"]])
+def test_a_closed_stderr_leaves_no_server_running(server, draft, monkeypatch, plan):
+    def broken(*_):
+        raise BrokenPipeError("closed")
+
+    server.plan = list(plan)
+    stderr = SimpleNamespace(write=broken, flush=broken)
+    monkeypatch.setattr(llama, "sys", SimpleNamespace(stderr=stderr))
+    with pytest.raises(BrokenPipeError):
+        run()
+    assert all(p.terminated for p in server.started)
 
 
 def test_free_vram_is_read_from_nvidia_smi(monkeypatch):

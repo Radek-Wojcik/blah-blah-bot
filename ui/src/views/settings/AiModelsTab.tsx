@@ -5,7 +5,7 @@ import { HelpPopover } from "../../components/HelpPopover";
 import { errorMessage } from "../../hooks";
 import type { DetectedModels, LlmKind, ModelStatus, ProcessingSettings } from "../../ipc/types";
 import { backendDetail, validateLlmSettings } from "../../llm";
-import { percent } from "../../processing";
+import { DRAFT_MODEL_KEY, isDraftDownloadEnd, keepDraftProgress, percent } from "../../processing";
 import type { EditableTabProps } from "../Settings";
 
 function isModelsDirty(
@@ -99,14 +99,24 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
         else offs.push(u);
       });
     keep(
-      backend.onModelsProgress((p) =>
-        setProgress((cur) => ({ ...cur, [p.key]: { fraction: p.fraction, message: p.message } })),
-      ),
+      backend.onModelsProgress((p) => {
+        if (p.key === DRAFT_MODEL_KEY && isDraftDownloadEnd(p.message)) {
+          if (/^failed\b/i.test(p.message)) setDownloadError(p.message);
+          setProgress((cur) => {
+            const next = { ...cur };
+            delete next[p.key];
+            return next;
+          });
+          loadModelStatus();
+          return;
+        }
+        setProgress((cur) => ({ ...cur, [p.key]: { fraction: p.fraction, message: p.message } }));
+      }),
     );
     keep(
       backend.onModelsChanged(() => {
         loadModelStatus();
-        setProgress({});
+        setProgress(keepDraftProgress);
       }),
     );
     return () => {

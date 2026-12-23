@@ -42,11 +42,6 @@ WHISPER_FILES = (
     "vocabulary.json",
 )
 
-# The small draft model that speeds up the default Gemma 4 12B (MTP speculative decoding).
-# Optional: it is in no step of STEP_MODELS.
-# sha256: 16c90eb9f2b2891cc138f3d2b3bf11e23b2ced2aeab9a9d39d90fe446f2f0610
-DRAFT_FILE = "mtp-gemma-4-12B-it-Q8_0.gguf"
-
 MODELS: dict[str, ModelSpec] = {
     "whisper-turbo": ModelSpec(
         "whisper-turbo",
@@ -69,14 +64,6 @@ MODELS: dict[str, ModelSpec] = {
         "Qwen/Qwen3-VL-8B-Instruct-GGUF",
         "f982a07559d4a2f6c8744d840bf6fccab30eea96",
         ("Qwen3VL-8B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-8B-Instruct-F16.gguf"),
-        False,
-        "Apache-2.0",
-    ),
-    "gemma-mtp": ModelSpec(
-        "gemma-mtp",
-        "ggml-org/gemma-4-12B-it-GGUF",
-        "501d13dba70e3c02b1b12c78fd9e6b08ad413960",
-        (DRAFT_FILE,),
         False,
         "Apache-2.0",
     ),

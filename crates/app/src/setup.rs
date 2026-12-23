@@ -378,7 +378,7 @@ pub fn is_draft_model_name(name_lower: &str) -> bool {
     name_lower.starts_with("mtp-")
 }
 
-fn is_draft_model_path(path: &Path) -> bool {
+pub fn is_draft_model_path(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| is_draft_model_name(&n.to_string_lossy().to_ascii_lowercase()))
 }

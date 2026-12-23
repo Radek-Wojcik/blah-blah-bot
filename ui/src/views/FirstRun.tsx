@@ -29,7 +29,7 @@ import type {
   SetupStatus,
   SetupTask,
 } from "../ipc/types";
-import { percent } from "../processing";
+import { DRAFT_MODEL_KEY, isDraftDownloadEnd, keepDraftProgress, percent } from "../processing";
 import {
   SETUP_TIME_NOTE,
   describeSetupProgress,
@@ -105,7 +105,11 @@ function useDownloads(backend: Backend, reload: () => Promise<void>): Downloads 
     keep(
       backend.onModelsProgress((p) => {
         const failure = downloadFailure(p.message);
-        if (failure !== null) {
+        const draftEnded = p.key === DRAFT_MODEL_KEY && isDraftDownloadEnd(p.message);
+        if (draftEnded) void reload();
+        if (draftEnded && /^finished\b/i.test(p.message)) {
+          setProgress((cur) => omit(cur, p.key));
+        } else if (failure !== null) {
           setFailed((cur) => ({ ...cur, [p.key]: failure }));
           setProgress((cur) => omit(cur, p.key));
           setCancelled((cur) => omit(cur, p.key));
@@ -122,7 +126,7 @@ function useDownloads(backend: Backend, reload: () => Promise<void>): Downloads 
     );
     keep(
       backend.onModelsChanged(() => {
-        setProgress({});
+        setProgress(keepDraftProgress);
         void reload();
       }),
     );

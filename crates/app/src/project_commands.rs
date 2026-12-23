@@ -471,6 +471,16 @@ pub fn save_project_prefs_in(store: &Store, prefs: ProjectPrefsDto) -> IpcResult
         return Err(IpcError::new("invalid", "project id cannot be empty"));
     }
     let domain: ProjectPrefs = prefs.into();
+    let draft_file = domain.llm_model_override.as_deref().is_some_and(|m| {
+        let path = Path::new(m.trim());
+        is_gguf_path(path) && crate::setup::is_draft_model_path(path)
+    });
+    if draft_file {
+        return Err(IpcError::new(
+            "invalid",
+            "this is a helper file for faster summaries, not a language model",
+        ));
+    }
     store.set_project_prefs(&domain).map_err(|e| match e {
         store::StoreError::Invalid(msg) => IpcError::new("invalid", msg),
         other => IpcError::from(other),
@@ -918,7 +928,7 @@ pub fn auto_detect_models_in(
 
     if !proc_settings.llm.managed.model_path.trim().is_empty() {
         let p = Path::new(proc_settings.llm.managed.model_path.trim());
-        if p.is_file() {
+        if p.is_file() && !crate::setup::is_draft_model_path(p) {
             llm_models.insert(p.to_string_lossy().into_owned());
         }
     }
@@ -1472,6 +1482,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_project_cannot_use_the_draft_model_as_its_language_model() {
+        let store = Store::open_in_memory().unwrap();
+        let prefs = ProjectPrefsDto {
+            cycle_id: "ALPHA".into(),
+            llm_model_override: Some("D:/models/mtp-gemma-4-12B-it-Q8_0.gguf".into()),
+            ..get_project_prefs_in(&store, "ALPHA").unwrap()
+        };
+        let refused = save_project_prefs_in(&store, prefs).unwrap_err();
+        assert_eq!(refused.code, "invalid");
+        assert!(
+            refused.message.contains("helper file"),
+            "{}",
+            refused.message
+        );
+    }
+
+    #[test]
     fn wizard_create_project_and_project_prefs_round_trip() {
         let dir = test_tmp::TestDir::new("wizard-project");
         let store = Store::open_in_memory().unwrap();
@@ -1703,10 +1730,16 @@ mod tests {
         fs::create_dir_all(&models_dir).unwrap();
         fs::create_dir_all(&snap).unwrap();
         fs::write(models_dir.join("MTP-local-Q8_0.gguf"), b"GGUF").unwrap();
+        // A draft saved as the language model is not offered either.
+        let mut configured = processing::ProcessingSettings::default();
+        configured.llm.managed.model_path = models_dir
+            .join("MTP-local-Q8_0.gguf")
+            .to_string_lossy()
+            .into_owned();
         fs::write(snap.join("mtp-gemma-4-12B-it-Q8_0.gguf"), b"GGUF").unwrap();
 
         let detected = auto_detect_models_in(
-            &processing::ProcessingSettings::default(),
+            &configured,
             dir.path(),
             std::slice::from_ref(&models_dir),
             Some(&hf_hub),

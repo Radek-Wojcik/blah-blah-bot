@@ -205,3 +205,20 @@ export function segmentAt(segments: TranscriptSegment[], ms: number): Transcript
 export function stageSkipText(stage: Pick<StageView, "status" | "note">): string | null {
   return stage.status === "done" && stage.note ? `Skipped: ${stage.note}` : null;
 }
+
+/** The model key of the optional speed-up model, which downloads on its own. */
+export const DRAFT_MODEL_KEY = "gemma-mtp";
+
+/** True for the last progress message of a draft download: finished, cancelled or failed. */
+export function isDraftDownloadEnd(message: string): boolean {
+  return /^(finished|cancelled|failed)\b/i.test(message.trim());
+}
+
+/**
+ * What is left of the progress bars after `models-changed`: the draft download runs apart from
+ * the others, so its bar ends only with its own last message.
+ */
+export function keepDraftProgress<T>(progress: Record<string, T>): Record<string, T> {
+  const draft = progress[DRAFT_MODEL_KEY];
+  return draft === undefined ? {} : { [DRAFT_MODEL_KEY]: draft };
+}

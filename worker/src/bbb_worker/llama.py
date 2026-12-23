@@ -12,8 +12,6 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import models
-
 # The only setup the draft was measured with: this model, one slot, at most this context.
 DRAFT_TARGET_MODEL = "gemma-4-12B-it-Q4_K_M.gguf"
 DRAFT_SIZE = 465_109_152
@@ -23,6 +21,8 @@ DRAFT_MAX_CTX = 16384
 DRAFT_MIN_FREE_MIB = 10_300
 # "off" never uses the draft (for support and for benchmark baselines).
 DRAFT_VARIABLE = "BBB_LLAMA_DRAFT"
+# Where the draft is: the application downloads it and passes the path here.
+DRAFT_FILE_VARIABLE = "BBB_LLAMA_DRAFT_FILE"
 
 
 def llama_env() -> dict[str, str]:
@@ -100,11 +100,14 @@ def draft_args(model: Path, *, mmproj: Path | None, ctx: int, slots: int) -> lis
         return []
     if os.environ.get(DRAFT_VARIABLE, "").strip().lower() == "off":
         return []
+    given = os.environ.get(DRAFT_FILE_VARIABLE, "").strip()
+    if not given:
+        return []
+    draft = Path(given)
     try:
-        draft = models.local_path("gemma-mtp") / models.DRAFT_FILE
         if draft.stat().st_size != DRAFT_SIZE:
             return []
-    except (models.ModelMissing, OSError):
+    except OSError:
         return []
     free = free_vram_mib()
     if free is None or free < DRAFT_MIN_FREE_MIB:
@@ -146,13 +149,13 @@ def _start(cmd: list[str], base: str, startup_timeout_s: float) -> subprocess.Po
         while True:
             if proc.poll() is not None:
                 raise _ExitedEarly(f"llama-server exited early with code {proc.returncode}")
-            try:
+            with suppress(OSError, ValueError):
                 if json.loads(_get(f"{base}/health")).get("status") == "ok":
                     return proc
-            except (OSError, ValueError):
-                if time.time() > deadline:
-                    raise TimeoutError("llama-server did not become ready") from None
-                time.sleep(1.0)
+            # Also reached by an answer that is not "ok", so that one cannot loop for ever.
+            if time.time() > deadline:
+                raise TimeoutError("llama-server did not become ready")
+            time.sleep(1.0)
     except BaseException:
         _stop(proc)
         raise
@@ -215,16 +218,16 @@ def running(
     draft = draft_args(model, mmproj=mmproj, ctx=ctx, slots=slots)
     proc = None
     if draft:
-        try:
+        with suppress(_ExitedEarly, TimeoutError):
             proc = _start([*cmd, *draft], base, startup_timeout_s)
-            print("llama-server: MTP draft on", file=sys.stderr, flush=True)
-        except (_ExitedEarly, TimeoutError):
-            pass
+    with_draft = proc is not None
     if proc is None:
         proc = _start(cmd, base, startup_timeout_s)
-        if draft:
-            print("llama-server: MTP draft failed, started without it", file=sys.stderr, flush=True)
     try:
+        # Inside the `try`: writing to a closed stderr must not leave the server running.
+        if draft:
+            note = "on" if with_draft else "failed, started without it"
+            print(f"llama-server: MTP draft {note}", file=sys.stderr, flush=True)
         yield base
     finally:
         _stop(proc)

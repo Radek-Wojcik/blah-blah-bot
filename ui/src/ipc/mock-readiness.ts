@@ -126,6 +126,11 @@ export function mockCheckSetupPath(
   if (kind === "llamaServer" && !/llama-server[^\\/]*\.exe$/.test(lower))
     return wrong("llama-server.exe");
   if (kind === "llmModel" && !lower.endsWith(".gguf")) return wrong("A .gguf file");
+  if (kind === "llmModel" && /[\\/]mtp-[^\\/]*$/.test(lower))
+    return fail(
+      "path_wrong_kind",
+      `This is a helper file for faster summaries, not a language model: ${p}`,
+    );
   if (existing && !existing.has(p)) return fail("path_not_found", `No file exists at ${p}`);
   return { ok: true, code: null, message: null };
 }

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use queue::cleanup::AudioRetention;
@@ -19,6 +19,7 @@ use store::{LlmKind, StageStatus, Store};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::cycles::{PullLedger, RepoCycleSource};
+use crate::downloads::{self, DownloadError, DownloadPhase, DownloadProgress, GEMMA_12B_MTP};
 use crate::ipc::{IpcError, IpcResult};
 use crate::llm::{self, LlmSettings};
 use crate::secrets;
@@ -429,7 +430,7 @@ pub struct ModelStatus {
     pub downloading: bool,
 }
 
-const MODEL_INFO: [(&str, &str, bool); 4] = [
+const MODEL_INFO: [(&str, &str, bool); 3] = [
     (
         "whisper-turbo",
         "Whisper large-v3-turbo (speech recognition)",
@@ -437,15 +438,14 @@ const MODEL_INFO: [(&str, &str, bool); 4] = [
     ),
     ("diarization", "pyannote community-1 (speakers)", true),
     ("vision", "Qwen3-VL 8B (screenshot description)", false),
-    (
-        DRAFT_KEY,
-        "Faster summaries for Gemma 4 12B (optional, 444 MB, 12 GB GPU)",
-        false,
-    ),
 ];
 
-/// The worker's key of the small draft model that speeds up the default language model.
+/// The key of the small draft model that speeds up the default language model. The application
+/// downloads it itself; the worker's model registry does not know it.
 const DRAFT_KEY: &str = "gemma-mtp";
+const DRAFT_LABEL: &str = "Faster summaries for Gemma 4 12B (optional, 444 MB, 12 GB GPU)";
+/// The last progress message of a successful draft download.
+const DRAFT_FINISHED: &str = "Finished";
 
 /// Whether the draft model should be fetched without being asked for: reports are written by the
 /// managed backend with the default model, and the user has not cancelled it before.
@@ -470,13 +470,44 @@ fn gpu_can_use_draft(total_mib: Option<u64>) -> bool {
     total_mib.is_some_and(|total| total >= DRAFT_MIN_TOTAL_MIB)
 }
 
-/// Whether the cache state the worker reports calls for a download. A worker that does not know
-/// the model is left alone.
-fn draft_needs_download(state: Option<ModelCacheState>) -> bool {
-    matches!(
-        state,
-        Some(ModelCacheState::Missing | ModelCacheState::Older)
-    )
+/// Where the draft model is kept: with the other pinned downloads.
+fn draft_model_path(local_data_dir: &Path) -> PathBuf {
+    local_data_dir
+        .join("downloads")
+        .join(GEMMA_12B_MTP.file_name)
+}
+
+/// Whether a complete draft model is at `path`. The digest was checked when it was downloaded.
+fn draft_present(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == GEMMA_12B_MTP.size)
+}
+
+/// The pinned download of the draft model.
+fn fetch_draft(
+    download_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<(), DownloadError> {
+    downloads::download_pin(&GEMMA_12B_MTP, download_dir, cancel, on_progress).map(|_| ())
+}
+
+/// The state of the draft model download. One lock guards starting, cancelling and finishing.
+#[derive(Default)]
+struct DraftDownload {
+    /// The cancel flag of the running download; `None` while none runs.
+    running: Option<Arc<AtomicBool>>,
+    /// The last download failed; it is not started by itself again before the next start.
+    failed: bool,
+}
+
+/// Marks the draft download as over when dropped, also after a panic.
+struct DraftRunning(Arc<Processing>);
+
+impl Drop for DraftRunning {
+    fn drop(&mut self) {
+        let mut draft = self.0.draft.lock().unwrap_or_else(PoisonError::into_inner);
+        draft.running = None;
+    }
 }
 
 // ----- service --------------------------------------------------------------------------------
@@ -719,12 +750,7 @@ pub struct Processing {
     llm_cancel: Arc<AtomicBool>,
     /// The draft model is fetched apart from `models_busy`: it starts by itself and must never
     /// hold back a job, a readiness check or another download.
-    draft_busy: Arc<AtomicBool>,
-    /// Set while the draft is actually being downloaded, not only checked.
-    draft_downloading: Arc<AtomicBool>,
-    draft_cancel: Arc<AtomicBool>,
-    /// An automatic download failed; it is not tried again before the next start.
-    draft_failed: Arc<AtomicBool>,
+    draft: Mutex<DraftDownload>,
     scan_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -788,19 +814,23 @@ impl Processing {
             let uv_python_dir = uv_python_dir_for(local_data_dir);
             let resource_dir = resource_dir.clone();
             let meeting_root = meeting_root.clone();
+            let llama_draft = draft_model_path(local_data_dir);
             move || {
                 let s = settings.lock().map(|s| s.clone()).unwrap_or_default();
                 RunnerSettings {
                     // The key is chosen by the runner from the options the stage runs with.
-                    worker: worker_config(
-                        &s,
-                        &env_dir,
-                        &uv_cache_dir,
-                        &uv_python_dir,
-                        managed_python,
-                        resource_dir.as_deref(),
-                        None,
-                    ),
+                    worker: WorkerConfig {
+                        llama_draft: Some(llama_draft.clone()),
+                        ..worker_config(
+                            &s,
+                            &env_dir,
+                            &uv_cache_dir,
+                            &uv_python_dir,
+                            managed_python,
+                            resource_dir.as_deref(),
+                            None,
+                        )
+                    },
                     meeting_root: meeting_root(),
                     retention: s.audio_retention.into(),
                     voice: s.voice_settings_with_threshold(speaker_threshold()),
@@ -900,10 +930,7 @@ impl Processing {
             llama_cancel: Arc::default(),
             llm_busy: Arc::default(),
             llm_cancel: Arc::default(),
-            draft_busy: Arc::default(),
-            draft_downloading: Arc::default(),
-            draft_cancel: Arc::default(),
-            draft_failed: Arc::default(),
+            draft: Mutex::default(),
             scan_cancel: Arc::default(),
         });
         if let Ok(mut t) = progress_target.lock() {
@@ -981,10 +1008,7 @@ impl Processing {
             llama_cancel: Arc::default(),
             llm_busy: Arc::default(),
             llm_cancel: Arc::default(),
-            draft_busy: Arc::default(),
-            draft_downloading: Arc::default(),
-            draft_cancel: Arc::default(),
-            draft_failed: Arc::default(),
+            draft: Mutex::default(),
             scan_cancel: Arc::default(),
         });
         let weak = Arc::downgrade(&this);
@@ -1127,15 +1151,18 @@ impl Processing {
 
     pub(crate) fn worker_config(&self) -> WorkerConfig {
         let s = self.settings.lock().map(|s| s.clone()).unwrap_or_default();
-        worker_config(
-            &s,
-            &self.env_dir,
-            &self.uv_cache_dir,
-            &uv_python_dir_for(&self.local_data_dir),
-            self.managed_python,
-            self.resource_dir.as_deref(),
-            None,
-        )
+        WorkerConfig {
+            llama_draft: Some(draft_model_path(&self.local_data_dir)),
+            ..worker_config(
+                &s,
+                &self.env_dir,
+                &self.uv_cache_dir,
+                &uv_python_dir_for(&self.local_data_dir),
+                self.managed_python,
+                self.resource_dir.as_deref(),
+                None,
+            )
+        }
     }
 
     /// The settings as stored (without the flags filled in by [`Processing::settings`]).
@@ -2676,13 +2703,38 @@ impl Processing {
         let states = model_states_of(probe, updating, &mut last);
         // Nothing known yet: no list at all rather than a guess of "missing" or "downloaded".
         let mut list = states.map_or_else(Vec::new, |s| build_model_statuses(&s));
-        if let Some(draft) = list.iter_mut().find(|m| m.key == DRAFT_KEY) {
-            draft.downloading = self.draft_downloading.load(Ordering::SeqCst);
-        }
+        // The draft does not depend on the processing environment, so it is always listed.
+        list.push(self.draft_status());
         Ok(list)
     }
 
+    fn draft_status(&self) -> ModelStatus {
+        let cached = draft_present(&draft_model_path(&self.local_data_dir));
+        ModelStatus {
+            key: DRAFT_KEY.into(),
+            label: DRAFT_LABEL.into(),
+            cached,
+            status: if cached {
+                ModelCacheState::Ready
+            } else {
+                ModelCacheState::Missing
+            },
+            gated: false,
+            size_mb: None,
+            downloading: self.draft.lock().is_ok_and(|draft| draft.running.is_some()),
+        }
+    }
+
     pub fn download_models(self: &Arc<Self>, keys: Vec<String>) -> IpcResult<()> {
+        if keys.iter().any(|k| k == DRAFT_KEY) {
+            if keys.iter().any(|k| k != DRAFT_KEY) {
+                return Err(IpcError::new(
+                    "invalid",
+                    "the speed-up model is downloaded on its own",
+                ));
+            }
+            return self.start_draft_download(true, fetch_draft);
+        }
         if keys
             .iter()
             .any(|k| !MODEL_INFO.iter().any(|(m, _, _)| m == k))
@@ -2691,12 +2743,6 @@ impl Processing {
         }
         if keys.is_empty() {
             return Err(IpcError::new("invalid", "no model was selected"));
-        }
-        if keys == [DRAFT_KEY] {
-            self.spawn_draft_download(true)?;
-            // Asked for by hand: an earlier cancel or failure no longer counts.
-            self.draft_failed.store(false, Ordering::SeqCst);
-            return self.set_draft_declined(false);
         }
         // Hold the key list while the flag is set, so a status probe that sees the flag also
         // sees the keys.
@@ -2827,69 +2873,76 @@ impl Processing {
 
     // ----- draft model
 
-    /// Fetches the draft model in the background when the default language model is in use and
-    /// the draft is not cached. Never prepares or updates the environment: without a current one
-    /// it does nothing and is called again once a sync is done.
+    /// Fetches the draft model in the background when the default language model is in use, the
+    /// GPU is large enough and the file is not there yet. Needs no processing environment.
     pub(crate) fn auto_download_draft(self: &Arc<Self>) {
-        if self.draft_failed.load(Ordering::SeqCst)
-            || self.env_busy.load(Ordering::SeqCst)
-            || !draft_wanted(&self.settings_snapshot())
+        if !draft_wanted(&self.settings_snapshot())
+            || draft_present(&draft_model_path(&self.local_data_dir))
+            || !gpu_can_use_draft(NvmlSampler::new().sample().map(|s| s.total_mib))
         {
             return;
         }
-        // Refused only while one is already running.
-        if let Err(e) = self.spawn_draft_download(false) {
+        if let Err(e) = self.start_draft_download(false, fetch_draft) {
             tracing::debug!(error = %e.message, "draft model download not started");
         }
     }
 
     /// The user's cancel: stops a running draft download and does not start it by itself again.
     pub fn cancel_draft_download(&self) -> IpcResult<()> {
-        if !self.draft_downloading.load(Ordering::SeqCst) {
+        let draft = self.draft.lock().map_err(poisoned)?;
+        let Some(cancel) = &draft.running else {
             return Ok(());
-        }
-        self.stop_draft_download();
+        };
+        cancel.store(true, Ordering::SeqCst);
         self.set_draft_declined(true)
     }
 
-    /// Stops the download without remembering it, to make room for an environment sync.
-    pub(crate) fn stop_draft_download(&self) {
-        self.draft_cancel.store(true, Ordering::SeqCst);
-    }
-
-    fn spawn_draft_download(self: &Arc<Self>, manual: bool) -> IpcResult<()> {
-        if self.draft_busy.swap(true, Ordering::SeqCst) {
-            return Err(IpcError::new("busy", "a download is already running"));
+    /// Starts `fetch` on its own thread. `manual` is a click: it undoes an earlier cancel or
+    /// failure, both of which keep an automatic start from doing anything.
+    fn start_draft_download<F>(self: &Arc<Self>, manual: bool, fetch: F) -> IpcResult<()>
+    where
+        F: FnOnce(
+                &Path,
+                &Arc<AtomicBool>,
+                &mut dyn FnMut(DownloadProgress),
+            ) -> Result<(), DownloadError>
+            + Send
+            + 'static,
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            // Held across the settings change, so a cancel comes either before or after it.
+            let mut draft = self.draft.lock().map_err(poisoned)?;
+            if draft.running.is_some() {
+                return Err(IpcError::new("busy", "a download is already running"));
+            }
+            if manual {
+                self.set_draft_declined(false)?;
+            } else if draft.failed || self.settings_snapshot().draft_download_declined {
+                return Ok(());
+            }
+            draft.failed = false;
+            draft.running = Some(cancel.clone());
         }
-        let busy_guard = BusyGuard::new(&self.draft_busy);
-        self.draft_cancel.store(false, Ordering::SeqCst);
-        let this = self.clone();
+        let running = DraftRunning(self.clone());
         std::thread::Builder::new()
             .name("draft-download".into())
-            .spawn(move || this.run_draft_download(manual, busy_guard))
+            .spawn(move || {
+                let this = running.0.clone();
+                this.run_draft_download(running, &cancel, fetch);
+            })
             .map(|_| ())
             .map_err(|_| IpcError::new("internal", "could not start the download"))
     }
 
-    fn draft_download_needed(&self, cfg: &WorkerConfig) -> bool {
-        gpu_can_use_draft(NvmlSampler::new().sample().map(|s| s.total_mib))
-            && cfg.worker_dir.is_absolute()
-            && setup::env_ready(&self.env_dir)
-            && !queue::environment::env_updating(&self.env_dir)
-            && !(cfg.managed_python && worker::environment_outdated(cfg))
-            && draft_needs_download(worker::model_cache_status(cfg).ok().and_then(|states| {
-                states
-                    .into_iter()
-                    .find_map(|(key, state)| (key == DRAFT_KEY).then_some(state))
-            }))
-    }
-
-    fn run_draft_download(&self, manual: bool, busy_guard: BusyGuard) {
-        let cfg = self.worker_config();
-        if !manual && !self.draft_download_needed(&cfg) {
-            return;
-        }
-        self.draft_downloading.store(true, Ordering::SeqCst);
+    fn run_draft_download<F>(&self, running: DraftRunning, cancel: &Arc<AtomicBool>, fetch: F)
+    where
+        F: FnOnce(
+            &Path,
+            &Arc<AtomicBool>,
+            &mut dyn FnMut(DownloadProgress),
+        ) -> Result<(), DownloadError>,
+    {
         let progress = |fraction: f64, message: &str| {
             self.hooks.emit_models_progress(serde_json::json!({
                 "key": DRAFT_KEY,
@@ -2898,46 +2951,41 @@ impl Processing {
             }));
         };
         progress(0.0, "Starting");
-        let cancel = &self.draft_cancel;
         let mut last_emit: Option<Instant> = None;
-        // A manual download prepares the environment like the other models do.
-        let env = if manual {
-            worker::ensure_environment_cancellable(&cfg, cancel)
-        } else {
-            Ok(true)
-        };
-        let result = env.and_then(|ok| {
-            if !ok {
-                return Ok(false);
+        let result = fetch(&self.downloads_dir(), cancel, &mut |p: DownloadProgress| {
+            let verifying = p.phase == DownloadPhase::Verifying;
+            if !verifying
+                && last_emit.is_some_and(|prev| prev.elapsed() < Duration::from_millis(200))
+            {
+                return;
             }
-            worker::ensure_models_cancellable(&cfg, &[DRAFT_KEY], cancel, |ev| {
-                if let WorkerEvent::Progress {
-                    fraction, message, ..
-                } = ev
-                {
-                    let due = *fraction >= 1.0
-                        || last_emit
-                            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(150));
-                    if due {
-                        last_emit = Some(Instant::now());
-                        progress(*fraction, message);
-                    }
-                }
-            })
+            last_emit = Some(Instant::now());
+            let fraction = p.downloaded_bytes as f64 / GEMMA_12B_MTP.size as f64;
+            progress(
+                fraction,
+                if verifying {
+                    "Verifying"
+                } else {
+                    "Downloading"
+                },
+            );
         });
-        self.draft_downloading.store(false, Ordering::SeqCst);
-        // Clear busy before the last events so an immediate Retry is not refused.
-        drop(busy_guard);
-        match result {
-            Ok(true) => {}
-            Ok(false) => progress(0.0, "Cancelled."),
-            Err(e) => {
-                self.draft_failed.store(true, Ordering::SeqCst);
-                tracing::warn!(error = %e.message, "draft model download failed");
-                progress(0.0, &format!("Failed: {}", e.message));
+        if matches!(result, Err(DownloadError::Failed(_))) {
+            if let Ok(mut draft) = self.draft.lock() {
+                draft.failed = true;
             }
         }
-        self.hooks.emit_models_changed();
+        // Over before the last event, so an immediate Retry is not refused. That event concerns
+        // the draft alone: `models-changed` would also clear the bars of other downloads.
+        drop(running);
+        match result {
+            Ok(()) => progress(1.0, DRAFT_FINISHED),
+            Err(DownloadError::Cancelled) => progress(0.0, "Cancelled."),
+            Err(DownloadError::Failed(message)) => {
+                tracing::warn!(error = %message, "draft model download failed");
+                progress(0.0, &format!("Failed: {message}"));
+            }
+        }
     }
 }
 
@@ -3296,6 +3344,8 @@ fn worker_config(
         models_dir: non_empty(&s.models_dir),
         llama_server: setup::resolve_llama(&s.llama_server_path, &setup::DetectEnv::from_process())
             .path(),
+        // Set by the callers, which know the data folder.
+        llama_draft: None,
         hf_token: secrets::get(secrets::HF_TOKEN),
         // The reference estimate for a 10-hour meeting is below 4 hours; stop after 6.
         step_timeout: Duration::from_secs(6 * 3600),
@@ -3827,6 +3877,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             step_timeout: Duration::from_secs(60),
             llm_api_key: None,
@@ -4064,7 +4115,7 @@ mod tests {
         states.insert("vision".to_string(), ModelCacheState::Older);
 
         let list = build_model_statuses(&states);
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 3);
         let by_key: HashMap<_, _> = list.iter().map(|m| (m.key.as_str(), m)).collect();
         assert!(!by_key.contains_key("whisper-large-v3"));
         assert_eq!(by_key["whisper-turbo"].status, ModelCacheState::Ready);
@@ -4073,8 +4124,6 @@ mod tests {
         assert!(!by_key["vision"].cached);
         assert_eq!(by_key["diarization"].status, ModelCacheState::Missing);
         assert!(!by_key["diarization"].cached);
-        assert_eq!(by_key["gemma-mtp"].status, ModelCacheState::Missing);
-        assert!(!by_key["gemma-mtp"].gated);
 
         // Empty map (e.g. when the worker is unavailable) marks every model missing.
         let fallback = build_model_statuses(&HashMap::new());
@@ -4113,14 +4162,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_or_older_draft_is_downloaded() {
-        assert!(draft_needs_download(Some(ModelCacheState::Missing)));
-        assert!(draft_needs_download(Some(ModelCacheState::Older)));
-        assert!(!draft_needs_download(Some(ModelCacheState::Ready)));
-        assert!(!draft_needs_download(None));
-    }
-
-    #[test]
     fn the_draft_is_not_fetched_for_a_gpu_that_can_never_use_it() {
         assert!(!gpu_can_use_draft(None));
         assert!(!gpu_can_use_draft(Some(8_192)));
@@ -4129,47 +4170,138 @@ mod tests {
         assert!(gpu_can_use_draft(Some(12_288)));
     }
 
+    fn draft_test_service(dir: &Path) -> Arc<Processing> {
+        Processing::new_for_test(
+            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
+            dir,
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        )
+    }
+
+    /// Stands in for the download: runs until it is cancelled.
+    fn until_cancelled(
+        _: &Path,
+        cancel: &Arc<AtomicBool>,
+        _: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<(), DownloadError> {
+        for _ in 0..1000 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(DownloadError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn failing(
+        _: &Path,
+        _: &Arc<AtomicBool>,
+        _: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<(), DownloadError> {
+        Err(DownloadError::Failed("offline".into()))
+    }
+
+    fn draft_running(proc: &Processing) -> bool {
+        proc.draft.lock().unwrap().running.is_some()
+    }
+
+    fn wait_for_the_draft(proc: &Processing) {
+        for _ in 0..1000 {
+            if !draft_running(proc) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the draft download did not end");
+    }
+
+    #[test]
+    fn a_cancel_right_after_the_start_counts_and_is_remembered() {
+        let dir = test_tmp::TestDir::new("proc-draft-cancel");
+        let proc = draft_test_service(dir.path());
+        proc.start_draft_download(true, until_cancelled).unwrap();
+        // No wait: the thread may not have run yet.
+        proc.cancel_draft_download().unwrap();
+        assert!(proc.settings_snapshot().draft_download_declined);
+        wait_for_the_draft(&proc);
+        // Neither a settings save nor an automatic start brings it back.
+        proc.save_settings(ProcessingSettings::default()).unwrap();
+        assert!(proc.settings_snapshot().draft_download_declined);
+        proc.start_draft_download(false, until_cancelled).unwrap();
+        assert!(!draft_running(&proc));
+        // A click does.
+        proc.start_draft_download(true, until_cancelled).unwrap();
+        assert!(!proc.settings_snapshot().draft_download_declined);
+        proc.cancel_draft_download().unwrap();
+        wait_for_the_draft(&proc);
+    }
+
     #[test]
     fn a_draft_download_stays_apart_from_the_other_setup_downloads() {
         let dir = test_tmp::TestDir::new("proc-draft-apart");
-        let proc = Processing::new_for_test(
-            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
-            dir.path(),
-            Arc::new(FastRunner),
-            Arc::new(AlwaysBusyGate),
-        );
-        proc.draft_busy.store(true, Ordering::SeqCst);
-        proc.draft_downloading.store(true, Ordering::SeqCst);
-        let refused = proc.download_models(vec![DRAFT_KEY.into()]).unwrap_err();
-        assert_eq!(refused.code, "busy");
+        let proc = draft_test_service(dir.path());
+        proc.start_draft_download(true, until_cancelled).unwrap();
+        assert!(!proc.models_busy());
+        assert!(proc.draft_status().downloading);
+        let again = proc.download_models(vec![DRAFT_KEY.into()]).unwrap_err();
+        assert_eq!(again.code, "busy");
+        let mixed = proc
+            .download_models(vec!["whisper-turbo".into(), DRAFT_KEY.into()])
+            .unwrap_err();
+        assert_eq!(mixed.code, "invalid");
         assert!(!proc.models_busy());
 
         proc.cancel_setup_tasks();
-        assert!(!proc.draft_cancel.load(Ordering::SeqCst));
-        assert!(!proc.settings_snapshot().draft_download_declined);
-
+        let stopped = proc
+            .draft
+            .lock()
+            .unwrap()
+            .running
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::SeqCst));
+        assert!(!stopped);
         proc.cancel_draft_download().unwrap();
-        assert!(proc.draft_cancel.load(Ordering::SeqCst));
-        assert!(proc.settings_snapshot().draft_download_declined);
-        // A save from the settings screen does not bring the download back.
-        proc.save_settings(ProcessingSettings::default()).unwrap();
-        assert!(proc.settings_snapshot().draft_download_declined);
+        wait_for_the_draft(&proc);
+        assert!(!proc.draft_status().downloading);
+    }
+
+    #[test]
+    fn a_failed_draft_download_is_not_started_by_itself_again() {
+        let dir = test_tmp::TestDir::new("proc-draft-failed");
+        let proc = draft_test_service(dir.path());
+        proc.start_draft_download(false, failing).unwrap();
+        wait_for_the_draft(&proc);
+        proc.start_draft_download(false, until_cancelled).unwrap();
+        assert!(!draft_running(&proc));
+        assert!(!proc.settings_snapshot().draft_download_declined);
+    }
+
+    #[test]
+    fn the_draft_counts_as_downloaded_only_when_complete() {
+        let dir = test_tmp::TestDir::new("proc-draft-status");
+        let proc = draft_test_service(dir.path());
+        assert!(!proc.draft_status().cached);
+        let path = draft_model_path(&proc.local_data_dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"GGUF").unwrap();
+        assert!(!proc.draft_status().cached);
+        assert_eq!(proc.draft_status().status, ModelCacheState::Missing);
+        assert_eq!(
+            proc.worker_config().llama_draft.as_deref(),
+            Some(path.as_path())
+        );
     }
 
     #[test]
     fn cancelling_without_a_draft_download_declines_nothing() {
         let dir = test_tmp::TestDir::new("proc-draft-idle");
-        let proc = Processing::new_for_test(
-            Arc::new(Mutex::new(Store::open_in_memory().unwrap())),
-            dir.path(),
-            Arc::new(FastRunner),
-            Arc::new(AlwaysBusyGate),
-        );
+        let proc = draft_test_service(dir.path());
         proc.cancel_draft_download().unwrap();
         assert!(!proc.settings_snapshot().draft_download_declined);
         // Nothing is wanted yet, so nothing starts.
         proc.auto_download_draft();
-        assert!(!proc.draft_busy.load(Ordering::SeqCst));
+        assert!(!draft_running(&proc));
     }
 
     #[test]

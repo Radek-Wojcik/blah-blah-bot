@@ -4467,6 +4467,7 @@ mod tests {
             managed_python: false,
             models_dir: None,
             llama_server: None,
+            llama_draft: None,
             hf_token: None,
             step_timeout: std::time::Duration::from_secs(1),
             llm_api_key: None,
