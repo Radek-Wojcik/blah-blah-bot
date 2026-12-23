@@ -1029,6 +1029,7 @@ pub fn save_project_prefs(
     state: State<'_, AppState>,
     prefs: ProjectPrefsDto,
 ) -> IpcResult<ProjectPrefsDto> {
+    state.warn_save_folders();
     state.with_store_ipc(|s| save_project_prefs_in(s, prefs))
 }
 
@@ -1040,6 +1041,8 @@ pub fn wizard_create_project(
 ) -> IpcResult<CycleDto> {
     let data_dir = state.data_dir().to_path_buf();
     // Lock order of the application: store, then settings.
+    // The wizard may replace the save folder of an existing project.
+    state.warn_save_folders();
     let dto = state.with_store_ipc(|store| {
         state.update_settings(|settings| {
             wizard_create_project_in(settings, store, store, &data_dir, req)

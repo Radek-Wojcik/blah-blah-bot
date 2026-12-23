@@ -129,8 +129,17 @@ impl Knowledge {
     /// Adds `current` to the recordings folders used so far and returns all of them, so that
     /// old recordings stay out of every knowledge base after the folder has been changed.
     pub fn remember_recordings(&self, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
+        self.remember(paths::RECORDINGS_FILE, current)
+    }
+
+    /// Like [`Knowledge::remember_recordings`], for the folders the meetings are saved to.
+    pub fn remember_saves(&self, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
+        self.remember(paths::SAVES_FILE, current)
+    }
+
+    fn remember(&self, name: &str, current: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
         let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
-        let file = self.root.join(paths::RECORDINGS_FILE);
+        let file = self.root.join(name);
         let mut known: Vec<PathBuf> = match fs::read(&file) {
             Ok(text) => serde_json::from_slice(&text).map_err(|_| SourceError::Corrupt)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),

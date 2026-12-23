@@ -106,7 +106,7 @@ _SECRET_STEMS = (
 )
 _SECRET_TYPES = ("cfg", "ini", "json", "toml", "txt", "xml", "yaml", "yml")
 SECRET_PATTERNS += tuple(f"{stem}.{kind}" for stem in _SECRET_STEMS for kind in _SECRET_TYPES)
-SECRET_FOLDERS = frozenset((".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"))
+SECRET_FOLDERS = frozenset((".ssh", ".gnupg", ".aws", ".azure", ".kube"))
 # Folders of tools and of generated files that hold no documents of the project. To read one
 # anyway, the owner adds it as a source of its own: the root of a source is never skipped.
 IGNORED_FOLDERS = frozenset(
@@ -217,9 +217,11 @@ def max_bytes(name: str) -> int | None:
     return None
 
 
-def file_reason(name: str, info: os.stat_result) -> str | None:
+def file_reason(name: str, info: os.stat_result, folder: str = "") -> str | None:
     """Why a file must not be read, or `None`. The secrets list is checked before anything."""
-    if is_secret(name):
+    # The registry passwords of Docker; the rest of its folder is ordinary settings.
+    docker = folder.lower() == ".docker" and name.lower().rstrip(" .") == "config.json"
+    if docker or is_secret(name):
         return "secret"
     if is_link(info):
         return "link"
@@ -346,7 +348,8 @@ def walk(
 
     if source["kind"] == "file":
         # The real name, so that a short 8.3 name does not hide a secret.
-        reason = file_reason(Path(os.path.realpath(root)).name, info)
+        real = Path(os.path.realpath(root))
+        reason = file_reason(real.name, info, real.parent.name)
         full = source["path"].replace("\\", "/").rstrip("/").casefold()
         names = _excluded_names(source)
         if not reason and (root.name.casefold() in names or full in names):
@@ -400,7 +403,7 @@ def walk(
                 else:
                     folders.append((path, shown, depth + 1))
             else:
-                reason = file_reason(entry.name, meta)
+                reason = file_reason(entry.name, meta, folder.name)
                 if reason:
                     yield Skipped(source_id, file, reason)
                     continue
@@ -422,4 +425,4 @@ def recheck(root: Path, path: Path) -> str | None:
         current = current / part
         info = os.lstat(current)
     name = path.name if parts else Path(os.path.realpath(path)).name
-    return file_reason(name, info)
+    return file_reason(name, info, path.parent.name)

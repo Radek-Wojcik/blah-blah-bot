@@ -1,5 +1,6 @@
 //! Shared application state managed by Tauri.
 
+use knowledge::state::Knowledge;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -45,15 +46,49 @@ pub struct AppState {
 }
 
 /// A recordings folder the knowledge base has never seen would not be kept out of it once
-/// the settings name another one.
-fn keep_earlier_recordings(knowledge: &knowledge::state::Knowledge, before: &Path, after: &Path) {
+/// the settings name another one. One without recordings (the documents folder, say) is not
+/// remembered: it would leave the owner's files out for good.
+fn keep_earlier_recordings(knowledge: &Knowledge, before: &Path, after: &Path) {
     if before != after
+        && holds_recordings(before)
         && knowledge
             .remember_recordings(&[before.to_path_buf()])
             .is_err()
     {
         tracing::warn!("could not remember the earlier recordings folder");
     }
+}
+
+/// `true` also when the folder cannot be read (a disconnected drive): nothing tells then.
+fn holds_recordings(folder: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return true;
+    };
+    entries.flatten().any(|e| {
+        ["journal.jsonl", "work/draft.json", "work/transcript.json"]
+            .iter()
+            .any(|file| e.path().join(file).is_file())
+    })
+}
+
+/// The save folders the settings and the projects name now, together with every earlier one:
+/// the meetings written there stay out of the knowledge bases after a change.
+fn keep_save_folders(
+    knowledge: &Knowledge,
+    store: &store::Store,
+    global: &str,
+) -> IpcResult<Vec<PathBuf>> {
+    let mut named = store.list_local_save_dirs()?;
+    named.push(global.to_string());
+    let named: Vec<PathBuf> = named
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    knowledge
+        .remember_saves(&named)
+        .map_err(|e| IpcError::new("io", e.to_string()))
 }
 
 /// Keeps the stored participants of a cycle in step with `cycle.yaml`, locking the database
@@ -194,7 +229,7 @@ impl AppState {
             browser,
             browser_host,
             detection,
-            knowledge: Arc::new(knowledge::state::Knowledge::new(&local_data_dir)),
+            knowledge: Arc::new(Knowledge::new(&local_data_dir)),
             // The tasks come from the issues Stage 5 reads back from GitHub; a repository that
             // is not linked or whose issues were never read falls back to the cycle files.
             briefing: Arc::new(PublishingSource::new(
@@ -313,6 +348,8 @@ impl AppState {
         new.validate_voice_samples_per_person()
             .map_err(|m| IpcError::new("invalid", m))?;
         let recordings = self.recordings_root()?;
+        // Before the change, so that the folder it replaces is known.
+        self.warn_save_folders();
         let bridge = self.update_settings(|s| {
             new.check_new_locations(s)
                 .map_err(|p| IpcError::new("invalid", p.message))?;
@@ -323,6 +360,19 @@ impl AppState {
         // Outside the settings lock: the bridge may report back into the settings.
         self.browser.apply(&bridge);
         Ok(())
+    }
+
+    /// Every folder the meetings are or were saved to, besides the default one.
+    pub fn save_folders(&self) -> IpcResult<Vec<PathBuf>> {
+        let global = self.settings()?.local_save_dir;
+        self.with_store_ipc(|s| keep_save_folders(&self.knowledge, s, &global))
+    }
+
+    /// [`AppState::save_folders`] before a change of one; a failure does not stop the change.
+    pub(crate) fn warn_save_folders(&self) {
+        if self.save_folders().is_err() {
+            tracing::warn!("could not remember the save folders");
+        }
     }
 
     /// Change only the per-person voice sample limit, leaving every other setting as it is.
@@ -365,11 +415,34 @@ mod tests {
     #[test]
     fn a_replaced_recordings_folder_is_remembered() {
         let dir = tempfile::tempdir().unwrap();
-        let knowledge = knowledge::state::Knowledge::new(dir.path());
-        let (old, new) = (Path::new("old"), Path::new("new"));
-        keep_earlier_recordings(&knowledge, old, old);
+        let knowledge = Knowledge::new(dir.path());
+        let old = dir.path().join("old");
+        let documents = dir.path().join("documents");
+        std::fs::create_dir_all(old.join("m1")).unwrap();
+        std::fs::write(old.join("m1").join("journal.jsonl"), "").unwrap();
+        std::fs::create_dir_all(documents.join("letters")).unwrap();
+        let new = Path::new("new");
+        keep_earlier_recordings(&knowledge, &old, &old);
+        keep_earlier_recordings(&knowledge, &documents, new);
         assert!(!knowledge.root().exists());
-        keep_earlier_recordings(&knowledge, old, new);
+        keep_earlier_recordings(&knowledge, &old, new);
         assert_eq!(knowledge.remember_recordings(&[]).unwrap(), [old]);
+    }
+
+    #[test]
+    fn earlier_save_folders_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = Knowledge::new(dir.path());
+        let store = store::Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let mut prefs = store.get_project_prefs("NOMAD").unwrap();
+        for folder in ["first", "second"] {
+            prefs.local_save_dir = folder.into();
+            store.set_project_prefs(&prefs).unwrap();
+            keep_save_folders(&knowledge, &store, "").unwrap();
+        }
+        assert_eq!(
+            keep_save_folders(&knowledge, &store, "global").unwrap(),
+            ["first", "second", "global"].map(PathBuf::from)
+        );
     }
 }

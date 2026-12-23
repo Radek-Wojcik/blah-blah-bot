@@ -435,17 +435,9 @@ fn request_sources(app: &AppHandle, state: &AppState, cycle_id: &str) -> IpcResu
     Ok(sources)
 }
 
-/// Every folder the meetings are exported to: the default, the one of the settings and those
-/// of the projects.
+/// Every folder the meetings are or were saved to.
 fn export_folders(state: &AppState) -> IpcResult<Vec<PathBuf>> {
-    let mut folders = state.with_store(|s| s.list_local_save_dirs())?;
-    folders.push(state.settings()?.local_save_dir);
-    let mut folders: Vec<PathBuf> = folders
-        .iter()
-        .map(|f| f.trim())
-        .filter(|f| !f.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let mut folders = state.save_folders()?;
     folders.push(local_export::default_local_save_dir(state.data_dir()));
     Ok(folders)
 }
