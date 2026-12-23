@@ -7,6 +7,7 @@ for the next file. What comes back is blocks of text or a reason code, never an 
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
@@ -255,10 +256,9 @@ def _preload() -> None:
     whole scan. A library that is really missing is reported by the file that needs it.
     """
     for name in (*_LIBRARIES, "bbb_worker.kb.parse_office", "bbb_worker.kb.parse_pdf"):
-        try:
+        # A DLL that exists but is blocked raises OSError.
+        with contextlib.suppress(ImportError, OSError):
             importlib.import_module(name)
-        except ImportError:
-            pass
 
 
 def child_main(memory_limit: int, reader: str) -> None:

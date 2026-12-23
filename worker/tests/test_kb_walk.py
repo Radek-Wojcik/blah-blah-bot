@@ -32,6 +32,7 @@ def test_secrets_win_over_extensions_and_tool_folders_are_left_out(tmp_path):
     secrets = [".env", ".env.local.txt", "a.pem", "b.KEY", "c.pfx", "id_rsa.txt"]
     secrets += ["Credentials.json", "secrets.yaml", "client_secret_1234.json", "token.json"]
     secrets += ["service-account-prod.json", "aws_credentials.csv", "secret.txt"]
+    secrets += ["serviceAccountKey.json", "service_account.json", "secret.json", "tokens.json"]
     _make(tmp_path, *secrets, "readme.md", "sub/code.py", "photo.jpg", "~$draft.docx")
     _make(tmp_path, ".git/config.txt", "node_modules/a.js", ".ssh/config.txt")
     found, skipped = _walk(_source(tmp_path))

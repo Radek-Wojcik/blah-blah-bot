@@ -374,3 +374,11 @@ def test_the_parsers_are_loaded_before_the_first_file(tmp_path):
     with sandbox.Sandbox(**STUBS) as box:
         (block,) = _read(box, tmp_path / "modules.txt")
     assert block.text == "all loaded"
+
+
+def test_a_library_that_cannot_be_loaded_does_not_stop_the_other_readers(monkeypatch):
+    def blocked(name):
+        raise OSError("blocked")
+
+    monkeypatch.setattr(sandbox.importlib, "import_module", blocked)
+    sandbox._preload()
