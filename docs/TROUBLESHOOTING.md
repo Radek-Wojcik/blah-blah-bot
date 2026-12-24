@@ -111,6 +111,7 @@ A job starts a stage only when the GPU is idle enough and enough video memory is
 - "GPU is busy (N% utilization, limit 40%)": another program is using the GPU.
 - "Not enough free GPU memory (X GB free, Y GB needed)": the stages need about 3.0 GB (transcription), 3.5 GB (speaker separation) and 9.5 GB (screenshots and the local language model).
 - "Waiting for the GPU to stay idle (N of 10 s)": the GPU must stay below the limit for 10 seconds.
+- On a card too small for a stage's budget, the stage starts once all but about 1.5 GB of the card is free.
 - "No NVIDIA GPU readings are available": the NVIDIA driver is missing or does not answer. Processing without an NVIDIA GPU is not supported, so the job waits.
 
 The speed-up for the default language model is used only with at least 10,300 MiB of free video memory; with less, reports are written as before, only slower. If starting with it fails, the server is started once more without it. To turn it off, set the environment variable `BBB_LLAMA_DRAFT=off`.

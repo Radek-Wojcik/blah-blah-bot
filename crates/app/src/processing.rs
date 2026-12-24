@@ -23,7 +23,7 @@ use crate::downloads::{self, DownloadError, DownloadPhase, DownloadProgress, GEM
 use crate::ipc::{IpcError, IpcResult};
 use crate::llm::{self, LlmSettings};
 use crate::secrets;
-use crate::settings::CycleRepoSetting;
+use crate::settings::{CycleRepoSetting, Unread};
 use crate::setup;
 
 type RepoList = Arc<dyn Fn() -> Vec<CycleRepoSetting> + Send + Sync>;
@@ -187,14 +187,25 @@ impl Default for ProcessingSettings {
 }
 
 impl ProcessingSettings {
+    /// A missing file yields the defaults. One that cannot be understood is kept aside, one
+    /// that cannot be read is not saved over; in both cases the audio is kept: the default of
+    /// deleting it must not replace a choice that was lost.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match crate::settings::read_settings_file(path) {
+            Ok(found) => return found.unwrap_or_default(),
+            Err(Unread::Invalid(bytes)) => crate::settings::preserve_unreadable(path, &bytes),
+            Err(Unread::Unavailable) => {}
+        }
+        Self {
+            audio_retention: RetentionSetting {
+                mode: RetentionMode::Keep,
+            },
+            ..Self::default()
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::settings::refuse_unavailable(path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -903,6 +914,7 @@ impl Processing {
                     },
                     meeting_root: meeting_root(),
                     retention: s.audio_retention.into(),
+                    reports_wanted: !s.skip_reports,
                     voice: s.voice_settings_with_threshold(speaker_threshold()),
                 }
             }
@@ -1503,7 +1515,18 @@ impl Processing {
         }
     }
 
-    pub fn process(self: &Arc<Self>, meeting_id: &str, mut options: JobOptions) -> IpcResult<()> {
+    pub fn process(self: &Arc<Self>, meeting_id: &str, options: JobOptions) -> IpcResult<()> {
+        self.process_scheduled(meeting_id, options, None)
+    }
+
+    /// [`Processing::process`] with a start time, stored before the driver is woken so that
+    /// a job meant for later does not start at once.
+    fn process_scheduled(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        mut options: JobOptions,
+        scheduled_unix_ms: Option<i64>,
+    ) -> IpcResult<()> {
         let llm_settings = self.llm_settings()?;
         let (state, meeting_dir_rel, segment_files, needs_reprocess) = {
             let store = self.store.lock().map_err(poisoned)?;
@@ -1648,6 +1671,11 @@ impl Processing {
             // manual "Process now" can run it.
             self.supervisor
                 .retry(meeting_id)
+                .map_err(|e| IpcError::new("internal", e.to_string()))?;
+        }
+        if scheduled_unix_ms.is_some() {
+            self.supervisor
+                .set_schedule(meeting_id, scheduled_unix_ms)
                 .map_err(|e| IpcError::new("internal", e.to_string()))?;
         }
         self.had_active_jobs.store(true, Ordering::SeqCst);
@@ -1975,6 +2003,44 @@ impl Processing {
         Ok(true)
     }
 
+    /// Queue a freshly imported meeting. A backend that cannot be used (no cloud key, no
+    /// confirmation) is recorded as a failed job, as after a recording: going on without it
+    /// would skip the report and delete the imported audio.
+    pub fn enqueue_imported<F>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        mut options: JobOptions,
+        process_now: bool,
+        key_present: F,
+    ) -> IpcResult<()>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let llm_settings = self.llm_settings()?;
+        let refused = {
+            let store = self.store.lock().map_err(poisoned)?;
+            let refused =
+                match llm::choose_llm(&store, meeting_id, &llm_settings, None, &key_present) {
+                    Ok(chosen) => {
+                        options.llm = chosen;
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+            apply_project_prefs_to_job_options(&store, meeting_id, &llm_settings, &mut options)?;
+            refused
+        };
+        if let Some(err) = refused {
+            self.record_auto_process_failure(meeting_id, &options, &err.message);
+            return Ok(());
+        }
+        if process_now {
+            self.process(meeting_id, options)
+        } else {
+            self.enqueue_only(meeting_id, options)
+        }
+    }
+
     /// Enqueue a processing job without immediately kicking the background driver.
     pub fn enqueue_only(&self, meeting_id: &str, mut options: JobOptions) -> IpcResult<()> {
         let llm_settings = self.llm_settings()?;
@@ -2034,8 +2100,19 @@ impl Processing {
         self.queue_state()
     }
 
-    pub fn force_process(self: &Arc<Self>, meeting_id: &str) -> IpcResult<JobView> {
-        self.ensure_job_exists(meeting_id)?;
+    /// Force a job to the front of the queue. A meeting without a job first gets one planned
+    /// like "Process" (see [`Processing::ensure_job_exists`]).
+    pub fn force_process_with<F, R>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<JobView>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
+        self.ensure_job_exists(meeting_id, None, key_present, check_ready)?;
         self.supervisor
             .resume_job(meeting_id)
             .map_err(|e| IpcError::new("internal", e.to_string()))?;
@@ -2047,6 +2124,11 @@ impl Processing {
         self.emit_queue();
         self.wake_driver();
         self.job_view(meeting_id)
+    }
+
+    #[cfg(test)]
+    pub fn force_process(self: &Arc<Self>, meeting_id: &str) -> IpcResult<JobView> {
+        self.force_process_with(meeting_id, |_| false, |_| Ok(()))
     }
 
     /// Register a new active media import and return its cancellation flag and RAII guard.
@@ -2073,12 +2155,20 @@ impl Processing {
         }
     }
 
-    pub fn schedule_job(
+    /// Set or clear the start time of a job. A meeting without a job first gets one planned
+    /// like "Process" (see [`Processing::ensure_job_exists`]).
+    pub fn schedule_job_with<F, R>(
         self: &Arc<Self>,
         meeting_id: &str,
         scheduled_unix_ms: Option<i64>,
-    ) -> IpcResult<JobView> {
-        self.ensure_job_exists(meeting_id)?;
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<JobView>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
+        self.ensure_job_exists(meeting_id, scheduled_unix_ms, key_present, check_ready)?;
         self.supervisor
             .set_schedule(meeting_id, scheduled_unix_ms)
             .map_err(|e| IpcError::new("internal", e.to_string()))?;
@@ -2088,18 +2178,37 @@ impl Processing {
         self.job_view(meeting_id)
     }
 
-    fn ensure_job_exists(&self, meeting_id: &str) -> IpcResult<()> {
-        let has_job = {
-            let store = self.store.lock().map_err(poisoned)?;
-            store.get_job(meeting_id)?.is_some()
-        };
-        if has_job {
-            return Ok(());
-        }
+    #[cfg(test)]
+    pub fn schedule_job(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        scheduled_unix_ms: Option<i64>,
+    ) -> IpcResult<JobView> {
+        self.schedule_job_with(meeting_id, scheduled_unix_ms, |_| false, |_| Ok(()))
+    }
+
+    /// Creates the job of a meeting that has none, with everything "Process" decides: the
+    /// language-model backend, the project preferences, the readiness check and the
+    /// screenshot setting. A job without a backend would skip the report and then count the
+    /// audio as expendable.
+    fn ensure_job_exists<F, R>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        scheduled_unix_ms: Option<i64>,
+        key_present: F,
+        check_ready: R,
+    ) -> IpcResult<()>
+    where
+        F: Fn(&str) -> bool,
+        R: FnOnce(&JobOptions) -> IpcResult<()>,
+    {
         let llm_settings = self.llm_settings()?;
         let mut options = JobOptions::default();
         {
             let store = self.store.lock().map_err(poisoned)?;
+            if store.get_job(meeting_id)?.is_some() {
+                return Ok(());
+            }
             let details = store
                 .get_meeting(meeting_id)?
                 .ok_or_else(|| IpcError::new("not_found", "meeting not found"))?;
@@ -2112,13 +2221,11 @@ impl Processing {
                     "only a finished recording can be processed",
                 ));
             }
+            options.llm = llm::choose_llm(&store, meeting_id, &llm_settings, None, &key_present)?;
             apply_project_prefs_to_job_options(&store, meeting_id, &llm_settings, &mut options)?;
         }
-        let json = serde_json::to_string(&options).unwrap_or_else(|_| "{}".into());
-        self.supervisor
-            .enqueue(meeting_id, &json)
-            .map_err(|e| IpcError::new("internal", e.to_string()))?;
-        Ok(())
+        check_ready(&options)?;
+        self.process_scheduled(meeting_id, options, scheduled_unix_ms)
     }
 
     pub fn job_view(&self, meeting_id: &str) -> IpcResult<JobView> {
@@ -2222,14 +2329,24 @@ impl Processing {
             crate::draft_commands::ensure_draft_unlocked(&store, meeting_id)?;
             let mut options = JobOptions::from_json(&job.options);
             let has_started = job.stages.iter().any(|s| s.attempts > 0);
-            let requested = if has_started {
-                options.llm.as_ref().map(|l| l.kind)
+            let kind = options.llm.as_ref().map(|l| l.kind);
+            if options.llm_explicit {
+                // What the user chose for this job, also when no stage has started yet.
+                let requested = kind.map_or(LlmRequested::NoDraft, LlmRequested::Backend);
+                plan_job_llm(
+                    &store,
+                    meeting_id,
+                    llm_settings,
+                    requested,
+                    &key_present,
+                    &mut options,
+                )?;
             } else {
-                None
-            };
-            options.llm =
-                llm::choose_llm(&store, meeting_id, llm_settings, requested, &key_present)?;
-            apply_project_prefs_to_job_options(&store, meeting_id, llm_settings, &mut options)?;
+                let requested = kind.filter(|_| has_started);
+                options.llm =
+                    llm::choose_llm(&store, meeting_id, llm_settings, requested, &key_present)?;
+                apply_project_prefs_to_job_options(&store, meeting_id, llm_settings, &mut options)?;
+            }
             options.skip_vision = should_skip_vision(&settings_snap);
             options
         };
@@ -3257,14 +3374,56 @@ pub fn estimate_eta_seconds(
     Some(est_secs.ceil().max(1.0) as u64)
 }
 
+/// What the caller of "Process" asked of the language model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmRequested {
+    /// Nothing: the default of the settings or of the project.
+    Default,
+    /// This backend, whatever the project is set to.
+    Backend(LlmKind),
+    /// No draft, whatever the settings and the project say.
+    NoDraft,
+}
+
+/// Puts the backend of a job into its options and records it in the store. A request of the
+/// user stays with the job; "no draft" also forgets the recorded backend and the cloud
+/// confirmation of the meeting.
+pub fn plan_job_llm(
+    store: &Store,
+    meeting_id: &str,
+    llm_settings: &LlmSettings,
+    requested: LlmRequested,
+    key_present: &dyn Fn(&str) -> bool,
+    options: &mut JobOptions,
+) -> IpcResult<()> {
+    options.llm_explicit = requested != LlmRequested::Default;
+    options.llm = match requested {
+        LlmRequested::NoDraft => {
+            store.clear_llm_choice(meeting_id)?;
+            None
+        }
+        LlmRequested::Default => {
+            llm::choose_llm(store, meeting_id, llm_settings, None, key_present)?
+        }
+        LlmRequested::Backend(kind) => {
+            llm::choose_llm(store, meeting_id, llm_settings, Some(kind), key_present)?
+        }
+    };
+    apply_project_prefs_to_job_options(store, meeting_id, llm_settings, options)
+}
+
 /// Apply `ProjectPrefs.llm_kind_override` and `llm_model_override` to `JobOptions` when building
-/// options for a meeting of `cycle_id`.
+/// options for a meeting of `cycle_id`. Options the user chose ([`JobOptions::llm_explicit`])
+/// are left as they are.
 pub fn apply_project_prefs_to_job_options(
     store: &Store,
     meeting_id: &str,
     llm_settings: &LlmSettings,
     options: &mut JobOptions,
 ) -> IpcResult<()> {
+    if options.llm_explicit {
+        return Ok(());
+    }
     let Some(cycle_id) = store
         .get_report_settings(meeting_id)?
         .and_then(|r| r.cycle_id)
@@ -3353,11 +3512,11 @@ pub fn apply_project_prefs_to_job_options(
 
 /// Gives an existing job the backend chosen now: the job's options keep everything else, and
 /// the stages that were skipped for lack of a backend (or failed) run again. Does nothing
-/// without a chosen backend. `busy` while one of the two stages is running.
+/// without a chosen backend, unless "no draft" was chosen. `busy` while one of the two stages is running.
 fn apply_llm_to_job(store: &Store, meeting_id: &str, options: &JobOptions) -> IpcResult<()> {
-    let Some(chosen) = options.llm.clone() else {
+    if options.llm.is_none() && !options.llm_explicit {
         return Ok(());
-    };
+    }
     let Some(job) = store.get_job(meeting_id)? else {
         return Ok(());
     };
@@ -3373,7 +3532,8 @@ fn apply_llm_to_job(store: &Store, meeting_id: &str, options: &JobOptions) -> Ip
         ));
     }
     let mut current = JobOptions::from_json(&job.options);
-    current.llm = Some(chosen);
+    current.llm = options.llm.clone();
+    current.llm_explicit = options.llm_explicit;
     store.set_job_options(
         meeting_id,
         &serde_json::to_string(&current).unwrap_or_else(|_| "{}".into()),
@@ -3568,6 +3728,37 @@ mod tests {
             AudioRetention::from(s.audio_retention),
             AudioRetention::Delete
         );
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_kept_and_so_is_the_audio() {
+        let dir = test_tmp::TestDir::new("proc-settings-unreadable");
+        let path = dir.path().join("processing.json");
+        assert_eq!(
+            ProcessingSettings::load(&path).audio_retention.mode,
+            RetentionMode::Delete
+        );
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(
+            ProcessingSettings::load(&path).audio_retention.mode,
+            RetentionMode::Keep
+        );
+        let kept = dir.path().join("processing.json.unreadable");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn a_settings_file_that_could_not_be_read_keeps_the_audio_and_is_not_overwritten() {
+        let dir = test_tmp::TestDir::new("proc-settings-unavailable");
+        let path = dir.path().join("processing.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let loaded = ProcessingSettings::load(&path);
+        assert_eq!(loaded.audio_retention.mode, RetentionMode::Keep);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert!(loaded.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
     #[test]
@@ -3811,6 +4002,117 @@ mod tests {
         let json = serde_json::to_string(&new).unwrap();
         // No key material is ever part of the settings.
         assert!(!json.to_lowercase().contains("apikey"));
+    }
+
+    /// A finished meeting of a project, without a job.
+    fn unprocessed_meeting_store() -> Arc<Mutex<Store>> {
+        let s = job_store();
+        s.delete_job("m1").unwrap();
+        s.set_report_settings(
+            "m1",
+            &store::ReportSettings {
+                cycle_id: Some("NOMAD".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Arc::new(Mutex::new(s))
+    }
+
+    fn external_backend(proc: &Processing) {
+        proc.modify_settings(|s| {
+            s.llm.default_kind = LlmKind::External;
+            s.llm.external.base_url = "http://127.0.0.1:9/v1".into();
+            s.llm.external.model = "m".into();
+        })
+        .unwrap();
+    }
+
+    fn job_options(store: &Mutex<Store>) -> JobOptions {
+        let job = store.lock().unwrap().get_job("m1").unwrap().unwrap();
+        JobOptions::from_json(&job.options)
+    }
+
+    #[test]
+    fn scheduling_or_forcing_a_meeting_without_a_job_plans_the_report_like_process() {
+        for force in [false, true] {
+            let dir = test_tmp::TestDir::new("proc-plan-new-job");
+            let store = unprocessed_meeting_store();
+            let proc = Processing::new_for_test(
+                store.clone(),
+                dir.path(),
+                Arc::new(FastRunner),
+                Arc::new(AlwaysBusyGate),
+            );
+            external_backend(&proc);
+            proc.modify_settings(|s| s.describe_screenshots = false)
+                .unwrap();
+            if force {
+                proc.force_process("m1").unwrap();
+            } else {
+                let at = queue::now_ms() + 3_600_000;
+                let view = proc.schedule_job("m1", Some(at)).unwrap();
+                assert_eq!(view.scheduled_unix_ms, Some(at));
+                assert!(view.stages.iter().all(|s| s.attempts == 0));
+            }
+            let options = job_options(&store);
+            assert_eq!(options.llm.map(|l| l.kind), Some(LlmKind::External));
+            assert!(options.skip_vision);
+        }
+    }
+
+    #[test]
+    fn a_refused_plan_creates_no_job_for_force_or_schedule() {
+        let dir = test_tmp::TestDir::new("proc-plan-refused");
+        let store = unprocessed_meeting_store();
+        let proc = Processing::new_for_test(
+            store.clone(),
+            dir.path(),
+            Arc::new(FastRunner),
+            Arc::new(AlwaysBusyGate),
+        );
+        external_backend(&proc);
+        let not_ready = |_: &JobOptions| Err(IpcError::new("setup_llm", "not ready"));
+        let err = proc
+            .force_process_with("m1", |_| false, not_ready)
+            .unwrap_err();
+        assert_eq!(err.code, "setup_llm");
+        let err = proc
+            .schedule_job_with("m1", None, |_| false, not_ready)
+            .unwrap_err();
+        assert_eq!(err.code, "setup_llm");
+        assert!(store.lock().unwrap().get_job("m1").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_import_whose_backend_cannot_be_used_fails_instead_of_skipping_the_report() {
+        for process_now in [false, true] {
+            let dir = test_tmp::TestDir::new("proc-import-refused");
+            let store = unprocessed_meeting_store();
+            let proc = Processing::new_for_test(
+                store.clone(),
+                dir.path(),
+                Arc::new(FastRunner),
+                Arc::new(AlwaysBusyGate),
+            );
+            // Saving refuses such a value; a settings file edited by hand can hold it.
+            {
+                let mut s = proc.settings.lock().unwrap();
+                s.llm.default_kind = LlmKind::External;
+                s.llm.external.base_url = "not an address".into();
+                s.llm.external.model = "m".into();
+            }
+            proc.enqueue_imported("m1", JobOptions::default(), process_now, |_| false)
+                .unwrap();
+            let view = proc.job_view("m1").unwrap();
+            assert_eq!(view.state, JobState::Failed);
+            assert!(view.stages[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("external"));
+            assert!(view.stages.iter().all(|s| s.note.is_none()));
+        }
     }
 
     struct FastRunner;
@@ -4067,6 +4369,7 @@ mod tests {
                 worker: cfg.clone(),
                 meeting_root: root.clone(),
                 retention: AudioRetention::Keep,
+                reports_wanted: true,
                 voice: Default::default(),
             },
             |_, _, _, _| {},
@@ -4111,6 +4414,97 @@ mod tests {
             "the worker was not interrupted: {:?}",
             cancelled_at.elapsed()
         );
+    }
+
+    /// A meeting of a project set to `kind`, with every backend configured.
+    fn meeting_of_a_project_set_to(kind: &str) -> (Arc<Mutex<Store>>, LlmSettings) {
+        let store = unprocessed_meeting_store();
+        store
+            .lock()
+            .unwrap()
+            .set_project_prefs(&store::ProjectPrefs {
+                cycle_id: "NOMAD".into(),
+                llm_kind_override: Some(kind.into()),
+                llm_model_override: Some("project-model".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut settings = LlmSettings::default();
+        settings.managed.model_path = "gemma.gguf".into();
+        settings.external.base_url = "http://192.0.2.1:9/v1".into();
+        settings.external.model = "m".into();
+        settings.cloud.base_url = "https://api.example.com/v1".into();
+        settings.cloud.model = "gpt-test".into();
+        (store, settings)
+    }
+
+    fn processing_with(
+        store: Arc<Mutex<Store>>,
+        root: &Path,
+        llm: &LlmSettings,
+    ) -> Arc<Processing> {
+        let proc =
+            Processing::new_for_test(store, root, Arc::new(FastRunner), Arc::new(AlwaysBusyGate));
+        proc.settings.lock().unwrap().llm = llm.clone();
+        proc
+    }
+
+    #[test]
+    fn an_explicit_local_model_never_goes_to_the_external_server_of_a_project() {
+        let dir = test_tmp::TestDir::new("proc-explicit-managed");
+        let (store, settings) = meeting_of_a_project_set_to("external");
+        let proc = processing_with(store.clone(), dir.path(), &settings);
+        let mut job = JobOptions::default();
+        plan_job_llm(
+            &store.lock().unwrap(),
+            "m1",
+            &settings,
+            LlmRequested::Backend(LlmKind::Managed),
+            &|_| false,
+            &mut job,
+        )
+        .unwrap();
+        proc.process("m1", job).unwrap();
+        let chosen = |store: &Mutex<Store>| {
+            let llm = job_options(store).llm.unwrap();
+            assert_eq!(llm.kind, LlmKind::Managed);
+            assert_eq!(llm.model_path.as_deref(), Some("gemma.gguf"));
+            assert_eq!(llm.base_url, None);
+        };
+        chosen(&store);
+        // A retry of a job that never started keeps the choice.
+        proc.retry_with("m1", |_| false, |_| Ok(())).unwrap();
+        chosen(&store);
+    }
+
+    #[test]
+    fn no_draft_on_a_confirmed_cloud_project_sends_nothing_anywhere() {
+        for job_exists in [false, true] {
+            let dir = test_tmp::TestDir::new("proc-no-draft");
+            let (store, settings) = meeting_of_a_project_set_to("cloud");
+            let proc = processing_with(store.clone(), dir.path(), &settings);
+            llm::confirm_cloud(&store.lock().unwrap(), &settings, "m1", 7).unwrap();
+            if job_exists {
+                proc.enqueue_only("m1", JobOptions::default()).unwrap();
+                assert!(job_options(&store).llm.is_some());
+            }
+            let mut job = JobOptions::default();
+            plan_job_llm(
+                &store.lock().unwrap(),
+                "m1",
+                &settings,
+                LlmRequested::NoDraft,
+                &|_| true,
+                &mut job,
+            )
+            .unwrap();
+            assert_eq!(job.llm, None);
+            proc.process("m1", job).unwrap();
+            assert_eq!(job_options(&store).llm, None, "existing: {job_exists}");
+            proc.retry_with("m1", |_| true, |_| Ok(())).unwrap();
+            assert_eq!(job_options(&store).llm, None, "retry: {job_exists}");
+            assert_eq!(store.lock().unwrap().get_llm_choice("m1").unwrap(), None);
+        }
     }
 
     #[test]

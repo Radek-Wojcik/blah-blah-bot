@@ -298,6 +298,7 @@ fn lab(script: Script, speaker_count: u32) -> Lab {
             },
             meeting_root: runner_root.clone(),
             retention: AudioRetention::Delete,
+            reports_wanted: true,
             voice: VoiceSettings::default(),
         },
         |_, _, _, _| {},

@@ -17,6 +17,7 @@ import type {
 import { BrowserExtension } from "../BrowserExtension";
 import { DetectionSettingsView } from "../DetectionSettings";
 import type { EditableTabProps } from "../Settings";
+import { SaveFolderNotice } from "../SaveFolderNotice";
 
 const PULL_TEXT: Record<PullResult["outcome"], string> = {
   updated: "Updated from the remote.",
@@ -245,6 +246,7 @@ export function PreferencesTab({ onDirtyChange, registerHandle }: EditableTabPro
                   </span>
                   <small>Works independently of GitHub or Discord.</small>
                 </label>
+                <SaveFolderNotice folder={saved?.localSaveDir ?? ""} />
               </fieldset>
 
               {bridge && (

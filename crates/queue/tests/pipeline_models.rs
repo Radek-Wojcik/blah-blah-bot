@@ -178,6 +178,7 @@ fn supervisor(
             },
             meeting_root: root.clone(),
             retention,
+            reports_wanted: true,
             voice: Default::default(),
         },
         |_, _, _, _| {},

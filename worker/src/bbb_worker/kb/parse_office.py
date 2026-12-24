@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import posixpath
 import re
 import zipfile
@@ -16,6 +17,8 @@ from .parse_text import Blocks, ReadError
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 MAX_ENTRIES = 10_000
 MAX_UNPACKED_BYTES = 300 * 1024 * 1024
+# Content types and relationships are loaded whole; real ones are a few kilobytes.
+MAX_DESCRIPTION_BYTES = 16 * 1024 * 1024
 # Above this unpacked size, a package that shrank more than `MAX_RATIO` times is a bomb.
 _RATIO_FROM_BYTES = 20 * 1024 * 1024
 MAX_RATIO = 100
@@ -49,15 +52,40 @@ def check_package(path: Path) -> None:
             or (unpacked > _RATIO_FROM_BYTES and unpacked > packed * MAX_RATIO)
         ):
             raise ReadError("too_large")
+        for entry in entries:
+            _check_size(package, entry)
         # A part is XML because of its content type or a relationship, not its name.
         # First the parts that say what the others are, then everything that may be parsed.
         described = [e for e in entries if _describes(e.filename)]
+        if sum(e.file_size for e in described) > MAX_DESCRIPTION_BYTES:
+            raise ReadError("too_large")
         for entry in described:
             _check_xml(package, entry)
         media = _media_entries(package, entries)
         for entry in entries:
             if entry not in described and entry.filename not in media:
                 _check_xml(package, entry)
+
+
+def _check_size(package: zipfile.ZipFile, entry: zipfile.ZipInfo) -> None:
+    """Refuse an entry that unpacks to more than it declares: the sizes above are only claims.
+
+    The parsers unpack a whole entry at once before they cut it to the declared size.
+    """
+    # The only methods Office writes, and the only ones that unpack in bounded pieces.
+    if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ReadError("corrupt")
+    probe = copy.copy(entry)
+    probe.file_size += 1
+    size = 0
+    try:
+        with package.open(probe) as stream:
+            while chunk := stream.read(1 << 20):
+                size += len(chunk)
+                if size > entry.file_size:
+                    raise ReadError("too_large")
+    except zipfile.BadZipFile:
+        raise ReadError("corrupt") from None
 
 
 def _describes(name: str) -> bool:

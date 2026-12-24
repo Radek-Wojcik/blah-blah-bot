@@ -1,9 +1,13 @@
 """Reading each kind of file, and surviving the bad ones."""
 
+import io
 import os
+import queue
 import shutil
+import struct
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -441,3 +445,57 @@ def test_xml_that_hides_its_encoding_is_refused(tmp_path, part):
     with pytest.raises(ReadError) as refused:
         parse_office.check_package(path)
     assert refused.value.reason == "corrupt"
+
+
+def _understate(path, name, declared):
+    """Make the headers of `name` claim `declared` bytes, with the checksum of those."""
+    with zipfile.ZipFile(path) as package:
+        info = package.getinfo(name)
+        data = package.read(name)
+    raw = bytearray(path.read_bytes())
+    checksum = zlib.crc32(data[:declared])
+    # The local header, then the entry of the central directory.
+    struct.pack_into("<I", raw, info.header_offset + 14, checksum)
+    struct.pack_into("<I", raw, info.header_offset + 22, declared)
+    entry = raw.find(b"PK\x01\x02")
+    while raw[entry + 46 : entry + 46 + len(name)] != name.encode():
+        entry = raw.find(b"PK\x01\x02", entry + 4)
+    struct.pack_into("<I", raw, entry + 16, checksum)
+    struct.pack_into("<I", raw, entry + 24, declared)
+    path.write_bytes(bytes(raw))
+
+
+def test_a_package_that_understates_a_size_is_refused(tmp_path):
+    path = tmp_path / "bomb.docx"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+        package.writestr("word/document.xml", "<a>" + " " * 100_000 + "</a>")
+    _understate(path, "word/document.xml", 10)
+    with pytest.raises(ReadError):
+        parse_office.check_package(path)
+
+
+def test_a_package_of_another_compression_is_refused(tmp_path):
+    path = tmp_path / "odd.docx"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_BZIP2) as package:
+        package.writestr("word/document.xml", "<a/>")
+    with pytest.raises(ReadError) as error:
+        parse_office.check_package(path)
+    assert error.value.reason == "corrupt"
+
+
+def test_a_reply_cut_off_by_a_dying_reader_is_a_broken_file(tmp_path, monkeypatch):
+    box = sandbox.Sandbox()
+    lines = queue.Queue()
+    lines.put(b'{"blocks": [["half of a li')
+
+    class Process:
+        stdin = io.BytesIO()
+
+    def start():
+        box._process, box._lines = Process(), lines
+
+    monkeypatch.setattr(box, "_start", start)
+    monkeypatch.setattr(box, "close", lambda: None)
+    with pytest.raises(ReadError) as error:
+        box.read(tmp_path, tmp_path / "a.txt")
+    assert error.value.reason == "corrupt"

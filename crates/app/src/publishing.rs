@@ -1059,6 +1059,19 @@ impl Publishing {
         }))
     }
 
+    fn snapshot_draft(&self, snapshot_dir: &str) -> Option<Draft> {
+        let file = self.env.snapshot_root().join(snapshot_dir);
+        let text = std::fs::read_to_string(file.join("meeting.json")).ok()?;
+        Draft::from_json_str(&text).ok()
+    }
+
+    /// The draft as the meeting was approved or published last.
+    fn approved_draft(&self, meeting_id: &str) -> IpcResult<Option<Draft>> {
+        Ok(self
+            .with_store(|s| s.get_publication(meeting_id))?
+            .and_then(|p| self.snapshot_draft(&p.snapshot_dir)))
+    }
+
     /// Approves a meeting of a project that publishes nowhere: freezes the report, the
     /// transcript and `meeting.json` as publishing would, sends nothing, and copies them to
     /// the local folder of the project when one is chosen (never over an existing file).
@@ -1079,6 +1092,8 @@ impl Publishing {
         self.ensure_draft_ready(meeting_id, &loaded)?;
         let material = self.material(&loaded)?;
         let targets: &[PublishTarget] = &[];
+        // What the approval before this one marked as finished; read before the new one.
+        let earlier = self.approved_draft(meeting_id)?;
         let snapshot = {
             let store = lock(&self.store);
             if store
@@ -1110,7 +1125,26 @@ impl Publishing {
         // Approving confirms the finished tasks and topics, as pressing Publish does. There
         // is nothing to queue them for, so every approved change counts.
         let now = self.env.now_ms();
-        if let Err(e) = self.with_store(|s| record_completions(s, &loaded.draft, now, |_| true)) {
+        if let Err(e) = self.with_store(|s| {
+            if let Some(earlier) = &earlier {
+                // What another approved meeting of that day finished too stays done.
+                let mut others = Vec::new();
+                for meeting in s.list_meetings_by_cycle(&earlier.cycle)? {
+                    if meeting.id == meeting_id {
+                        continue;
+                    }
+                    if let Some(publication) = s.get_publication(&meeting.id)? {
+                        match self.snapshot_draft(&publication.snapshot_dir) {
+                            Some(draft) => others.push(draft),
+                            // It is not known what that one finished.
+                            None => return record_completions(s, &loaded.draft, now, |_| true),
+                        }
+                    }
+                }
+                withdraw_completions(s, earlier, &loaded.draft, &others)?;
+            }
+            record_completions(s, &loaded.draft, now, |_| true)
+        }) {
             tracing::warn!(error = %e.message, "could not record the completed tasks");
         }
         self.learn_project_style(&loaded);
@@ -1997,6 +2031,40 @@ fn record_completions(
     }) {
         if !done.iter().any(|c| c.task_key == p.target) {
             store.set_task_done(&draft.cycle, &p.target, true, Some(&draft.date), now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Opens again what the earlier approval of this meeting finished and `draft` no longer does.
+/// A task the user ticked, one finished by a meeting of another day, or one that another
+/// approved meeting of the same day (`others`) finishes too, stays.
+fn withdraw_completions(
+    store: &Store,
+    earlier: &Draft,
+    draft: &Draft,
+    others: &[Draft],
+) -> store::Result<()> {
+    let finishes = |d: &Draft, target: &str| {
+        d.status_proposals.iter().any(|p| {
+            p.target == target
+                && p.decision == Decision::Approved
+                && p.status == ProposedStatus::Done
+        })
+    };
+    if earlier.cycle != draft.cycle {
+        return Ok(());
+    }
+    let done = store.list_task_completions(&draft.cycle)?;
+    for row in done
+        .iter()
+        .filter(|c| c.closed_by_meeting.as_deref() == Some(&earlier.date))
+    {
+        let elsewhere = others
+            .iter()
+            .any(|o| o.date == earlier.date && finishes(o, &row.task_key));
+        if finishes(earlier, &row.task_key) && !finishes(draft, &row.task_key) && !elsewhere {
+            store.delete_task_completion(&draft.cycle, &row.task_key)?;
         }
     }
     Ok(())

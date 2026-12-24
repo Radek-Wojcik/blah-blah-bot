@@ -131,8 +131,10 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
   };
   const kind = pick ?? llm?.defaultKind ?? "managed";
   const now = () => {
-    if (kind === "cloud") setCloud(true);
-    else run(llm ? processOptions(llm, kind) : undefined);
+    const options = llm ? processOptions(llm, kind) : undefined;
+    // "No draft" sends nothing, so there is nothing to confirm.
+    if (kind === "cloud" && !options?.noDraft) setCloud(true);
+    else run(options);
   };
 
   if (cloud) {
@@ -143,7 +145,7 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
         meetingId={pending}
         onCancel={() => setCloud(false)}
         onConfirmed={() => run({ llm: { kind: "cloud" } })}
-        onProcessLocally={() => run()}
+        onProcessLocally={() => run(llm ? processOptions(llm, llm.defaultKind) : undefined)}
       />
     );
   }

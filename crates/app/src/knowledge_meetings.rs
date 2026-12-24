@@ -26,8 +26,9 @@ use knowledge::state::Knowledge;
 use queue::transcript::{TranscriptError, TranscriptFiles};
 use queue::worker::{self, KbOp};
 use serde_json::{json, Value};
-use store::{OpState, Store};
+use store::{OpState, ParticipantInfo, Store};
 
+use crate::draft_commands;
 use crate::ipc::{IpcError, IpcResult};
 use crate::state::AppState;
 
@@ -47,13 +48,14 @@ pub(crate) fn prepare(
     cycle_id: &str,
     cancel: &AtomicBool,
     blocked: impl Fn() -> Option<Block> + Send,
+    indexing: impl FnOnce(&Export),
 ) -> IpcResult<Vec<String>> {
     let cfg = state.processing().worker_config();
     let knowledge = state.knowledge();
     refresh(
         knowledge,
         cycle_id,
-        || export(state, cycle_id),
+        || export(state, cycle_id).inspect(indexing),
         cancel,
         blocked,
         |request, cancel| {
@@ -151,6 +153,9 @@ struct Row {
     transcript_snapshot: PathBuf,
     voices: Vec<store::VoiceRow>,
     participants: Vec<store::ParticipantInfo>,
+    cycle_id: String,
+    /// The people of the project, also those shared with it, with their ids in it.
+    members: Vec<store::ParticipantInfo>,
     /// Ids of the items that are done.
     done: HashSet<String>,
 }
@@ -200,12 +205,28 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
             snapshot: root.join(snapshot),
             transcript_snapshot,
             voices: store.list_meeting_voices(&meeting.id)?,
-            participants: store.list_participants()?,
+            participants: participants_of(store, cycle_id)?,
+            cycle_id: cycle_id.to_string(),
+            members: store.list_participants_for(Some(cycle_id))?,
             done,
             meeting,
         });
     }
     Ok(rows)
+}
+
+/// Every participant, with the slugs of `cycle_id` only: projects may use the same slug for
+/// different people, and a shared person has a slug in each of them.
+fn participants_of(store: &Store, cycle_id: &str) -> store::Result<Vec<ParticipantInfo>> {
+    let here = store.list_participants_for(Some(cycle_id))?;
+    let mut people = store.list_participants()?;
+    for person in &mut people {
+        person.cycle_participant_id = here
+            .iter()
+            .find(|p| p.id == person.id)
+            .and_then(|p| p.cycle_participant_id.clone());
+    }
+    Ok(people)
 }
 
 impl Row {
@@ -262,21 +283,32 @@ impl Row {
             .ok()?
             .map(|file| file.corrections)
             .unwrap_or_default();
-        // Items name a participant of the project, or a voice profile.
+        // Items name a participant of the project, or a voice profile. Other projects use the
+        // same ids for other people, whose names stay out.
         let name = |id: &str| {
-            let found = self
-                .participants
+            let cycle = self.cycle_id.as_str();
+            let own = self
+                .members
                 .iter()
-                .find(|p| p.cycle_participant_id.as_deref() == Some(id))
-                .or_else(|| self.participants.iter().find(|p| p.id == id));
-            found.map_or(id, |p| p.name.as_str()).to_string()
+                .find(|p| p.cycle_participant_id.as_deref() == Some(id));
+            if let Some(p) = own {
+                return Some(p.name.clone());
+            }
+            match self.participants.iter().find(|p| p.id == id) {
+                Some(p) if draft_commands::of_another_project(p, cycle) => None,
+                Some(p) => Some(p.name.clone()),
+                None => Some(id.to_string()),
+            }
         };
         let items = draft
             .items
             .iter()
             .map(|item| {
-                let mut assignees: Vec<String> =
-                    item.effective_assignees().into_iter().map(name).collect();
+                let mut assignees: Vec<String> = item
+                    .effective_assignees()
+                    .into_iter()
+                    .filter_map(name)
+                    .collect();
                 if item.assign_everyone {
                     assignees = vec!["everyone".to_string()];
                 } else if assignees.is_empty() {
@@ -408,6 +440,40 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
             .unwrap();
+    }
+
+    #[test]
+    fn a_task_names_the_person_of_its_project_when_two_projects_share_a_slug() {
+        let dir = test_tmp::TestDir::new("app-knowledge-slug");
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        // The other project comes first in the list.
+        for (cycle, name) in [("ALPHA", "Alex Adams"), ("NOMAD", "Alex Jones")] {
+            store
+                .create_participant_in(Some(cycle), &format!("{cycle}:alex"), name, 1)
+                .unwrap();
+        }
+        add_meeting(&store, &root, "approved", true);
+
+        let export = collect(&store, &root);
+        assert_eq!(export.meetings[0].items[0].assignees, ["Alex Jones"]);
+    }
+
+    #[test]
+    fn a_task_names_a_person_shared_with_the_project_by_its_slug_there() {
+        let dir = test_tmp::TestDir::new("app-knowledge-shared");
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        store
+            .create_participant_in(Some("ALPHA"), "ALPHA:al", "Alex Jones", 1)
+            .unwrap();
+        store
+            .add_participant_to_project("ALPHA:al", "NOMAD", Some("alex"), 2)
+            .unwrap();
+        add_meeting(&store, &root, "approved", true);
+
+        let export = collect(&store, &root);
+        assert_eq!(export.meetings[0].items[0].assignees, ["Alex Jones"]);
     }
 
     fn collect(store: &Store, root: &Path) -> Export {
@@ -690,5 +756,48 @@ mod tests {
         .unwrap();
         assert!(ids.is_empty());
         assert!(!knowledge.root().exists());
+    }
+
+    #[test]
+    fn an_assignee_never_takes_the_name_of_another_projects_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        store
+            .sync_cycle_participants("AAA", &[("alex", "Alex Elsewhere")])
+            .unwrap();
+        store
+            .sync_cycle_participants("NOMAD", &[("alex", "Alex Here")])
+            .unwrap();
+        let work = add_meeting(&store, &root, "m1", true);
+        let file = work.join("publish/1/meeting.json");
+        let mut draft = Draft::from_json_str(DRAFT).unwrap();
+        draft.items[0].assignee = Some("alex".into());
+        draft.items[0].assignees = Vec::new();
+        draft.items[0].assign_everyone = false;
+        fs::write(&file, draft.to_value().to_string()).unwrap();
+        written_at(&file, 2000);
+
+        assert_eq!(
+            collect(&store, &root).meetings[0].items[0].assignees,
+            ["Alex Here"]
+        );
+
+        // Somebody of another project who is shared with this one under an id of its own.
+        store
+            .sync_cycle_participants("AAA", &[("alex", "Alex Elsewhere"), ("sam", "Sam Shared")])
+            .unwrap();
+        let sam = store.participants_for_cycle("AAA").unwrap();
+        let sam = sam.iter().find(|p| p.name == "Sam Shared").unwrap();
+        store
+            .add_participant_to_project(&sam.id, "NOMAD", Some("sammy"), 1)
+            .unwrap();
+        draft.items[0].assignee = Some("sammy".into());
+        fs::write(&file, draft.to_value().to_string()).unwrap();
+        written_at(&file, 2000);
+        assert_eq!(
+            collect(&store, &root).meetings[0].items[0].assignees,
+            ["Sam Shared"]
+        );
     }
 }

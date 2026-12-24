@@ -182,6 +182,14 @@ Limits of these controls, accepted for 1.1:
 - A removed or excluded source is no longer quoted and the summary is removed, but its text stays in the index until the next scan.
 - Resistance to instructions hidden in files was tested with a stand-in model, not measured with the real one.
 
+Controls added after that review (#128), covered by tests and not reviewed separately:
+
+- Exports and copies of approvals go only to local disks, never into application, Windows or recordings folders; links are not written through, and the export of another meeting is not overwritten.
+- Screenshots taken during excluded passages are left out of local exports.
+- The cloud confirmation names the project memory, corrections and hand edits that are sent. An explicit choice of a local model or no draft is not replaced by a project's cloud setting.
+- The reader of Office files refuses a package that unpacks to more than it declares, and a source that a link has replaced since it was added is not read.
+- Other projects' participant names stay out of a knowledge base, and recordings folders are left out of what questions quote.
+
 The search model is pinned like the other models: `ibm-granite/granite-embedding-311m-multilingual-r2`, commit `44399559930365213510b1ee2eb15ded83374f0e`, an explicit file list, downloaded only from the Knowledge screen.
 
 The GitHub OAuth client id is not part of the repository; it is supplied to a build or at run time through `BBB_GITHUB_CLIENT_ID`.

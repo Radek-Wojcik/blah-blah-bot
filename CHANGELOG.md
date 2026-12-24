@@ -29,6 +29,11 @@ A project can now have a knowledge base built from the owner's folders and files
 ### Changed
 
 - The processing environment is updated once, to add the libraries that read PDF and Office files. Without a network connection the previous environment stays in use and meetings are still processed; each processing step first tries the update again, which can add about half a minute to the step, until the update succeeds. The knowledge base needs the updated environment.
+- **Save folders are checked.** Network and mapped drives, links and folders inside application, Windows or recordings folders no longer take exports or **Download note (.md)**; the settings say why a configured folder is refused.
+- **Each meeting has its own export folder.** A second meeting of the same day goes to `<date>-2`, then `-3`. An export made by 1.0.0 is reused only when it is certainly the same meeting's.
+- **Upgrading from 1.0.0** installs over the old version without running its uninstaller, so data, the autostart entry and shortcuts stay.
+- The cloud confirmation also names the private project memory and the corrections and hand edits of earlier reports, which are sent with a meeting.
+- On a graphics card too small for a stage's video memory budget, the stage starts when the card is mostly free instead of waiting for good.
 - **Browse all items** sits at the far right of its toolbar.
 - Draft model files (`mtp-*.gguf`) are never offered or accepted as a language model.
 - The report header (`{participants}`) lists the people detected in the meeting instead of the project's participants: named or numbered voices with speech that was not excluded, and the owner profile for the microphone. It falls back to the project's participants when nobody is detected.
@@ -36,6 +41,17 @@ A project can now have a knowledge base built from the owner's folders and files
 
 ### Fixed
 
+- Choosing a language model for a meeting, or **no draft**, is no longer replaced by the model settings of its project, also on retry. **No draft** sends nothing to a remote backend.
+- In an answer from project files, the names Jan and Mar are checked against the source like other names.
+- The audio of a meeting is kept when a report was wanted but no language model is configured.
+- **Force process** or **Schedule** on a meeting that was not queued yet no longer skips the report and deletes the audio.
+- A meeting that is being recorded, processed or published cannot be deleted, and a project that would stay listed without its data is not deleted.
+- Exports no longer overwrite another meeting of the same day, and screenshots of excluded passages are left out of them.
+- A project set to the cloud keeps the cloud confirmation of its meetings.
+- A cancelled or offline environment update that changed nothing keeps the processing environment usable.
+- A settings file that cannot be understood is kept as a `.unreadable` copy instead of being replaced by defaults, and the audio is then kept.
+- Assignees are named from the meeting's own project.
+- The GPU is read again after the NVIDIA driver was unavailable.
 - **Download note (.md)** uses the project's report template, the meeting title and the current speaker names.
 - Renaming or deleting a participant, changing which voice profile is the owner and excluding a transcript passage, saving a project's participants and deleting voice data update the local Markdown export and open reports. Such an update never writes over the export of a newer meeting of the same day.
 - A report that lists the project's participants no longer picks up a person of another project.

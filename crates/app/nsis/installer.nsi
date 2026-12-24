@@ -185,6 +185,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 Var ReinstallPageCheck
+; 1 when an older NSIS installation is upgraded: the new files go over the old ones
+Var UpgradeInPlace
 Page custom PageReinstall PageLeaveReinstall
 
 ; Find a previous WiX installation and set $R6 to its uninstall registry key, or to "" if none.
@@ -242,6 +244,15 @@ Function PageReinstall
 
   nsis_tauri_utils::SemverCompare "${VERSION}" $R0
   Pop $R0
+
+  ; An upgrade never runs the old uninstaller: without `/UPDATE` it offers to delete the
+  ; app data and removes the autostart entry and the shortcuts, and an installed
+  ; uninstaller cannot be changed anymore. No page and no choice, install over it.
+  ${If} $R0 = 1
+  ${AndIf} $WixMode = 0
+    StrCpy $UpgradeInPlace 1
+    Abort
+  ${EndIf}
 
   ; Read the install choice header through $R5 so a custom language file that only
   ; defines the misspelled `choowHowToInstall` still shows its own text
@@ -411,7 +422,7 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectoryPage
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE VerifyWritableInstDir
 !insertmacro MUI_PAGE_DIRECTORY
 
@@ -964,6 +975,25 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
+FunctionEnd
+
+; An upgrade in place keeps the folder of the old installation: another one would leave a
+; second copy behind. The page is still shown when that folder cannot be written to.
+Function SkipDirectoryPage
+  Call SkipIfPassive
+  ${If} $UpgradeInPlace = 1
+    ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+    ${If} $4 != ""
+    ${AndIf} $4 == $INSTDIR
+      ClearErrors
+      FileOpen $1 "$INSTDIR\.bbb-write-test.tmp" w
+      ${IfNot} ${Errors}
+        FileClose $1
+        Delete "$INSTDIR\.bbb-write-test.tmp"
+        Abort
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 Function un.SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}

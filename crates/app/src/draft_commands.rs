@@ -692,7 +692,7 @@ fn header_people(
 }
 
 /// The profile is tied to a project, and not to `cycle`.
-fn of_another_project(person: &ParticipantInfo, cycle: &str) -> bool {
+pub(crate) fn of_another_project(person: &ParticipantInfo, cycle: &str) -> bool {
     let here =
         person.cycle_id.as_deref() == Some(cycle) || person.projects.iter().any(|p| p == cycle);
     !here && (person.cycle_id.is_some() || !person.projects.is_empty())

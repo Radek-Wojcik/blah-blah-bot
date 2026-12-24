@@ -3061,9 +3061,10 @@ pub fn run_uv_sync_with_dirs(
         on_progress,
         &mut only_downloads,
     );
-    // An offline update that changed nothing must not block processing. Never after a cancel, a
-    // timeout or a file in use: a package whose files were partly removed cannot be used.
-    if outcome.is_err()
+    // An offline or cancelled update that changed nothing must not block processing. Never after
+    // a timeout or a file in use; a package whose files were partly removed or added counts as
+    // a change.
+    if matches!(outcome, Err(_) | Ok(UvSyncOutcome::Cancelled))
         && only_downloads
         && environment::keep_unchanged_environment(env_dir, before.as_ref())
     {
@@ -6079,12 +6080,14 @@ mod tests {
             RemovesFiles,
             InUseThenOffline,
             Cancelled,
+            CancelledAfterRemoval,
         }
         for case in [
             Sync::Offline,
             Sync::RemovesFiles,
             Sync::InUseThenOffline,
             Sync::Cancelled,
+            Sync::CancelledAfterRemoval,
         ] {
             let d = scratch("failed-update");
             let env = d.path().join("env");
@@ -6118,6 +6121,10 @@ mod tests {
                     Sync::Cancelled => {
                         "echo x>\"%~dp0started\"\r\nping -n 60 127.0.0.1 >nul".to_string()
                     }
+                    Sync::CancelledAfterRemoval => "del \
+                        \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\old\\m.py\"\r\n\
+                        echo x>\"%~dp0started\"\r\nping -n 60 127.0.0.1 >nul"
+                        .to_string(),
                 };
                 let path = d.path().join("uv.cmd");
                 let script = format!(
@@ -6143,6 +6150,10 @@ mod tests {
                          exit 2; fi\n{offline}"
                     ),
                     Sync::Cancelled => format!(": > '{mark}'; exec sleep 60"),
+                    Sync::CancelledAfterRemoval => format!(
+                        "rm \"$UV_PROJECT_ENVIRONMENT/Lib/site-packages/old/m.py\"; \
+                         : > '{mark}'; exec sleep 60"
+                    ),
                 };
                 let path = d.path().join("uv.sh");
                 let script = format!(
@@ -6154,7 +6165,7 @@ mod tests {
             };
             let cancel = Arc::new(AtomicBool::new(false));
             let result = std::thread::scope(|scope| {
-                if case == Sync::Cancelled {
+                if matches!(case, Sync::Cancelled | Sync::CancelledAfterRemoval) {
                     scope.spawn(|| {
                         for _ in 0..600 {
                             if started.exists() {
@@ -6178,11 +6189,14 @@ mod tests {
                 )
             });
             match case {
-                Sync::Cancelled => assert_eq!(result, Ok(UvSyncOutcome::Cancelled)),
+                Sync::Cancelled | Sync::CancelledAfterRemoval => {
+                    assert_eq!(result, Ok(UvSyncOutcome::Cancelled))
+                }
                 // The update itself is still reported as failed.
                 _ => assert!(result.is_err(), "{case:?}"),
             }
-            assert_eq!(env_ready(&env), case == Sync::Offline, "{case:?}");
+            let kept = matches!(case, Sync::Offline | Sync::Cancelled);
+            assert_eq!(env_ready(&env), kept, "{case:?}");
         }
     }
 

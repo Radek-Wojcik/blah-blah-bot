@@ -311,6 +311,7 @@ fn lab_inner(
             },
             meeting_root: meeting_root.clone(),
             retention,
+            reports_wanted: true,
             voice: VoiceSettings::default(),
         },
         |_, _, _, _| {},
@@ -549,6 +550,23 @@ fn a_job_without_a_backend_finishes_as_before() {
     assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
     assert!(lab.calls().is_empty());
     assert!(lab.stage(Stage::Reduce).note.is_some());
+}
+
+#[test]
+fn a_project_meeting_that_got_no_report_keeps_its_audio() {
+    // Deleting is the policy, but the job (as 1.0.0 could store it) has no backend.
+    for (cycle, kept) in [(Some("TEAM"), true), (None, false)] {
+        let lab = lab_inner(
+            &JobOptions::default(),
+            cycle,
+            Arc::new(Allow),
+            None,
+            None,
+            AudioRetention::Delete,
+        );
+        assert_eq!(lab.sup.drive("m1").unwrap(), StepOutcome::Finished);
+        assert_eq!(files_left(&lab).0, kept, "{cycle:?}");
+    }
 }
 
 #[test]

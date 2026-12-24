@@ -126,12 +126,51 @@ pub async fn get_meeting(app: AppHandle, id: String) -> IpcResult<MeetingDetails
     .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
+/// Deletes a meeting that nothing is working on. The checks and the deletion happen under one
+/// store lock, so neither the queue nor the outbox can pick the meeting up in between.
+fn delete_meeting_in_store(
+    store: &store::Store,
+    root: &std::path::Path,
+    id: &str,
+    recording_id: Option<&str>,
+) -> IpcResult<()> {
+    let recording = recording_id == Some(id)
+        || store
+            .get_meeting(id)?
+            .is_some_and(|d| d.meeting.state == store::MeetingState::Recording);
+    if recording {
+        return Err(IpcError::new("busy", "Stop the recording first"));
+    }
+    if store
+        .get_job(id)?
+        .is_some_and(|job| matches!(queue::next_step(&job), queue::Next::Run { .. }))
+    {
+        return Err(IpcError::new(
+            "busy",
+            "the meeting is being processed; wait for it to finish or cancel it in the queue",
+        ));
+    }
+    if store
+        .list_ops(Some(id))?
+        .iter()
+        .any(|o| matches!(o.state, store::OpState::Queued | store::OpState::Running))
+    {
+        return Err(IpcError::new(
+            "busy",
+            "the meeting is being published; wait for the outbox or cancel it",
+        ));
+    }
+    // Sample clips are voice recordings: remove the files together with the meeting.
+    queue::voices::remove_clip_files(store, id, root)?;
+    store.delete_meeting(id)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn delete_meeting(app: AppHandle, state: State<'_, AppState>, id: String) -> IpcResult<()> {
-    // Sample clips are voice recordings: remove the files together with the meeting.
     let root = state.recordings_root()?;
-    state.with_store(|s| queue::voices::remove_clip_files(s, &id, &root).map(|_| ()))?;
-    state.with_store(|s| s.delete_meeting(&id))?;
+    let recording_id = state.recorder.current().meeting_id;
+    state.with_store_ipc(|s| delete_meeting_in_store(s, &root, &id, recording_id.as_deref()))?;
     emit_meetings_changed(&app);
     Ok(())
 }
@@ -526,6 +565,14 @@ pub fn save_settings(
     settings
         .check_new_locations(&previous)
         .map_err(|p| IpcError::new("invalid", p.message))?;
+    if settings.local_save_dir != previous.local_save_dir {
+        crate::local_export::refuse_new_save_folder(
+            &previous.local_save_dir,
+            &settings.local_save_dir,
+            state.data_dir(),
+            &crate::local_export::export_protected(&state)?,
+        )?;
+    }
     // Register first: a hotkey that is taken must not be saved.
     hotkeys::replace(&app, &settings, &previous)?;
     let applied = settings.clone();
@@ -692,6 +739,67 @@ pub fn open_external_url(url: String) -> IpcResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store_with_meeting() -> store::Store {
+        let s = store::Store::open_in_memory().unwrap();
+        s.create_meeting(&store::Meeting {
+            id: "m1".into(),
+            title: "t".into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: store::MeetingState::Stopped,
+            dir: "m1".into(),
+        })
+        .unwrap();
+        s
+    }
+
+    fn refused(store: &store::Store, root: &std::path::Path, recording: Option<&str>) {
+        let err = delete_meeting_in_store(store, root, "m1", recording).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert!(store.get_meeting("m1").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_meeting_being_recorded_processed_or_published_is_not_deleted() {
+        let dir = test_tmp::TestDir::new("delete-meeting-busy");
+        let root = dir.path();
+        let s = store_with_meeting();
+
+        refused(&s, root, Some("m1"));
+        s.set_meeting_state("m1", store::MeetingState::Recording, None)
+            .unwrap();
+        refused(&s, root, None);
+        s.set_meeting_state("m1", store::MeetingState::Stopped, None)
+            .unwrap();
+
+        let stages: Vec<&str> = queue::STAGES.iter().map(|s| s.as_str()).collect();
+        s.create_job("m1", &stages, "{}", 1).unwrap();
+        refused(&s, root, None);
+        s.set_stage_status("m1", stages[0], store::StageStatus::Running, None, 2)
+            .unwrap();
+        refused(&s, root, None);
+        s.delete_job("m1").unwrap();
+
+        let (op, _) = s
+            .enqueue_op(
+                &store::NewOp {
+                    meeting_id: "m1".into(),
+                    target: store::OutboxTarget::Issues,
+                    kind: store::OutboxKind::CreateIssue,
+                    op_key: "k".into(),
+                    payload: "{}".into(),
+                    after_op_key: None,
+                },
+                3,
+            )
+            .unwrap();
+        refused(&s, root, None);
+        s.cancel_op(op.id, 4).unwrap();
+
+        delete_meeting_in_store(&s, root, "m1", Some("another")).unwrap();
+        assert!(s.get_meeting("m1").unwrap().is_none());
+    }
 
     #[test]
     fn validate_external_url_allows_http_and_https() {

@@ -168,3 +168,45 @@ def test_prefixed_secrets_and_secret_roots_are_not_read(tmp_path):
     assert _walk(config) == ([], {"config.json": "secret"})
     _make(tmp_path, "secrets.d/a.txt")
     assert _walk(_source(tmp_path / "secrets.d")) == ([], {".": "secret"})
+
+
+def test_publish_output_nested_under_artifacts_is_left_out(tmp_path):
+    skipped = [
+        "artifacts/publish/App.deps.json",
+        "artifacts/publish/wwwroot/app.js",
+        "src/artifacts/win-x64/stage/lib/native.dll",
+        "src/artifacts/win-x64/stage/lib/native.xml",
+        "tool/publish/Tool.runtimeconfig.json",
+    ]
+    kept = [
+        "artifacts/design/notes.md",
+        "artifacts/design/deep/er/plan.txt",
+        "docs/publish/checklist.md",
+        "lib/vendor/readme.md",
+        "lib/vendor/driver.dll.md",
+    ]
+    _make(tmp_path, *skipped, *kept)
+    found, left = _walk(_source(tmp_path))
+    assert sorted(found) == sorted(kept)
+    assert set(left) == {"artifacts/publish/", "src/artifacts/win-x64/stage/lib/", "tool/publish/"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows")
+def test_a_link_above_the_source_is_seen_again_before_reading(tmp_path):
+    import _winapi
+
+    _make(tmp_path, "real/source/a.txt")
+    _winapi.CreateJunction(str(tmp_path / "real"), str(tmp_path / "linked"))
+    try:
+        root = tmp_path / "linked" / "source"
+        assert walk.recheck(root, root / "a.txt") == "link"
+    finally:
+        os.rmdir(tmp_path / "linked")
+
+
+def test_a_short_folder_name_does_not_hide_a_secret_from_the_recheck(tmp_path, monkeypatch):
+    _make(tmp_path, "DOCKER~1/config.json")
+    real = os.path.realpath
+    monkeypatch.setattr(os.path, "realpath", lambda p: real(p).replace("DOCKER~1", ".docker"))
+    path = tmp_path / "DOCKER~1" / "config.json"
+    assert walk.recheck(tmp_path, path) == "secret"

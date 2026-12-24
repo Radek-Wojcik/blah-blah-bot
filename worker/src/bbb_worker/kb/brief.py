@@ -35,6 +35,8 @@ from . import chunk, contracts, db, shared, walk
 BRIEF_FILE = "brief.md"
 STATE_FILE = "brief-state.json"
 NOTES_DIR = "brief-notes"
+# Written by the application: which texts of the meetings `brief.md` holds.
+MEETINGS_FILE = "brief-meetings.json"
 
 MAX_BRIEF_TOKENS = 6000
 # Of those, for the list of documents.
@@ -43,17 +45,16 @@ NOTES_TOKENS = 1800
 PICK_TOKENS = 800
 # Passages of one request; a small request gives closer notes.
 MAX_BATCH_TOKENS = 4000
-# Of one file; a longer one (a large table) is read at evenly spaced places.
-MAX_FILE_PASSAGES = 200
+# Of one file; a longer one (a large table) is read at evenly spaced places. Only a file that
+# says what the project is is read this far: the others would take most of the time of a run.
+MAX_OVERVIEW_PASSAGES = 200
+MAX_FILE_PASSAGES = 20
+# Facts of one request on any other file; writing them is the slow part of a run.
+MAX_FILE_NOTES = 5
 MAX_PICK_FACTS = 80
 # Failed files in a row after which the model is taken to be broken.
 MAX_FAILURES = 3
 
-# Files that say what the project is; their names without the extension, in lower case.
-_OVERVIEW_NAME = re.compile(r"read[ _-]?me.*|overview|about|introduction|opis([ _-]projektu)?")
-_OVERVIEW_TYPES = (".md", ".markdown", ".rst", ".adoc", ".txt", ".pdf", ".docx")
-# Folders below a source within which such a file speaks for the whole project.
-_OVERVIEW_DEPTH = 1
 # Files whose "decisions" are settings or messages of a tool.
 _SETTINGS_TYPES = (".json", ".xml", ".ini", ".cfg")
 _REPORT_TYPES = (".txt", ".html", ".csv", ".tsv")
@@ -63,6 +64,27 @@ _REPORT_WORDS = frozenset(
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 _THOUSANDS = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))")
 _DIGITS = re.compile(r"\d+")
+# An absolute path: of a drive, of a share, of the home folder (replaced by NUL before) or below a
+# Unix root that holds folders of users or projects. A folder name may hold spaces before a
+# capital or a digit, and up to two more when the path goes on after it, so that
+# "C:\logs or use src\main" stays text. The name of a user may hold any two. A backslash may be
+# written twice.
+_SEPARATOR = r"(?:\\{1,2}|/)"
+_CHARS = r"[^\\/:*?\"<>|\n,;()\[\] ]"
+_NAME = rf"(?:{_CHARS}| (?=[A-ZĄĆĘŁŃÓŚŹŻ0-9])){{1,80}}"
+_GOES_ON = r"(?=[^\\/\n]{0,80}(?:[\\/]|\.\w{1,6}\b))"
+_FOLDER = rf"{_NAME}(?: (?={_CHARS}){_NAME}){{0,2}}{_SEPARATOR}{_GOES_ON}|{_NAME}{_SEPARATOR}"
+_USER = rf"{_CHARS}{{1,80}}(?: {_CHARS}{{1,80}}){{0,2}}"
+_ABSOLUTE_PATH = re.compile(
+    r"(?:file:/{2,3})?"
+    r"(?:(?<![A-Za-z])[A-Za-z]:(?:\\{1,2}|/)|(?<!\\)\\\\(?=\w)|\x00(?:\\{1,2}|/)"
+    r"|(?<![\w.:/~-])/(?=(?:home|Users|Volumes|root|srv|opt|var|tmp|mnt/[^/\s]+"
+    r"|media/[^/\s]+/[^/\s]+)/))"
+    # The folder of a user, to the next separator or the end of the clause.
+    rf"(?:(?i:users|home){_SEPARATOR}{_USER}(?:{_SEPARATOR}|(?=[.!?]*(?:$|[\n,;)\]\"]))))?"
+    rf"(?:{_FOLDER})*"
+    r"[^\\/:*?\"<>|\s,;()\[\]]*"
+)
 
 
 def tokens(text: str) -> int:
@@ -94,10 +116,26 @@ class Fact:
 # ----- what may be summarised --------------------------------------------------------------------
 
 
-def _is_overview(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1].casefold()
-    stem, suffix = os.path.splitext(name)
-    return suffix in _OVERVIEW_TYPES and bool(_OVERVIEW_NAME.fullmatch(stem))
+def _last_name(match: re.Match[str]) -> str:
+    """What is left of an absolute path: its last name, never the name of a user."""
+    found = match.group()
+    end = found[len(found.rstrip(".")) :]
+    parts = [p for p in re.split(r"[\\/]+", found.rstrip(".")) if p and p != "\0"]
+    folded = [p.casefold() for p in parts]
+    user = any(root in folded[-2:-1] for root in ("users", "home"))
+    if not parts or user or folded[-1] in ("users", "home") or parts[-1].endswith(":"):
+        return "a local folder" + end
+    return parts[-1] + end
+
+
+def _without_paths(text: str) -> str:
+    """`text` without absolute paths: they tell where the files are and who the user is."""
+    home = os.path.expanduser("~").rstrip("\\/")
+    if len(home) > 3:
+        parts = [re.escape(p) for p in re.split(r"[\\/]", home)]
+        text = re.sub(r"[\\/]".join(parts) + r"(?!\w)", "\0", text, flags=re.IGNORECASE)
+    text = _ABSOLUTE_PATH.sub(_last_name, text)
+    return text.replace("\0", "a local folder")
 
 
 def _is_tool_output(path: str) -> bool:
@@ -112,7 +150,7 @@ def _is_tool_output(path: str) -> bool:
 
 def _priority(document: Document) -> tuple[int, int]:
     """README-like files first, the ones nearest to the root of their source before others."""
-    return (0, document.path.count("/")) if _is_overview(document.path) else (1, 0)
+    return (0, document.path.count("/")) if walk.is_overview(document.path) else (1, 0)
 
 
 def _passages(conn: sqlite3.Connection, file_id: int) -> list[tuple[str, str]]:
@@ -213,12 +251,19 @@ def _numbers(text: str) -> set[str]:
     return set(_DIGITS.findall(_THOUSANDS.sub("", text)))
 
 
+def _speaks_for_project(path: str) -> bool:
+    return walk.is_overview(path) and path.count("/") <= walk.OVERVIEW_DEPTH
+
+
 def _checked(
-    reply: dict[str, Any], document: Document, passages: Sequence[tuple[str, str]]
+    reply: dict[str, Any],
+    document: Document,
+    passages: Sequence[tuple[str, str]],
+    limit: int = prompts.MAX_NOTES,
 ) -> list[Fact]:
     """The facts that name a passage and hold no number it lacks."""
     facts = []
-    for item in reply["facts"]:
+    for item in reply["facts"][:limit]:
         number, text = item["passage"], " ".join(db.storable(item["text"]).split())
         if not text or not 1 <= number <= len(passages):
             continue
@@ -228,7 +273,7 @@ def _checked(
             continue
         where = [document.path, location, document.date]
         source = ", ".join(" ".join(part.split()) for part in where if part)
-        facts.append(Fact(item["section"], text, source))
+        facts.append(Fact(item["section"], _without_paths(text), _without_paths(source)))
     return facts
 
 
@@ -245,11 +290,11 @@ def _batches(passages: Sequence[tuple[str, str]], budget: int) -> list[list[tupl
     return batches
 
 
-def _sample(passages: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    if len(passages) <= MAX_FILE_PASSAGES:
+def _sample(passages: list[tuple[str, str]], limit: int) -> list[tuple[str, str]]:
+    if len(passages) <= limit:
         return passages
-    step = len(passages) / MAX_FILE_PASSAGES
-    return [passages[int(i * step)] for i in range(MAX_FILE_PASSAGES)]
+    step = len(passages) / limit
+    return [passages[int(i * step)] for i in range(limit)]
 
 
 def _batch_notes(
@@ -258,12 +303,13 @@ def _batch_notes(
     passages: list[tuple[str, str]],
     language: str,
 ) -> list[Fact]:
+    limit = prompts.MAX_NOTES if _speaks_for_project(document.path) else MAX_FILE_NOTES
     try:
         done = llm_client.complete_json(
             backend,
             system=prompts.NOTES_SYSTEM,
-            user=prompts.notes_message(document.path, document.date, passages, language),
-            schema=prompts.NOTES_SCHEMA,
+            user=prompts.notes_message(document.path, document.date, passages, language, limit),
+            schema=prompts.notes_schema(limit),
             name="notes",
             max_tokens=NOTES_TOKENS,
         )
@@ -276,7 +322,7 @@ def _batch_notes(
             *_batch_notes(backend, document, passages[:half], language),
             *_batch_notes(backend, document, passages[half:], language),
         ]
-    return _checked(done.data, document, passages)
+    return _checked(done.data, document, passages, limit)
 
 
 # ----- the summary -------------------------------------------------------------------------------
@@ -396,8 +442,11 @@ def _summarise(
     for done, document in enumerate(sorted(files, key=_priority), 1):
         notes = _load_notes(kb_dir, document.key)
         if notes is None:
+            most = (
+                MAX_OVERVIEW_PASSAGES if _speaks_for_project(document.path) else MAX_FILE_PASSAGES
+            )
             with db.reading():
-                passages = _sample(_passages(conn, document.file_id))
+                passages = _sample(_passages(conn, document.file_id), most)
             try:
                 notes = [
                     fact
@@ -416,7 +465,7 @@ def _summarise(
         if _is_tool_output(document.path):
             notes = [f for f in notes if f.section != "decisions"]
         depth = document.path.count("/")
-        if _is_overview(document.path) and depth <= _OVERVIEW_DEPTH:
+        if _speaks_for_project(document.path):
             goals = [f for f in notes if f.section == "goal"]
             if goals:
                 overview.setdefault(depth, []).extend(goals)
@@ -431,6 +480,9 @@ def _summarise(
     # A summary must never exist without the record of what it holds, so the old one goes first
     # and the new one is written last: a kill in between leaves none, and the next run makes it.
     (kb_dir / BRIEF_FILE).unlink(missing_ok=True)
+    # The record of the old summary says nothing about the new one; without a record the
+    # application does not show it.
+    (kb_dir / MEETINGS_FILE).unlink(missing_ok=True)
     state = {"version": 1, "keys": [d.key for d in files], "complete": complete}
     _write(kb_dir / STATE_FILE, json.dumps(state))
     _write(kb_dir / BRIEF_FILE, text)

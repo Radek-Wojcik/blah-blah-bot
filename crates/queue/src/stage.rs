@@ -137,6 +137,10 @@ pub fn next_step(job: &JobRow) -> Next {
     Next::Finished
 }
 
+/// The note of a language-model stage skipped because the job has no backend. Stored jobs
+/// hold this text (also those made by 1.0.0), so it must not change.
+pub(crate) const NO_BACKEND_NOTE: &str = "no language model backend was chosen for this meeting";
+
 /// Whether the source audio of this job may be deleted: every stage except the cleanup
 /// itself is done, so the transcript, the clips, the screenshot descriptions and the draft
 /// exist. A skipped stage counts as done. A failed, pending or running stage keeps the audio.

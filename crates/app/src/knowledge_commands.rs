@@ -183,6 +183,7 @@ fn source_failure(error: SourceError) -> IpcError {
     let code = match error {
         SourceError::Invalid(_) | SourceError::Unusable { .. } => "invalid",
         SourceError::Duplicate => "duplicate",
+        SourceError::Busy => "busy",
         SourceError::NotFound => "not_found",
         SourceError::Newer => "newer_database",
         SourceError::Corrupt => "internal",
@@ -296,6 +297,18 @@ fn recordings_folders(
 }
 
 pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
+    Ok(Protected {
+        refused: refused_folders(state),
+        left_out: recordings_folders(
+            state.knowledge(),
+            state.recordings_root(),
+            default_recordings(app),
+        )?,
+    })
+}
+
+/// The Windows folder, application data and the folders of this application.
+pub(crate) fn refused_folders(state: &AppState) -> Vec<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
         .into_iter()
@@ -305,14 +318,7 @@ pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protecte
     refused.extend(var("LOCALAPPDATA").and_then(|p| p.parent().map(Path::to_path_buf)));
     refused.push(state.data_dir().to_path_buf());
     refused.extend(state.knowledge().root().parent().map(Path::to_path_buf));
-    Ok(Protected {
-        refused,
-        left_out: recordings_folders(
-            state.knowledge(),
-            state.recordings_root(),
-            default_recordings(app),
-        )?,
-    })
+    refused
 }
 
 /// One short `kb` operation that only reads; stopped when the knowledge base is deleted, the
@@ -445,14 +451,25 @@ fn export_folders(state: &AppState) -> IpcResult<Vec<PathBuf>> {
 /// The sources as a question sees them, so that a removed or excluded file is not quoted
 /// before the next scan. Unlike [`request_sources`], a source that cannot be used any more
 /// does not stop the question.
-fn listed_sources(state: &AppState, cycle_id: &str) -> IpcResult<Vec<Source>> {
-    let mut listed = state
+fn listed_sources(
+    state: &AppState,
+    cycle_id: &str,
+    protected: &Protected,
+) -> IpcResult<Vec<Source>> {
+    let listed = state
         .knowledge()
         .sources(cycle_id)
         .map_err(source_failure)?
         .sources;
-    sources::leave_out_exports(&mut listed, &export_folders(state)?);
-    Ok(listed)
+    Ok(as_asked(listed, &export_folders(state)?, protected))
+}
+
+/// The listed sources without the exports of meetings and the recordings folders: what was
+/// indexed there earlier is not quoted either.
+fn as_asked(mut listed: Vec<Source>, exports: &[PathBuf], protected: &Protected) -> Vec<Source> {
+    sources::leave_out_exports(&mut listed, exports);
+    sources::leave_out_protected(&mut listed, protected);
+    listed
 }
 
 fn scan_config(mut cfg: worker::WorkerConfig) -> worker::WorkerConfig {
@@ -515,9 +532,16 @@ fn prepare(
     cycle_id: &str,
     cancel: &AtomicBool,
     blocked: impl Fn() -> Option<Block> + Send,
+    indexing: impl FnOnce(&knowledge::meetings::Export),
 ) -> Result<Vec<String>, &'static str> {
-    knowledge_meetings::prepare(&app.state::<AppState>(), cycle_id, cancel, blocked)
-        .map_err(|e| kb_code(e.code))
+    knowledge_meetings::prepare(
+        &app.state::<AppState>(),
+        cycle_id,
+        cancel,
+        blocked,
+        indexing,
+    )
+    .map_err(|e| kb_code(e.code))
 }
 
 /// What a scan reports until its first step does.
@@ -927,6 +951,9 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
             .name("knowledge-scan".into())
             .spawn(move || {
                 let requests = paths::requests_dir(knowledge.root());
+                // The meetings as they were last indexed: the summary may hold text that is
+                // gone by the time it is written.
+                let indexed = Cell::new(None);
                 let kb = |cfg: &worker::WorkerConfig,
                           op,
                           request: &Value,
@@ -941,7 +968,10 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                     WATCH_EVERY,
                     |cancel| {
                         let blocked = || blocked(&app, &cfg.env_dir, block_of);
-                        prepare(&app, &cycle_id, cancel, blocked)
+                        indexed.set(None);
+                        prepare(&app, &cycle_id, cancel, blocked, |export| {
+                            indexed.set(Some(brief::marks(&export.ids(), export)));
+                        })
                     },
                     |allowed, cancel, on_event| {
                         let mut request = request.clone();
@@ -952,9 +982,6 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                         let mut request = request.clone();
                         request["allowed_meetings"] = json!(allowed);
                         request["llm"] = llm;
-                        // Read first: what is deleted while the summary is written is gone.
-                        let export =
-                            knowledge_meetings::export(&app.state::<AppState>(), &cycle_id);
                         let written = write_brief(
                             knowledge.card(),
                             stop,
@@ -970,8 +997,8 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                             tracing::warn!("could not check the summary against the sources");
                         }
                         written?;
-                        if let Ok(export) = export {
-                            if brief::save_marks(&dir, &brief::marks(allowed, &export)).is_err() {
+                        if let Some(marks) = indexed.take() {
+                            if brief::save_marks(&dir, &marks).is_err() {
                                 tracing::warn!("could not record what the summary was made from");
                             }
                         }
@@ -998,16 +1025,9 @@ fn read_brief(state: &AppState, cycle_id: &str) -> IpcResult<Brief> {
     let mut generated = brief::generated(&dir).map_err(source_failure)?;
     let mut stale = false;
     if generated.is_some() {
-        // A record that cannot be read cannot vouch for the summary.
-        stale = match brief::recorded(&dir) {
-            Ok(Some(before)) if !before.is_empty() => {
-                let ids: Vec<String> = before.keys().cloned().collect();
-                let export = knowledge_meetings::export(state, cycle_id)?;
-                brief::stale(&before, &brief::marks(&ids, &export))
-            }
-            Ok(_) => false,
-            Err(_) => true,
-        };
+        stale = brief::outdated(&dir, |ids| {
+            knowledge_meetings::export(state, cycle_id).map(|export| brief::marks(ids, &export))
+        })?;
     }
     if stale {
         generated = None;
@@ -1066,7 +1086,8 @@ pub async fn knowledge_ask(
             .map_err(source_failure)?;
         let (llm, cfg) = with_llm(state, ASK_TIMEOUT);
         let mut request = json!({ "kb_dir": dir, "question": question, "llm": llm });
-        request["sources"] = json!(listed_sources(state, &cycle_id)?);
+        let protected = protected(app, state)?;
+        request["sources"] = json!(listed_sources(state, &cycle_id, &protected)?);
         if let Some(language) = language_of(state, &cycle_id) {
             request["language"] = language.into();
         }
@@ -1096,13 +1117,19 @@ pub async fn knowledge_ask(
                     WATCH_EVERY,
                     // Also needed to only find the passages, so a recording does not stop it.
                     |cancel| {
-                        prepare(&app, &cycle_id, cancel, || {
-                            reader_block(
-                                false,
-                                false,
-                                queue::environment::env_updating(&cfg.env_dir),
-                            )
-                        })
+                        prepare(
+                            &app,
+                            &cycle_id,
+                            cancel,
+                            || {
+                                reader_block(
+                                    false,
+                                    false,
+                                    queue::environment::env_updating(&cfg.env_dir),
+                                )
+                            },
+                            |_| {},
+                        )
                     },
                     |allowed, passages_only, cancel, on_event| {
                         request["allowed_meetings"] = json!(allowed);
@@ -1267,6 +1294,25 @@ mod tests {
             Some(Block::EnvironmentUpdate)
         );
         assert_eq!(reader_block(false, false, false), None);
+    }
+
+    #[test]
+    fn a_question_does_not_quote_the_recordings_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let listed = vec![Source {
+            id: "a".into(),
+            path: recordings.to_string_lossy().into_owned(),
+            kind: knowledge::sources::SourceKind::Folder,
+            index_only: false,
+            exclude: Vec::new(),
+        }];
+        let protected = Protected {
+            refused: Vec::new(),
+            left_out: vec![recordings],
+        };
+        assert!(as_asked(listed, &[], &protected).is_empty());
     }
 
     #[test]
