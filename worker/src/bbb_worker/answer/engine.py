@@ -37,6 +37,9 @@ def _ask_model(
     cfg: llm_client.LlmConfig, question: str, passages: Sequence[contracts.Passage]
 ) -> tuple[dict[str, Any], int]:
     """The reply of the model and how many of the passages it was given (the best ones)."""
+    # Only what the question itself shows: a guess (the language of the project, or English)
+    # could ask for the wrong one.
+    stated = lang.clear([question])
     if cfg.kind == "managed" and not (cfg.model_path and Path(cfg.model_path).is_file()):
         raise contracts.KbError("model_missing")
     started = False
@@ -49,7 +52,7 @@ def _ask_model(
                     done = llm_client.complete_json(
                         backend,
                         system=prompt.SYSTEM,
-                        user=prompt.user_message(question, passages[:used]),
+                        user=prompt.user_message(question, passages[:used], stated),
                         schema=prompt.ANSWER_SCHEMA,
                         name="answer",
                         max_tokens=MAX_TOKENS,

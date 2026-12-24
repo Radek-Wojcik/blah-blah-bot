@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from .. import lang
 from ..kb import contracts
 from ..kb.shared import fence_safe
 
@@ -92,7 +93,14 @@ def _block(number: int, passage: contracts.Passage) -> str:
     )
 
 
-def user_message(question: str, passages: Sequence[contracts.Passage]) -> str:
-    """The passages, numbered from 1, then the question."""
+def user_message(question: str, passages: Sequence[contracts.Passage], language: str = "") -> str:
+    """The passages, numbered from 1, then the question.
+
+    A known `language` of the question is named after it: the rule of the system message alone
+    does not keep the model from answering in the language of the passages.
+    """
     blocks = [_block(i, p) for i, p in enumerate(passages, 1)] or ["No passage was found."]
-    return "\n\n".join([*blocks, f"{QUESTION_BEGIN}\n{fence_safe(question)}\n{QUESTION_END}"])
+    parts = [*blocks, f"{QUESTION_BEGIN}\n{fence_safe(question)}\n{QUESTION_END}"]
+    if language in lang.NAMES:
+        parts.append(f"Write the facts, the answer and the note in {lang.NAMES[language]}.")
+    return "\n\n".join(parts)
