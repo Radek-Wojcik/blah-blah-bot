@@ -1,6 +1,8 @@
 //! User settings, stored as JSON in the application config folder.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use recorder::detect::Sensitivity;
 use serde::{Deserialize, Serialize};
@@ -384,14 +386,15 @@ impl Settings {
 
     /// Load settings; a missing or unreadable file yields the defaults. A file that cannot be
     /// understood is kept next to it first (see [`preserve_unreadable`]): the next save
-    /// replaces it.
+    /// replaces it. A file that is there but cannot be read is never replaced.
     pub fn load(path: &Path) -> Self {
         let mut settings: Self = match read_settings_file(path) {
             Ok(found) => found.unwrap_or_default(),
-            Err(bytes) => {
+            Err(Unread::Invalid(bytes)) => {
                 preserve_unreadable(path, &bytes);
                 Self::default()
             }
+            Err(Unread::Unavailable) => Self::default(),
         };
         if settings.validate_speaker_recognition_threshold().is_err() {
             settings.speaker_recognition_threshold = DEFAULT_SPEAKER_RECOGNITION_THRESHOLD;
@@ -407,6 +410,7 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        refuse_unavailable(path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -464,18 +468,56 @@ impl Settings {
     }
 }
 
-/// Reads a JSON settings file: `Ok(None)` when it cannot be read at all, `Err` with its bytes
-/// when it is there but is not what it should be.
+/// Why a settings file that exists gave no settings.
+pub(crate) enum Unread {
+    /// Its bytes are not what they should be.
+    Invalid(Vec<u8>),
+    /// It could not be read; it may well hold the user's values.
+    Unavailable,
+}
+
+/// The files that could not be read when they were loaded. What runs now started from the
+/// defaults, so saving it would replace the user's values, even once the file can be read again.
+static UNAVAILABLE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn unavailable() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    UNAVAILABLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads a JSON settings file: `Ok(None)` when there is none.
 pub(crate) fn read_settings_file<T: serde::de::DeserializeOwned>(
     path: &Path,
-) -> Result<Option<T>, Vec<u8>> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Ok(None);
+) -> Result<Option<T>, Unread> {
+    let read = std::fs::read(path);
+    let mut blocked = unavailable();
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            blocked.remove(path);
+            return Ok(None);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e.kind(), "a settings file could not be read");
+            blocked.insert(path.to_path_buf());
+            return Err(Unread::Unavailable);
+        }
     };
+    blocked.remove(path);
     match serde_json::from_slice(&bytes) {
         Ok(value) => Ok(Some(value)),
-        Err(_) => Err(bytes),
+        Err(_) => Err(Unread::Invalid(bytes)),
     }
+}
+
+/// Fails for a settings file that could not be read when it was loaded.
+pub(crate) fn refuse_unavailable(path: &Path) -> std::io::Result<()> {
+    if unavailable().contains(path) {
+        return Err(std::io::Error::other(
+            "the settings file could not be read at startup; restart the application to change \
+             settings",
+        ));
+    }
+    Ok(())
 }
 
 /// Keeps a copy of a settings file that could not be understood, as `<name>.unreadable` (or with
@@ -600,6 +642,23 @@ mod tests {
         let (_dir, path) = temp("corrupt");
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_not_overwritten() {
+        let (_dir, path) = temp("unavailable");
+        // A folder in its place: reading fails, and not because nothing is there.
+        std::fs::create_dir_all(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded, Settings::default());
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert!(loaded.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+
+        // Read once it can be, it is saved again.
+        Settings::load(&path).save(&path).unwrap();
     }
 
     #[test]

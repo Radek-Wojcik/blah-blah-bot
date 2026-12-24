@@ -208,14 +208,16 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
     Ok(rows)
 }
 
-/// Every participant, with the slug kept only for those of `cycle_id`: projects may use the
-/// same slug for different people.
+/// Every participant, with the slugs of `cycle_id` only: projects may use the same slug for
+/// different people, and a shared person has a slug in each of them.
 fn participants_of(store: &Store, cycle_id: &str) -> store::Result<Vec<ParticipantInfo>> {
+    let here = store.list_participants_for(Some(cycle_id))?;
     let mut people = store.list_participants()?;
     for person in &mut people {
-        if person.cycle_id.as_deref() != Some(cycle_id) {
-            person.cycle_participant_id = None;
-        }
+        person.cycle_participant_id = here
+            .iter()
+            .find(|p| p.id == person.id)
+            .and_then(|p| p.cycle_participant_id.clone());
     }
     Ok(people)
 }
@@ -433,6 +435,23 @@ mod tests {
                 .create_participant_in(Some(cycle), &format!("{cycle}:alex"), name, 1)
                 .unwrap();
         }
+        add_meeting(&store, &root, "approved", true);
+
+        let export = collect(&store, &root);
+        assert_eq!(export.meetings[0].items[0].assignees, ["Alex Jones"]);
+    }
+
+    #[test]
+    fn a_task_names_a_person_shared_with_the_project_by_its_slug_there() {
+        let dir = test_tmp::TestDir::new("app-knowledge-shared");
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        store
+            .create_participant_in(Some("ALPHA"), "ALPHA:al", "Alex Jones", 1)
+            .unwrap();
+        store
+            .add_participant_to_project("ALPHA:al", "NOMAD", Some("alex"), 2)
+            .unwrap();
         add_meeting(&store, &root, "approved", true);
 
         let export = collect(&store, &root);
