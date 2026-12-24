@@ -385,6 +385,28 @@ def test_passages_come_first_then_the_checked_answer(tmp_path, events):
     assert "8888" not in sent and "8888" not in json.dumps(events())
 
 
+@pytest.mark.parametrize(
+    ("question", "project", "named"),
+    [
+        ("What is the drive budget?", "pl", "English"),
+        ("Jaki jest budżet na napęd?", "en", "Polish"),
+        # The question does not show its language: the language of the project is not asked for.
+        ("Budget KS-204?", "pl", None),
+        ("Ile kosztuje bateria?", None, None),
+    ],
+)
+def test_the_language_of_the_question_is_named_after_it(tmp_path, events, question, project, named):
+    make_index(tmp_path)
+    more = {"question": question, **({"language": project} if project else {})}
+    with FakeLlm(lambda body, n: GOOD) as server:
+        assert ask(tmp_path, external(server.url), **more) == 0
+        sent = server.requests[0]["messages"][1]["content"]
+    end = prompt.QUESTION_END
+    if named:
+        end += f"\n\nWrite the facts, the answer and the note in {named}."
+    assert sent.endswith(end)
+
+
 def test_passages_only_starts_no_model(tmp_path, events, monkeypatch):
     make_index(tmp_path)
 
