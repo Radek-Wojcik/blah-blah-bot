@@ -12,6 +12,9 @@ use crate::supervisor::{GateDecision, GpuGate};
 
 const MIB: u64 = 1024 * 1024;
 
+/// Memory left to the desktop on a card too small for the budget of a stage.
+const DESKTOP_MIB: u64 = 1_536;
+
 /// A process holding GPU memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuProcess {
@@ -127,7 +130,13 @@ impl Guard {
         }
         let since = *self.idle_since.get_or_insert(s.t_ms);
 
-        let need = self.policy.required_mib(stage);
+        // A budget above what the card can ever have free would hold the queue for good. Such
+        // a stage starts once the card is mostly free; a model that does not fit then fails
+        // the stage, which keeps the audio and lets the next job run.
+        let need = self
+            .policy
+            .required_mib(stage)
+            .min(s.total_mib.saturating_sub(DESKTOP_MIB));
         if s.free_mib < need {
             return GateDecision::Wait(format!(
                 "Not enough free GPU memory ({:.1} GB free, {:.1} GB needed)",
@@ -154,24 +163,62 @@ pub trait GpuSampler: Send {
     fn sample(&mut self) -> Option<GpuSample>;
 }
 
+/// A driver handle that is opened again after a failure.
+struct Reopening<T> {
+    handle: Option<T>,
+    warned: bool,
+}
+
+impl<T> Reopening<T> {
+    fn new() -> Self {
+        Self {
+            handle: None,
+            warned: false,
+        }
+    }
+
+    /// Reads through the handle, opening one first when there is none. A failed read drops
+    /// the handle, so a driver that was restarted is picked up by the next call.
+    fn read<R>(
+        &mut self,
+        open: impl FnOnce() -> Result<T, String>,
+        read: impl FnOnce(&T) -> Option<R>,
+    ) -> Option<R> {
+        if self.handle.is_none() {
+            match open() {
+                Ok(h) => {
+                    self.handle = Some(h);
+                    self.warned = false;
+                }
+                // Once per outage: the queue asks every few seconds.
+                Err(e) => {
+                    if !self.warned {
+                        tracing::warn!("NVML is not available: {e}");
+                        self.warned = true;
+                    }
+                }
+            }
+        }
+        let out = self.handle.as_ref().and_then(read);
+        if out.is_none() {
+            self.handle = None;
+        }
+        out
+    }
+}
+
 /// Readings from NVML for the first GPU.
 pub struct NvmlSampler {
-    nvml: Option<nvml_wrapper::Nvml>,
+    nvml: Reopening<nvml_wrapper::Nvml>,
     started: std::time::Instant,
 }
 
 impl NvmlSampler {
-    /// Never fails: without a driver every reading is `None`.
+    /// Never fails: without a driver every reading is `None`. The driver is opened at the
+    /// first reading and again after a failure.
     pub fn new() -> Self {
-        let nvml = match nvml_wrapper::Nvml::init() {
-            Ok(n) => Some(n),
-            Err(e) => {
-                tracing::warn!("NVML is not available: {e}");
-                None
-            }
-        };
         Self {
-            nvml,
+            nvml: Reopening::new(),
             started: std::time::Instant::now(),
         }
     }
@@ -185,35 +232,42 @@ impl Default for NvmlSampler {
 
 impl GpuSampler for NvmlSampler {
     fn sample(&mut self) -> Option<GpuSample> {
-        let nvml = self.nvml.as_ref()?;
-        let dev = nvml.device_by_index(0).ok()?;
-        let util = dev.utilization_rates().ok()?;
-        let mem = dev.memory_info().ok()?;
-        let mut processes = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let compute = dev.running_compute_processes().unwrap_or_default();
-        let graphics = dev.running_graphics_processes().unwrap_or_default();
-        for p in compute.into_iter().chain(graphics) {
-            if !seen.insert(p.pid) {
-                continue;
-            }
-            let used_mib = match p.used_gpu_memory {
-                nvml_wrapper::enums::device::UsedGpuMemory::Used(b) => Some(b / MIB),
-                nvml_wrapper::enums::device::UsedGpuMemory::Unavailable => None,
-            };
-            processes.push(GpuProcess {
-                pid: p.pid,
-                used_mib,
-            });
-        }
-        Some(GpuSample {
-            t_ms: self.started.elapsed().as_millis() as u64,
-            util_percent: util.gpu,
-            free_mib: mem.free / MIB,
-            total_mib: mem.total / MIB,
-            processes,
-        })
+        let started = self.started;
+        self.nvml.read(
+            || nvml_wrapper::Nvml::init().map_err(|e| e.to_string()),
+            |nvml| read_sample(nvml, started),
+        )
     }
+}
+
+fn read_sample(nvml: &nvml_wrapper::Nvml, started: std::time::Instant) -> Option<GpuSample> {
+    let dev = nvml.device_by_index(0).ok()?;
+    let util = dev.utilization_rates().ok()?;
+    let mem = dev.memory_info().ok()?;
+    let mut processes = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let compute = dev.running_compute_processes().unwrap_or_default();
+    let graphics = dev.running_graphics_processes().unwrap_or_default();
+    for p in compute.into_iter().chain(graphics) {
+        if !seen.insert(p.pid) {
+            continue;
+        }
+        let used_mib = match p.used_gpu_memory {
+            nvml_wrapper::enums::device::UsedGpuMemory::Used(b) => Some(b / MIB),
+            nvml_wrapper::enums::device::UsedGpuMemory::Unavailable => None,
+        };
+        processes.push(GpuProcess {
+            pid: p.pid,
+            used_mib,
+        });
+    }
+    Some(GpuSample {
+        t_ms: started.elapsed().as_millis() as u64,
+        util_percent: util.gpu,
+        free_mib: mem.free / MIB,
+        total_mib: mem.total / MIB,
+        processes,
+    })
 }
 
 /// The gate used by the supervisor: samples, then evaluates.
@@ -369,6 +423,42 @@ mod tests {
             ..GuardPolicy::default()
         });
         assert_eq!(allow.evaluate(None, Stage::Asr), GateDecision::Go);
+    }
+
+    #[test]
+    fn a_card_smaller_than_the_budget_does_not_wait_for_good() {
+        let mut g = Guard::new(GuardPolicy {
+            idle_ms: 0,
+            ..GuardPolicy::default()
+        });
+        let mut sample = GpuSample {
+            t_ms: 0,
+            util_percent: 5,
+            free_mib: 7_300,
+            total_mib: 8_192,
+            processes: Vec::new(),
+        };
+        for stage in [Stage::Vision, Stage::Extract, Stage::Reduce] {
+            assert_eq!(g.evaluate(Some(&sample), stage), GateDecision::Go);
+        }
+        // It still waits while something else holds the card.
+        sample.free_mib = 4_000;
+        assert!(matches!(
+            g.evaluate(Some(&sample), Stage::Extract),
+            GateDecision::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn a_driver_that_fails_is_opened_again() {
+        let mut nvml: Reopening<u32> = Reopening::new();
+        let down = || Err("driver not loaded".to_string());
+        assert_eq!(nvml.read(down, |h| Some(*h)), None);
+        assert_eq!(nvml.read(|| Ok(1), |h| Some(*h)), Some(1));
+        // The handle is kept while it works.
+        assert_eq!(nvml.read(down, |h| Some(*h)), Some(1));
+        assert_eq!(nvml.read(down, |_| None::<u32>), None);
+        assert_eq!(nvml.read(|| Ok(2), |h| Some(*h)), Some(2));
     }
 
     #[test]
