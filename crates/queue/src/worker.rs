@@ -842,7 +842,7 @@ fn ensure_environment_with_timeout(
             match run_sync(cfg, environment_check_command(cfg), cancel, timeout)? {
                 SyncRun::Ok => return Ok(true),
                 SyncRun::Cancelled => return Ok(false),
-                SyncRun::Failed(_) => {}
+                SyncRun::Failed { .. } => {}
             }
         }
     }
@@ -862,7 +862,7 @@ fn ensure_environment_with_timeout(
         let failure = match run_sync(cfg, install, cancel, timeout) {
             Ok(SyncRun::Ok) => None,
             Ok(SyncRun::Cancelled) => return Ok(false),
-            Ok(SyncRun::Failed(tail)) => Some(tail),
+            Ok(SyncRun::Failed { tail, .. }) => Some(tail),
             Err(e) => Some(e.message),
         };
         if let Some(error) = failure {
@@ -888,8 +888,14 @@ fn ensure_environment_with_timeout(
                 environment::mark_sync_finished(&cfg.env_dir);
                 return Ok(true);
             }
-            SyncRun::Cancelled => return Ok(false),
-            SyncRun::Failed(tail) if environment::environment_in_use(&tail) => {
+            SyncRun::Cancelled => {
+                // Giving up on a slow or missing network must not cost a working environment.
+                if only_downloads {
+                    environment::keep_unchanged_environment(&cfg.env_dir, before.as_ref());
+                }
+                return Ok(false);
+            }
+            SyncRun::Failed { tail, .. } if environment::environment_in_use(&tail) => {
                 only_downloads = false;
                 let Some(delay) = retries.next() else {
                     return Err(RunError::new(format!(
@@ -905,7 +911,7 @@ fn ensure_environment_with_timeout(
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            SyncRun::Failed(tail)
+            SyncRun::Failed { tail, .. }
                 if only_downloads
                     && environment::download_failed(&tail)
                     && environment::keep_unchanged_environment(&cfg.env_dir, before.as_ref()) =>
@@ -916,7 +922,7 @@ fn ensure_environment_with_timeout(
                 );
                 return Ok(true);
             }
-            SyncRun::Failed(tail) => {
+            SyncRun::Failed { tail, .. } => {
                 return Err(RunError::new(format!(
                     "creating the Python environment failed: {tail}"
                 )));
@@ -952,6 +958,37 @@ pub fn require_current_environment(cfg: &WorkerConfig) -> Result<environment::En
     }
 }
 
+/// [`require_current_environment`] for voice enrollment, which also accepts an outdated
+/// environment when the update would only add packages: every package it has is then at the
+/// version of the lock file. Without this an application update that adds packages for other
+/// features would stop enrollment until the computer is online.
+pub fn require_enrollment_environment(
+    cfg: &WorkerConfig,
+) -> Result<environment::EnvGuard, RunError> {
+    let lock = environment::env_lock(&cfg.env_dir);
+    let shared = lock.try_shared().ok_or_else(environment_busy)?;
+    let usable = environment::env_ready(&cfg.env_dir)
+        && matches!(
+            run_sync(
+                cfg,
+                environment_check_command(cfg),
+                &AtomicBool::new(false),
+                ENV_CHECK_TIMEOUT,
+            )?,
+            SyncRun::Ok
+                | SyncRun::Failed {
+                    only_adds: true,
+                    ..
+                }
+        );
+    if usable {
+        Ok(shared)
+    } else {
+        drop(shared);
+        require_current_environment(cfg)
+    }
+}
+
 fn environment_busy() -> RunError {
     RunError::new("the processing environment is being updated; try again when it has finished")
 }
@@ -978,15 +1015,20 @@ pub fn environment_outdated(cfg: &WorkerConfig) -> bool {
                 &AtomicBool::new(false),
                 ENV_CHECK_TIMEOUT,
             ),
-            Ok(SyncRun::Failed(_))
+            Ok(SyncRun::Failed { .. })
         )
 }
 
 enum SyncRun {
     Ok,
     Cancelled,
-    /// The last lines of the error output.
-    Failed(String),
+    Failed {
+        /// The last lines of the error output.
+        tail: String,
+        /// A `--check` whose plan installs packages and removes or replaces none (the worker
+        /// itself aside, which is installed from the application's folder).
+        only_adds: bool,
+    },
 }
 
 fn run_sync(
@@ -1007,18 +1049,24 @@ fn run_sync(
         let mut tail = std::collections::VecDeque::new();
         // Only `--check` says "Would ..."; it can exit with 0 although it would replace.
         let mut replaces = false;
+        let (mut adds, mut removes) = (false, false);
         if let Some(stderr) = stderr {
             // Read bytes: the system error text may not be UTF-8.
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                if tail.len() == 8 {
+                if tail.len() == 20 {
                     tail.pop_front();
                 }
                 let line = String::from_utf8_lossy(&line).trim_end().to_string();
                 replaces |= line.starts_with("Would replace project environment");
+                adds |= line.starts_with("Would install ");
+                removes |= line
+                    .strip_prefix(" - ")
+                    .is_some_and(|package| !package.starts_with("bbb-worker"));
                 tail.push_back(line);
             }
         }
-        (tail.into_iter().collect::<Vec<_>>().join(" | "), replaces)
+        let tail = tail.into_iter().collect::<Vec<_>>().join(" | ");
+        (tail, replaces, adds && !removes && !replaces)
     });
     let status = match wait_cancellable(&mut child, cancel, timeout)? {
         WaitOutcome::Exited(status) => status,
@@ -1032,11 +1080,11 @@ fn run_sync(
     if cancel.load(Ordering::SeqCst) {
         return Ok(SyncRun::Cancelled);
     }
-    let (tail, replaces) = err_tail.join().unwrap_or_default();
+    let (tail, replaces, only_adds) = err_tail.join().unwrap_or_default();
     Ok(if status.success() && !replaces {
         SyncRun::Ok
     } else {
-        SyncRun::Failed(tail)
+        SyncRun::Failed { tail, only_adds }
     })
 }
 
@@ -2651,11 +2699,36 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_update_leaves_the_environment_not_ready() {
-        let dir = crate::test_util::TestDir::new("env-sync-cancel");
+    fn a_cancelled_update_that_changed_nothing_keeps_the_environment_ready() {
+        let (done, ready) = cancelled_update(
+            "env-sync-cancel",
+            "ping -n 60 127.0.0.1 >nul",
+            "exec sleep 60",
+        );
+        assert!(!done);
+        assert!(ready);
+    }
+
+    #[test]
+    fn a_cancelled_update_that_changed_files_leaves_the_environment_not_ready() {
+        // A package half unpacked: no `dist-info` yet.
+        let (done, ready) = cancelled_update(
+            "env-sync-cancel-half",
+            "mkdir \"%UV_PROJECT_ENVIRONMENT%\\Lib\\site-packages\\new\"\r\n\
+             ping -n 60 127.0.0.1 >nul",
+            "mkdir -p \"$UV_PROJECT_ENVIRONMENT/lib/python3/site-packages/new\"; exec sleep 60",
+        );
+        assert!(!done);
+        assert!(!ready);
+    }
+
+    /// Cancels an update once its sync runs; returns what it answered and whether the
+    /// environment is ready.
+    fn cancelled_update(name: &str, windows: &str, unix: &str) -> (bool, bool) {
+        let dir = crate::test_util::TestDir::new(name);
         let mut cfg = python_cfg(dir.join("env"));
         installed_env(&cfg.env_dir);
-        cfg.uv = failing_sync_uv(&dir, "ping -n 60 127.0.0.1 >nul", "exec sleep 60");
+        cfg.uv = failing_sync_uv(&dir, windows, unix);
         let cancel = AtomicBool::new(false);
         let done = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -2666,12 +2739,65 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                // Time for the sync to make its change.
+                std::thread::sleep(Duration::from_millis(500));
                 cancel.store(true, Ordering::SeqCst);
             });
             ensure_environment_cancellable(&cfg, &cancel).unwrap()
         });
-        assert!(!done);
-        assert!(!environment::env_ready(&cfg.env_dir));
+        (done, environment::env_ready(&cfg.env_dir))
+    }
+
+    #[test]
+    fn enrollment_accepts_an_environment_that_only_misses_packages() {
+        // The plan of `uv sync --check` (uv 0.11) as (name, lines, usable for enrollment).
+        let plans: [(&str, &[&str], bool); 4] = [
+            (
+                "adds",
+                &["Would install 1 package", " + openpyxl==3.1.5"],
+                true,
+            ),
+            (
+                "worker",
+                &[
+                    "Would install 2 packages",
+                    " - bbb-worker==0.3.0",
+                    " + bbb-worker==0.4.0",
+                ],
+                true,
+            ),
+            (
+                "version",
+                &["Would install 1 package", " - torch==1.0", " + torch==2.0"],
+                false,
+            ),
+            ("no-plan", &["error: the lockfile is broken"], false),
+        ];
+        for (name, lines, usable) in plans {
+            let dir = crate::test_util::TestDir::new(&format!("env-enroll-{name}"));
+            let mut cfg = python_cfg(dir.join("env"));
+            make_env(&cfg.env_dir);
+            let windows: String = lines
+                .iter()
+                .map(|line| format!("echo.{line}1>&2\r\n"))
+                .collect();
+            let unix: String = lines
+                .iter()
+                .map(|line| format!("echo '{line}' >&2; "))
+                .collect();
+            cfg.uv = fake_uv(
+                &dir,
+                &format!("{windows}exit /b 1"),
+                &format!("{unix}exit 1"),
+            );
+            assert_eq!(
+                require_enrollment_environment(&cfg).is_ok(),
+                usable,
+                "{name}"
+            );
+            // Everything else still needs the current environment.
+            assert!(require_current_environment(&cfg).is_err(), "{name}");
+        }
     }
 
     /// A `uv` whose check reports an outdated environment and whose Python download fails.

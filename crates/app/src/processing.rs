@@ -23,7 +23,7 @@ use crate::downloads::{self, DownloadError, DownloadPhase, DownloadProgress, GEM
 use crate::ipc::{IpcError, IpcResult};
 use crate::llm::{self, LlmSettings};
 use crate::secrets;
-use crate::settings::CycleRepoSetting;
+use crate::settings::{CycleRepoSetting, Unread};
 use crate::setup;
 
 type RepoList = Arc<dyn Fn() -> Vec<CycleRepoSetting> + Send + Sync>;
@@ -187,14 +187,25 @@ impl Default for ProcessingSettings {
 }
 
 impl ProcessingSettings {
+    /// A missing file yields the defaults. One that cannot be understood is kept aside, one
+    /// that cannot be read is not saved over; in both cases the audio is kept: the default of
+    /// deleting it must not replace a choice that was lost.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match crate::settings::read_settings_file(path) {
+            Ok(found) => return found.unwrap_or_default(),
+            Err(Unread::Invalid(bytes)) => crate::settings::preserve_unreadable(path, &bytes),
+            Err(Unread::Unavailable) => {}
+        }
+        Self {
+            audio_retention: RetentionSetting {
+                mode: RetentionMode::Keep,
+            },
+            ..Self::default()
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::settings::refuse_unavailable(path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -3568,6 +3579,37 @@ mod tests {
             AudioRetention::from(s.audio_retention),
             AudioRetention::Delete
         );
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_kept_and_so_is_the_audio() {
+        let dir = test_tmp::TestDir::new("proc-settings-unreadable");
+        let path = dir.path().join("processing.json");
+        assert_eq!(
+            ProcessingSettings::load(&path).audio_retention.mode,
+            RetentionMode::Delete
+        );
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(
+            ProcessingSettings::load(&path).audio_retention.mode,
+            RetentionMode::Keep
+        );
+        let kept = dir.path().join("processing.json.unreadable");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn a_settings_file_that_could_not_be_read_keeps_the_audio_and_is_not_overwritten() {
+        let dir = test_tmp::TestDir::new("proc-settings-unavailable");
+        let path = dir.path().join("processing.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let loaded = ProcessingSettings::load(&path);
+        assert_eq!(loaded.audio_retention.mode, RetentionMode::Keep);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert!(loaded.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
     #[test]

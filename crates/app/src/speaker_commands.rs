@@ -2011,7 +2011,7 @@ fn with_worker_mode<T>(
     cfg: &queue::worker::WorkerConfig,
     enroll: impl FnOnce(EnrollMode<'_>) -> IpcResult<T>,
 ) -> IpcResult<T> {
-    let env = queue::worker::require_current_environment(cfg)
+    let env = queue::worker::require_enrollment_environment(cfg)
         .map_err(|e| IpcError::new("io", e.to_string()))?;
     enroll(EnrollMode::Worker(cfg, &env))
 }
