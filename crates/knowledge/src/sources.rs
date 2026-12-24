@@ -56,6 +56,8 @@ pub enum SourceError {
     },
     Duplicate,
     NotFound,
+    /// A scan is running: it works with the list as it was when it started.
+    Busy,
     /// `sources.json` was written by a newer application.
     Newer,
     Corrupt,
@@ -75,6 +77,7 @@ impl std::fmt::Display for SourceError {
             Self::Unusable { id, why } => write!(f, "source {id} cannot be used any more: {why}"),
             Self::Duplicate => f.write_str("this source is already added"),
             Self::NotFound => f.write_str("no such source"),
+            Self::Busy => f.write_str("a scan is running: cancel it before changing the sources"),
             Self::Newer => f.write_str("the source list was written by a newer version"),
             Self::Corrupt => f.write_str("the source list of this project cannot be read"),
             Self::Io(kind) => write!(f, "the source list could not be accessed: {kind}"),
@@ -250,17 +253,21 @@ fn is_named(folder: &Path, expected: &str) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case(expected))
 }
 
-/// `2026-12-01`, the name of the folder of an exported meeting.
+/// `2026-12-01`, the name of the folder of an exported meeting; `2026-12-01-2` for a second
+/// meeting of the day.
 fn is_date(folder: &Path) -> bool {
     folder
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.len() == 10
-                && n.bytes().enumerate().all(|(i, b)| match i {
-                    4 | 7 => b == b'-',
-                    _ => b.is_ascii_digit(),
-                })
+            let Some((date, rest)) = n.as_bytes().split_at_checked(10) else {
+                return false;
+            };
+            date.iter().enumerate().all(|(i, b)| match i {
+                4 | 7 => *b == b'-',
+                _ => b.is_ascii_digit(),
+            }) && (rest.is_empty()
+                || rest.len() > 1 && rest[0] == b'-' && rest[1..].iter().all(u8::is_ascii_digit))
         })
 }
 
@@ -302,6 +309,22 @@ pub fn leave_out_exports(sources: &mut Vec<Source>, saves: &[PathBuf]) {
     for source in sources {
         for copy in &copies {
             leave_out(source, copy);
+        }
+    }
+}
+
+/// Takes the recordings folders out of the sources without refusing any: a source inside one
+/// is dropped, and a source around one leaves it out.
+pub fn leave_out_protected(sources: &mut Vec<Source>, protected: &Protected) {
+    let folders: Vec<PathBuf> = protected.left_out.iter().map(|f| resolved(f)).collect();
+    sources.retain(|s| {
+        !folders
+            .iter()
+            .any(|f| inside(&resolved(Path::new(&s.path)), f))
+    });
+    for source in sources {
+        for folder in &folders {
+            leave_out(source, folder);
         }
     }
 }
@@ -702,5 +725,39 @@ mod tests {
         leave_out_exports(&mut sources, std::slice::from_ref(&root));
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].exclude, ["2026-12-01"]);
+    }
+
+    #[test]
+    fn a_second_export_of_a_day_is_left_out_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = plain(&fs::canonicalize(dir.path()).unwrap());
+        let project = root.join("notes").join("NOMAD");
+        for folder in ["2026-12-01-2", "2026-12-01-old"] {
+            write(&project.join(folder), &["report.md", "transcript.md"]);
+        }
+        let mut sources = vec![listed(&project)];
+        leave_out_exports(&mut sources, &[root.join("notes")]);
+        assert_eq!(sources[0].exclude, ["2026-12-01-2"]);
+    }
+
+    #[test]
+    fn recordings_folders_are_taken_out_without_refusing_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = plain(&fs::canonicalize(dir.path()).unwrap());
+        let recordings = root.join("docs").join("recordings");
+        write(&recordings.join("m1"), &[]);
+        let protected = Protected {
+            refused: Vec::new(),
+            left_out: vec![recordings.clone()],
+        };
+        let mut sources = vec![
+            listed(&root.join("docs")),
+            listed(&recordings.join("m1")),
+            listed(&root.join("gone")),
+        ];
+        leave_out_protected(&mut sources, &protected);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].exclude, ["recordings"]);
+        assert!(sources[1].exclude.is_empty());
     }
 }

@@ -479,9 +479,9 @@ Kept visually quiet so they do not dominate the report:
 | Cloud (OpenAI-compatible endpoint) | LLM only, chosen per meeting | Base URL and model in the settings, API key in the Credential Manager |
 
 - The default backend in the settings is `managed` or `external`; the cloud cannot be the default. The backend can be changed for one meeting before it is processed.
-- There is no automatic fallback to the cloud. Cloud processing is a per-meeting choice confirmed in a dialog that states the endpoint host, the number of transcript words (passages excluded by the user are left out) and the number of screenshot descriptions that will be sent; no audio and no images are sent. The confirmation is stored with the meeting and bound to the endpoint host. The queue supervisor, the runner and the worker each refuse a cloud run without it.
+- There is no automatic fallback to the cloud. Cloud processing is a per-meeting choice confirmed in a dialog that states the endpoint host, the number of transcript words (passages excluded by the user are left out) and the number of screenshot descriptions that will be sent. It also states what goes along as context: names, glossary, instruction and open topics of the project, items of earlier meetings, the private project memory, and the corrections and hand edits made to reports of earlier meetings, including meetings processed only locally. No audio and no images are sent. The confirmation is stored with the meeting and bound to the endpoint host. The queue supervisor, the runner and the worker each refuse a cloud run without it.
 - API keys are read from the Credential Manager by the application and passed to the worker through the environment of that process only. The cloud path is tested against a mock server only.
-- Screenshot description always runs locally. Only transcript text and screenshot descriptions are sent to a cloud model.
+- Screenshot description always runs locally. Only text is sent to a cloud model: the transcript, the screenshot descriptions and the context listed above.
 - Strata is supported as an external server. Its main model needs more memory than the reference machine has, so it is not a default and is not covered by release benchmarks.
 
 See [ADR 0005](decisions/0005-llm-backend.md).

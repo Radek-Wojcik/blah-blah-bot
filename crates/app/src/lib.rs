@@ -310,6 +310,7 @@ pub fn run() {
             setup_commands::dismiss_legacy_venv_notice,
             project_commands::get_project_prefs,
             project_commands::save_project_prefs,
+            project_commands::check_save_folder,
             project_commands::wizard_create_project,
             project_github::github_repo_status,
             project_github::wizard_create_project_with_github,

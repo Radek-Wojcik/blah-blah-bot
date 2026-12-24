@@ -565,6 +565,14 @@ pub fn save_settings(
     settings
         .check_new_locations(&previous)
         .map_err(|p| IpcError::new("invalid", p.message))?;
+    if settings.local_save_dir != previous.local_save_dir {
+        crate::local_export::refuse_new_save_folder(
+            &previous.local_save_dir,
+            &settings.local_save_dir,
+            state.data_dir(),
+            &crate::local_export::export_protected(&state)?,
+        )?;
+    }
     // Register first: a hotkey that is taken must not be saved.
     hotkeys::replace(&app, &settings, &previous)?;
     let applied = settings.clone();

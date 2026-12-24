@@ -328,6 +328,25 @@ pub fn choose_llm(
     if report.cycle_id.is_none() {
         return Ok(None);
     }
+    // Without an explicit choice, a project set to the cloud is what will run (see
+    // `apply_project_prefs_to_job_options`): recording the default here would withdraw the
+    // confirmation of the meeting. An explicit other choice is recorded, which withdraws it,
+    // so that it can never end up as a cloud run.
+    let cloud_project = match report.cycle_id.as_deref() {
+        Some(cycle) => store
+            .get_project_prefs(cycle)?
+            .llm_kind_override
+            .is_some_and(|kind| kind.trim() == LlmKind::Cloud.as_str()),
+        None => false,
+    };
+    if cloud_project && requested.is_none() {
+        let Ok(options) = settings.options_for(LlmKind::Cloud) else {
+            return Ok(None);
+        };
+        let host = options.base_url.as_deref().and_then(worker::url_host);
+        store.set_llm_choice(meeting_id, LlmKind::Cloud, host.as_deref())?;
+        return Ok(Some(options));
+    }
     let kind = requested.unwrap_or(settings.default_kind);
     let options = match settings.options_for(kind) {
         Ok(o) => o,
@@ -514,6 +533,9 @@ pub fn cloud_preview(
         "This will send {amount} to {host} (model {model}), together with the names, glossary, \
          instruction and open topics of the cycle, and {previous} (text, assignee and due date) \
          from earlier meetings of the cycle, including meetings you processed only locally. \
+         It also sends the private project memory (goal, roles, terms, topics and key \
+         decisions) and the corrections and hand edits made to reports of earlier meetings, \
+         including meetings you processed only locally. \
          No audio and no images are sent. Nothing is sent without this confirmation."
     );
     Ok(CloudPreview {
@@ -962,6 +984,8 @@ mod tests {
         );
         assert!(p.summary_text.contains("earlier meetings"));
         assert!(p.summary_text.contains("processed only locally"));
+        assert!(p.summary_text.contains("private project memory"));
+        assert!(p.summary_text.contains("corrections and hand edits"));
 
         // A copy of m2 in the repository is not counted twice; another meeting is.
         let repo = root.path().join("repo-meetings");
@@ -1103,5 +1127,52 @@ mod tests {
         let e =
             choose_llm(&st, "m1", &s, Some(LlmKind::Cloud), &|n| vault(n).is_some()).unwrap_err();
         assert_eq!(e.code, "cloud_not_confirmed", "the key is there now");
+    }
+
+    #[test]
+    fn the_cloud_backend_of_a_project_keeps_the_confirmation_of_a_meeting() {
+        let s = store_with(Some("NOMAD"));
+        s.set_project_prefs(&store::ProjectPrefs {
+            cycle_id: "NOMAD".into(),
+            llm_kind_override: Some("cloud".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = configured();
+        confirm_cloud(&s, &cfg, "m1", 7).unwrap();
+        let o = choose_llm(&s, "m1", &cfg, None, KEY_PRESENT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.kind, LlmKind::Cloud);
+        let c = s.get_llm_choice("m1").unwrap().unwrap();
+        assert!(c.cloud_confirmed && c.kind == LlmKind::Cloud);
+    }
+
+    #[test]
+    fn an_explicit_local_choice_never_becomes_a_cloud_run() {
+        let s = store_with(Some("NOMAD"));
+        s.set_project_prefs(&store::ProjectPrefs {
+            cycle_id: "NOMAD".into(),
+            llm_kind_override: Some("cloud".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = configured();
+        for explicit in [LlmKind::Managed, LlmKind::External] {
+            confirm_cloud(&s, &cfg, "m1", 7).unwrap();
+            let mut job = queue::worker::JobOptions {
+                llm: choose_llm(&s, "m1", &cfg, Some(explicit), KEY_PRESENT).unwrap(),
+                ..Default::default()
+            };
+            crate::processing::apply_project_prefs_to_job_options(&s, "m1", &cfg, &mut job)
+                .unwrap();
+            let choice = s.get_llm_choice("m1").unwrap();
+            let llm = job.llm.unwrap();
+            // The project still names the cloud; without a confirmation the stage refuses.
+            assert!(
+                llm.kind != LlmKind::Cloud || !worker::confirmed_for_run(&llm, choice.as_ref()),
+                "{explicit:?}"
+            );
+        }
     }
 }

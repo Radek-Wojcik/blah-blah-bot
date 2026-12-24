@@ -183,6 +183,7 @@ fn source_failure(error: SourceError) -> IpcError {
     let code = match error {
         SourceError::Invalid(_) | SourceError::Unusable { .. } => "invalid",
         SourceError::Duplicate => "duplicate",
+        SourceError::Busy => "busy",
         SourceError::NotFound => "not_found",
         SourceError::Newer => "newer_database",
         SourceError::Corrupt => "internal",
@@ -296,6 +297,18 @@ fn recordings_folders(
 }
 
 pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
+    Ok(Protected {
+        refused: refused_folders(state),
+        left_out: recordings_folders(
+            state.knowledge(),
+            state.recordings_root(),
+            default_recordings(app),
+        )?,
+    })
+}
+
+/// The Windows folder, application data and the folders of this application.
+pub(crate) fn refused_folders(state: &AppState) -> Vec<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
         .into_iter()
@@ -305,14 +318,7 @@ pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protecte
     refused.extend(var("LOCALAPPDATA").and_then(|p| p.parent().map(Path::to_path_buf)));
     refused.push(state.data_dir().to_path_buf());
     refused.extend(state.knowledge().root().parent().map(Path::to_path_buf));
-    Ok(Protected {
-        refused,
-        left_out: recordings_folders(
-            state.knowledge(),
-            state.recordings_root(),
-            default_recordings(app),
-        )?,
-    })
+    refused
 }
 
 /// One short `kb` operation that only reads; stopped when the knowledge base is deleted, the
@@ -445,14 +451,25 @@ fn export_folders(state: &AppState) -> IpcResult<Vec<PathBuf>> {
 /// The sources as a question sees them, so that a removed or excluded file is not quoted
 /// before the next scan. Unlike [`request_sources`], a source that cannot be used any more
 /// does not stop the question.
-fn listed_sources(state: &AppState, cycle_id: &str) -> IpcResult<Vec<Source>> {
-    let mut listed = state
+fn listed_sources(
+    state: &AppState,
+    cycle_id: &str,
+    protected: &Protected,
+) -> IpcResult<Vec<Source>> {
+    let listed = state
         .knowledge()
         .sources(cycle_id)
         .map_err(source_failure)?
         .sources;
-    sources::leave_out_exports(&mut listed, &export_folders(state)?);
-    Ok(listed)
+    Ok(as_asked(listed, &export_folders(state)?, protected))
+}
+
+/// The listed sources without the exports of meetings and the recordings folders: what was
+/// indexed there earlier is not quoted either.
+fn as_asked(mut listed: Vec<Source>, exports: &[PathBuf], protected: &Protected) -> Vec<Source> {
+    sources::leave_out_exports(&mut listed, exports);
+    sources::leave_out_protected(&mut listed, protected);
+    listed
 }
 
 fn scan_config(mut cfg: worker::WorkerConfig) -> worker::WorkerConfig {
@@ -1069,7 +1086,8 @@ pub async fn knowledge_ask(
             .map_err(source_failure)?;
         let (llm, cfg) = with_llm(state, ASK_TIMEOUT);
         let mut request = json!({ "kb_dir": dir, "question": question, "llm": llm });
-        request["sources"] = json!(listed_sources(state, &cycle_id)?);
+        let protected = protected(app, state)?;
+        request["sources"] = json!(listed_sources(state, &cycle_id, &protected)?);
         if let Some(language) = language_of(state, &cycle_id) {
             request["language"] = language.into();
         }
@@ -1276,6 +1294,25 @@ mod tests {
             Some(Block::EnvironmentUpdate)
         );
         assert_eq!(reader_block(false, false, false), None);
+    }
+
+    #[test]
+    fn a_question_does_not_quote_the_recordings_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let listed = vec![Source {
+            id: "a".into(),
+            path: recordings.to_string_lossy().into_owned(),
+            kind: knowledge::sources::SourceKind::Folder,
+            index_only: false,
+            exclude: Vec::new(),
+        }];
+        let protected = Protected {
+            refused: Vec::new(),
+            left_out: vec![recordings],
+        };
+        assert!(as_asked(listed, &[], &protected).is_empty());
     }
 
     #[test]
