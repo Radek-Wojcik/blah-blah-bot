@@ -131,8 +131,10 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
   };
   const kind = pick ?? llm?.defaultKind ?? "managed";
   const now = () => {
-    if (kind === "cloud") setCloud(true);
-    else run(llm ? processOptions(llm, kind) : undefined);
+    const options = llm ? processOptions(llm, kind) : undefined;
+    // "No draft" sends nothing, so there is nothing to confirm.
+    if (kind === "cloud" && !options?.noDraft) setCloud(true);
+    else run(options);
   };
 
   if (cloud) {

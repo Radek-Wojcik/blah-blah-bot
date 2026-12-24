@@ -11,9 +11,9 @@ describe("processOptions", () => {
     expect(processOptions(configured, "managed")).toEqual({ llm: { kind: "managed" } });
     expect(processOptions(configured, "external")).toEqual({ llm: { kind: "external" } });
 
-    // Nothing configured by default: "no draft", not a choice.
+    // Nothing configured by default: "no draft" is sent as a choice.
     const none = { ...local, managed: { ...local.managed, modelPath: "" } };
     expect(isConfigured(none, "managed")).toBe(false);
-    expect(processOptions(none, "managed")).toBeUndefined();
+    expect(processOptions(none, "managed")).toEqual({ noDraft: true });
   });
 });

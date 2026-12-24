@@ -2329,14 +2329,24 @@ impl Processing {
             crate::draft_commands::ensure_draft_unlocked(&store, meeting_id)?;
             let mut options = JobOptions::from_json(&job.options);
             let has_started = job.stages.iter().any(|s| s.attempts > 0);
-            let requested = if has_started {
-                options.llm.as_ref().map(|l| l.kind)
+            let kind = options.llm.as_ref().map(|l| l.kind);
+            if options.llm_explicit {
+                // What the user chose for this job, also when no stage has started yet.
+                let requested = kind.map_or(LlmRequested::NoDraft, LlmRequested::Backend);
+                plan_job_llm(
+                    &store,
+                    meeting_id,
+                    llm_settings,
+                    requested,
+                    &key_present,
+                    &mut options,
+                )?;
             } else {
-                None
-            };
-            options.llm =
-                llm::choose_llm(&store, meeting_id, llm_settings, requested, &key_present)?;
-            apply_project_prefs_to_job_options(&store, meeting_id, llm_settings, &mut options)?;
+                let requested = kind.filter(|_| has_started);
+                options.llm =
+                    llm::choose_llm(&store, meeting_id, llm_settings, requested, &key_present)?;
+                apply_project_prefs_to_job_options(&store, meeting_id, llm_settings, &mut options)?;
+            }
             options.skip_vision = should_skip_vision(&settings_snap);
             options
         };
@@ -3364,14 +3374,56 @@ pub fn estimate_eta_seconds(
     Some(est_secs.ceil().max(1.0) as u64)
 }
 
+/// What the caller of "Process" asked of the language model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmRequested {
+    /// Nothing: the default of the settings or of the project.
+    Default,
+    /// This backend, whatever the project is set to.
+    Backend(LlmKind),
+    /// No draft, whatever the settings and the project say.
+    NoDraft,
+}
+
+/// Puts the backend of a job into its options and records it in the store. A request of the
+/// user stays with the job; "no draft" also forgets the recorded backend and the cloud
+/// confirmation of the meeting.
+pub fn plan_job_llm(
+    store: &Store,
+    meeting_id: &str,
+    llm_settings: &LlmSettings,
+    requested: LlmRequested,
+    key_present: &dyn Fn(&str) -> bool,
+    options: &mut JobOptions,
+) -> IpcResult<()> {
+    options.llm_explicit = requested != LlmRequested::Default;
+    options.llm = match requested {
+        LlmRequested::NoDraft => {
+            store.clear_llm_choice(meeting_id)?;
+            None
+        }
+        LlmRequested::Default => {
+            llm::choose_llm(store, meeting_id, llm_settings, None, key_present)?
+        }
+        LlmRequested::Backend(kind) => {
+            llm::choose_llm(store, meeting_id, llm_settings, Some(kind), key_present)?
+        }
+    };
+    apply_project_prefs_to_job_options(store, meeting_id, llm_settings, options)
+}
+
 /// Apply `ProjectPrefs.llm_kind_override` and `llm_model_override` to `JobOptions` when building
-/// options for a meeting of `cycle_id`.
+/// options for a meeting of `cycle_id`. Options the user chose ([`JobOptions::llm_explicit`])
+/// are left as they are.
 pub fn apply_project_prefs_to_job_options(
     store: &Store,
     meeting_id: &str,
     llm_settings: &LlmSettings,
     options: &mut JobOptions,
 ) -> IpcResult<()> {
+    if options.llm_explicit {
+        return Ok(());
+    }
     let Some(cycle_id) = store
         .get_report_settings(meeting_id)?
         .and_then(|r| r.cycle_id)
@@ -3460,11 +3512,11 @@ pub fn apply_project_prefs_to_job_options(
 
 /// Gives an existing job the backend chosen now: the job's options keep everything else, and
 /// the stages that were skipped for lack of a backend (or failed) run again. Does nothing
-/// without a chosen backend. `busy` while one of the two stages is running.
+/// without a chosen backend, unless "no draft" was chosen. `busy` while one of the two stages is running.
 fn apply_llm_to_job(store: &Store, meeting_id: &str, options: &JobOptions) -> IpcResult<()> {
-    let Some(chosen) = options.llm.clone() else {
+    if options.llm.is_none() && !options.llm_explicit {
         return Ok(());
-    };
+    }
     let Some(job) = store.get_job(meeting_id)? else {
         return Ok(());
     };
@@ -3480,7 +3532,8 @@ fn apply_llm_to_job(store: &Store, meeting_id: &str, options: &JobOptions) -> Ip
         ));
     }
     let mut current = JobOptions::from_json(&job.options);
-    current.llm = Some(chosen);
+    current.llm = options.llm.clone();
+    current.llm_explicit = options.llm_explicit;
     store.set_job_options(
         meeting_id,
         &serde_json::to_string(&current).unwrap_or_else(|_| "{}".into()),
@@ -4361,6 +4414,97 @@ mod tests {
             "the worker was not interrupted: {:?}",
             cancelled_at.elapsed()
         );
+    }
+
+    /// A meeting of a project set to `kind`, with every backend configured.
+    fn meeting_of_a_project_set_to(kind: &str) -> (Arc<Mutex<Store>>, LlmSettings) {
+        let store = unprocessed_meeting_store();
+        store
+            .lock()
+            .unwrap()
+            .set_project_prefs(&store::ProjectPrefs {
+                cycle_id: "NOMAD".into(),
+                llm_kind_override: Some(kind.into()),
+                llm_model_override: Some("project-model".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut settings = LlmSettings::default();
+        settings.managed.model_path = "gemma.gguf".into();
+        settings.external.base_url = "http://192.0.2.1:9/v1".into();
+        settings.external.model = "m".into();
+        settings.cloud.base_url = "https://api.example.com/v1".into();
+        settings.cloud.model = "gpt-test".into();
+        (store, settings)
+    }
+
+    fn processing_with(
+        store: Arc<Mutex<Store>>,
+        root: &Path,
+        llm: &LlmSettings,
+    ) -> Arc<Processing> {
+        let proc =
+            Processing::new_for_test(store, root, Arc::new(FastRunner), Arc::new(AlwaysBusyGate));
+        proc.settings.lock().unwrap().llm = llm.clone();
+        proc
+    }
+
+    #[test]
+    fn an_explicit_local_model_never_goes_to_the_external_server_of_a_project() {
+        let dir = test_tmp::TestDir::new("proc-explicit-managed");
+        let (store, settings) = meeting_of_a_project_set_to("external");
+        let proc = processing_with(store.clone(), dir.path(), &settings);
+        let mut job = JobOptions::default();
+        plan_job_llm(
+            &store.lock().unwrap(),
+            "m1",
+            &settings,
+            LlmRequested::Backend(LlmKind::Managed),
+            &|_| false,
+            &mut job,
+        )
+        .unwrap();
+        proc.process("m1", job).unwrap();
+        let chosen = |store: &Mutex<Store>| {
+            let llm = job_options(store).llm.unwrap();
+            assert_eq!(llm.kind, LlmKind::Managed);
+            assert_eq!(llm.model_path.as_deref(), Some("gemma.gguf"));
+            assert_eq!(llm.base_url, None);
+        };
+        chosen(&store);
+        // A retry of a job that never started keeps the choice.
+        proc.retry_with("m1", |_| false, |_| Ok(())).unwrap();
+        chosen(&store);
+    }
+
+    #[test]
+    fn no_draft_on_a_confirmed_cloud_project_sends_nothing_anywhere() {
+        for job_exists in [false, true] {
+            let dir = test_tmp::TestDir::new("proc-no-draft");
+            let (store, settings) = meeting_of_a_project_set_to("cloud");
+            let proc = processing_with(store.clone(), dir.path(), &settings);
+            llm::confirm_cloud(&store.lock().unwrap(), &settings, "m1", 7).unwrap();
+            if job_exists {
+                proc.enqueue_only("m1", JobOptions::default()).unwrap();
+                assert!(job_options(&store).llm.is_some());
+            }
+            let mut job = JobOptions::default();
+            plan_job_llm(
+                &store.lock().unwrap(),
+                "m1",
+                &settings,
+                LlmRequested::NoDraft,
+                &|_| true,
+                &mut job,
+            )
+            .unwrap();
+            assert_eq!(job.llm, None);
+            proc.process("m1", job).unwrap();
+            assert_eq!(job_options(&store).llm, None, "existing: {job_exists}");
+            proc.retry_with("m1", |_| true, |_| Ok(())).unwrap();
+            assert_eq!(job_options(&store).llm, None, "retry: {job_exists}");
+            assert_eq!(store.lock().unwrap().get_llm_choice("m1").unwrap(), None);
+        }
     }
 
     #[test]

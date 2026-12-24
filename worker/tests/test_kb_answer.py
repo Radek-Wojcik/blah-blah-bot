@@ -224,6 +224,29 @@ def test_the_same_value_written_another_way_is_green(source, said):
     assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "project"
 
 
+@pytest.mark.parametrize("name", ["Jan", "Mar"])
+def test_a_name_that_is_also_a_short_month_is_checked(name):
+    said = f"The motor was chosen by {name} Nowak."
+    source = passage("The motor was chosen by Piotr Nowak.")
+    assert decide(reply(said, (said, 1)), [source])["mark"] == "not_in_files"
+    source = passage(f"The motor was chosen by {name} Nowak.")
+    assert decide(reply(said, (said, 1)), [source])["mark"] == "project"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Agreed on 5 Jan.",
+        "Agreed on Jan 5.",
+        "Agreed on the 5th of Jan 2026.",
+        "Agreed in Jan 2026.",
+    ],
+)
+def test_a_short_month_of_a_date_is_no_name(said):
+    source = passage("Agreed on 2026-01-05, that is January 2026.")
+    assert decide(reply(said, (said, 1)), [source])["mark"] == "project"
+
+
 def test_general_knowledge_has_no_note_and_is_not_about_a_part_of_the_files():
     passages = [passage(BUDGET)]
     noted = reply("It is a small computer.", basis="general", note="The budget is 9999.")

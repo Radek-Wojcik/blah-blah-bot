@@ -77,11 +77,11 @@ export function BackendChoice(props: {
 /**
  * The options of `processMeeting`. The backend the dialog shows is sent as a choice, so that a
  * project set to another one can never use it instead. A default that is not configured means
- * "no draft" and is the absence of a choice.
+ * "no draft", which is a choice too.
  */
-export function processOptions(settings: LlmSettings, kind: LlmKind): ProcessOptions | undefined {
+export function processOptions(settings: LlmSettings, kind: LlmKind): ProcessOptions {
   return kind === settings.defaultKind && !isConfigured(settings, kind)
-    ? undefined
+    ? { noDraft: true }
     : { llm: { kind } };
 }
 

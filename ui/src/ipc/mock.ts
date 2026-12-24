@@ -1390,9 +1390,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         if (blocker?.code)
           fail(blocker.code, `${blocker.message}${blocker.fixHint ? ` ${blocker.fixHint}` : ""}`);
       }
-      const plan = planLlm(id, options?.llm?.kind);
+      if (options?.noDraft) confirmed.delete(id);
+      const plan = options?.noDraft ? NO_BACKEND : planLlm(id, options?.llm?.kind);
       const existing = jobs.find((j) => j.meetingId === id);
-      if (existing && options?.llm) {
+      if (existing && (options?.llm || options?.noDraft)) {
         // A backend chosen now for a job that exists reruns what was skipped or failed.
         dismissedJobs.delete(id);
         applyLlmToJob(id, plan);

@@ -56,8 +56,9 @@ _LONE_MONTH = "|".join(
 _MAY = re.compile(
     r"\b(?:in|by|until|since|during|next|last|early|late|mid|of)[ -](may)\b", re.IGNORECASE
 )
-# Capitalised words that are translated rather than copied.
-_NOT_NAMES = frozenset(_MONTH_OF) | frozenset(
+# Capitalised words that are translated rather than copied. The short month forms are not
+# among them: "Jan" and "Mar" are names too.
+_NOT_NAMES = frozenset(n for names in _MONTHS.values() for n in names.split()) | frozenset(
     "monday tuesday wednesday thursday friday saturday sunday poniedziałek wtorek środa czwartek "
     "piątek sobota niedziela english polish".split()
 )
@@ -75,6 +76,7 @@ _MONTH_DAY = re.compile(
     rf"\b({_MONTH})\.? (\d{{1,2}})(?:st|nd|rd|th)?(?![\w]|[.,]\d)(?:,? (\d{{4}})(?!\d))?",
     re.IGNORECASE,
 )
+_SHORT_YEAR = re.compile(rf"\b(?:{'|'.join(_SHORT_MONTHS)}|sept)\b\.? \d{{4}}(?!\d)", re.IGNORECASE)
 _MONTH_ALONE = re.compile(rf"\b({_LONE_MONTH})\b", re.IGNORECASE)
 # "3.12" is a date only after a word that takes one.
 _SHORT_DATE = re.compile(
@@ -263,6 +265,8 @@ def _take_dates(text: str, found: Tokens) -> str:
 def _names(text: str) -> list[str]:
     """Capitalised words that do not start a sentence: most likely names."""
     found = []
+    # "5 Jan", "Mar 3, 2026" and "Jan 2026" are dates, not people.
+    dated = [m.span() for p in (_DAY_MONTH, _MONTH_DAY, _SHORT_YEAR) for m in p.finditer(text)]
     for match in _NAME.finditer(text):
         word = match.group()
         before = text[: match.start()].rstrip(" \t\"'„”(")
@@ -272,6 +276,10 @@ def _names(text: str) -> list[str]:
             and word[1:].islower()
             and word.lower() not in _NOT_NAMES
             and word not in words.SYMBOLS
+            and not (
+                word.lower() in (*_SHORT_MONTHS, "sept")
+                and any(start <= match.start() < end for start, end in dated)
+            )
             and before
             and before[-1] not in ".!?:;•-\n|["
             and not re.match(r"[-./_]?\d", text[match.end() :])

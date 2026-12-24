@@ -212,6 +212,10 @@ pub struct JobOptions {
     /// those stages are skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmOptions>,
+    /// The user chose `llm` for this job, `None` meaning "no draft": the settings of the
+    /// project must not replace it. Kept with the job only, never written to the manifest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub llm_explicit: bool,
     /// Leave the screenshots undescribed: the `vision` stage is skipped (the user turned
     /// screenshot analysis off). Written to the manifest only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -227,6 +231,7 @@ impl Default for JobOptions {
             max_speakers: None,
             vision_base_url: None,
             llm: None,
+            llm_explicit: false,
             skip_vision: false,
         }
     }
@@ -320,7 +325,8 @@ pub fn build_manifest_with_continuations(
     continuations: &[f64],
 ) -> Result<Value, RunError> {
     check_llm_options(options)?;
-    let options = options.clone().normalized();
+    let mut options = options.clone().normalized();
+    options.llm_explicit = false;
     let tracks: Vec<Value> = details
         .tracks
         .iter()
@@ -2308,6 +2314,11 @@ mod tests {
             assert_eq!(m["options"]["llm"]["ctx"], 16384);
             assert_eq!(m["options"]["llm"]["model_path"], "C:/models/gemma.gguf");
         }
+        let mut chosen = llm(LlmKind::Managed, false);
+        chosen.llm_explicit = true;
+        let m = build_manifest(&details(), &chosen).unwrap();
+        assert!(m["options"].get("llm_explicit").is_none());
+
         let cloud = build_manifest(&details(), &llm(LlmKind::Cloud, true)).unwrap();
         assert!(v.is_valid(&cloud), "{cloud}");
         assert_eq!(cloud["options"]["llm"]["cloud_confirmed"], true);
