@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Choosing a language model for a meeting, or **no draft**, is no longer replaced by the model settings of its project, also on retry. **No draft** sends nothing to a remote backend.
+- In an answer from project files, the names Jan and Mar are checked against the source like other names.
+- The audio of a meeting is kept when a report was wanted but no language model is configured.
 - **Download note (.md)** uses the project's report template, the meeting title and the current speaker names.
 - Renaming or deleting a participant, changing which voice profile is the owner and excluding a transcript passage, saving a project's participants and deleting voice data update the local Markdown export and open reports. Such an update never writes over the export of a newer meeting of the same day.
 - A report that lists the project's participants no longer picks up a person of another project.

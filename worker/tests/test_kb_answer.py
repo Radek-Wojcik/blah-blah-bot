@@ -224,6 +224,29 @@ def test_the_same_value_written_another_way_is_green(source, said):
     assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "project"
 
 
+@pytest.mark.parametrize("name", ["Jan", "Mar"])
+def test_a_name_that_is_also_a_short_month_is_checked(name):
+    said = f"The motor was chosen by {name} Nowak."
+    source = passage("The motor was chosen by Piotr Nowak.")
+    assert decide(reply(said, (said, 1)), [source])["mark"] == "not_in_files"
+    source = passage(f"The motor was chosen by {name} Nowak.")
+    assert decide(reply(said, (said, 1)), [source])["mark"] == "project"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Agreed on 5 Jan.",
+        "Agreed on Jan 5.",
+        "Agreed on the 5th of Jan 2026.",
+        "Agreed in Jan 2026.",
+    ],
+)
+def test_a_short_month_of_a_date_is_no_name(said):
+    source = passage("Agreed on 2026-01-05, that is January 2026.")
+    assert decide(reply(said, (said, 1)), [source])["mark"] == "project"
+
+
 def test_general_knowledge_has_no_note_and_is_not_about_a_part_of_the_files():
     passages = [passage(BUDGET)]
     noted = reply("It is a small computer.", basis="general", note="The budget is 9999.")
@@ -608,3 +631,241 @@ def test_one_false_fact_takes_the_mark_even_when_another_holds_its_number(said):
     facts = [("The motor is rated 24 V.", 1), (said, 2)]
     answer = decide(reply(said, *facts), passages, "What is the pump voltage?")
     assert answer["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("Payload mass is 1.5 kg.", "Payload mass is 1,500 kg."),
+        ("The budget is 1,500 EUR.", "The budget is 1.5 EUR."),
+        ("Waży 1.500 sztuk, więc dużo.", "There are 1500 of them."),
+        ("Masa wynosi 1,500 kg, więc nie więcej.", "The mass is 1500 kg."),
+        ("The cable costs $5.", "The budget is $5M."),
+        ("The cable costs $5.", "The budget is $5 bn."),
+        ("It costs 5 PLN.", "The budget is 5M PLN."),
+        ("We have 5 motors.", "We have 5K motors."),
+        ("We have 5 motors.", "The budget is 5B."),
+        ("We have 5 motors.", "The load is 5x."),
+        ("We have 5 motors.", "It uses 5M."),
+        ("The budget is $5M.", "The budget is $5."),
+        ("We have 5M users.", "We have 5 users."),
+    ],
+)
+def test_a_number_of_another_size_is_never_green(source, said):
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("The budget is 1,500 EUR.", "The budget is 1500 EUR."),
+        ("Budżet to 1.500 zł.", "The budget is 1,500 PLN."),
+        ("We tested 1,500 units.", "We tested 1500 units."),
+        ("Payload: 1,500 kg.", "The payload is 1,500 kg."),
+        ("Masa wynosi 1,500 kg, więc nie więcej.", "Masa to 1,5 kg, nie więcej."),
+        ("The budget is $5M.", "The budget is 5 million dollars."),
+        ("The budget is 5 million dollars.", "The budget is $5M."),
+        ("We have 5M users.", "We have 5M users."),
+        ("The board has a 5kOhm resistor.", "The resistor is 5kOhm."),
+        ("The board has a 5 kOhm resistor.", "The resistor is 5kOhm."),
+        ("The board has a 5kOhm resistor.", "The resistor is 5 kOhm."),
+        ("BOM: 2x KS-204.", "It needs 2 of KS-204."),
+        ("Potrzeba 5szt silników.", "Potrzeba 5 silników."),
+    ],
+)
+def test_the_same_size_written_another_way_stays_green(source, said):
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "project"
+
+
+@pytest.mark.parametrize(
+    "note", ["An older plan listed 6000 EUR.", "Then Marek had another figure.", "See the KS-999."]
+)
+def test_the_note_is_not_confirmed_by_the_question(note):
+    said = "The budget is 4000 EUR."
+    question = "Is the budget 6000 EUR, as Marek and the KS-999 plan say, or 4000 EUR?"
+    answer = decide(reply(said, (said, 1), note=note), [passage(said)], question)
+    assert (answer["mark"], answer["note"]) == ("project", None)
+
+
+def test_the_year_of_a_date_is_not_a_measured_value():
+    meeting = passage("The motor costs 500 PLN.", kind="meeting", date="2026-05-10")
+    said = "The motor costs 2026 PLN."
+    assert decide(reply(said, (said, 1)), [meeting])["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("The maximum load is low.", "It was chosen by Max."),
+        ("The olandic stone is old.", "It was chosen by Ola."),
+        ("See the analysis.", "It was chosen by Ana."),
+        ("The polarity is reversed.", "It was made in Poland."),
+    ],
+)
+def test_a_name_is_not_the_start_of_another_word(source, said):
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("Zapytaj Jana o to.", "Zapytaj o to pan Jan."),
+        ("Silnik od Kowalskiego.", "Silnik od pana Kowalski."),
+        ("Byliśmy w Warszawie.", "To była Warszawa."),
+        ("See KowalskiNotes for it.", "It was Kowalski."),
+    ],
+)
+def test_an_inflected_name_is_still_found(source, said):
+    where = passage(source, file="KowalskiNotes.md")
+    assert decide(reply(said, (said, 1)), [where])["mark"] == "project"
+
+
+def _marks(source, said, language="en", file="plan.md"):
+    passages = [passage(source, file=file)]
+    return decide(reply(said, (said, 1)), passages, language=language)["mark"]
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        ("Poznań", "Poznaniu"),
+        ("Wrocław", "Wrocławiu"),
+        ("Wrocławiu", "Wrocław"),
+        ("Toruń", "Toruniu"),
+        ("Piotr", "Piotrze"),
+        ("Bartek", "Bartka"),
+        ("Wiśniewska", "Wiśniewskiej"),
+        ("Zielińska", "Zielińskiej"),
+        ("Lewandowska", "Lewandowskiej"),
+        ("Nowakowska", "Nowakowskiej"),
+        ("Nowacka", "Nowackiej"),
+        ("Magda", "Magdzie"),
+        ("Kowalski", "Kowalscy"),
+        ("Niemcy", "Niemczech"),
+        ("KowalskiLab", "Kowalski"),
+        ("Kowalskiego", "Kowalski"),
+        ("Jan Adam", "Adamowi"),
+        ("Warszawie", "Warszawa"),
+        ("Anna", "Anny"),
+        ("Marek", "Marka"),
+    ],
+)
+def test_a_polish_case_of_a_name_is_the_name(source, name):
+    assert _marks(f"Contact: {source}.", f"It was {name}.") == "project"
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        ("Maximum", "Max"),
+        ("Analysis", "Ana"),
+        ("Polarity", "Poland"),
+        ("Any", "Max"),
+        ("any", "Ana"),
+        ("Olandic", "Ola"),
+        ("Kowalska", "Kowalski"),
+        ("Marek", "Mark"),
+    ],
+)
+def test_another_word_is_not_the_name(source, name):
+    assert _marks(f"Contact: {source} here.", f"It was {name}.") == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("Speed [Mbps] | 10", "The speed is 10Mbps."),
+        ("Gain (dB): 20", "The gain is 20dB."),
+        ("A 10 kOhm resistor.", "It is 10kΩ."),
+        ("A 10 µF capacitor.", "It is 10uF."),
+        ("A 0.50kOhm resistor.", "It is 0.5kOhm."),
+        ("The link does 10 Mbit/s.", "It does 10Mbps."),
+        ("A 5G modem.", "It has a 5G modem."),
+        ("Cache size [B] | 12", "The cache is 12 B."),
+        ("It is 3.5Xyz long.", "It is 3.5 long."),
+    ],
+)
+def test_an_attached_unit_is_the_unit(source, said):
+    assert _marks(source, said) == "project"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("Speed [kbps] | 10", "The speed is 10Mbps."),
+        ("The link does 10 kbit/s.", "It does 10Mbps."),
+        ("Gain (dB): 20", "The gain is 30dB."),
+        ("A 10 kOhm resistor.", "It is 10MΩ."),
+        ("A 10 nF capacitor.", "It is 10uF."),
+    ],
+)
+def test_another_attached_unit_is_not_green(source, said):
+    assert _marks(source, said) == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said", "language"),
+    [
+        ("Masa to 1,125 kg.", "The load is 1125 kg.", "en"),
+        ("The load is 1125 kg.", "Masa to 1,125 kg.", "pl"),
+        ("Qty: 1,500", "There are 1500.", "en"),
+        ("The load is 1,500 kg.", "Masa wynosi 1,5 kg.", "pl"),
+    ],
+)
+def test_a_comma_is_read_by_the_language_of_the_whole(source, said, language):
+    assert _marks(source, said, language) == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said", "language"),
+    [
+        ("Masa to jest 1,125 kg.", "Masa to 1,125 kg.", "pl"),
+        ("Qty: 1,125 kg", "Masa to 1,125 kg.", "pl"),
+        ("Napięcie jest równe 2.125 V.", "Napięcie to 2,125 V.", "pl"),
+        ("Zapas jest taki: 2.125", "Zapas to 2,125.", "pl"),
+        ("We have the load: 1,500 kg.", "The load is 1500 kg.", "en"),
+    ],
+)
+def test_the_same_figure_across_languages_is_green(source, said, language):
+    assert _marks(source, said, language) == "project"
+
+
+def test_the_language_of_a_table_row_is_that_of_its_document():
+    passages = [passage("The list of the parts and the quantities."), passage("Qty: 1,500")]
+    said = "There are 1500."
+    assert decide(reply(said, (said, 2)), passages)["mark"] == "project"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("It costs 5 billion dollars.", "It costs $5bn."),
+        ("It costs $5 billions.", "It costs $5 billion."),
+        ("It costs $2 trillion.", "It costs $2T."),
+        ("Koszt to 2 biliony zł.", "It costs 2 trillion PLN."),
+        ("It costs 5 MM USD.", "It costs 5 million dollars."),
+        ("We have 5M users.", "We have 5 M users."),
+        ("We sold 5 bn units.", "We sold 5 billion units."),
+    ],
+)
+def test_a_multiplier_written_another_way_is_green(source, said):
+    assert _marks(source, said) == "project"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("It costs $5.", "It costs $5 billions."),
+        ("It costs $5.", "It costs $5 trillion."),
+        ("It costs 5 billion dollars.", "It costs $5."),
+        ("Koszt to 2 biliony zł.", "It costs 2 billion PLN."),
+        ("It costs 5 USD.", "It costs 5 MM USD."),
+        ("We have 5 users.", "We have 5 M users."),
+        ("We have 5 users.", "We have 5 bn users."),
+        ("We have 5 users.", "We have 5 B users."),
+        ("We have 5 M users.", "We have 5 users."),
+        ("We sold 5 bn units.", "We sold 5 units."),
+    ],
+)
+def test_a_multiplier_that_differs_is_not_green(source, said):
+    assert _marks(source, said) == "not_in_files"

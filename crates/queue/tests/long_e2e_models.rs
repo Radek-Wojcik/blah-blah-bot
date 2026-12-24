@@ -401,6 +401,7 @@ fn a_long_synthetic_meeting_goes_through_the_whole_pipeline() {
             },
             meeting_root: runner_root.clone(),
             retention: AudioRetention::Delete,
+            reports_wanted: true,
             voice: VoiceSettings::default(),
         },
         |_, _, _, _| {},

@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use store::{JobRow, Store};
 
-use crate::stage::audio_is_expendable;
+use crate::stage::{audio_is_expendable, Stage, NO_BACKEND_NOTE};
 
 /// What happens to the source audio once processing succeeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +70,24 @@ pub fn effective_retention(
         None => None,
     };
     Ok(AudioRetention::resolve(global, project))
+}
+
+/// Whether a meeting of a project got no report only because no language-model backend was
+/// chosen. Its audio stays while reports are wanted, so that it can still be processed.
+pub fn report_missing(store: &Store, job: &JobRow) -> Result<bool, store::StoreError> {
+    let skipped = job.stages.iter().any(|row| {
+        [Stage::Extract, Stage::Reduce]
+            .iter()
+            .any(|st| st.as_str() == row.stage)
+            && row.note.as_deref() == Some(NO_BACKEND_NOTE)
+    });
+    if !skipped {
+        return Ok(false);
+    }
+    Ok(store
+        .get_report_settings(&job.meeting_id)?
+        .and_then(|s| s.cycle_id)
+        .is_some_and(|c| !c.trim().is_empty()))
 }
 
 /// Result of a cleanup attempt.

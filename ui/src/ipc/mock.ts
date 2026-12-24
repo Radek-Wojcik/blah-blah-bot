@@ -1390,9 +1390,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         if (blocker?.code)
           fail(blocker.code, `${blocker.message}${blocker.fixHint ? ` ${blocker.fixHint}` : ""}`);
       }
-      const plan = planLlm(id, options?.llm?.kind);
+      if (options?.noDraft) confirmed.delete(id);
+      const plan = options?.noDraft ? NO_BACKEND : planLlm(id, options?.llm?.kind);
       const existing = jobs.find((j) => j.meetingId === id);
-      if (existing && options?.llm) {
+      if (existing && (options?.llm || options?.noDraft)) {
         // A backend chosen now for a job that exists reruns what was skipped or failed.
         dismissedJobs.delete(id);
         applyLlmToJob(id, plan);
@@ -2176,6 +2177,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       };
       return structuredClone(prefs);
     },
+    checkSaveFolder: async (folder: string) =>
+      folder.startsWith("\\\\")
+        ? "the meeting cannot be exported there: choose a full path on a disk of this computer (not a network location)"
+        : null,
     saveProjectPrefs: async (prefs: ProjectPrefs) => {
       const saved: ProjectPrefs = {
         cycleId: prefs.cycleId,
@@ -2699,7 +2704,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         previousItemCount,
         includesAudio: false,
         includesImages: false,
-        summaryText: `This will send ${amount} to ${host} (model ${model}), together with the names, glossary, instruction and open topics of the project, and ${previous} (text, assignee and due date) from earlier meetings of the project, including meetings you processed only locally. No audio and no images are sent. Nothing is sent without this confirmation.`,
+        summaryText: `This will send ${amount} to ${host} (model ${model}), together with the names, glossary, instruction and open topics of the project, and ${previous} (text, assignee and due date) from earlier meetings of the project, including meetings you processed only locally. It also sends the private project memory (goal, roles, terms, topics and key decisions) and the corrections and hand edits made to reports of earlier meetings, including meetings you processed only locally. No audio and no images are sent. Nothing is sent without this confirmation.`,
         confirmed: confirmed.get(meetingId) === host,
         transcriptReady,
       };

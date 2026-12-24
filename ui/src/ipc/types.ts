@@ -456,6 +456,8 @@ export interface ProcessOptions {
    * `cloud` fails with `cloud_not_confirmed` until `confirmCloud` was called for the meeting.
    */
   llm?: { kind: LlmKind };
+  /** No draft for this meeting, whatever the settings and the project say. */
+  noDraft?: boolean;
 }
 
 export type SpeakerKind = "user" | "voice" | "source" | "unknown";

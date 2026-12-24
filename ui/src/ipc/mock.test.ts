@@ -740,6 +740,8 @@ describe("cloud confirmation", () => {
     expect(p.summaryText).toContain("no items");
     expect(p.summaryText).toContain("earlier meetings of the project");
     expect(p.summaryText).toContain("processed only locally");
+    expect(p.summaryText).toContain("private project memory");
+    expect(p.summaryText).toContain("corrections and hand edits");
     // A second meeting of the same cycle whose draft exists: m5's items now count for it.
     await b.startRecording({
       sourceIds: ["mic:default"],

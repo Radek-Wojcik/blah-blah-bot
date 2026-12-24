@@ -182,6 +182,7 @@ export function createTauriBackend(): Backend {
       invoke("schedule_job", { meetingId, scheduledUnixMs }),
     getProjectPrefs: (cycleId) => invoke("get_project_prefs", { cycleId }),
     saveProjectPrefs: (prefs) => invoke("save_project_prefs", { prefs }),
+    checkSaveFolder: (folder) => invoke("check_save_folder", { folder }),
     wizardCreateProject: (req) => invoke("wizard_create_project", { req }),
     githubRepoStatus: () => invoke("github_repo_status"),
     wizardCreateProjectWithGithub: (req, github) =>

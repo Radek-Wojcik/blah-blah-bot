@@ -50,6 +50,7 @@ import { NotionTargetFields } from "./NotionTargetFields";
 import { ProjectMemorySection } from "./ProjectMemorySection";
 import { RuleChoice } from "./RuleChoice";
 import { TemplateEditor } from "./TemplateEditor";
+import { SaveFolderNotice } from "./SaveFolderNotice";
 
 type SettingsTab = "local" | "people" | "report" | "integrations";
 
@@ -805,6 +806,7 @@ export function ProjectSettingsModal({
                 publishes nowhere, approved meetings are also copied to the folder set here.
               </small>
             </label>
+            <SaveFolderNotice folder={savedPrefs?.localSaveDir ?? ""} />
           </fieldset>
 
           <fieldset>

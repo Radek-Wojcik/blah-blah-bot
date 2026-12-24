@@ -23,6 +23,9 @@ pub struct RunnerSettings {
     pub meeting_root: PathBuf,
     /// The global policy; a project's own choice is applied over it by the runner.
     pub retention: AudioRetention,
+    /// The user wants reports (`skip_reports` is off): the audio of a project meeting that
+    /// got none for lack of a backend is kept, whatever the retention says.
+    pub reports_wanted: bool,
     pub voice: VoiceSettings,
 }
 
@@ -433,9 +436,15 @@ impl PipelineRunner {
                     _ => {
                         // The project's own choice beats the global setting. A stored
                         // choice that cannot be read fails the stage: the audio stays.
-                        let retention =
+                        let mut retention =
                             cleanup::effective_retention(&store, meeting_id, settings.retention)
                                 .map_err(|e| RunError::new(e.to_string()))?;
+                        if settings.reports_wanted
+                            && cleanup::report_missing(&store, &job)
+                                .map_err(|e| RunError::new(e.to_string()))?
+                        {
+                            retention = AudioRetention::Keep;
+                        }
                         cleanup::apply(&store, &job, &settings.meeting_root, retention)
                             .map_err(|e| RunError::new(e.to_string()))?;
                         if store.meeting_needs_reprocess(meeting_id).unwrap_or(false) {

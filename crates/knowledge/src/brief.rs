@@ -109,6 +109,22 @@ pub fn stale(before: &MeetingMarks, now: &MeetingMarks) -> bool {
         .any(|(id, held)| !now.get(id).is_some_and(|marks| held.is_subset(marks)))
 }
 
+/// Whether the summary may hold text that is gone. `now` gives the marks of the meetings asked
+/// for as they are now. A summary without a readable record has nothing to vouch for it.
+pub fn outdated<E>(
+    dir: &Path,
+    now: impl FnOnce(&[String]) -> Result<MeetingMarks, E>,
+) -> Result<bool, E> {
+    Ok(match recorded(dir) {
+        Ok(Some(before)) if !before.is_empty() => {
+            let ids: Vec<String> = before.keys().cloned().collect();
+            stale(&before, &now(&ids)?)
+        }
+        Ok(Some(_)) => false,
+        Ok(None) | Err(_) => true,
+    })
+}
+
 /// The corrections; empty without a file.
 pub fn corrections(dir: &Path) -> Result<String, SourceError> {
     let text = match fs::read(dir.join(paths::CORRECTIONS_FILE)) {
@@ -191,6 +207,19 @@ mod tests {
         assert!(check(&excluded));
         let deleted = Export::new(vec![meeting("a", &["one", "two"])]);
         assert!(check(&deleted));
+    }
+
+    #[test]
+    fn a_summary_without_a_record_is_not_vouched_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = |_: &[String]| Ok::<_, ()>(MeetingMarks::new());
+        fs::write(dir.path().join(paths::BRIEF_FILE), "Goal").unwrap();
+        assert_eq!(outdated(dir.path(), none), Ok(true));
+        // A project without meetings records that the summary holds none.
+        save_marks(dir.path(), &MeetingMarks::new()).unwrap();
+        assert_eq!(outdated(dir.path(), none), Ok(false));
+        fs::write(dir.path().join(paths::BRIEF_MEETINGS_FILE), "{").unwrap();
+        assert_eq!(outdated(dir.path(), none), Ok(true));
     }
 
     #[test]

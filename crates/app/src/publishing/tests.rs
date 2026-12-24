@@ -2378,6 +2378,84 @@ fn approving_locally_records_the_finished_tasks_of_approved_changes() {
     assert!(rig.ops().is_empty());
 }
 
+/// A second approved meeting of NOMAD whose snapshot lies at `snapshot` under the rig.
+fn add_approved_meeting(rig: &Rig, id: &str, snapshot: &str) {
+    let store = rig.store.lock().unwrap();
+    store
+        .create_meeting(&store::Meeting {
+            id: id.into(),
+            title: id.into(),
+            started_unix_ms: 1,
+            duration_ms: None,
+            state: store::MeetingState::Stopped,
+            dir: id.into(),
+        })
+        .unwrap();
+    store
+        .set_report_settings(
+            id,
+            &store::ReportSettings {
+                cycle_id: Some("NOMAD".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .put_publication(&store::Publication {
+            meeting_id: id.into(),
+            cycle_id: "NOMAD".into(),
+            folder: None,
+            repo_key: None,
+            commit_sha: None,
+            report_url: None,
+            snapshot_dir: snapshot.into(),
+            published_unix_ms: Some(1),
+        })
+        .unwrap();
+}
+
+#[test]
+fn approving_again_after_a_rejection_opens_the_task_again() {
+    let (rig, _lab) = Rig::local(None);
+    let mut d = draft();
+    d.status_proposals = vec![
+        automatic("s1", "2026-11-10/t1"),
+        automatic("s2", "2026-11-10/t2"),
+    ];
+    rig.save_draft(&d);
+    let approve = || {
+        rig.publishing
+            .approve(MEETING, Ok(protected_of(&rig)))
+            .unwrap()
+    };
+    approve();
+    assert_eq!(done_tasks(&rig), ["2026-11-10/t1", "2026-11-10/t2"]);
+    // Ticked by the user since: not the approval's to take back.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_task_done("NOMAD", "2026-11-10/t2", true, None, 1)
+        .unwrap();
+
+    // Another approved meeting of the same day finished t3 as well.
+    d.status_proposals.push(automatic("s3", "2026-11-10/t3"));
+    rig.save_draft(&d);
+    approve();
+    let other = rig.root.join("other-approved");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut theirs = d.clone();
+    theirs.status_proposals = vec![automatic("s9", "2026-11-10/t3")];
+    std::fs::write(other.join("meeting.json"), theirs.to_value().to_string()).unwrap();
+    add_approved_meeting(&rig, "other", "other-approved");
+
+    for p in &mut d.status_proposals {
+        p.decision = Decision::Rejected;
+    }
+    rig.save_draft(&d);
+    approve();
+    assert_eq!(done_tasks(&rig), ["2026-11-10/t2", "2026-11-10/t3"]);
+}
+
 #[test]
 fn a_project_that_publishes_is_not_approved_locally() {
     let (rig, _lab) = Rig::with_local_remote(None);
@@ -2640,6 +2718,7 @@ fn local_folder_auto_export_stays_independent_of_unconfigured_github() {
         lab.dir.path(),
         MEETING,
         &rig.meeting_dir(),
+        &Protected::default(),
     )
     .unwrap();
     let exported_path = exported.expect("local folder auto-export should write a file");

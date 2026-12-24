@@ -48,6 +48,7 @@ _FORMS: dict[int, str] = {
     1000: "thousand tysiąc tysiące tysięcy tysiącach tysiącami",
     10**6: "million milion miliony milionów milionach",
     10**9: "billion miliard miliardy miliardów",
+    10**12: "trillion bilion biliony bilionów",
 }
 _VALUE = {word: value for value, words in _FORMS.items() for word in words.split()}
 _WORD = "|".join(sorted(_VALUE, key=len, reverse=True))
@@ -55,7 +56,7 @@ _RUN = re.compile(rf"\b(?:{_WORD})\b(?:(?:[ -]| and )(?:{_WORD})\b)*", re.IGNORE
 # Amounts in words that are not worked out: a source has to use the same word.
 UNREADABLE = re.compile(
     r"\b(?:half|quarter|couple|twice|thrice|doubled?|tripled?|\w+fold|dozens|hundreds|thousands"
-    r"|millions of|pół\w*|półtor\w+|ćwierć\w*|połow\w+|\w+krotn\w+"
+    r"|millions of|billions|trillions|pół\w*|półtor\w+|ćwierć\w*|połow\w+|\w+krotn\w+"
     r"|(?:dwu|trzy|cztero|pięcio|sześcio|dziesięcio|dwudziesto)-?"
     r"(?:letni|miesięczn|dniow|godzinn|osobow|tygodniow|procentow)\w*)\b",
     re.IGNORECASE,
@@ -164,11 +165,45 @@ _UNITS: dict[str, tuple[str, str]] = {
     "inch": ("", r"inch|inches|cal[ei]?"),
     "ml": ("ml", ""),
     "l": ("l L", r"lit(?:er|re)s?|litr\w*"),
+    "Ω": ("Ω Ohm Ohms ohm ohms", ""),
+    "mΩ": ("mΩ mOhm mohm", ""),
+    "kΩ": ("kΩ kOhm kOhms kohm kohms KOhm", ""),
+    "MΩ": ("MΩ MOhm MOhms Mohm", ""),
+    "F": ("F", r"farads?"),
+    "mF": ("mF", ""),
+    # The micro sign is a Greek mu once the text is normalised.
+    "μF": ("μF uF", ""),
+    "nF": ("nF", ""),
+    "pF": ("pF", ""),
+    "H": ("H", ""),
+    "mH": ("mH", ""),
+    "μH": ("μH uH", ""),
+    "J": ("J", r"joules?"),
+    "kJ": ("kJ", ""),
+    "kN": ("kN", ""),
+    "nm": ("nm", ""),
+    "μm": ("μm um", ""),
+    "μs": ("μs", ""),
+    "ns": ("ns", ""),
+    "dB": ("dB", ""),
+    "dBm": ("dBm", ""),
+    "bps": ("bps", ""),
+    "kbps": ("kbps Kbps", ""),
+    "Mbps": ("Mbps", ""),
+    "Gbps": ("Gbps", ""),
+    "kbit": ("kbit Kbit", ""),
+    "Mbit": ("Mbit", ""),
+    "Gbit": ("Gbit", ""),
+    "KiB": ("KiB", ""),
+    "MiB": ("MiB", ""),
+    "GiB": ("GiB", ""),
 }
 # All-capitals spellings of units: "PLN" is also supported by "zł".
 CODE_UNITS = {
     word: unit for unit, (exact, _) in _UNITS.items() for word in exact.split() if word.isupper()
 }
+# The symbols of units: "Mbps" is no name.
+SYMBOLS = frozenset(word for exact, _ in _UNITS.values() for word in exact.split())
 CURRENCIES = frozenset({"PLN", "EUR", "USD", "GBP"})
 _PATTERNS = {
     unit: "|".join(
@@ -200,7 +235,11 @@ def unit_of(before: str, rest: str) -> str | None:
         return None
     unit = _unit(found)
     per = re.match(r"/([^\W\d_]+)", rest[found.end() :])
-    return f"{unit}/{per[1]}" if per else unit
+    if not per:
+        return unit
+    if per[1] == "s" and unit in ("kbit", "Mbit", "Gbit"):
+        return f"{unit[0]}bps"
+    return f"{unit}/{per[1]}"
 
 
 def mentioned_units(text: str) -> set[str]:
