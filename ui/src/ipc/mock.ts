@@ -2699,7 +2699,7 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
         previousItemCount,
         includesAudio: false,
         includesImages: false,
-        summaryText: `This will send ${amount} to ${host} (model ${model}), together with the names, glossary, instruction and open topics of the project, and ${previous} (text, assignee and due date) from earlier meetings of the project, including meetings you processed only locally. No audio and no images are sent. Nothing is sent without this confirmation.`,
+        summaryText: `This will send ${amount} to ${host} (model ${model}), together with the names, glossary, instruction and open topics of the project, and ${previous} (text, assignee and due date) from earlier meetings of the project, including meetings you processed only locally. It also sends the private project memory (goal, roles, terms, topics and key decisions) and the corrections and hand edits made to reports of earlier meetings, including meetings you processed only locally. No audio and no images are sent. Nothing is sent without this confirmation.`,
         confirmed: confirmed.get(meetingId) === host,
         transcriptReady,
       };

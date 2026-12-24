@@ -532,6 +532,9 @@ pub fn cloud_preview(
         "This will send {amount} to {host} (model {model}), together with the names, glossary, \
          instruction and open topics of the cycle, and {previous} (text, assignee and due date) \
          from earlier meetings of the cycle, including meetings you processed only locally. \
+         It also sends the private project memory (goal, roles, terms, topics and key \
+         decisions) and the corrections and hand edits made to reports of earlier meetings, \
+         including meetings you processed only locally. \
          No audio and no images are sent. Nothing is sent without this confirmation."
     );
     Ok(CloudPreview {
@@ -980,6 +983,8 @@ mod tests {
         );
         assert!(p.summary_text.contains("earlier meetings"));
         assert!(p.summary_text.contains("processed only locally"));
+        assert!(p.summary_text.contains("private project memory"));
+        assert!(p.summary_text.contains("corrections and hand edits"));
 
         // A copy of m2 in the repository is not counted twice; another meeting is.
         let repo = root.path().join("repo-meetings");
