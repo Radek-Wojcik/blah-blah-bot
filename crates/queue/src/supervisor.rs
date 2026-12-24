@@ -635,9 +635,7 @@ impl Supervisor {
             return Ok(Plan::Run(kind));
         }
         let Some(llm) = options.llm.as_ref() else {
-            return Ok(Plan::Skip(
-                "no language model backend was chosen for this meeting".into(),
-            ));
+            return Ok(Plan::Skip(crate::stage::NO_BACKEND_NOTE.into()));
         };
         let store = self.store()?;
         let settings = store.get_report_settings(meeting_id)?.unwrap_or_default();

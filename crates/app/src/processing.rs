@@ -903,6 +903,7 @@ impl Processing {
                     },
                     meeting_root: meeting_root(),
                     retention: s.audio_retention.into(),
+                    reports_wanted: !s.skip_reports,
                     voice: s.voice_settings_with_threshold(speaker_threshold()),
                 }
             }
@@ -1989,6 +1990,44 @@ impl Processing {
         self.emit_queue();
         self.wake_driver();
         Ok(true)
+    }
+
+    /// Queue a freshly imported meeting. A backend that cannot be used (no cloud key, no
+    /// confirmation) is recorded as a failed job, as after a recording: going on without it
+    /// would skip the report and delete the imported audio.
+    pub fn enqueue_imported<F>(
+        self: &Arc<Self>,
+        meeting_id: &str,
+        mut options: JobOptions,
+        process_now: bool,
+        key_present: F,
+    ) -> IpcResult<()>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let llm_settings = self.llm_settings()?;
+        let refused = {
+            let store = self.store.lock().map_err(poisoned)?;
+            let refused =
+                match llm::choose_llm(&store, meeting_id, &llm_settings, None, &key_present) {
+                    Ok(chosen) => {
+                        options.llm = chosen;
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+            apply_project_prefs_to_job_options(&store, meeting_id, &llm_settings, &mut options)?;
+            refused
+        };
+        if let Some(err) = refused {
+            self.record_auto_process_failure(meeting_id, &options, &err.message);
+            return Ok(());
+        }
+        if process_now {
+            self.process(meeting_id, options)
+        } else {
+            self.enqueue_only(meeting_id, options)
+        }
     }
 
     /// Enqueue a processing job without immediately kicking the background driver.
@@ -3950,6 +3989,37 @@ mod tests {
         assert!(store.lock().unwrap().get_job("m1").unwrap().is_none());
     }
 
+    #[test]
+    fn an_import_whose_backend_cannot_be_used_fails_instead_of_skipping_the_report() {
+        for process_now in [false, true] {
+            let dir = test_tmp::TestDir::new("proc-import-refused");
+            let store = unprocessed_meeting_store();
+            let proc = Processing::new_for_test(
+                store.clone(),
+                dir.path(),
+                Arc::new(FastRunner),
+                Arc::new(AlwaysBusyGate),
+            );
+            // Saving refuses such a value; a settings file edited by hand can hold it.
+            {
+                let mut s = proc.settings.lock().unwrap();
+                s.llm.default_kind = LlmKind::External;
+                s.llm.external.base_url = "not an address".into();
+                s.llm.external.model = "m".into();
+            }
+            proc.enqueue_imported("m1", JobOptions::default(), process_now, |_| false)
+                .unwrap();
+            let view = proc.job_view("m1").unwrap();
+            assert_eq!(view.state, JobState::Failed);
+            assert!(view.stages[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("external"));
+            assert!(view.stages.iter().all(|s| s.note.is_none()));
+        }
+    }
+
     struct FastRunner;
     impl queue::StageRunner for FastRunner {
         fn run(&self, _meeting_id: &str, _stage: Stage) -> Result<(), queue::RunError> {
@@ -4204,6 +4274,7 @@ mod tests {
                 worker: cfg.clone(),
                 meeting_root: root.clone(),
                 retention: AudioRetention::Keep,
+                reports_wanted: true,
                 voice: Default::default(),
             },
             |_, _, _, _| {},
