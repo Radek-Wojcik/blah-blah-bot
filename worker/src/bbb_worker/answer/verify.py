@@ -101,6 +101,46 @@ _MULTIPLIER = re.compile(
 )
 _DIGITS_OR_LETTERS = re.compile(r"\d+|[^\W\d_]+")
 
+# A unit that the name of a constant states: TIMEOUT_MS, timeoutMs. "min" is left out, as it
+# mostly means "minimum".
+_NAME_UNITS = {
+    "ms": "ms",
+    "msec": "ms",
+    "millis": "ms",
+    "sec": "s",
+    "seconds": "s",
+    "minutes": "min",
+    "hours": "h",
+    "hz": "Hz",
+    "khz": "kHz",
+    "mhz": "MHz",
+    "mm": "mm",
+    "cm": "cm",
+    "kg": "kg",
+    "mv": "mV",
+    "mah": "mAh",
+    "kb": "kB",
+    "mb": "MB",
+    "bytes": "B",
+    "percent": "%",
+    "pct": "%",
+}
+# A whole literal only: in "5 * 1000" neither number is the value of the constant.
+_LITERAL = r"(?P<value>\d+(?:\.\d+)?)[uUlLfF]{0,3}(?![\w.]|[,'’]\d|[ \u00a0\u202f]\d{3}(?!\d))(?![ \t]*[-+*/%<])"
+_COMPARE = r"(?:<=|>=|==|<|>)"
+_UNIT_NAME = "|".join(sorted(_NAME_UNITS, key=len, reverse=True))
+_CAMEL_UNIT = "|".join(sorted((u.capitalize() for u in _NAME_UNITS), key=len, reverse=True))
+_CONSTANT = re.compile(
+    rf"(?<!\w)\w*?(?:(?<=[^\W_])_(?i:(?P<snake>{_UNIT_NAME}))|(?<=[a-z0-9])(?P<camel>{_CAMEL_UNIT}))"
+    rf"(?![^\W])[\"']?(?:[ \t]*:[ \t]*[A-Za-z]\w*)?"
+    rf"(?:[ \t]*(?:{_COMPARE}|=|:)[ \t]*|[ \t]+){_LITERAL}"
+)
+# The clock of a microcontroller counts milliseconds: "millis() - start < 3000".
+_MILLIS = re.compile(
+    rf"(?<!\w)millis\(\)(?:[ \t]*-[ \t]*\w+(?:\.\w+)*)?[ \t]*{_COMPARE}[ \t]*{_LITERAL}"
+)
+_PATH_WORD = re.compile(r"[A-Z]?[^\W\d_A-Z]+|[A-Z]+(?![a-z])")
+
 _VERDICT = re.compile(
     r"\s*(?:yes|no|tak|nie|correct|indeed|exactly|owszem|zgadza się)\b\s*(?:[,.!:;—–-]|$)",
     re.IGNORECASE,
@@ -267,6 +307,15 @@ def tokens(text: str) -> Tokens:
     return found
 
 
+def _implied_units(text: str) -> Iterable[tuple[str, str]]:
+    """The `(number, unit)` pairs that code states by the name next to the number."""
+    for match in _CONSTANT.finditer(text):
+        name = match["snake"] or match["camel"]
+        yield _canonical(Decimal(match["value"])), _NAME_UNITS[name.lower()]
+    for match in _MILLIS.finditer(text):
+        yield _canonical(Decimal(match["value"])), "ms"
+
+
 def _symbol_pattern(symbol: str) -> re.Pattern[str] | None:
     """The symbol as a source may write it: "KS 204" for "KS-204", never "KS-2041"."""
     parts = _DIGITS_OR_LETTERS.findall(db.fold(symbol))
@@ -299,6 +348,8 @@ class Evidence:
         self.units: set[str] = set()
         self.dates: set[Date] = set()
         self.months: set[int] = set()
+        # Words of the names of the files, folded.
+        self.file_words: set[str] = set()
         texts: list[str] = []
         for passage in passages:
             found = tokens(passage["text"])
@@ -310,6 +361,8 @@ class Evidence:
                 else:
                     self.bare |= readings
             self.units |= words.mentioned_units(passage["text"])
+            self.measured.update(_implied_units(_normalize(passage["text"])))
+            self.file_words.update(db.fold(w) for w in _PATH_WORD.findall(passage["file"]))
             dated = passage["kind"] != "document" or document_dates
             when = tokens(passage["date"] or "").dates if dated else []
             self.dates.update(found.dates, when)
@@ -361,12 +414,15 @@ class Evidence:
             self._has_code(c) for c in found.codes if c not in words.CODE_UNITS
         )
 
-    def supports(self, text: str, *, also: Evidence | None = None, question: str = "") -> bool:
+    def supports(
+        self, text: str, *, also: Evidence | None = None, question: str = "", topic: str = ""
+    ) -> bool:
         """Whether every token of `text` is here.
 
         `question` alone also allows its own tokens: repeating them invents nothing. With `also`
         it allows only the symbols of the question that a passage of `also` holds, such as the
-        name of the project, so that "yes, 6000" is not confirmed by asking for 6000.
+        name of the project, so that "yes, 6000" is not confirmed by asking for 6000. `topic` is
+        a question that allows nothing but an acronym of it that names a file here.
         """
         found = tokens(text)
         asked = tokens(question)
@@ -374,6 +430,10 @@ class Evidence:
         if also is not None:
             asked = Tokens()
         asked_numbers = set().union(*(r for r, _ in asked.numbers))
+
+        # An acronym of the question that names a file here is what that file is about.
+        asked_codes = tokens(topic or question).codes
+        named = {c for c in asked_codes if db.fold(c) in self.file_words}
 
         def allowed(symbol: str) -> bool:
             if symbol.lower() not in known:
@@ -386,7 +446,10 @@ class Evidence:
             and all(m in self.months or m in asked.months for m in found.months)
             and all(self.has_symbol(s) or allowed(s) for s in found.symbols)
             and all(
-                self._has_code(c) or words.CODE_UNITS.get(c) in self.units or allowed(c)
+                self._has_code(c)
+                or c in named
+                or words.CODE_UNITS.get(c) in self.units
+                or allowed(c)
                 for c in found.codes
             )
             and all(self._has_name(n) or allowed(n) for n in found.names)
@@ -434,7 +497,7 @@ def decide(
             continue
         source = fact["source"]
         index = source - 1 if source is not None and 1 <= source <= len(passages) else None
-        if index is not None and Evidence([passages[index]]).supports(said):
+        if index is not None and Evidence([passages[index]]).supports(said, topic=question):
             facts.append({"text": said, "passage": index})
             cited.add(index)
             continue

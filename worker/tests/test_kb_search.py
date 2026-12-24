@@ -325,3 +325,36 @@ def test_the_language_of_a_text_is_told_only_when_it_shows():
     assert search._language("Jaka jest masa łazika?") == "pl"
     assert search._language("What is the mass of the rover?") == "en"
     assert search._language("BLDC-480K 46 Nm") is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is this project?",
+        "What's this project about?",
+        "Describe the project",
+        "Jaki jest cel tego projektu?",
+        "O czym jest ten projekt?",
+        "Co to za projekt?",
+        "Na czym polega projekt?",
+    ],
+)
+def test_a_general_question_gets_the_readme(tmp_path, question):
+    conn = open_index(tmp_path)
+    add(conn, "docs/README.md", "A greenhouse that waters itself.", "It uses rain.")
+    add(conn, "vendor/lib/README.md", "Buttons.")
+    for i in range(8):
+        add(conn, f"notes{i}.md", f"What is this project, projekt cel {i}")
+    found = search.Searcher(conn).search(question)
+    assert _files(found)[:2] == ["docs/README.md", "docs/README.md"]
+    assert found[0]["text"] == "A greenhouse that waters itself."
+    assert len(found) == search.TOP_K
+    assert "vendor/lib/README.md" not in _files(found)
+
+
+def test_a_question_about_a_detail_of_the_project_gets_no_extra_place(tmp_path):
+    conn = open_index(tmp_path)
+    add(conn, "README.md", "A greenhouse that waters itself.")
+    add(conn, "budget.md", "The budget of this project is 500.")
+    found = search.Searcher(conn).search("What is the budget of this project?")
+    assert _files(found) == ["budget.md"]

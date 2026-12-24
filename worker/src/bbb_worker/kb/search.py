@@ -65,6 +65,28 @@ _POLISH = frozenset(
 )
 _POLISH_LETTERS = re.compile("[ąćęłńóśźż]")
 
+# A question about the project as a whole, folded and without its end mark. Such a question
+# shares few words with the file that answers it, so the README gets a place of its own.
+_PROJECT = r"(?:(?:this|the|our) (?:project|repo|repository))"
+_PROJEKT = r"(?:(?:ten|nasz) )?projekt"
+_GENERAL = re.compile(
+    rf"what(?:'s| is) (?:this|it|{_PROJECT})(?: all)?(?: about| for)?"
+    rf"|what (?:does|will) {_PROJECT} do"
+    rf"|what is the (?:goal|purpose|aim|point|idea) of {_PROJECT}"
+    rf"|what(?:'s| is) {_PROJECT}'s (?:goal|purpose|aim)"
+    r"|(?:(?:can|could) you )?(?:please )?(?:describe|summari[sz]e|explain|introduce|tell me about"
+    rf"|give (?:me )?(?:an )?(?:overview|summary) of) {_PROJECT}"
+    rf"|(?:o )?czym jest {_PROJEKT}"
+    rf"|co to (?:jest )?(?:za )?{_PROJEKT}"
+    rf"|co to za projekt"
+    rf"|(?:do czego sluzy|po co jest|na czym polega) {_PROJEKT}"
+    r"|o co chodzi w (?:(?:tym|naszym) )?projekcie"
+    rf"|(?:opisz|strescic|stresc|przedstaw|wyjasnij) (?:mi )?{_PROJEKT}"
+    r"|(?:jaki jest )?cel (?:(?:tego|naszego) )?projektu"
+)
+# Passages of README-like files added for such a question.
+OVERVIEW_PLACES = 2
+
 
 def _language(text: str) -> str | None:
     """`pl` or `en`, or `None` when the text does not tell."""
@@ -316,7 +338,38 @@ class Searcher:
             ],
             boosts=boosts,
         )
-        return self.passages([chunk_id for chunk_id, _ in fused], top_k)
+        ranked = [chunk_id for chunk_id, _ in fused]
+        overview = self._overview(question)
+        return self.passages(list(dict.fromkeys([*overview, *ranked])), top_k)
+
+    def _overview(self, question: str) -> list[int]:
+        """The first passages of README-like files, for a question about the whole project."""
+        asked = " ".join(db.fold(db.storable(question)).replace("\u2019", "'").split())
+        if not _GENERAL.fullmatch(asked.rstrip(" ?.!")):
+            return []
+        rows = self._conn.execute(
+            "SELECT id, path, source_id FROM files WHERE kind = 'document'"
+        ).fetchall()
+        found = sorted(
+            (path.count("/"), path.casefold(), file_id)
+            for file_id, path, source_id in rows
+            if walk.is_overview(path)
+            and path.count("/") <= walk.OVERVIEW_DEPTH
+            and self._allows("document", None, source_id, path)
+        )
+        files = [
+            [
+                chunk_id
+                for (chunk_id,) in self._conn.execute(
+                    "SELECT id FROM chunks WHERE file_id = ? ORDER BY seq LIMIT ?",
+                    (file_id, OVERVIEW_PLACES),
+                )
+            ]
+            for *_, file_id in found[:OVERVIEW_PLACES]
+        ]
+        # The start of each file before the second passage of any.
+        turns = itertools.zip_longest(*files)
+        return [c for turn in turns for c in turn if c is not None][:OVERVIEW_PLACES]
 
     def _other_language(self, question: str, chunk_ids: list[int]) -> list[int]:
         """Those of these passages that are in another language than the question."""

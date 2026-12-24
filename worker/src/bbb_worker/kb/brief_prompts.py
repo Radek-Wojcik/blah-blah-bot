@@ -12,7 +12,7 @@ from typing import Any
 from .shared import fence_safe
 
 # Raise it when a change of the prompts or of the checks should make the notes again.
-PROMPT_VERSION = 2
+PROMPT_VERSION = 3
 
 # The sections of the summary, in the order they are shown.
 SECTIONS = {
@@ -61,27 +61,24 @@ repetitions and details. Of two facts that disagree, keep both.
 In the Goal section keep only what the project is and what it is for. In the Decisions section \
 leave out messages and settings of tools."""
 
-NOTES_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["facts"],
-    "properties": {
-        "facts": {
-            "type": "array",
-            "maxItems": MAX_NOTES,
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["section", "text", "passage"],
-                "properties": {
-                    "section": {"type": "string", "enum": list(SECTIONS)},
-                    "text": {"type": "string"},
-                    "passage": {"type": "integer"},
-                },
-            },
-        }
-    },
-}
+
+def notes_schema(limit: int = MAX_NOTES) -> dict[str, Any]:
+    fact = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["section", "text", "passage"],
+        "properties": {
+            "section": {"type": "string", "enum": list(SECTIONS)},
+            "text": {"type": "string"},
+            "passage": {"type": "integer"},
+        },
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["facts"],
+        "properties": {"facts": {"type": "array", "maxItems": limit, "items": fact}},
+    }
 
 
 def pick_schema(limit: int) -> dict[str, Any]:
@@ -98,7 +95,11 @@ def one_line(text: str) -> str:
 
 
 def notes_message(
-    file: str, date: str | None, passages: Sequence[tuple[str, str]], language: str
+    file: str,
+    date: str | None,
+    passages: Sequence[tuple[str, str]],
+    language: str,
+    limit: int = MAX_NOTES,
 ) -> str:
     """`passages` are `(location, text)`, numbered from 1 in this message."""
     head = f"file: {one_line(file)}\ndate: {one_line(date or 'unknown')}"
@@ -109,6 +110,8 @@ def notes_message(
     ]
     wanted = LANGUAGES.get(language)
     last = f"Write the facts in {wanted or 'the language of the passages'}."
+    if limit < MAX_NOTES:
+        last += f" Write at most {limit}, the most important first."
     return "\n\n".join([head, *blocks, last])
 
 
