@@ -2954,6 +2954,18 @@ pub fn plan_project_deletion(
             if cycle_dir.exists() {
                 folder = Some(managed_delete_target(data_dir, &cycle_dir)?);
             }
+        } else {
+            // The folder is what lists the project: kept, the project would stay, without
+            // its data.
+            return Err(IpcError::new(
+                "shared_repository",
+                format!(
+                    "nothing was deleted: this project shares its repository with other \
+                     projects and stays in the list while its folder is there. Choose to move \
+                     the folder to the Recycle Bin, or remove cycles/{cycle_id} from the \
+                     repository yourself first"
+                ),
+            ));
         }
     }
     if settings
@@ -5587,5 +5599,26 @@ mod inbox_tests {
         }
         assert_eq!(cycle_names_cached(repos)[&id], first[&id]);
         invalidate_cycle_names_cache();
+    }
+
+    #[test]
+    fn a_project_whose_folder_would_stay_listed_is_not_deleted() {
+        let mut lab = Lab::new();
+        lab.make_cycle("NOMAD");
+        lab.make_cycle("OTHER");
+        lab.meeting("m1", Some("NOMAD"));
+        let e = delete_project(
+            &mut lab.settings,
+            &lab.store,
+            None,
+            lab.dir.path(),
+            "NOMAD",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "shared_repository");
+        assert!(lab.store.get_meeting("m1").unwrap().is_some());
+        assert_eq!(list_cycles(lab.repos()).len(), 2);
     }
 }

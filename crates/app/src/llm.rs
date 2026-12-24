@@ -328,6 +328,24 @@ pub fn choose_llm(
     if report.cycle_id.is_none() {
         return Ok(None);
     }
+    // A project set to the cloud replaces any other backend (see
+    // `apply_project_prefs_to_job_options`): recording the default here would withdraw the
+    // confirmation of the meeting. Nothing is refused for it; the job stops at its own stage.
+    let cloud_project = match report.cycle_id.as_deref() {
+        Some(cycle) => store
+            .get_project_prefs(cycle)?
+            .llm_kind_override
+            .is_some_and(|kind| kind.trim() == LlmKind::Cloud.as_str()),
+        None => false,
+    };
+    if cloud_project && requested != Some(LlmKind::Cloud) {
+        let Ok(options) = settings.options_for(LlmKind::Cloud) else {
+            return Ok(None);
+        };
+        let host = options.base_url.as_deref().and_then(worker::url_host);
+        store.set_llm_choice(meeting_id, LlmKind::Cloud, host.as_deref())?;
+        return Ok(Some(options));
+    }
     let kind = requested.unwrap_or(settings.default_kind);
     let options = match settings.options_for(kind) {
         Ok(o) => o,
@@ -1103,5 +1121,26 @@ mod tests {
         let e =
             choose_llm(&st, "m1", &s, Some(LlmKind::Cloud), &|n| vault(n).is_some()).unwrap_err();
         assert_eq!(e.code, "cloud_not_confirmed", "the key is there now");
+    }
+
+    #[test]
+    fn the_cloud_backend_of_a_project_keeps_the_confirmation_of_a_meeting() {
+        let s = store_with(Some("NOMAD"));
+        s.set_project_prefs(&store::ProjectPrefs {
+            cycle_id: "NOMAD".into(),
+            llm_kind_override: Some("cloud".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = configured();
+        confirm_cloud(&s, &cfg, "m1", 7).unwrap();
+        for requested in [None, Some(LlmKind::Managed)] {
+            let o = choose_llm(&s, "m1", &cfg, requested, KEY_PRESENT)
+                .unwrap()
+                .unwrap();
+            assert_eq!(o.kind, LlmKind::Cloud);
+            let c = s.get_llm_choice("m1").unwrap().unwrap();
+            assert!(c.cloud_confirmed && c.kind == LlmKind::Cloud);
+        }
     }
 }

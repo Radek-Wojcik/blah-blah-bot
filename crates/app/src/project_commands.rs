@@ -1395,6 +1395,7 @@ pub fn export_meeting_markdown(
     let repos = state.cycle_repos();
     let settings = state.settings()?;
     let data_dir = state.data_dir().to_path_buf();
+    let protected = local_export::export_protected(&state)?;
     state.with_store_ipc(|s| {
         local_export::export_meeting_markdown_with(
             &repos,
@@ -1404,6 +1405,7 @@ pub fn export_meeting_markdown(
             &meeting_id,
             &dir,
             dest_path.as_deref(),
+            &protected,
         )
     })
 }
@@ -1675,6 +1677,7 @@ mod tests {
             "m1",
             &meeting_dir,
             Some(&standalone.to_string_lossy()),
+            &knowledge::sources::Protected::default(),
         )
         .unwrap();
         assert_eq!(PathBuf::from(&out_path), standalone);

@@ -400,6 +400,11 @@ impl AppState {
         Ok(out)
     }
 
+    /// Where recordings go unless the settings name another folder.
+    pub(crate) fn default_recordings(&self) -> &std::path::Path {
+        &self.default_recordings
+    }
+
     /// Folder recordings are written to.
     pub fn recordings_root(&self) -> IpcResult<PathBuf> {
         Ok(self

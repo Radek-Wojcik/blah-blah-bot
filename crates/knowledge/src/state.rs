@@ -166,12 +166,20 @@ impl Knowledge {
     }
 
     /// Changes the source list; nothing is written when `change` fails or changes nothing.
+    /// Refused while a scan of the project runs, and after a deletion that came in between.
     pub fn edit_sources(
         &self,
         cycle_id: &str,
         change: impl FnOnce(&mut Sources) -> Result<(), SourceError>,
     ) -> Result<Sources, SourceError> {
         let dir = self.project_dir(cycle_id)?;
+        let project = self.project(cycle_id);
+        let ticket = project.ticket();
+        // Held to the end, so that no scan starts from a list that is being changed.
+        let _slot = self.scans.begin(cycle_id).ok_or(SourceError::Busy)?;
+        let Some(_read) = project.read_unless_removed(ticket) else {
+            return Err(SourceError::NotFound);
+        };
         let _edit = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
         let before = Sources::load(&dir)?;
         let mut sources = before.clone();
@@ -428,5 +436,25 @@ mod tests {
         })
         .unwrap();
         assert!(!kb.root().exists());
+    }
+
+    #[test]
+    fn the_sources_cannot_change_while_a_scan_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = Knowledge::new(dir.path());
+        let scan = kb.scans().begin("a").unwrap();
+        let add = |s: &mut Sources| {
+            s.add(
+                dir.path(),
+                crate::sources::SourceKind::Folder,
+                &crate::sources::Protected::default(),
+            )
+        };
+        assert_eq!(kb.edit_sources("a", add), Err(SourceError::Busy));
+        assert!(!kb.root().exists());
+        drop(scan);
+        kb.edit_sources("a", add).unwrap();
+        // The claim of the change itself is released.
+        assert!(kb.scans().begin("a").is_some());
     }
 }

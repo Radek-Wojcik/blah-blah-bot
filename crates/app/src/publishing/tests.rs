@@ -2379,6 +2379,37 @@ fn approving_locally_records_the_finished_tasks_of_approved_changes() {
 }
 
 #[test]
+fn approving_again_after_a_rejection_opens_the_task_again() {
+    let (rig, _lab) = Rig::local(None);
+    let mut d = draft();
+    d.status_proposals = vec![
+        automatic("s1", "2026-11-10/t1"),
+        automatic("s2", "2026-11-10/t2"),
+    ];
+    rig.save_draft(&d);
+    let approve = || {
+        rig.publishing
+            .approve(MEETING, Ok(protected_of(&rig)))
+            .unwrap()
+    };
+    approve();
+    assert_eq!(done_tasks(&rig), ["2026-11-10/t1", "2026-11-10/t2"]);
+    // Ticked by the user since: not the approval's to take back.
+    rig.store
+        .lock()
+        .unwrap()
+        .set_task_done("NOMAD", "2026-11-10/t2", true, None, 1)
+        .unwrap();
+
+    for p in &mut d.status_proposals {
+        p.decision = Decision::Rejected;
+    }
+    rig.save_draft(&d);
+    approve();
+    assert_eq!(done_tasks(&rig), ["2026-11-10/t2"]);
+}
+
+#[test]
 fn a_project_that_publishes_is_not_approved_locally() {
     let (rig, _lab) = Rig::with_local_remote(None);
     rig.save_draft(&draft());
@@ -2640,6 +2671,7 @@ fn local_folder_auto_export_stays_independent_of_unconfigured_github() {
         lab.dir.path(),
         MEETING,
         &rig.meeting_dir(),
+        &Protected::default(),
     )
     .unwrap();
     let exported_path = exported.expect("local folder auto-export should write a file");

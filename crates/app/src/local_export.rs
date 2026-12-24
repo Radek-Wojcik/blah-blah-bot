@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use knowledge::sources::{Protected, SourceKind};
 use queue::draft::DraftFiles;
-use queue::transcript::TranscriptFiles;
+use queue::transcript::{excluded_at, TranscriptError, TranscriptFiles};
 use store::Store;
 
 use crate::draft_commands;
@@ -270,6 +270,16 @@ pub(crate) fn copy_approved(
 /// path is opened or created before it is known to stay on this computer.
 fn approved_copy_base(folder: &Path, protected: &Protected) -> IpcResult<PathBuf> {
     let refused = |why: String| IpcError::new("invalid", why);
+    local_and_unprotected(folder, protected)?;
+    fs::create_dir_all(folder)?;
+    knowledge::sources::check_path(folder, SourceKind::Folder, protected)
+        .map_err(|e| refused(e.to_string()))
+}
+
+/// Refuses a `folder` that is not on a disk of this computer all the way, or that is in an
+/// application, Windows or recordings folder. Nothing is opened or created.
+fn local_and_unprotected(folder: &Path, protected: &Protected) -> IpcResult<()> {
+    let refused = |why: String| IpcError::new("invalid", why);
     let unlinked = local_target(folder, 0).ok_or_else(|| {
         refused("choose a full path on a disk of this computer (not a network location)".into())
     })?;
@@ -302,9 +312,102 @@ fn approved_copy_base(folder: &Path, protected: &Protected) -> IpcResult<PathBuf
             ));
         }
     }
-    fs::create_dir_all(folder)?;
-    knowledge::sources::check_path(folder, SourceKind::Folder, protected)
-        .map_err(|e| refused(e.to_string()))
+    Ok(())
+}
+
+/// Refuses a save folder that exports may not be written to, by the rules of
+/// [`approved_copy_base`]. The default folder is the application's own choice and is taken as
+/// it is (with `BBB_DATA_DIR` it lies in the data folder).
+fn check_export_base(base: &Path, data_dir: &Path, protected: &Protected) -> IpcResult<()> {
+    if base == default_local_save_dir(data_dir) {
+        return Ok(());
+    }
+    approved_copy_base(base, protected)
+        .map(|_| ())
+        .map_err(|e| unusable_save_folder(&e))
+}
+
+fn unusable_save_folder(e: &IpcError) -> IpcError {
+    IpcError::new(
+        e.code,
+        format!("the meeting cannot be exported there: {}", e.message),
+    )
+}
+
+/// An export never writes through a link put in place of one of its files.
+fn refuse_link(file: &Path) -> IpcResult<()> {
+    if fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(IpcError::new(
+            "invalid",
+            "links and junctions are not followed in the local folder",
+        ));
+    }
+    Ok(())
+}
+
+/// The file in an export folder that names the meeting the folder belongs to.
+const OWNER_FILE: &str = ".meeting-id";
+
+/// The folder of `project_dir` that already holds the export of this meeting for `date`.
+fn owned_export_dir(project_dir: &Path, date: &str, meeting_id: &str) -> Option<PathBuf> {
+    let numbered = format!("{date}-");
+    fs::read_dir(project_dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n == date
+                    || n.strip_prefix(&numbered).is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+        })
+        .map(|e| e.path())
+        .filter(|dir| {
+            fs::read_to_string(dir.join(OWNER_FILE)).is_ok_and(|id| id.trim() == meeting_id)
+        })
+        .min()
+}
+
+/// The folder the export of a meeting goes to, created and marked as the meeting's: the one it
+/// has already, else `<date>`, `<date>-2`, and so on. A folder with the export of another
+/// meeting, or with one that names no meeting, is never written over.
+fn claim_export_dir(project_dir: &Path, date: &str, meeting_id: &str) -> IpcResult<PathBuf> {
+    if let Some(own) = owned_export_dir(project_dir, date, meeting_id) {
+        return Ok(own);
+    }
+    let mut n = 1u32;
+    loop {
+        let dir = if n == 1 {
+            project_dir.join(date)
+        } else {
+            project_dir.join(format!("{date}-{n}"))
+        };
+        real_folder_or_taken(&dir)?;
+        let taken = !dir.is_dir()
+            || fs::symlink_metadata(&dir)?.file_type().is_symlink()
+            || [OWNER_FILE, "report.md", "transcript.md", "img"]
+                .iter()
+                .any(|name| fs::symlink_metadata(dir.join(name)).is_ok());
+        if !taken {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(OWNER_FILE))?
+                .write_all(meeting_id.as_bytes())?;
+            return Ok(dir);
+        }
+        n += 1;
+    }
+}
+
+/// Creates `dir` when nothing is in its place.
+fn real_folder_or_taken(dir: &Path) -> IpcResult<()> {
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// `path` with every link on it replaced by its target, when it is a full path that stays on
@@ -381,6 +484,76 @@ fn free_for(snapshot: &Path, target: &Path, files: &[String]) -> IpcResult<bool>
     Ok(true)
 }
 
+/// Which screenshots of a meeting may leave it. One taken during a passage the user excluded
+/// does not, as when publishing.
+enum Shown {
+    /// Nothing is excluded.
+    All,
+    /// Only these file names (lower case); `excluded` were taken during an excluded passage.
+    Only {
+        allowed: HashSet<String>,
+        excluded: HashSet<String>,
+    },
+}
+
+impl Shown {
+    fn read(store: &Store, meeting_id: &str, meeting_dir: &Path) -> IpcResult<Self> {
+        let nothing = || Self::Only {
+            allowed: HashSet::new(),
+            excluded: HashSet::new(),
+        };
+        let view = match TranscriptFiles::new(meeting_dir).view() {
+            Ok(view) => view,
+            Err(TranscriptError::NotReady) => return Ok(Self::All),
+            // It is not known what was excluded.
+            Err(_) => return Ok(nothing()),
+        };
+        if !view.segments.iter().any(|s| s.excluded) {
+            return Ok(Self::All);
+        }
+        let (mut allowed, mut excluded) = (HashSet::new(), HashSet::new());
+        let screenshots = store
+            .get_meeting(meeting_id)?
+            .map(|d| d.screenshots)
+            .unwrap_or_default();
+        for shot in screenshots {
+            let Some(name) = Path::new(&shot.file).file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if excluded_at(&view, shot.offset_ms.max(0.0) as u64) {
+                excluded.insert(name.to_lowercase());
+            } else {
+                allowed.insert(name.to_lowercase());
+            }
+        }
+        Ok(Self::Only { allowed, excluded })
+    }
+
+    /// A file whose time is not known is not shown while something is excluded.
+    fn allows(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only { allowed, .. } => allowed.contains(&name.to_lowercase()),
+        }
+    }
+
+    /// `markdown` without the lines that show an excluded screenshot.
+    fn strip(&self, markdown: String) -> String {
+        let Self::Only { excluded, .. } = self else {
+            return markdown;
+        };
+        markdown
+            .split_inclusive('\n')
+            .filter(|line| {
+                let line = line.to_lowercase();
+                !excluded
+                    .iter()
+                    .any(|name| line.contains(&format!("](img/{name}")))
+            })
+            .collect()
+    }
+}
+
 /// Copy `key_screenshots` (or all meeting screenshots when `key_screenshots` is empty)
 /// into `<target_dir>/img/`.
 fn copy_screenshots_to_export(
@@ -388,6 +561,7 @@ fn copy_screenshots_to_export(
     meeting_id: &str,
     meeting_dir: &Path,
     target_dir: &Path,
+    shown: &Shown,
 ) -> Vec<String> {
     let Ok(canon_meeting_dir) = fs::canonicalize(meeting_dir) else {
         return Vec::new();
@@ -438,10 +612,11 @@ fn copy_screenshots_to_export(
         let Some(file_name) = canon_src.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !seen.insert(file_name.to_string()) {
+        if !shown.allows(file_name) || !seen.insert(file_name.to_string()) {
             continue;
         }
-        if fs::create_dir_all(&img_out_dir).is_ok()
+        if real_folder(&img_out_dir).is_ok()
+            && refuse_link(&img_out_dir.join(file_name)).is_ok()
             && fs::copy(&canon_src, img_out_dir.join(file_name)).is_ok()
         {
             copied.push(file_name.to_string());
@@ -521,8 +696,9 @@ pub fn render_report_markdown(
     Ok((fallback_cycle, fallback_date, md))
 }
 
-/// Export `<base_dir>/<cycle>/<date>/report.md`, `transcript.md`, and `img/*`.
-/// Returns the path to `report.md`.
+/// Export `<base_dir>/<cycle>/<date>/report.md`, `transcript.md`, and `img/*`; `<date>-2`,
+/// `-3`, ... when `<date>` holds another meeting. Returns the path to `report.md`. The caller
+/// has checked `base_dir` with [`check_export_base`].
 pub fn export_to_local_folder(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -537,10 +713,15 @@ pub fn export_to_local_folder(
         render_report_markdown(repos, store, meeting_id, meeting_dir)?;
     let cycle = validate_safe_path_segment("cycle", &cycle)?;
     let date = validate_safe_path_segment("date", &date)?;
-    let target_dir = base_dir.join(&cycle).join(&date);
-    fs::create_dir_all(&target_dir)?;
+    fs::create_dir_all(base_dir)?;
+    let project_dir = base_dir.join(&cycle);
+    real_folder(&project_dir)?;
+    let target_dir = claim_export_dir(&project_dir, &date, meeting_id)?;
 
-    let copied_imgs = copy_screenshots_to_export(store, meeting_id, meeting_dir, &target_dir);
+    let shown = Shown::read(store, meeting_id, meeting_dir)?;
+    report_md = shown.strip(report_md);
+    let copied_imgs =
+        copy_screenshots_to_export(store, meeting_id, meeting_dir, &target_dir, &shown);
     if !copied_imgs.is_empty() && !report_md.contains("](img/") {
         report_md.push_str("\n## Key Screenshots\n\n");
         for img in &copied_imgs {
@@ -549,6 +730,7 @@ pub fn export_to_local_folder(
     }
 
     let report_path = target_dir.join("report.md");
+    refuse_link(&report_path)?;
     fs::write(&report_path, &report_md)?;
 
     let transcript_md = render_transcript_markdown(
@@ -559,6 +741,7 @@ pub fn export_to_local_folder(
         &date,
     );
     let transcript_path = target_dir.join("transcript.md");
+    refuse_link(&transcript_path)?;
     fs::write(&transcript_path, transcript_md)?;
 
     Ok(report_path)
@@ -566,6 +749,7 @@ pub fn export_to_local_folder(
 
 /// Export a meeting's Markdown to `dest_path` (either a specific `.md` file path or a base
 /// directory; when `None`, uses the effective local save directory).
+#[allow(clippy::too_many_arguments)]
 pub fn export_meeting_markdown_with(
     repos: &[CycleRepoSetting],
     store: &Store,
@@ -574,6 +758,7 @@ pub fn export_meeting_markdown_with(
     meeting_id: &str,
     meeting_dir: &Path,
     dest_path: Option<&str>,
+    protected: &Protected,
 ) -> IpcResult<String> {
     let cycle_id = store
         .get_report_settings(meeting_id)?
@@ -601,30 +786,33 @@ pub fn export_meeting_markdown_with(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("md"));
         if is_md_file {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            let parent = path.parent().unwrap_or(Path::new(""));
+            local_and_unprotected(parent, protected).map_err(|e| unusable_save_folder(&e))?;
+            refuse_link(&path)?;
+            fs::create_dir_all(parent)?;
             let (_, _, report_md) = render_report_markdown(repos, store, meeting_id, meeting_dir)?;
             fs::write(&path, report_md)?;
             // Also trigger automatic folder export if local save is enabled.
             let auto_enabled =
                 prefs.as_ref().is_some_and(|p| p.local_save_enabled) || settings.local_save_enabled;
             if auto_enabled {
-                let _ = export_to_local_folder(
-                    repos,
-                    store,
-                    meeting_id,
-                    meeting_dir,
-                    &effective_base_dir(),
-                );
+                let base_dir = effective_base_dir();
+                let exported = check_export_base(&base_dir, data_dir, protected).and_then(|()| {
+                    export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)
+                });
+                if let Err(e) = exported {
+                    tracing::warn!(error = %e.message, "could not export to the local folder");
+                }
             }
             return Ok(path.to_string_lossy().into_owned());
         }
+        check_export_base(&path, data_dir, protected)?;
         let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &path)?;
         return Ok(report_path.to_string_lossy().into_owned());
     }
 
     let base_dir = effective_base_dir();
+    check_export_base(&base_dir, data_dir, protected)?;
     let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)?;
     Ok(report_path.to_string_lossy().into_owned())
 }
@@ -2281,10 +2469,12 @@ pub fn auto_export_if_enabled_with(
     data_dir: &Path,
     meeting_id: &str,
     meeting_dir: &Path,
+    protected: &Protected,
 ) -> IpcResult<Option<PathBuf>> {
     let Some(base_dir) = auto_export_base_dir(store, settings, data_dir, meeting_id)? else {
         return Ok(None);
     };
+    check_export_base(&base_dir, data_dir, protected)?;
     let report_path = export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir)?;
     Ok(Some(report_path))
 }
@@ -2364,6 +2554,7 @@ pub fn refresh_export_with(
     data_dir: &Path,
     meeting_id: &str,
     meeting_dir: &Path,
+    protected: &Protected,
 ) -> IpcResult<Option<PathBuf>> {
     if !DraftFiles::new(meeting_dir).exists() {
         return Ok(None);
@@ -2379,7 +2570,14 @@ pub fn refresh_export_with(
         return Ok(None);
     };
     let folder = export_folder(store, &meeting, meeting_dir)?;
-    for other in store.list_summaries()? {
+    // A meeting with a folder of its own takes nothing from another by being refreshed.
+    let has_own = owned_export_dir(&base_dir.join(&folder.0), &folder.1, meeting_id).is_some();
+    let others = if has_own {
+        Vec::new()
+    } else {
+        store.list_summaries()?
+    };
+    for other in others {
         let other = other.meeting;
         if other.started_unix_ms <= meeting.started_unix_ms {
             continue;
@@ -2395,6 +2593,7 @@ pub fn refresh_export_with(
             return Ok(None);
         }
     }
+    check_export_base(&base_dir, data_dir, protected)?;
     export_to_local_folder(repos, store, meeting_id, meeting_dir, &base_dir).map(Some)
 }
 
@@ -2404,7 +2603,20 @@ pub fn refresh_export(state: &AppState, meeting_id: &str) -> IpcResult<Option<Pa
     let repos = state.cycle_repos();
     let settings = state.settings()?;
     let data_dir = state.data_dir().to_path_buf();
-    state.with_store_ipc(|s| refresh_export_with(&repos, s, &settings, &data_dir, meeting_id, &dir))
+    let protected = export_protected(state)?;
+    state.with_store_ipc(|s| {
+        refresh_export_with(
+            &repos, s, &settings, &data_dir, meeting_id, &dir, &protected,
+        )
+    })
+}
+
+/// The folders no export may go to.
+pub(crate) fn export_protected(state: &AppState) -> IpcResult<Protected> {
+    crate::knowledge_commands::protected_folders(
+        state,
+        Ok(state.default_recordings().to_path_buf()),
+    )
 }
 
 /// Tauri state wrapper for [`auto_export_if_enabled_with`].
@@ -2413,8 +2625,11 @@ pub fn auto_export_if_enabled(state: &AppState, meeting_id: &str) -> IpcResult<O
     let repos = state.cycle_repos();
     let settings = state.settings()?;
     let data_dir = state.data_dir().to_path_buf();
+    let protected = export_protected(state)?;
     state.with_store_ipc(|s| {
-        auto_export_if_enabled_with(&repos, s, &settings, &data_dir, meeting_id, &dir)
+        auto_export_if_enabled_with(
+            &repos, s, &settings, &data_dir, meeting_id, &dir, &protected,
+        )
     })
 }
 
@@ -2698,8 +2913,16 @@ mod tests {
             }
         }
         let refresh = |id: &str| {
-            refresh_export_with(&[], &store, &settings, dir.path(), id, &dir.path().join(id))
-                .unwrap()
+            refresh_export_with(
+                &[],
+                &store,
+                &settings,
+                dir.path(),
+                id,
+                &dir.path().join(id),
+                &Protected::default(),
+            )
+            .unwrap()
         };
 
         assert_eq!(refresh("m-old"), None);
@@ -3652,5 +3875,159 @@ mod tests {
         );
         assert!(written.contains("2026-11-16 \u{b7} Ola\n"), "{written}");
         assert!(!written.contains("ddddd"), "{written}");
+    }
+
+    fn meeting_with_draft(store: &Store, root: &Path, id: &str) -> PathBuf {
+        seed_meeting(store, id, Some("ALPHA"));
+        let meeting_dir = root.join("rec").join(id);
+        fs::create_dir_all(meeting_dir.join("work")).unwrap();
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::json!({ "cycle": "ALPHA", "date": "2026-11-24", "summary": id })
+                .to_string(),
+        )
+        .unwrap();
+        meeting_dir
+    }
+
+    #[test]
+    fn meetings_of_one_day_are_exported_side_by_side() {
+        let dir = test_tmp::TestDir::new("export-same-day");
+        let store = Store::open_in_memory().unwrap();
+        let out = dir.path().join("out");
+        let first = meeting_with_draft(&store, dir.path(), "m1");
+        let second = meeting_with_draft(&store, dir.path(), "m2");
+        let export = |id: &str, meeting_dir: &Path| {
+            export_to_local_folder(&[], &store, id, meeting_dir, &out).unwrap()
+        };
+        let day = out.join("ALPHA");
+
+        // A report that names no meeting is somebody's file.
+        fs::create_dir_all(day.join("2026-11-24")).unwrap();
+        fs::write(day.join("2026-11-24").join("report.md"), "my notes").unwrap();
+
+        let one = export("m1", &first);
+        assert_eq!(one, day.join("2026-11-24-2").join("report.md"));
+        let two = export("m2", &second);
+        assert_eq!(two, day.join("2026-11-24-3").join("report.md"));
+        assert!(fs::read_to_string(&one).unwrap().contains("m1"));
+        assert_eq!(export("m1", &first), one);
+        assert_eq!(export("m2", &second), two);
+        assert_eq!(
+            fs::read_to_string(day.join("2026-11-24").join("report.md")).unwrap(),
+            "my notes"
+        );
+    }
+
+    #[test]
+    fn a_screenshot_of_an_excluded_passage_is_not_exported() {
+        let dir = test_tmp::TestDir::new("export-excluded-shot");
+        let store = Store::open_in_memory().unwrap();
+        let meeting_dir = meeting_with_draft(&store, dir.path(), "m1");
+        fs::create_dir_all(meeting_dir.join("img")).unwrap();
+        for (name, offset_ms) in [("secret.png", 500.0), ("shown.png", 5000.0)] {
+            fs::write(meeting_dir.join("img").join(name), name).unwrap();
+            store
+                .add_screenshot(
+                    "m1",
+                    &store::Screenshot {
+                        file: format!("img/{name}"),
+                        offset_ms,
+                    },
+                )
+                .unwrap();
+        }
+        // Its time is not known.
+        fs::write(meeting_dir.join("img").join("stray.png"), "stray").unwrap();
+        fs::write(
+            meeting_dir.join("work").join("draft.json"),
+            serde_json::json!({
+                "cycle": "ALPHA",
+                "date": "2026-11-24",
+                "summary": "![s](img/secret.png)",
+                "key_screenshots": ["img/secret.png", "img/shown.png", "img/stray.png"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            meeting_dir.join("work").join("transcript.json"),
+            include_str!("../../../worker/tests/fixtures/transcript.json"),
+        )
+        .unwrap();
+        let files = TranscriptFiles::new(&meeting_dir);
+        let first = files.load_raw().unwrap().segments[0].clone();
+        assert!(first.start_ms <= 500 && 500 < first.end_ms && first.end_ms <= 5000);
+        files
+            .set_edit(
+                first.id,
+                queue::transcript::SegmentEdit {
+                    text: None,
+                    excluded: true,
+                },
+            )
+            .unwrap();
+
+        let report =
+            export_to_local_folder(&[], &store, "m1", &meeting_dir, &dir.path().join("out"))
+                .unwrap();
+        let folder = report.parent().unwrap();
+        assert!(folder.join("img").join("shown.png").is_file());
+        assert!(!folder.join("img").join("secret.png").exists());
+        assert!(!folder.join("img").join("stray.png").exists());
+        assert!(!fs::read_to_string(report).unwrap().contains("secret.png"));
+    }
+
+    #[test]
+    fn nothing_is_exported_to_a_network_or_protected_folder() {
+        let dir = test_tmp::TestDir::new("export-unsafe-base");
+        let store = Store::open_in_memory().unwrap();
+        let meeting_dir = meeting_with_draft(&store, dir.path(), "m1");
+        let recordings = dir.path().join("rec");
+        let protected = Protected {
+            refused: Vec::new(),
+            left_out: vec![recordings.clone()],
+        };
+        let data_dir = dir.path().join("data");
+        for folder in [
+            recordings.join("notes").to_string_lossy().into_owned(),
+            "relative".to_string(),
+            r"\\server\share\notes".to_string(),
+        ] {
+            let settings = Settings {
+                local_save_enabled: true,
+                local_save_dir: folder.clone(),
+                ..Settings::default()
+            };
+            let auto = auto_export_if_enabled_with(
+                &[],
+                &store,
+                &settings,
+                &data_dir,
+                "m1",
+                &meeting_dir,
+                &protected,
+            );
+            assert_eq!(auto.unwrap_err().code, "invalid", "{folder}");
+            for dest in [
+                None,
+                Some(format!("{folder}/note.md")),
+                Some(folder.clone()),
+            ] {
+                let manual = export_meeting_markdown_with(
+                    &[],
+                    &store,
+                    &settings,
+                    &data_dir,
+                    "m1",
+                    &meeting_dir,
+                    dest.as_deref(),
+                    &protected,
+                );
+                assert_eq!(manual.unwrap_err().code, "invalid", "{folder} {dest:?}");
+            }
+        }
+        assert!(!recordings.join("notes").exists());
+        assert!(!Path::new("relative").exists());
     }
 }
