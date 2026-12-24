@@ -49,12 +49,20 @@ def score(texts: Iterable[str]) -> tuple[float, float]:
     return (pl / words, en / words)
 
 
-def dominant(texts: Iterable[str], asr_language: str = "und") -> str:
+def clear(texts: Iterable[str]) -> str:
+    """The language the text itself shows, or "" when it does not."""
     pl, en = score(texts)
     if pl > en * _MARGIN and pl > 0:
         return "pl"
     if en > pl * _MARGIN and en > 0:
         return "en"
+    return ""
+
+
+def dominant(texts: Iterable[str], asr_language: str = "und") -> str:
+    found = clear(texts)
+    if found:
+        return found
     return asr_language if asr_language in SUPPORTED else "en"
 
 

@@ -81,7 +81,12 @@ class Sandbox:
             # The child died while reading: the file broke the parser.
             self.close()
             raise ReadError("corrupt")
-        reply = json.loads(line)
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            # The child died in the middle of its reply.
+            self.close()
+            raise ReadError("corrupt") from None
         if reply.get("fatal"):
             self.close()
             raise contracts.KbError("internal")

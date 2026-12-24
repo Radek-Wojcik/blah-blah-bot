@@ -303,3 +303,27 @@ def test_ordinary_text_is_not_taken_for_a_path(text):
 )
 def test_a_path_is_cut_without_the_text_around_it(text, left):
     assert brief._without_paths(text) == left
+
+
+@pytest.mark.parametrize(
+    ("text", "left"),
+    [
+        (r"In C:\Users\jan kowalski\my docs\budget.xlsx now.", "In budget.xlsx now."),
+        (r"Kept in D:\Projekty moje\plan.md today.", "Kept in plan.md today."),
+        (r"It is C:\Users\jan kowalski.", "It is a local folder."),
+        ("It is /home/jan kowalski/notes/a.txt here.", "It is a.txt here."),
+        ("Built in /srv/projects/secret/app.py today.", "Built in app.py today."),
+        ("On /media/jan/usb/plan.md now.", "On plan.md now."),
+    ],
+)
+def test_no_part_of_a_user_name_or_folder_is_left(text, left):
+    assert brief._without_paths(text) == left
+
+
+def test_a_new_summary_drops_the_record_of_the_old_one(tmp_path, index, events):
+    add(index, "power.md", "The budget is 6 000 zl.")
+    record = tmp_path / "kb" / brief.MEETINGS_FILE
+    record.write_text("{}", "utf-8")
+    with fake() as llm:
+        brief.run(_request(tmp_path, llm.url))
+    assert _text(tmp_path) and not record.exists()

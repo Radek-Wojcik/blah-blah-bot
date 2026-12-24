@@ -47,13 +47,14 @@ pub(crate) fn prepare(
     cycle_id: &str,
     cancel: &AtomicBool,
     blocked: impl Fn() -> Option<Block> + Send,
+    indexing: impl FnOnce(&Export),
 ) -> IpcResult<Vec<String>> {
     let cfg = state.processing().worker_config();
     let knowledge = state.knowledge();
     refresh(
         knowledge,
         cycle_id,
-        || export(state, cycle_id),
+        || export(state, cycle_id).inspect(indexing),
         cancel,
         blocked,
         |request, cancel| {
