@@ -40,6 +40,7 @@ These targets are missed in the Stage 8 regression run ([stage8-regression.md](.
 - The speaker count cannot be bound from the project's participant list; it is not applied (G9).
 - **Continued recordings.** Speakers are separated per track, so a remote person who is heard in both the original recording and a continuation appears as two speakers until they are named or merged by hand. The microphone is always one speaker.
 - A meeting processed after its audio was deleted has no sample clips, so voices are named from the transcript.
+- Exports and approved copies cannot go to network or mapped drives.
 - The audio of a meeting is deleted after processing by default (turn on **Keep audio after processing** globally or per project to keep it). Once it is deleted, only the transcript can be corrected afterwards: the meeting cannot be transcribed, separated or matched against voices again from the audio, and no new sample clips can be cut. Audio is never deleted while a job is unfinished or failed.
 
 ## Reports
@@ -49,6 +50,21 @@ These targets are missed in the Stage 8 regression run ([stage8-regression.md](.
 - Other model servers (Ollama, LM Studio) and the cloud path are tested against mock servers only (G12).
 - Open issues of a project are read from a cache; the application cannot yet configure the GitHub token that fetching them needs.
 - Screenshots are described and placed in the transcript by time. The report text does not embed images (G8).
+
+## Knowledge base and Ask
+
+- **Search across languages is weaker.** A question in a different language than the document (Polish question, English file, or the reverse) finds the right passage about 70% of the time in our tests with invented questions. Ask in the language of the documents when you can.
+- **No OCR.** Scanned PDFs, photos and text inside images are not read. Such a file is counted as read but has nothing to search, and it is not listed under **Skipped files**.
+- **The quality of the summary is not measured.** It may miss what matters or give weight to minor things. Every fact names its file; check what you rely on.
+- **The quality of answers is not measured on real projects.** The **From your project** mark means that numbers, dates, codes and names of the answer are in the cited passage, not that the passage says what the answer says about them. Ordinary words, and a name that only starts a sentence, are not checked.
+- Text in your files can try to steer the model. It is fenced off and the model has no tools, but a misleading file can still produce a misleading answer or summary.
+- The **From your project** mark errs on the side of caution: a true answer can lose it, for example when a figure with one comma could be read two ways.
+- Only approved meetings are included: published ones, or in a project that publishes nowhere, those you approved.
+- A removed or excluded file is no longer quoted and the summary made with it is removed, but its text leaves the index only with the next scan. Files changed or deleted on disk are noticed by the next scan.
+- The summary reads README-like files most fully; other long files are sampled.
+- Reading very large folders and computing meaning takes hours on the processor. Speed and search quality on very large knowledge bases are not measured on real data. Tables in PDFs can be read wrongly.
+- At most 50,000 files per source and 2,000 pages per PDF.
+- The list of secret file names cannot be complete. The index holds the text of your files, unencrypted, under your Windows account.
 
 ## Scale
 

@@ -17,4 +17,4 @@ The results of the security review are in [docs/SECURITY-REVIEW.md](docs/SECURIT
 
 ## Supported versions
 
-Version 1.0.x is supported. Only the latest release receives security fixes.
+Version 1.1.x is supported. Only the latest release receives security fixes.
