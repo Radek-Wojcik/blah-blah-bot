@@ -153,6 +153,8 @@ struct Row {
     voices: Vec<store::VoiceRow>,
     participants: Vec<store::ParticipantInfo>,
     cycle_id: String,
+    /// The people of the project, also those shared with it, with their ids in it.
+    members: Vec<store::ParticipantInfo>,
     /// Ids of the items that are done.
     done: HashSet<String>,
 }
@@ -204,6 +206,7 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
             voices: store.list_meeting_voices(&meeting.id)?,
             participants: store.list_participants()?,
             cycle_id: cycle_id.to_string(),
+            members: store.list_participants_for(Some(cycle_id))?,
             done,
             meeting,
         });
@@ -269,11 +272,14 @@ impl Row {
         // same ids for other people, whose names stay out.
         let name = |id: &str| {
             let cycle = self.cycle_id.as_str();
-            let own = self.participants.iter().find(|p| {
-                p.cycle_id.as_deref() == Some(cycle)
-                    && p.cycle_participant_id.as_deref() == Some(id)
-            });
-            match own.or_else(|| self.participants.iter().find(|p| p.id == id)) {
+            let own = self
+                .members
+                .iter()
+                .find(|p| p.cycle_participant_id.as_deref() == Some(id));
+            if let Some(p) = own {
+                return Some(p.name.clone());
+            }
+            match self.participants.iter().find(|p| p.id == id) {
                 Some(p) if draft_commands::of_another_project(p, cycle) => None,
                 Some(p) => Some(p.name.clone()),
                 None => Some(id.to_string()),
@@ -726,6 +732,23 @@ mod tests {
         assert_eq!(
             collect(&store, &root).meetings[0].items[0].assignees,
             ["Alex Here"]
+        );
+
+        // Somebody of another project who is shared with this one under an id of its own.
+        store
+            .sync_cycle_participants("AAA", &[("alex", "Alex Elsewhere"), ("sam", "Sam Shared")])
+            .unwrap();
+        let sam = store.participants_for_cycle("AAA").unwrap();
+        let sam = sam.iter().find(|p| p.name == "Sam Shared").unwrap();
+        store
+            .add_participant_to_project(&sam.id, "NOMAD", Some("sammy"), 1)
+            .unwrap();
+        draft.items[0].assignee = Some("sammy".into());
+        fs::write(&file, draft.to_value().to_string()).unwrap();
+        written_at(&file, 2000);
+        assert_eq!(
+            collect(&store, &root).meetings[0].items[0].assignees,
+            ["Sam Shared"]
         );
     }
 }

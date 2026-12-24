@@ -143,7 +143,7 @@ export function ProcessPrompt(props: { onOpenSetup?: (step: StepId, reason: stri
         meetingId={pending}
         onCancel={() => setCloud(false)}
         onConfirmed={() => run({ llm: { kind: "cloud" } })}
-        onProcessLocally={() => run()}
+        onProcessLocally={() => run(llm ? processOptions(llm, llm.defaultKind) : undefined)}
       />
     );
   }

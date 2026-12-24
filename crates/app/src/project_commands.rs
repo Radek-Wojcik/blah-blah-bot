@@ -1029,8 +1029,23 @@ pub fn save_project_prefs(
     state: State<'_, AppState>,
     prefs: ProjectPrefsDto,
 ) -> IpcResult<ProjectPrefsDto> {
+    let protected = local_export::export_protected(&state)?;
     state.warn_save_folders();
-    state.with_store_ipc(|s| save_project_prefs_in(s, prefs))
+    state.with_store_ipc(|s| {
+        local_export::refuse_new_save_folder(
+            &s.get_project_prefs(prefs.cycle_id.trim())?.local_save_dir,
+            &prefs.local_save_dir,
+            state.data_dir(),
+            &protected,
+        )?;
+        save_project_prefs_in(s, prefs)
+    })
+}
+
+/// Why the configured save folder cannot take exports, for a notice next to it.
+#[tauri::command]
+pub fn check_save_folder(state: State<'_, AppState>, folder: String) -> IpcResult<Option<String>> {
+    local_export::save_folder_problem(&state, &folder)
 }
 
 #[tauri::command]
@@ -1042,6 +1057,14 @@ pub fn wizard_create_project(
     let data_dir = state.data_dir().to_path_buf();
     // Lock order of the application: store, then settings.
     // The wizard may replace the save folder of an existing project.
+    if let Some(folder) = req.local_save_dir.as_deref() {
+        local_export::refuse_new_save_folder(
+            "",
+            folder,
+            &data_dir,
+            &local_export::export_protected(&state)?,
+        )?;
+    }
     state.warn_save_folders();
     let dto = state.with_store_ipc(|store| {
         state.update_settings(|settings| {

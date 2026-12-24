@@ -328,9 +328,10 @@ pub fn choose_llm(
     if report.cycle_id.is_none() {
         return Ok(None);
     }
-    // A project set to the cloud replaces any other backend (see
+    // Without an explicit choice, a project set to the cloud is what will run (see
     // `apply_project_prefs_to_job_options`): recording the default here would withdraw the
-    // confirmation of the meeting. Nothing is refused for it; the job stops at its own stage.
+    // confirmation of the meeting. An explicit other choice is recorded, which withdraws it,
+    // so that it can never end up as a cloud run.
     let cloud_project = match report.cycle_id.as_deref() {
         Some(cycle) => store
             .get_project_prefs(cycle)?
@@ -338,7 +339,7 @@ pub fn choose_llm(
             .is_some_and(|kind| kind.trim() == LlmKind::Cloud.as_str()),
         None => false,
     };
-    if cloud_project && requested != Some(LlmKind::Cloud) {
+    if cloud_project && requested.is_none() {
         let Ok(options) = settings.options_for(LlmKind::Cloud) else {
             return Ok(None);
         };
@@ -1139,13 +1140,39 @@ mod tests {
         .unwrap();
         let cfg = configured();
         confirm_cloud(&s, &cfg, "m1", 7).unwrap();
-        for requested in [None, Some(LlmKind::Managed)] {
-            let o = choose_llm(&s, "m1", &cfg, requested, KEY_PRESENT)
-                .unwrap()
+        let o = choose_llm(&s, "m1", &cfg, None, KEY_PRESENT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.kind, LlmKind::Cloud);
+        let c = s.get_llm_choice("m1").unwrap().unwrap();
+        assert!(c.cloud_confirmed && c.kind == LlmKind::Cloud);
+    }
+
+    #[test]
+    fn an_explicit_local_choice_never_becomes_a_cloud_run() {
+        let s = store_with(Some("NOMAD"));
+        s.set_project_prefs(&store::ProjectPrefs {
+            cycle_id: "NOMAD".into(),
+            llm_kind_override: Some("cloud".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = configured();
+        for explicit in [LlmKind::Managed, LlmKind::External] {
+            confirm_cloud(&s, &cfg, "m1", 7).unwrap();
+            let mut job = queue::worker::JobOptions {
+                llm: choose_llm(&s, "m1", &cfg, Some(explicit), KEY_PRESENT).unwrap(),
+                ..Default::default()
+            };
+            crate::processing::apply_project_prefs_to_job_options(&s, "m1", &cfg, &mut job)
                 .unwrap();
-            assert_eq!(o.kind, LlmKind::Cloud);
-            let c = s.get_llm_choice("m1").unwrap().unwrap();
-            assert!(c.cloud_confirmed && c.kind == LlmKind::Cloud);
+            let choice = s.get_llm_choice("m1").unwrap();
+            let llm = job.llm.unwrap();
+            // The project still names the cloud; without a confirmation the stage refuses.
+            assert!(
+                llm.kind != LlmKind::Cloud || !worker::confirmed_for_run(&llm, choice.as_ref()),
+                "{explicit:?}"
+            );
         }
     }
 }

@@ -297,14 +297,18 @@ fn recordings_folders(
 }
 
 pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protected> {
-    protected_folders(state, default_recordings(app))
+    Ok(Protected {
+        refused: refused_folders(state),
+        left_out: recordings_folders(
+            state.knowledge(),
+            state.recordings_root(),
+            default_recordings(app),
+        )?,
+    })
 }
 
-/// [`protected`] for a caller that has no application handle.
-pub(crate) fn protected_folders(
-    state: &AppState,
-    default_recordings: IpcResult<PathBuf>,
-) -> IpcResult<Protected> {
+/// The Windows folder, application data and the folders of this application.
+pub(crate) fn refused_folders(state: &AppState) -> Vec<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
         .into_iter()
@@ -314,14 +318,7 @@ pub(crate) fn protected_folders(
     refused.extend(var("LOCALAPPDATA").and_then(|p| p.parent().map(Path::to_path_buf)));
     refused.push(state.data_dir().to_path_buf());
     refused.extend(state.knowledge().root().parent().map(Path::to_path_buf));
-    Ok(Protected {
-        refused,
-        left_out: recordings_folders(
-            state.knowledge(),
-            state.recordings_root(),
-            default_recordings,
-        )?,
-    })
+    refused
 }
 
 /// One short `kb` operation that only reads; stopped when the knowledge base is deleted, the

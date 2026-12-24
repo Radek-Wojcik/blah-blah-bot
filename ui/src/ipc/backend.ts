@@ -562,6 +562,8 @@ export interface Backend {
   scheduleJob(meetingId: string, scheduledUnixMs: number | null): Promise<JobView>;
   /** Read per-project local preferences (local markdown export and model overrides). */
   getProjectPrefs(cycleId: string): Promise<ProjectPrefs>;
+  /** Why a configured save folder is refused for exports, or null when it can be used. */
+  checkSaveFolder(folder: string): Promise<string | null>;
   /** Save per-project local preferences. */
   saveProjectPrefs(prefs: ProjectPrefs): Promise<ProjectPrefs>;
   /** Guided project creation wizard (auto-managed local repo or existing folder/remote). */

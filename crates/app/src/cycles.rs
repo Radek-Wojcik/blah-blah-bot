@@ -2956,14 +2956,22 @@ pub fn plan_project_deletion(
             }
         } else {
             // The folder is what lists the project: kept, the project would stay, without
-            // its data.
+            // its data. Only a folder the application manages can be moved for the user.
+            let cycle_dir = located.repo.cycle_dir(cycle_id)?;
+            let remedy = if managed_delete_target(data_dir, &cycle_dir).is_ok() {
+                "Tick \"Also move the local project folder to the Recycle Bin\"".to_string()
+            } else {
+                format!(
+                    "Remove the folder {} from that repository yourself, then delete the \
+                     project again",
+                    cycle_dir.display()
+                )
+            };
             return Err(IpcError::new(
                 "shared_repository",
                 format!(
                     "nothing was deleted: this project shares its repository with other \
-                     projects and stays in the list while its folder is there. Choose to move \
-                     the folder to the Recycle Bin, or remove cycles/{cycle_id} from the \
-                     repository yourself first"
+                     projects and stays in the list while its folder is there. {remedy}"
                 ),
             ));
         }
@@ -5618,6 +5626,7 @@ mod inbox_tests {
         )
         .unwrap_err();
         assert_eq!(e.code, "shared_repository");
+        assert!(e.message.contains("Recycle Bin"), "{}", e.message);
         assert!(lab.store.get_meeting("m1").unwrap().is_some());
         assert_eq!(list_cycles(lab.repos()).len(), 2);
     }

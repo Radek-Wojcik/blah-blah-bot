@@ -2176,6 +2176,10 @@ export function createMockBackend(opts: MockOptions = {}): Backend {
       };
       return structuredClone(prefs);
     },
+    checkSaveFolder: async (folder: string) =>
+      folder.startsWith("\\\\")
+        ? "the meeting cannot be exported there: choose a full path on a disk of this computer (not a network location)"
+        : null,
     saveProjectPrefs: async (prefs: ProjectPrefs) => {
       const saved: ProjectPrefs = {
         cycleId: prefs.cycleId,
