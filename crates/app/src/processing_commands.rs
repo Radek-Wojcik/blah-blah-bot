@@ -158,28 +158,46 @@ pub fn set_queue_gpu_override(
     state.processing().set_gpu_override(override_cfg)
 }
 
+/// Async: a meeting without a job is planned first, which asks the worker what is ready.
 #[tauri::command]
-pub fn force_process(state: State<'_, AppState>, meeting_id: String) -> IpcResult<JobView> {
-    state.with_store_ipc(|s| {
-        if s.meeting_needs_reprocess(&meeting_id).unwrap_or(false) {
-            Ok(())
-        } else {
-            crate::draft_commands::ensure_draft_unlocked(s, &meeting_id)
-        }
-    })?;
-    state.processing().force_process(&meeting_id)
+pub async fn force_process(app: AppHandle, meeting_id: String) -> IpcResult<JobView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.with_store_ipc(|s| {
+            if s.meeting_needs_reprocess(&meeting_id).unwrap_or(false) {
+                Ok(())
+            } else {
+                crate::draft_commands::ensure_draft_unlocked(s, &meeting_id)
+            }
+        })?;
+        state.processing().force_process_with(
+            &meeting_id,
+            |name| secrets::get(name).is_some(),
+            |job| crate::setup_commands::ensure_ready(state.inner(), &meeting_id, job),
+        )
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]
-pub fn schedule_job(
-    state: State<'_, AppState>,
+pub async fn schedule_job(
+    app: AppHandle,
     meeting_id: String,
     scheduled_unix_ms: Option<i64>,
 ) -> IpcResult<JobView> {
-    state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &meeting_id))?;
-    state
-        .processing()
-        .schedule_job(&meeting_id, scheduled_unix_ms)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.with_store_ipc(|s| crate::draft_commands::ensure_draft_unlocked(s, &meeting_id))?;
+        state.processing().schedule_job_with(
+            &meeting_id,
+            scheduled_unix_ms,
+            |name| secrets::get(name).is_some(),
+            |job| crate::setup_commands::ensure_ready(state.inner(), &meeting_id, job),
+        )
+    })
+    .await
+    .map_err(|e| crate::ipc::background_task_error(&e))?
 }
 
 #[tauri::command]

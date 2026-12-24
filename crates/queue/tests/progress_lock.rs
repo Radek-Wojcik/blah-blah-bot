@@ -97,6 +97,7 @@ fn the_context_is_reported_without_holding_the_store() {
             },
             meeting_root: meeting_root.clone(),
             retention: AudioRetention::Keep,
+            reports_wanted: true,
             voice: VoiceSettings::default(),
         },
         // Like the application: reading the queue state takes the store.

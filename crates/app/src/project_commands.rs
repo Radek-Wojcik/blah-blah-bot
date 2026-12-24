@@ -22,7 +22,6 @@ use crate::commands;
 use crate::cycle_commands::EVENT_CYCLES;
 use crate::cycles::{self, CycleDto, ParticipantSync};
 use crate::ipc::{self, IpcError, IpcResult, MeetingDetails};
-use crate::llm;
 use crate::local_export;
 use crate::processing;
 use crate::processing_commands::meeting_dir;
@@ -1352,24 +1351,11 @@ fn import_meeting_blocking(app: &AppHandle, req: ImportMeetingDto) -> IpcResult<
             job_opts.language = lang.to_string();
         }
     }
-    let llm_settings = state.processing().llm_settings()?;
-    job_opts.llm = state
-        .with_store_ipc(|s| {
-            llm::choose_llm(s, &id, &llm_settings, None, &|name| {
-                secrets::get(name).is_some()
-            })
-        })
-        .ok()
-        .flatten();
-    state.with_store_ipc(|s| {
-        processing::apply_project_prefs_to_job_options(s, &id, &llm_settings, &mut job_opts)
-    })?;
-
-    if req.process_now {
-        state.processing().process(&id, job_opts)?;
-    } else {
-        state.processing().enqueue_only(&id, job_opts)?;
-    }
+    state
+        .processing()
+        .enqueue_imported(&id, job_opts, req.process_now, |name| {
+            secrets::get(name).is_some()
+        })?;
 
     commands::emit_meetings_changed(app);
     let jobs = state.processing().job_states();
