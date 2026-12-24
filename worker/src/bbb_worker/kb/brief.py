@@ -35,6 +35,8 @@ from . import chunk, contracts, db, shared, walk
 BRIEF_FILE = "brief.md"
 STATE_FILE = "brief-state.json"
 NOTES_DIR = "brief-notes"
+# Written by the application: which texts of the meetings `brief.md` holds.
+MEETINGS_FILE = "brief-meetings.json"
 
 MAX_BRIEF_TOKENS = 6000
 # Of those, for the list of documents.
@@ -63,13 +65,24 @@ _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 _THOUSANDS = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))")
 _DIGITS = re.compile(r"\d+")
 # An absolute path: of a drive, of a share, of the home folder (replaced by NUL before) or below a
-# Unix root that holds the folders of users. A folder name may hold spaces only before a capital
-# or a digit, so that "C:\logs or use src\main" stays text. A backslash may be written twice.
+# Unix root that holds folders of users or projects. A folder name may hold spaces before a
+# capital or a digit, and up to two more when the path goes on after it, so that
+# "C:\logs or use src\main" stays text. The name of a user may hold any two. A backslash may be
+# written twice.
+_SEPARATOR = r"(?:\\{1,2}|/)"
+_CHARS = r"[^\\/:*?\"<>|\n,;()\[\] ]"
+_NAME = rf"(?:{_CHARS}| (?=[A-ZĄĆĘŁŃÓŚŹŻ0-9])){{1,80}}"
+_GOES_ON = r"(?=[^\\/\n]{0,80}(?:[\\/]|\.\w{1,6}\b))"
+_FOLDER = rf"{_NAME}(?: (?={_CHARS}){_NAME}){{0,2}}{_SEPARATOR}{_GOES_ON}|{_NAME}{_SEPARATOR}"
+_USER = rf"{_CHARS}{{1,80}}(?: {_CHARS}{{1,80}}){{0,2}}"
 _ABSOLUTE_PATH = re.compile(
     r"(?:file:/{2,3})?"
     r"(?:(?<![A-Za-z])[A-Za-z]:(?:\\{1,2}|/)|(?<!\\)\\\\(?=\w)|\x00(?:\\{1,2}|/)"
-    r"|(?<![\w.:/~-])/(?=(?:home|Users|Volumes|mnt/[a-z])/))"
-    r"(?:(?:[^\\/:*?\"<>|\n,;()\[\] ]| (?=[A-ZĄĆĘŁŃÓŚŹŻ0-9])){1,80}(?:\\{1,2}|/))*"
+    r"|(?<![\w.:/~-])/(?=(?:home|Users|Volumes|root|srv|opt|var|tmp|mnt/[^/\s]+"
+    r"|media/[^/\s]+/[^/\s]+)/))"
+    # The folder of a user, to the next separator or the end of the clause.
+    rf"(?:(?i:users|home){_SEPARATOR}{_USER}(?:{_SEPARATOR}|(?=[.!?]*(?:$|[\n,;)\]\"]))))?"
+    rf"(?:{_FOLDER})*"
     r"[^\\/:*?\"<>|\s,;()\[\]]*"
 )
 
@@ -467,6 +480,9 @@ def _summarise(
     # A summary must never exist without the record of what it holds, so the old one goes first
     # and the new one is written last: a kill in between leaves none, and the next run makes it.
     (kb_dir / BRIEF_FILE).unlink(missing_ok=True)
+    # The record of the old summary says nothing about the new one; without a record the
+    # application does not show it.
+    (kb_dir / MEETINGS_FILE).unlink(missing_ok=True)
     state = {"version": 1, "keys": [d.key for d in files], "complete": complete}
     _write(kb_dir / STATE_FILE, json.dumps(state))
     _write(kb_dir / BRIEF_FILE, text)

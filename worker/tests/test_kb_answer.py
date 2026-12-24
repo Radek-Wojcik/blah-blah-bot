@@ -608,3 +608,92 @@ def test_one_false_fact_takes_the_mark_even_when_another_holds_its_number(said):
     facts = [("The motor is rated 24 V.", 1), (said, 2)]
     answer = decide(reply(said, *facts), passages, "What is the pump voltage?")
     assert answer["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("Payload mass is 1.5 kg.", "Payload mass is 1,500 kg."),
+        ("The budget is 1,500 EUR.", "The budget is 1.5 EUR."),
+        ("The ratio is 1.5 here.", "Waga jest 1.500 i tyle."),
+        ("Waga jest 1.500 i tyle.", "The ratio is 1.5 here."),
+        ("Masa wynosi 1,500 kg, więc nie więcej.", "The mass is 1500 kg."),
+        ("The cable costs $5.", "The budget is $5M."),
+        ("The cable costs $5.", "The budget is $5 bn."),
+        ("It costs 5 PLN.", "The budget is 5M PLN."),
+        ("We have 5 motors.", "We have 5K motors."),
+        ("We have 5 motors.", "The budget is 5B."),
+        ("We have 5 motors.", "The load is 5x."),
+        ("We have 5 motors.", "It uses 5M."),
+        ("The budget is $5M.", "The budget is $5."),
+        ("We have 5M users.", "We have 5 users."),
+    ],
+)
+def test_a_number_of_another_size_is_never_green(source, said):
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("The budget is 1,500 EUR.", "The budget is 1500 EUR."),
+        ("Budżet to 1.500 zł.", "The budget is 1,500 PLN."),
+        ("We tested 1,500 units.", "We tested 1500 units."),
+        ("Payload: 1,500 kg.", "The payload is 1,500 kg."),
+        ("Masa wynosi 1,500 kg, więc nie więcej.", "Masa to 1,5 kg, nie więcej."),
+        ("Waży 1.500 sztuk, więc dużo.", "There are 1500 of them."),
+        ("The budget is $5M.", "The budget is 5 million dollars."),
+        ("The budget is 5 million dollars.", "The budget is $5M."),
+        ("We have 5M users.", "We have 5M users."),
+        ("The board has a 5kOhm resistor.", "The resistor is 5kOhm."),
+        ("The board has a 5 kOhm resistor.", "The resistor is 5kOhm."),
+        ("The board has a 5kOhm resistor.", "The resistor is 5 kOhm."),
+        ("BOM: 2x KS-204.", "It needs 2 of KS-204."),
+        ("Potrzeba 5szt silników.", "Potrzeba 5 silników."),
+    ],
+)
+def test_the_same_size_written_another_way_stays_green(source, said):
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "project"
+
+
+@pytest.mark.parametrize(
+    "note", ["An older plan listed 6000 EUR.", "Then Marek had another figure.", "See the KS-999."]
+)
+def test_the_note_is_not_confirmed_by_the_question(note):
+    said = "The budget is 4000 EUR."
+    question = "Is the budget 6000 EUR, as Marek and the KS-999 plan say, or 4000 EUR?"
+    answer = decide(reply(said, (said, 1), note=note), [passage(said)], question)
+    assert (answer["mark"], answer["note"]) == ("project", None)
+
+
+def test_the_year_of_a_date_is_not_a_measured_value():
+    meeting = passage("The motor costs 500 PLN.", kind="meeting", date="2026-05-10")
+    said = "The motor costs 2026 PLN."
+    assert decide(reply(said, (said, 1)), [meeting])["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("The maximum load is low.", "It was chosen by Max."),
+        ("The olandic stone is old.", "It was chosen by Ola."),
+        ("See the analysis.", "It was chosen by Ana."),
+        ("The polarity is reversed.", "It was made in Poland."),
+    ],
+)
+def test_a_name_is_not_the_start_of_another_word(source, said):
+    assert decide(reply(said, (said, 1)), [passage(source)])["mark"] == "not_in_files"
+
+
+@pytest.mark.parametrize(
+    ("source", "said"),
+    [
+        ("Zapytaj Jana o to.", "Zapytaj o to pan Jan."),
+        ("Silnik od Kowalskiego.", "Silnik od pana Kowalski."),
+        ("Byliśmy w Warszawie.", "To była Warszawa."),
+        ("See KowalskiNotes for it.", "It was Kowalski."),
+    ],
+)
+def test_an_inflected_name_is_still_found(source, said):
+    where = passage(source, file="KowalskiNotes.md")
+    assert decide(reply(said, (said, 1)), [where])["mark"] == "project"

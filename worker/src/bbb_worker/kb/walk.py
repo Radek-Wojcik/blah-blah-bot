@@ -439,6 +439,10 @@ def walk(
 def recheck(root: Path, path: Path) -> str | None:
     """Check a found file again right before it is opened: it may have been replaced."""
     parts = path.relative_to(root).parts
+    # A folder above the source may have been replaced by a link during a long scan.
+    for above in reversed(root.parents):
+        if above.parent != above and is_link(os.lstat(above)):
+            return "link"
     current = root
     info = os.lstat(current)
     for part in parts:
@@ -446,5 +450,6 @@ def recheck(root: Path, path: Path) -> str | None:
             return "link"
         current = current / part
         info = os.lstat(current)
-    name = path.name if parts else Path(os.path.realpath(path)).name
-    return file_reason(name, info, path.parent.name)
+    # The real names, so that a short 8.3 name does not hide a secret.
+    real = Path(os.path.realpath(path))
+    return file_reason(path.name if parts else real.name, info, real.parent.name)
