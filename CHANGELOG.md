@@ -41,6 +41,8 @@ A project can now have a knowledge base built from the owner's folders and files
 
 ### Fixed
 
+- An answer from project files is written in the language of the question, not of the files.
+- The processing environment uses PyAV 18.1.1; 18.1.0 was withdrawn by its authors for memory corruption.
 - Choosing a language model for a meeting, or **no draft**, is no longer replaced by the model settings of its project, also on retry. **No draft** sends nothing to a remote backend.
 - In an answer from project files, the names Jan and Mar are checked against the source like other names.
 - The audio of a meeting is kept when a report was wanted but no language model is configured.

@@ -1,6 +1,6 @@
 # Dependency audit
 
-Date: 2026-12-23 (initial full audit 2026-11-24; repeated for 1.1.0). Scope: release 1.1.0. Windows 10 x64 is the only supported target.
+Date: 2026-12-23 (initial full audit 2026-11-24; repeated for 1.1.0; findings 10 and 11 updated 2026-12-24). Scope: release 1.1.0. Windows 10 x64 is the only supported target.
 
 ## How to run
 
@@ -67,8 +67,8 @@ All are installed by the user's own `uv sync` and are not redistributed. The ico
 | 7 | Benchmarks | `benchmarks/uv.lock`: no advisories | None | - |
 | 8 | TTS tool (`benchmarks/tools/tts`) | 82 advisories in 7 packages (torch 2.6.0, pillow, transformers 5.2.0, starlette, gradio, diffusers, setuptools) | Not rated | Accepted. Development tooling in a separate environment, pinned by Chatterbox (it needs torch 2.6). It generates synthetic audio from our own text; it is not shipped and processes no untrusted input. Not part of the script. |
 | 9 | Worker | `pillow 13.0.0`: GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940), `ImageMath` integer divide or modulo can trigger a hardware exception; no patched release yet (published 2026-12-22) | Medium (crash only) | Accepted by the owner. The worker never imports `ImageMath`; pillow only resizes and saves slide frames decoded by the worker itself. Remove the entry and upgrade as soon as a patched pillow is released. |
-
-| 10 | UI | New advisories found on 2026-12-23: `cross-spawn` (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, critical) and `minimatch` (GHSA-3924-r96c-gp9w, low), both in dev tooling | Critical by rating, dev tooling only | Open. Not shipped (`npm audit --omit=dev` reports 0) and not run on untrusted input. `npm audit fix` is offered; not applied as part of the release preparation. |
+| 10 | UI | New advisories found on 2026-12-23: `cross-spawn` (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, critical) and `minimatch` (GHSA-3924-r96c-gp9w, low), both in dev tooling | Critical by rating, dev tooling only | Fixed on 2026-12-24 (lock file only): `npm update cross-spawn minimatch` -> `cross-spawn` 7.1.2, `minimatch` 11.0.22 (with its dependencies `brace-expansion` 5.1.6 and `@isaacs/nonrecursive-glob-match` 1.1.10). `npm audit` reports 0 for all dependencies. |
+| 11 | Worker | `av 18.1.0` (PyAV, Python < 3.12) was yanked from PyPI: memory corruption with non-standard channel layouts | Not rated | Fixed on 2026-12-24: `av` 18.1.1 in `worker/uv.lock`; `av` 19.0.2 for Python 3.12 is unchanged. `benchmarks/uv.lock` (development tooling, not shipped) still pins 18.1.0. |
 
 The ignore list for the worker (findings 5, 6 and 9) lives in `$AcceptedPython` at the top of `scripts/audit-deps.ps1`.
 
