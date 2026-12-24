@@ -101,7 +101,8 @@ pub fn env_ready(env_dir: &Path) -> bool {
 }
 
 /// The installed packages of an environment: every file their `RECORD` lists, with its length
-/// (`None` when it is not there), and every `*.dist-info` folder.
+/// (`None` when it is not there), every `*.dist-info` folder and every other entry of the
+/// package folder (a sync stopped half way leaves files no `RECORD` lists yet).
 pub type InstalledFiles = BTreeMap<PathBuf, Option<u64>>;
 
 /// Reads [`InstalledFiles`]. `None` when that cannot be told: a package without a readable
@@ -121,7 +122,12 @@ pub fn installed_files(env_dir: &Path) -> Option<InstalledFiles> {
         };
         for entry in entries {
             let entry = entry.ok()?;
-            if !entry.file_name().to_string_lossy().ends_with(".dist-info") {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.ends_with(".dist-info") {
+                if name != "__pycache__" {
+                    found.entry(entry.path()).or_insert(None);
+                }
                 continue;
             }
             let record = std::fs::read_to_string(entry.path().join("RECORD")).ok()?;
@@ -151,7 +157,8 @@ fn record_path(line: &str) -> Option<String> {
     )
 }
 
-/// For a sync of a ready environment that failed to download: when every installed file is as
+/// For a sync of a ready environment that failed to download or was cancelled while it had
+/// changed nothing: when every installed file is as
 /// it was `before`, the environment counts as ready again, so that it stays usable. Returns
 /// whether it does. `before` is `None` for an environment that was not ready.
 pub fn keep_unchanged_environment(env_dir: &Path, before: Option<&InstalledFiles>) -> bool {
@@ -178,7 +185,7 @@ pub fn download_failed(message: &str) -> bool {
         "access is denied",
         "no space left",
     ];
-    const NETWORK: [&str; 8] = [
+    const NETWORK: [&str; 19] = [
         "failed to download",
         "failed to fetch",
         "error sending request",
@@ -187,6 +194,17 @@ pub fn download_failed(message: &str) -> bool {
         "tcp connect error",
         "request failed after",
         "could not connect",
+        "network timeout",
+        "operation timed out",
+        "network is unreachable",
+        "host is unreachable",
+        "failed to lookup address",
+        "connection reset",
+        "os error 10051",
+        "os error 10054",
+        "os error 10060",
+        "os error 10065",
+        "os error 11001",
     ];
     let lower = message.to_lowercase();
     !LOCAL.iter().any(|p| lower.contains(p)) && NETWORK.iter().any(|p| lower.contains(p))
@@ -422,6 +440,14 @@ mod tests {
             "error: Failed to fetch: `https://x` | dns error"
         ));
         assert!(download_failed("error: Request failed after 5 retries"));
+        for offline in [
+            "Failed to download distribution due to network timeout.",
+            "Caused by: operation timed out",
+            "Caused by: A socket operation was attempted to an unreachable network. (os error 10051)",
+            "Caused by: No such host is known. (os error 11001)",
+        ] {
+            assert!(download_failed(offline), "{offline}");
+        }
         for other in [
             "error: failed to remove directory x (os error 5)",
             "error: Failed to download `a` | No space left on device",

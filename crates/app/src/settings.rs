@@ -382,12 +382,17 @@ impl Settings {
         Ok(())
     }
 
-    /// Load settings; a missing or unreadable file yields the defaults.
+    /// Load settings; a missing or unreadable file yields the defaults. A file that cannot be
+    /// understood is kept next to it first (see [`preserve_unreadable`]): the next save
+    /// replaces it.
     pub fn load(path: &Path) -> Self {
-        let mut settings: Self = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut settings: Self = match read_settings_file(path) {
+            Ok(found) => found.unwrap_or_default(),
+            Err(bytes) => {
+                preserve_unreadable(path, &bytes);
+                Self::default()
+            }
+        };
         if settings.validate_speaker_recognition_threshold().is_err() {
             settings.speaker_recognition_threshold = DEFAULT_SPEAKER_RECOGNITION_THRESHOLD;
         }
@@ -455,6 +460,45 @@ impl Settings {
             default
         } else {
             PathBuf::from(&self.recordings_dir)
+        }
+    }
+}
+
+/// Reads a JSON settings file: `Ok(None)` when it cannot be read at all, `Err` with its bytes
+/// when it is there but is not what it should be.
+pub(crate) fn read_settings_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, Vec<u8>> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(None);
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => Err(bytes),
+    }
+}
+
+/// Keeps a copy of a settings file that could not be understood, as `<name>.unreadable` (or with
+/// the time added when that name holds something else), so that the user's values are not lost.
+pub(crate) fn preserve_unreadable(path: &Path, bytes: &[u8]) {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let mut copy = path.with_file_name(format!("{name}.unreadable"));
+    match std::fs::read(&copy) {
+        Ok(kept) if kept == bytes => return,
+        Ok(_) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            copy = path.with_file_name(format!("{name}.unreadable-{now}"));
+        }
+        Err(_) => {}
+    }
+    match std::fs::write(&copy, bytes) {
+        Ok(()) => tracing::warn!(file = %name, "settings could not be read; a copy was kept"),
+        Err(e) => {
+            tracing::warn!(file = %name, error = %e.kind(), "unreadable settings were not copied")
         }
     }
 }
@@ -556,6 +600,31 @@ mod tests {
         let (_dir, path) = temp("corrupt");
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+    }
+
+    #[test]
+    fn a_corrupt_file_is_kept_before_it_can_be_overwritten() {
+        let (dir, path) = temp("corrupt-kept");
+        let kept = dir.path().join(format!(
+            "{}.unreadable",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&path, "{first").unwrap();
+        Settings::load(&path).save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{first");
+
+        // A later one does not replace the copy.
+        std::fs::write(&path, "{second").unwrap();
+        Settings::load(&path);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{first");
+        let copies = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains(".unreadable")
+            })
+            .count();
+        assert_eq!(copies, 2);
     }
 
     #[test]

@@ -458,6 +458,44 @@ class InstallerMetadata(unittest.TestCase):
         self.assertIn(f'Delete "{desktop_lnk}"', leave_body)
 
 
+class UpgradeInPlace(unittest.TestCase):
+    """An installed uninstaller cannot be changed, so an upgrade must never start it."""
+
+    TEMPLATE = (
+        Path(__file__).resolve().parent.parent / "crates" / "app" / "nsis" / "installer.nsi"
+    ).read_text(encoding="utf-8")
+
+    def function(self, name: str) -> str:
+        match = re.search(rf"^Function {name}\r?$(.*?)^FunctionEnd", self.TEMPLATE, re.M | re.S)
+        self.assertIsNotNone(match, f"missing Function {name}")
+        return match.group(1)
+
+    def test_upgrade_skips_the_reinstall_page_and_the_old_uninstaller(self) -> None:
+        body = self.function("PageReinstall")
+        upgrade = re.search(
+            r"\$\{If\} \$R0 = 1\s+\$\{AndIf\} \$WixMode = 0\s+"
+            r"StrCpy \$UpgradeInPlace 1\s+Abort\s+\$\{EndIf\}",
+            body,
+        )
+        self.assertIsNotNone(upgrade, "an NSIS upgrade must leave the reinstall page")
+        compared = body.index("SemverCompare")
+        # Before the page is built and before the passive mode calls the leave function.
+        self.assertLess(compared, upgrade.start())
+        self.assertLess(upgrade.end(), body.index("Call PageLeaveReinstall"))
+        self.assertLess(upgrade.end(), body.index("nsDialogs::Create"))
+
+    def test_upgrade_keeps_the_install_folder(self) -> None:
+        self.assertRegex(
+            self.TEMPLATE,
+            r"!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectoryPage\s+"
+            r"!define MUI_PAGE_CUSTOMFUNCTION_LEAVE VerifyWritableInstDir\s+"
+            r"!insertmacro MUI_PAGE_DIRECTORY",
+        )
+        body = self.function("SkipDirectoryPage")
+        self.assertIn("Call SkipIfPassive", body)
+        self.assertIn("${If} $UpgradeInPlace = 1", body)
+
+
 class InstallerContentCheck(unittest.TestCase):
     """The secret and absolute-path patterns of build-installer.ps1, run with Python re."""
 

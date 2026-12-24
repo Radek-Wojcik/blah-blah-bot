@@ -126,6 +126,13 @@ def test_a_hand_edited_report_counts_as_a_user_edit(tmp_path):
     assert draft.has_user_edits(target) is True
 
 
+def test_a_hand_edited_neutral_summary_counts_as_a_user_edit(tmp_path):
+    target = tmp_path / "draft.json"
+    target.write_text("{}", encoding="utf-8")
+    (tmp_path / "neutral.edited.md").write_text("Mine\n", encoding="utf-8")
+    assert draft.has_user_edits(target) is True
+
+
 def test_atomic_writes_use_a_unique_temporary_file_and_leave_none_behind(tmp_path, monkeypatch):
     used: list[str] = []
     real_replace = os.replace

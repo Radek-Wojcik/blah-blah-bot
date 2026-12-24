@@ -26,7 +26,7 @@ use knowledge::state::Knowledge;
 use queue::transcript::{TranscriptError, TranscriptFiles};
 use queue::worker::{self, KbOp};
 use serde_json::{json, Value};
-use store::{OpState, Store};
+use store::{OpState, ParticipantInfo, Store};
 
 use crate::ipc::{IpcError, IpcResult};
 use crate::state::AppState;
@@ -200,12 +200,24 @@ fn read_rows(store: &Store, root: &Path, cycle_id: &str) -> store::Result<Vec<Ro
             snapshot: root.join(snapshot),
             transcript_snapshot,
             voices: store.list_meeting_voices(&meeting.id)?,
-            participants: store.list_participants()?,
+            participants: participants_of(store, cycle_id)?,
             done,
             meeting,
         });
     }
     Ok(rows)
+}
+
+/// Every participant, with the slug kept only for those of `cycle_id`: projects may use the
+/// same slug for different people.
+fn participants_of(store: &Store, cycle_id: &str) -> store::Result<Vec<ParticipantInfo>> {
+    let mut people = store.list_participants()?;
+    for person in &mut people {
+        if person.cycle_id.as_deref() != Some(cycle_id) {
+            person.cycle_participant_id = None;
+        }
+    }
+    Ok(people)
 }
 
 impl Row {
@@ -408,6 +420,23 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
             .unwrap();
+    }
+
+    #[test]
+    fn a_task_names_the_person_of_its_project_when_two_projects_share_a_slug() {
+        let dir = test_tmp::TestDir::new("app-knowledge-slug");
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let root = dir.path().join("recordings");
+        // The other project comes first in the list.
+        for (cycle, name) in [("ALPHA", "Alex Adams"), ("NOMAD", "Alex Jones")] {
+            store
+                .create_participant_in(Some(cycle), &format!("{cycle}:alex"), name, 1)
+                .unwrap();
+        }
+        add_meeting(&store, &root, "approved", true);
+
+        let export = collect(&store, &root);
+        assert_eq!(export.meetings[0].items[0].assignees, ["Alex Jones"]);
     }
 
     fn collect(store: &Store, root: &Path) -> Export {

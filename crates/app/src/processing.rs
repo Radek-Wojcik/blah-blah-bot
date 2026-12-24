@@ -187,11 +187,21 @@ impl Default for ProcessingSettings {
 }
 
 impl ProcessingSettings {
+    /// A missing file yields the defaults. One that cannot be understood is kept aside and the
+    /// audio is kept too: the default of deleting it must not replace a choice that was lost.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match crate::settings::read_settings_file(path) {
+            Ok(found) => found.unwrap_or_default(),
+            Err(bytes) => {
+                crate::settings::preserve_unreadable(path, &bytes);
+                Self {
+                    audio_retention: RetentionSetting {
+                        mode: RetentionMode::Keep,
+                    },
+                    ..Self::default()
+                }
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -3568,6 +3578,23 @@ mod tests {
             AudioRetention::from(s.audio_retention),
             AudioRetention::Delete
         );
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_kept_and_so_is_the_audio() {
+        let dir = test_tmp::TestDir::new("proc-settings-unreadable");
+        let path = dir.path().join("processing.json");
+        assert_eq!(
+            ProcessingSettings::load(&path).audio_retention.mode,
+            RetentionMode::Delete
+        );
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(
+            ProcessingSettings::load(&path).audio_retention.mode,
+            RetentionMode::Keep
+        );
+        let kept = dir.path().join("processing.json.unreadable");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{broken");
     }
 
     #[test]
