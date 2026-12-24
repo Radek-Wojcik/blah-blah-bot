@@ -16,14 +16,14 @@ from __future__ import annotations
 import itertools
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import MAX_PREC, Context, Decimal
 from typing import Any
 
 from .. import lang
 from ..kb import contracts, db
-from . import words
+from . import names, words
 
 FALLBACK = {
     "en": "Your files do not confirm this. Check it and come back with an answer.",
@@ -96,18 +96,18 @@ _NUMBER = re.compile(
     r"(?:(?<![\w.,])-)?"
     r"(?:(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?![\d])(?:[.,]\d+)?|\d+(?:[.,]\d+)*)"
 )
-# Letters right after a number: "5M", "2x".
-_SUFFIX = re.compile(r"[^\W\d_]+(?![^\W_])")
-# After these a number is only counted: ordinals, pieces, years ("2026r").
-_PLAIN_SUFFIXES = frozenset({"st", "nd", "rd", "th", "szt", "pcs", "r"})
-# Suffixes that change how much a number is, so "5M" in a source does not say "5".
-_MAGNITUDES = frozenset({"M", "MM", "B", "bn", "G", "T"})
-# A multiplier of an amount of money only: "$5M", "5 bn EUR". Elsewhere "m" is metres.
-_MONEY_MULTIPLIER = re.compile(r" ?(bn|[KkMmB])(?![^\W_])")
-_MONEY_FACTORS = {"k": 1000, "m": 10**6, "b": 10**9, "bn": 10**9}
+# Letters after a number that change how much it is, and are no unit: "5M", "2x". Attached, or
+# for the first few also after a space. Other unknown letters are not looked at.
+_MAGNITUDE = re.compile(
+    r"(?:(MM|M|B|G|T|tn|mn|mio|mil|bln|Bn|BN|MLN|Mln|TYS|x|X)| (MM|M|B))(?![^\W_])"
+)
+# A multiplier of an amount of money only: "$5M", "5 T EUR". Elsewhere "m" is metres.
+_MONEY_MULTIPLIER = re.compile(r" ?(MM|bn|tn|[KkMmBT])(?![^\W_])")
+_MONEY_FACTORS = {"K": 1000, "k": 1000, "M": 10**6, "m": 10**6, "MM": 10**6}
+_MONEY_FACTORS |= {"B": 10**9, "b": 10**9, "bn": 10**9, "T": 10**12, "tn": 10**12}
 _MULTIPLIER = re.compile(
     r"(?:[kK]\b| ?(?:(tys\b\.?|tysi[ąaę]c\w*|thousand\b)|(mln\b|milion\w*|millions?\b)"
-    r"|(mld\b|miliard\w*|billion\b)|(hundred\b)))"
+    r"|(mld\b|miliard\w*|billions?\b|bn\b)|(hundred\b)|(bilion\w*|trillions?\b)))"
 )
 _DIGITS_OR_LETTERS = re.compile(r"\d+|[^\W\d_]+")
 
@@ -151,15 +151,6 @@ _MILLIS = re.compile(
 )
 _PATH_WORD = re.compile(r"[A-Z]?[^\W\d_A-Z]+|[A-Z]+(?![a-z])")
 
-# Case endings of Polish and English names, without diacritics.
-_ENDINGS = frozenset(
-    [
-        "",
-        *"a u y i e o s es ie ow owi em om ami ach ego emu ym im iem ej ich ych ymi imi owie "
-        "go mu ce ki ka ke ko".split(),
-    ]
-)
-
 _VERDICT = re.compile(
     r"\s*(?:yes|no|tak|nie|correct|indeed|exactly|owszem|zgadza się)\b\s*(?:[,.!:;—–-]|$)",
     re.IGNORECASE,
@@ -193,12 +184,12 @@ def _canonical(value: Decimal) -> str:
     return plain.rstrip("0").rstrip(".") if "." in plain else plain
 
 
-def _readings(raw: str, unit: str | None, polish: bool) -> tuple[list[list[Decimal]], bool]:
-    """The numbers of one match, and whether its one separator could mean either thing.
+def _readings(raw: str, unit: str | None, language: str) -> tuple[list[list[Decimal]], bool]:
+    """The numbers of one match, and whether its one comma could mean either thing.
 
-    "1,500" is 1500 in English and 1.5 in Polish; "1.500" the other way round. Only the reading
-    of the language of the text counts, so that neither is taken for the other. Money never has
-    three decimals, and "1.500" of another unit is a decimal.
+    "1,500" is 1500 in English and 1.5 in Polish; where the language is not clear ("") it has
+    no value and only matches the same figure. A dot is a decimal point, as technical files in
+    both languages write it. Money never has three decimals.
     """
     raw = re.sub(r"\s", "", raw)
     negative = raw.startswith("-")
@@ -215,15 +206,14 @@ def _readings(raw: str, unit: str | None, polish: bool) -> tuple[list[list[Decim
         if len(groups) == 1:
             parts = [[raw]]
         elif len(groups) == 2:
-            value = ".".join(groups)
+            value = [".".join(groups)]
             if grouped and unit in words.CURRENCIES:
-                value = "".join(groups)
-            elif grouped:
+                value = ["".join(groups)]
+            elif grouped and "," in raw:
                 ambiguous = True
-                dot = "." in raw
-                if not (dot and unit) and dot == polish:
-                    value = "".join(groups)
-            parts = [[value]]
+                if language != "pl":
+                    value = ["".join(groups)] if language == "en" else []
+            parts = [value]
         elif grouped:
             parts = [["".join(groups)]]
         else:  # a list without spaces
@@ -281,6 +271,7 @@ def _names(text: str) -> list[str]:
             and word[0].isupper()
             and word[1:].islower()
             and word.lower() not in _NOT_NAMES
+            and word not in words.SYMBOLS
             and before
             and before[-1] not in ".!?:;•-\n|["
             and not re.match(r"[-./_]?\d", text[match.end() :])
@@ -289,11 +280,12 @@ def _names(text: str) -> list[str]:
     return found
 
 
-def tokens(text: str) -> Tokens:
+def tokens(text: str, language: str | None = None) -> Tokens:
+    """`language` is that of the whole that `text` is part of; by default it is read off it."""
     found = Tokens()
     text = _normalize(text)
-    polish_score, english_score = lang.score([text])
-    polish = polish_score > english_score
+    if language is None:
+        language = lang.clear([text])
     found.codes = [c for c in _CODE.findall(text) if c not in _NOT_CODES]
     found.names = _names(text)
     found.unreadable = [w.lower() for w in words.UNREADABLE.findall(text)]
@@ -326,25 +318,24 @@ def tokens(text: str) -> Tokens:
         factor, odd = 1, None
         money = _MONEY_MULTIPLIER.match(rest)
         if money and words.unit_of(before, rest[money.end() :]) in words.CURRENCIES:
-            factor = _MONEY_FACTORS[money[1].lower()]
+            factor = _MONEY_FACTORS[money[1]]
             rest = rest[money.end() :]
         elif multiplier := _MULTIPLIER.match(rest):
-            factor = (1000, 10**6, 10**9, 100)[(multiplier.lastindex or 1) - 1]
+            factor = (1000, 10**6, 10**9, 100, 10**12)[(multiplier.lastindex or 1) - 1]
             rest = rest[multiplier.end() :]
-        elif suffix := _SUFFIX.match(rest):
-            known = suffix.group().lower() in _PLAIN_SUFFIXES or words.unit_of("", suffix.group())
-            # An unknown suffix stands as a unit of its own, marked "~".
-            odd = None if known else f"~{suffix.group()}"
+        elif magnitude := _MAGNITUDE.match(rest):
+            # It stands as a unit of its own, marked "~".
+            odd = f"~{magnitude[1] or magnitude[2]}"
         unit = odd or words.unit_of(before, rest)
-        parts, ambiguous = _readings(match.group(), unit, polish)
+        parts, ambiguous = _readings(match.group(), unit, language)
         written = re.sub(r"\s", "", match.group())
         for values in parts:
             readings = {_canonical(_EXACT.multiply(v, Decimal(factor))) for v in values}
-            if ambiguous and unit not in words.CURRENCIES:
+            if ambiguous:
                 # The same figure copied as written is the same, whatever it means.
                 readings.add(f"={written}x{factor}")
             # "2026 roku" is a date, not an amount of years.
-            is_year = unit == "year" and all(1900 <= v <= 2100 for v in values)
+            is_year = unit == "year" and values and all(1900 <= v <= 2100 for v in values)
             found.numbers.append((frozenset(readings), None if is_year else unit))
     return found
 
@@ -373,17 +364,15 @@ def _symbol_pattern(symbol: str) -> re.Pattern[str] | None:
     return re.compile(rf"(?<![^\W_])(?<!\d[-./]){pattern}(?![^\W_])(?![-./]\d)")
 
 
-def _inflected(name: str, word: str, stem: int) -> bool:
-    """Whether `word` is `name` in another case; both are folded and share `stem` letters."""
-    ours, theirs = name[stem:], word[stem:]
-    if ours == theirs or (ours in _ENDINGS and theirs in _ENDINGS):
-        return True
-    # "Kowalski" and "Kowalskiego", "Warszawa" and "Warszawie".
-    return any(
-        theirs.startswith(base) and theirs[len(base) :] in _ENDINGS
-        for base in (ours, ours.rstrip("aeiouy"))
-        if base
-    )
+def _words(text: str) -> list[str]:
+    """The words of `text`; "KowalskiLab" is two."""
+    found = []
+    for word in _NAME.findall(text):
+        cuts = [i for i in range(1, len(word)) if word[i - 1].islower() and word[i].isupper()]
+        found += [word[a:b] for a, b in itertools.pairwise([0, *cuts, len(word)])]
+        if cuts:
+            found.append(word)
+    return found
 
 
 class Evidence:
@@ -394,8 +383,13 @@ class Evidence:
     """
 
     def __init__(
-        self, passages: Iterable[contracts.Passage], *, document_dates: bool = False
+        self,
+        passages: Iterable[contracts.Passage],
+        *,
+        document_dates: bool = False,
+        languages: Mapping[str, str] | None = None,
     ) -> None:
+        """`languages` holds the language of each file as a whole, "" when unclear."""
         self.numbers: set[str] = set()
         # Numbers written without a unit, and with one.
         self.bare: set[str] = set()
@@ -407,12 +401,16 @@ class Evidence:
         self.file_words: set[str] = set()
         texts: list[str] = []
         for passage in passages:
-            found = tokens(passage["text"])
+            found = tokens(passage["text"], (languages or {}).get(passage["file"]))
             for readings, unit in found.numbers:
                 if unit and unit.startswith("~"):
-                    if unit[1:] not in _MAGNITUDES:
+                    # "5M" does not say "5"; "2x" does say 2, and "5 B" may be bytes.
+                    if unit in ("~x", "~X"):
                         self.numbers |= readings
                         self.bare |= readings
+                    elif unit == "~B":
+                        self.measured.update((r, "B") for r in readings)
+                        self.units.add("B")
                     continue
                 self.numbers |= readings
                 if unit:
@@ -420,7 +418,7 @@ class Evidence:
                     self.units.add(unit)
                 else:
                     self.bare |= readings
-            self.units |= words.mentioned_units(passage["text"])
+            self.units |= words.mentioned_units(_normalize(passage["text"]))
             self.measured.update(_implied_units(_normalize(passage["text"])))
             self.file_words.update(db.fold(w) for w in _PATH_WORD.findall(passage["file"]))
             dated = passage["kind"] != "document" or document_dates
@@ -433,6 +431,10 @@ class Evidence:
             texts += [passage["text"], passage["file"], passage["location"]]
         self._raw = _normalize("\n".join(texts))
         self._folded = db.fold(self._raw)
+        found_words = _words(self._raw)
+        self._words = {db.fold(w) for w in found_words} | self.file_words
+        # What may be a name in another case: "any" is no case of "Ana".
+        self._capitalised = {db.fold(w) for w in found_words if w[0].isupper()} | self.file_words
 
     def has_symbol(self, symbol: str) -> bool:
         pattern = _symbol_pattern(symbol)
@@ -459,10 +461,17 @@ class Evidence:
             return bool(readings & self.numbers)
         if unit.startswith("~"):
             values = "|".join(
-                re.escape(r).replace(r"\.", "[.,]") for r in readings if not r.startswith("=")
+                re.escape(r[1:].rpartition("x")[0])
+                if r.startswith("=")
+                else re.escape(r).replace(r"\.", "[.,]")
+                for r in readings
             )
             pattern = rf"(?<![\d.,])(?:{values})[ -]?{re.escape(unit[1:])}(?![^\W_])"
-            return bool(re.search(pattern, self._raw))
+            if re.search(pattern, self._raw):
+                return True
+            if unit != "~B":
+                return False
+            unit = "B"
         if any((r, unit) in self.measured for r in readings):
             return True
         return unit in self.units and bool(readings & self.bare)
@@ -470,10 +479,10 @@ class Evidence:
     def _has_name(self, name: str) -> bool:
         """The name or an inflected form of it; never only the start of a longer word."""
         name = db.fold(name)
-        stem = name[:-2] if len(name) >= 6 else name[:-1] if len(name) == 5 else name
-        found = re.findall(rf"(?<![^\W_]){re.escape(stem)}[^\W\d_]*", self._folded)
-        found += [w for w in self.file_words if w.startswith(stem)]
-        return any(_inflected(name, word, len(stem)) for word in found)
+        if name in self._words:
+            return True
+        ours = names.bases(name)
+        return any(ours & names.bases(word) for word in self._capitalised)
 
     def shares_a_symbol(self, text: str) -> bool:
         """Whether `text` names a part number or code that is here; units do not count."""
@@ -483,7 +492,13 @@ class Evidence:
         )
 
     def supports(
-        self, text: str, *, also: Evidence | None = None, question: str = "", topic: str = ""
+        self,
+        text: str,
+        *,
+        also: Evidence | None = None,
+        question: str = "",
+        topic: str = "",
+        language: str | None = None,
     ) -> bool:
         """Whether every token of `text` is here.
 
@@ -492,8 +507,8 @@ class Evidence:
         name of the project, so that "yes, 6000" is not confirmed by asking for 6000. `topic` is
         a question that allows nothing but an acronym of it that names a file here.
         """
-        found = tokens(text)
-        asked = tokens(question)
+        found = tokens(text, language)
+        asked = tokens(question, language)
         known = {s.lower() for s in (*asked.symbols, *asked.codes, *asked.names)}
         if also is not None:
             asked = Tokens()
@@ -544,7 +559,17 @@ def decide(
     note = _clean(reply["note"] or "") or None
     basis = reply["basis"]
 
-    everywhere = Evidence(passages)
+    texts: dict[str, list[str]] = {}
+    for passage in passages:
+        texts.setdefault(passage["file"], []).append(passage["text"])
+    languages = {file: lang.clear(found) for file, found in texts.items()}
+    # What the model wrote is in the language of the question.
+    said_in = language if language in lang.SUPPORTED else ""
+
+    def evidence(of: Iterable[contracts.Passage], **more: bool) -> Evidence:
+        return Evidence(of, languages=languages, **more)
+
+    everywhere = evidence(passages)
     if basis == "general":
         facts: list[contracts.Fact] = [
             {"text": t, "passage": None} for f in reply["facts"] if (t := _clean(f["text"]))
@@ -565,17 +590,19 @@ def decide(
             continue
         source = fact["source"]
         index = source - 1 if source is not None and 1 <= source <= len(passages) else None
-        if index is not None and Evidence([passages[index]]).supports(said, topic=question):
+        if index is not None and evidence([passages[index]]).supports(
+            said, topic=question, language=said_in
+        ):
             facts.append({"text": said, "passage": index})
             cited.add(index)
             continue
         all_sourced = False
-        if index is None and everywhere.supports(said, question=question):
+        if index is None and everywhere.supports(said, question=question, language=said_in):
             facts.append({"text": said, "passage": None})
 
     # Like the sentence, the note is not confirmed by what the question asks about.
-    if note and not Evidence(passages, document_dates=True).supports(
-        note, also=everywhere, question=question
+    if note and not evidence(passages, document_dates=True).supports(
+        note, also=everywhere, question=question, language=said_in
     ):
         note = None
 
@@ -584,13 +611,17 @@ def decide(
         and text
         and facts
         and all_sourced
-        and Evidence(passages[i] for i in sorted(cited)).supports(
-            text, also=everywhere, question=question
+        and evidence(passages[i] for i in sorted(cited)).supports(
+            text, also=everywhere, question=question, language=said_in
         )
     ):
         return {"mark": "project", "text": text, "facts": facts, "note": note}
 
     # A "yes" or "no" would confirm what the files do not.
-    if not text or _VERDICT.match(text) or not everywhere.supports(text, question=question):
+    if (
+        not text
+        or _VERDICT.match(text)
+        or not everywhere.supports(text, question=question, language=said_in)
+    ):
         text = FALLBACK.get(language, FALLBACK["en"])
     return {"mark": "not_in_files", "text": text, "facts": facts, "note": note}

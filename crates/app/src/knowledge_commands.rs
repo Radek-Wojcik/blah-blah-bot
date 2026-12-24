@@ -515,9 +515,16 @@ fn prepare(
     cycle_id: &str,
     cancel: &AtomicBool,
     blocked: impl Fn() -> Option<Block> + Send,
+    indexing: impl FnOnce(&knowledge::meetings::Export),
 ) -> Result<Vec<String>, &'static str> {
-    knowledge_meetings::prepare(&app.state::<AppState>(), cycle_id, cancel, blocked)
-        .map_err(|e| kb_code(e.code))
+    knowledge_meetings::prepare(
+        &app.state::<AppState>(),
+        cycle_id,
+        cancel,
+        blocked,
+        indexing,
+    )
+    .map_err(|e| kb_code(e.code))
 }
 
 /// What a scan reports until its first step does.
@@ -927,8 +934,8 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
             .name("knowledge-scan".into())
             .spawn(move || {
                 let requests = paths::requests_dir(knowledge.root());
-                // The meetings as they were just before they were last indexed: the summary
-                // may hold text that is gone by the time it is written.
+                // The meetings as they were last indexed: the summary may hold text that is
+                // gone by the time it is written.
                 let indexed = Cell::new(None);
                 let kb = |cfg: &worker::WorkerConfig,
                           op,
@@ -944,9 +951,10 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                     WATCH_EVERY,
                     |cancel| {
                         let blocked = || blocked(&app, &cfg.env_dir, block_of);
-                        let state = app.state::<AppState>();
-                        indexed.set(knowledge_meetings::export(&state, &cycle_id).ok());
-                        prepare(&app, &cycle_id, cancel, blocked)
+                        indexed.set(None);
+                        prepare(&app, &cycle_id, cancel, blocked, |export| {
+                            indexed.set(Some(brief::marks(&export.ids(), export)));
+                        })
                     },
                     |allowed, cancel, on_event| {
                         let mut request = request.clone();
@@ -972,8 +980,8 @@ pub async fn knowledge_start_scan(app: AppHandle, cycle_id: String) -> IpcResult
                             tracing::warn!("could not check the summary against the sources");
                         }
                         written?;
-                        if let Some(export) = indexed.take() {
-                            if brief::save_marks(&dir, &brief::marks(allowed, &export)).is_err() {
+                        if let Some(marks) = indexed.take() {
+                            if brief::save_marks(&dir, &marks).is_err() {
                                 tracing::warn!("could not record what the summary was made from");
                             }
                         }
@@ -1091,13 +1099,19 @@ pub async fn knowledge_ask(
                     WATCH_EVERY,
                     // Also needed to only find the passages, so a recording does not stop it.
                     |cancel| {
-                        prepare(&app, &cycle_id, cancel, || {
-                            reader_block(
-                                false,
-                                false,
-                                queue::environment::env_updating(&cfg.env_dir),
-                            )
-                        })
+                        prepare(
+                            &app,
+                            &cycle_id,
+                            cancel,
+                            || {
+                                reader_block(
+                                    false,
+                                    false,
+                                    queue::environment::env_updating(&cfg.env_dir),
+                                )
+                            },
+                            |_| {},
+                        )
                     },
                     |allowed, passages_only, cancel, on_event| {
                         request["allowed_meetings"] = json!(allowed);
