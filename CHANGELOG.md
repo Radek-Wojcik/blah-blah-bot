@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Experimental Linux build** ([ADR 0030](docs/decisions/0030-linux-support.md), [how to build it](docs/LINUX.md)): recording of the microphone, all system sound or one application through PipeWire or PulseAudio, screenshots on X11, secrets in the system keyring, the pinned Linux `llama-server`, and a Debian package (`scripts/build-deb.sh`) that the release workflow attaches to the draft release. Windows stays the only supported platform.
+
+### Changed
+
+- When `llama-server` exits early with all layers on the graphics card, usually because the model does not fit, it is started once more with only the part that fits. Reports and screenshot descriptions then work on smaller cards, more slowly.
+
+### Fixed
+
+- The worker environment ignores an inherited `PYTHONPATH` or `PYTHONHOME`.
+- Reports work with Ollama as the external server. It answered every extraction request with HTTP 500, because it cannot parse `\d` in the answer schema.
+
 ## [1.1.0] - 2026-12-23
 
 A project can now have a knowledge base built from the owner's folders and files and from approved meetings, with a summary and questions answered with their sources. A project that publishes nowhere can now approve its meetings on this computer.

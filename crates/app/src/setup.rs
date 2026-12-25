@@ -26,6 +26,7 @@ use queue::environment::{self, env_files_present, mark_sync_finished, mark_sync_
 use serde::{Deserialize, Serialize};
 use store::LlmKind;
 
+use crate::platform::{self, exe_name};
 use crate::processing::ProcessingSettings;
 #[cfg(test)]
 use crate::uv_progress::NoSampler;
@@ -163,7 +164,10 @@ pub fn check_local_folder(label: &str, raw: &str) -> Result<(), PathProblem> {
     if !path.is_absolute() {
         return Err(PathProblem::new(
             "path_not_absolute",
-            format!("{label}: the path must be absolute (start with a drive letter): {raw}"),
+            format!(
+                "{label}: the path must be absolute ({}): {raw}",
+                platform::ABSOLUTE_PATH_HINT
+            ),
         ));
     }
     if is_network_or_device(path) {
@@ -197,14 +201,6 @@ pub fn find_on_path(file: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
         .filter(|d| d.is_absolute())
         .map(|d| d.join(file))
         .find(|p| p.is_file())
-}
-
-fn exe_name(stem: &str) -> String {
-    if cfg!(windows) {
-        format!("{stem}.exe")
-    } else {
-        stem.to_string()
-    }
 }
 
 /// Validates `raw` as a path of `kind` (see the module notes). `path_var` is used to look up
@@ -251,7 +247,10 @@ pub fn validate_path_in(
     if !path.is_absolute() {
         return Err(PathProblem::new(
             "path_not_absolute",
-            format!("{label}: the path must be absolute (start with a drive letter): {raw}"),
+            format!(
+                "{label}: the path must be absolute ({}): {raw}",
+                platform::ABSOLUTE_PATH_HINT
+            ),
         ));
     }
     if is_network_or_device(&path) {
@@ -316,9 +315,13 @@ fn check_kind(kind: PathKind, path: &Path, raw: &str) -> Result<(), PathProblem>
             };
             if !name_ok {
                 let expected = if kind == PathKind::Uv {
-                    "uv.exe"
+                    exe_name("uv")
                 } else {
-                    "llama-server.exe or blah-blah-bot-llm.exe"
+                    format!(
+                        "{} or {}",
+                        exe_name("llama-server"),
+                        exe_name(crate::downloads::MANAGED_LLAMA_STEM)
+                    )
                 };
                 return wrong(format!("the file is not named {expected}: {raw}"));
             }
@@ -469,14 +472,21 @@ pub struct DetectEnv {
     pub ollama_models: Option<PathBuf>,
     /// Fixed local drive roots (e.g. `C:\`, `D:\`), populated from the OS in [`Self::from_process`].
     pub fixed_drives: Vec<PathBuf>,
+    /// Folders beyond the `PATH` where llama-server is installed (Linux).
+    pub llama_dirs: Vec<PathBuf>,
+    /// Model stores that are not under a folder searched anyway (Linux).
+    pub model_dirs: Vec<PathBuf>,
 }
 
 impl DetectEnv {
     pub fn from_process() -> Self {
+        let home = platform::home_dir();
         Self {
             path_var: std::env::var_os("PATH"),
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-            user_profile: std::env::var_os("USERPROFILE").map(PathBuf::from),
+            llama_dirs: platform::llama_install_dirs(home.as_deref()),
+            model_dirs: platform::model_store_dirs(home.as_deref()),
+            user_profile: home,
             llama_override: std::env::var_os("BBB_LLAMA_SERVER"),
             hf_home: std::env::var_os("HF_HOME").map(PathBuf::from),
             hf_hub_cache: std::env::var_os("HF_HUB_CACHE")
@@ -597,6 +607,9 @@ pub fn detect_llama_candidates(configured: &str, env: &DetectEnv) -> Vec<PathBuf
             push(dir.join("bin").join(&name));
         }
     }
+    for dir in &env.llama_dirs {
+        push(dir.join(&name));
+    }
     found
 }
 
@@ -675,11 +688,7 @@ pub fn probe_llama_version(path: &Path, timeout: Duration) -> Result<String, Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    queue::job::isolate(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1454,7 +1463,7 @@ pub fn find_gguf_all_drives_cancellable(
 }
 
 /// Returns fixed local drive roots ordered with secondary (non-home) drives before the drive that
-/// holds `USERPROFILE`, so a large system drive does not delay discovering models on data drives.
+/// holds the home folder, so a large system drive does not delay discovering models on data drives.
 pub fn ordered_drive_roots(env: &DetectEnv) -> Vec<PathBuf> {
     let home_prefix = env
         .user_profile
@@ -1552,6 +1561,9 @@ pub fn common_model_dirs(models_dir: &str, env: &DetectEnv) -> Vec<PathBuf> {
             &mut seen,
             join_segments(home, &[".ollama", "models"]),
         );
+    }
+    for store in &env.model_dirs {
+        push_local_unique(&mut dirs, &mut seen, store.clone());
     }
     let mut hf_hubs = Vec::new();
     let mut seen_hubs = HashSet::new();
@@ -1776,7 +1788,10 @@ fn worker_env_item(p: &Probe) -> SetupItem {
                 "uv, the installer of the processing environment, is not available: {}.",
                 problem.message
             ),
-            "Install uv, or set the path to uv.exe in Settings > Processing.",
+            format!(
+                "Install uv, or set the path to {} in Settings > Processing.",
+                exe_name("uv")
+            ),
         );
     }
     if let Err(problem) = &p.worker_dir {
@@ -1934,15 +1949,21 @@ fn llama_item(s: &ProcessingSettings, p: &Probe) -> SetupItem {
             key,
             ItemState::Invalid,
             CODE_LLAMA_SERVER,
-            format!("The llama-server path in the settings is not usable: {}.", problem.message),
-            "Choose a detected llama-server or enter the full path to llama-server.exe in the setup.",
+            format!(
+                "The llama-server path in the settings is not usable: {}.",
+                problem.message
+            ),
+            format!(
+                "Choose a detected llama-server or enter the full path to {} in the setup.",
+                exe_name("llama-server")
+            ),
         ),
         LlamaResolution::NotSet if llama_needed(s) => item(
             key,
             ItemState::Missing,
             CODE_LLAMA_SERVER,
             "llama-server was not found on this computer.",
-            "Install llama.cpp (for example with winget install ggml.LlamaCpp), then detect it in the setup or enter the path to llama-server.exe.",
+            platform::LLAMA_INSTALL_HINT,
         ),
         LlamaResolution::NotSet => skipped(
             key,
@@ -2670,11 +2691,7 @@ fn uv_sync_command(
         cmd.env("UV_PYTHON_INSTALL_DIR", py_dir);
     }
     environment::set_python_preference(&mut cmd, managed_python);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    queue::job::isolate(&mut cmd);
     cmd
 }
 
@@ -2711,23 +2728,6 @@ fn replaces_environment(env_dir: &Path, python_dir: Option<&Path>) -> bool {
         .filter_map(|line| line.split_once('='))
         .find(|(key, _)| key.trim() == "home")
         .is_some_and(|(_, home)| !normal(home.trim()).starts_with(&managed))
-}
-
-/// Terminates `child` and any descendant processes it spawned.
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Waits briefly for the interpreter files of `env_dir` to appear after `uv sync` exits, smoothing over
@@ -2781,6 +2781,7 @@ fn run_uv_capture(
         elapsed: started.elapsed(),
         lines: Vec::new(),
     })?;
+    let _job = queue::job::attach(&child);
     let (tx, rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -2797,7 +2798,7 @@ fn run_uv_capture(
     let mut lines = Vec::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_tree(&mut child);
+            queue::job::kill_tree(&mut child);
             return Ok(None);
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -2819,7 +2820,7 @@ fn run_uv_capture(
             ));
         }
         if started.elapsed() > timeout {
-            kill_tree(&mut child);
+            queue::job::kill_tree(&mut child);
             return Err(UvCaptureFailure {
                 reason: "uv took too long".to_string(),
                 exit_code: None,
@@ -3375,6 +3376,7 @@ fn run_uv_sync_cmd_since(
             program_label.display()
         ))
     })?;
+    let _job = queue::job::attach(&child);
     let (tx, rx) = mpsc::channel::<String>();
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
@@ -3398,7 +3400,7 @@ fn run_uv_sync_cmd_since(
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_tree(&mut child);
+            queue::job::kill_tree(&mut child);
             return Ok(UvSyncOutcome::Cancelled);
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -3450,7 +3452,7 @@ fn run_uv_sync_cmd_since(
             ));
         }
         if started.elapsed() > timeout {
-            kill_tree(&mut child);
+            queue::job::kill_tree(&mut child);
             diag.append(&format!(
                 "attempt timed out after_ms={}",
                 attempt_started.elapsed().as_millis()
@@ -3461,7 +3463,7 @@ fn run_uv_sync_cmd_since(
         }
     }
     if cancel.load(Ordering::SeqCst) {
-        kill_tree(&mut child);
+        queue::job::kill_tree(&mut child);
         return Ok(UvSyncOutcome::Cancelled);
     }
     let status = child
@@ -3514,6 +3516,12 @@ mod tests {
 
     fn exe(stem: &str) -> String {
         exe_name(stem)
+    }
+
+    /// A full path to a program that is not there, as this platform writes it.
+    fn gone(name: &str) -> String {
+        let folder = if cfg!(windows) { r"C:\gone" } else { "/gone" };
+        Path::new(folder).join(exe(name)).to_string_lossy().into()
     }
 
     #[test]
@@ -3759,6 +3767,7 @@ mod tests {
         assert_eq!(resolve_llama("", &env), LlamaResolution::Detected(on_path));
     }
 
+    #[cfg(windows)]
     #[test]
     fn only_absolute_folders_on_a_local_drive_are_accepted() {
         assert!(check_local_folder("Folder", r"C:\Users\me\cycles").is_ok());
@@ -3781,6 +3790,33 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn only_absolute_folders_are_accepted() {
+        assert!(check_local_folder("Folder", "/home/me/cycles").is_ok());
+        for relative in ["cycles/repo", r"\\host\share\repo", r"C:\Users\me\cycles"] {
+            let problem = check_local_folder("Folder", relative).unwrap_err();
+            assert_eq!(problem.code, "path_not_absolute", "{relative}");
+            assert!(problem.message.contains("start with /"), "{problem:?}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_install_folders_and_model_stores_are_searched() {
+        let d = scratch("linux-places");
+        let program = fake_exe(&d.path().join(".local/bin"), "llama-server");
+        let store = d.path().join("ollama/models");
+        fs::create_dir_all(&store).unwrap();
+        let env = DetectEnv {
+            llama_dirs: vec![d.path().join(".local/bin")],
+            model_dirs: vec![store.clone()],
+            ..DetectEnv::default()
+        };
+        assert_eq!(detect_llama_candidates("", &env), vec![program]);
+        assert!(common_model_dirs("", &env).contains(&store));
+    }
+
     #[test]
     fn a_configured_llama_server_that_is_wrong_is_reported_not_replaced() {
         let d = scratch("llama-invalid");
@@ -3790,15 +3826,12 @@ mod tests {
             path_var: Some(std::env::join_paths([d.path().join("tools")]).unwrap()),
             ..DetectEnv::default()
         };
-        match resolve_llama("C:\\gone\\llama-server.exe", &env) {
+        match resolve_llama(&gone("llama-server"), &env) {
             LlamaResolution::Invalid { problem, .. } => assert_eq!(problem.code, "path_not_found"),
             other => panic!("{other:?}"),
         }
         // A path that failed the check is never handed on to be started.
-        assert_eq!(
-            resolve_llama(r"C:\gone\llama-server.exe", &env).path(),
-            None
-        );
+        assert_eq!(resolve_llama(&gone("llama-server"), &env).path(), None);
         assert_eq!(
             resolve_llama(&good.to_string_lossy(), &env),
             LlamaResolution::Configured(good)
@@ -3835,7 +3868,7 @@ mod tests {
         );
         // A configured but wrong path is an error, not a silent fallback.
         assert_eq!(
-            resolve_uv("C:\\gone\\uv.exe", Some(&bundled_dir), Some(&path_var))
+            resolve_uv(&gone("uv"), Some(&bundled_dir), Some(&path_var))
                 .unwrap_err()
                 .code,
             "path_not_found"
@@ -6136,7 +6169,6 @@ mod tests {
             };
             #[cfg(not(windows))]
             let uv = {
-                use std::os::unix::fs::PermissionsExt;
                 let offline = "echo 'error: Failed to fetch: dns error' >&2; exit 2";
                 let mark = started.display();
                 let body = match case {
@@ -6159,8 +6191,7 @@ mod tests {
                 let script = format!(
                     "#!/bin/sh\ncase \"$*\" in python*|*--dry-run*) exit 0;; esac\n{body}\n"
                 );
-                fs::write(&path, script).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                test_tmp::write_script(&path, &script);
                 path
             };
             let cancel = Arc::new(AtomicBool::new(false));

@@ -1,3 +1,4 @@
+import { LLAMA_SERVER_FILE } from "../platform";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import {
@@ -896,8 +897,8 @@ function LlamaStep({ ctx }: { ctx: Ctx }) {
         <legend>llama-server found on this computer</legend>
         {candidates.length === 0 ? (
           <p className="empty">
-            None found. Install llama.cpp, then press Detect again, or enter the full path of
-            llama-server.exe below.
+            None found. Install llama.cpp, then press Detect again, or enter the full path of{" "}
+            {LLAMA_SERVER_FILE} below.
           </p>
         ) : (
           candidates.map((c) => (
@@ -935,7 +936,7 @@ function LlamaStep({ ctx }: { ctx: Ctx }) {
         }}
       >
         <label>
-          Path of llama-server.exe
+          Path of {LLAMA_SERVER_FILE}
           <input
             value={path}
             title={path || undefined}

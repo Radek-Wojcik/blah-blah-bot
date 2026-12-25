@@ -10,7 +10,7 @@ pub mod context;
 pub mod draft;
 pub mod environment;
 pub mod gpu;
-mod job;
+pub mod job;
 pub mod runner;
 pub mod stage;
 mod supervisor;

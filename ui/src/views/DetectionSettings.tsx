@@ -1,3 +1,4 @@
+import { programFile } from "../platform";
 import { useEffect, useId, useState } from "react";
 import { useBackend } from "../backend-context";
 import {
@@ -130,7 +131,7 @@ export function DetectionSettingsView() {
                         <li key={a} className="detect-app-row">
                           <span className="detect-app-name">{appLabel(a)}</span>
                           <span className="detect-app-state person-meta">
-                            {a}.exe · {off ? "switched off" : "watching"}
+                            {programFile(a)} · {off ? "switched off" : "watching"}
                           </span>
                           <span className="detect-app-actions">
                             {off ? (

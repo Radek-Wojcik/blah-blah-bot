@@ -176,19 +176,31 @@ def test_a_failed_start_with_the_draft_is_retried_without_it(server, draft, caps
 
 
 @pytest.mark.parametrize(
-    ("failure", "error", "message"),
+    ("failure", "starts", "error", "message"),
     [
-        ("exit", RuntimeError, "llama-server exited early with code 1"),
-        ("hang", TimeoutError, "llama-server did not become ready"),
+        # The third start is the one with only a part of the model on the GPU.
+        ("exit", 3, RuntimeError, "llama-server exited early with code 1"),
+        ("hang", 2, TimeoutError, "llama-server did not become ready"),
     ],
 )
-def test_two_failed_starts_give_the_usual_error(server, draft, failure, error, message):
-    server.plan = [failure, failure]
+def test_failed_starts_give_the_usual_error(server, draft, failure, starts, error, message):
+    server.plan = [failure] * starts
     with pytest.raises(error) as e:
         run()
     assert str(e.value) == message
-    assert len(server.started) == 2
+    assert len(server.started) == starts
     assert all(p.terminated for p in server.started)
+
+
+def test_a_model_too_large_for_the_card_is_started_again_with_what_fits(server, capsys):
+    model = Path("other.gguf")
+    server.plan = ["exit", "ok"]
+    run(model)
+    full, fitted = server.started
+    assert full.cmd == plain_command(model)
+    assert fitted.cmd == [a for a in full.cmd if a not in ("-ngl", "99")]
+    assert full.terminated and fitted.terminated
+    assert "only the part of the model on the GPU that fits" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
@@ -239,7 +251,7 @@ def test_an_answer_that_is_never_ok_times_out(server, monkeypatch):
     assert server.started[0].terminated
 
 
-@pytest.mark.parametrize("plan", [["ok"], ["exit", "ok"]])
+@pytest.mark.parametrize("plan", [["ok"], ["exit", "ok"], ["exit", "exit", "ok"]])
 def test_a_closed_stderr_leaves_no_server_running(server, draft, monkeypatch, plan):
     def broken(*_):
         raise BrokenPipeError("closed")

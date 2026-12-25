@@ -1,11 +1,11 @@
 # Blah Blah Bot
 
-Local meeting recorder and notes assistant for Windows that turns calls and media files into structured drafts, GitHub issues, Discord summaries, Notion tasks, and local Markdown notes using on-device models.
+Local meeting recorder and notes assistant for Windows, with an experimental Linux build, that turns calls and media files into structured drafts, GitHub issues, Discord summaries, Notion tasks, and local Markdown notes using on-device models.
 
 [![CI](https://github.com/Radek-Wojcik/blah-blah-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Radek-Wojcik/blah-blah-bot/actions/workflows/ci.yml)
 [![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-green)](https://github.com/Radek-Wojcik/blah-blah-bot/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue)
+![Platform: Windows, Linux (experimental)](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(experimental)-blue)
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](Cargo.toml)
 
 ![Animated tour in demo mode: first-run setup, processing a meeting, naming voices and the report](docs/img/hero.gif)
@@ -43,9 +43,20 @@ Captured in demo mode (`BBB_DEMO=1`) with fictional data and mock servers. See t
 
 > **Windows SmartScreen:** The installer is **not signed** by default. After verifying its SHA-256 hash against `SHA256SUMS.txt`, choose **More info** then **Run anyway** ([SmartScreen & Defender guide](docs/INSTALL.md#smartscreen)). Clean-machine installation and a Defender scan of the 1.1.0 build are still pending manual verification.
 
+### Linux (experimental)
+
+A `.deb` for Ubuntu 24.04 (x86_64) is attached to [releases](https://github.com/Radek-Wojcik/blah-blah-bot/releases) after 1.1.0. It needs PipeWire or PulseAudio and an NVIDIA card. Use an X11 session: under Wayland, screenshots and the global hotkeys do not work. To build the package yourself, with the [build packages](docs/LINUX.md#build-and-install-the-package) installed:
+
+```bash
+scripts/build-deb.sh
+sudo apt install ./target/installer/blah-blah-bot_1.1.0_amd64.deb
+```
+
+It was tested on one machine (Ubuntu 24.04), and not on real calls. See [Building and running on Linux](docs/LINUX.md) and its [limitations](docs/LIMITATIONS.md#linux).
+
 ### Requirements
 
-- **OS:** Windows 10 version 2004+ (verified on build 19045; Windows 11 is untested).
+- **OS:** Windows 10 version 2004+ (verified on build 19045; Windows 11 is untested). For Linux, see [above](#linux-experimental).
 - **GPU:** NVIDIA with 12 GB VRAM (reference: RTX 3080; peak 9.7 GB absolute in 10 h extraction; smaller cards and non-NVIDIA/CPU-only setups are untested).
 - **Disk & network:** ~7.4 GB for the `uv` Python environment, ~8 GB for pinned `llama-server` + Gemma 4 12B GGUF, ~1.6 GB Whisper + pyannote + optional ~5 GB vision model downloaded on first run, plus ~115 MB per track per recorded hour. Offline after setup.
 - **Optional tools:** `git` on `PATH` for Git-backed project repositories; Chrome 116+ (tested on 136) for the unpacked browser extension.
@@ -79,7 +90,7 @@ Several quality targets are **not met** in 1.0.0, and some results are weak — 
 
 Browse the full [Documentation index](docs/README.md):
 
-- [Installing on Windows](docs/INSTALL.md) · [User guide](docs/USER-GUIDE.md) · [Browser extension](docs/guides/extension.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Installing on Windows](docs/INSTALL.md) · [Building on Linux](docs/LINUX.md) · [User guide](docs/USER-GUIDE.md) · [Browser extension](docs/guides/extension.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [How it works](docs/HOW-IT-WORKS.md) · [Project format](docs/CYCLES.md) · [Architecture](docs/ARCHITECTURE.md) · [Decision records](docs/decisions/README.md)
 - [Limitations](docs/LIMITATIONS.md) · [Measured benchmarks](docs/BENCHMARKS.md) · [Testing](docs/TESTING.md) · [Traceability](docs/TRACEABILITY.md)
 - [Security policy](SECURITY.md) · [Security review](docs/SECURITY-REVIEW.md) · [Dependency audit](docs/DEPENDENCY-AUDIT.md) · [Changelog](CHANGELOG.md)
@@ -100,7 +111,7 @@ cargo test --workspace
 cd ui && npm test && npx playwright test --project=mock
 ```
 
-See [Testing strategy](docs/TESTING.md) for GPU preflight and real-app E2E suites, and [Installing on Windows](docs/INSTALL.md#building-the-installer) to build the NSIS installer via `scripts\build-installer.ps1`.
+For Linux (experimental), see [Building and running on Linux](docs/LINUX.md). See [Testing strategy](docs/TESTING.md) for GPU preflight and real-app E2E suites, and [Installing on Windows](docs/INSTALL.md#building-the-installer) to build the NSIS installer via `scripts\build-installer.ps1`.
 
 ## Contributing
 

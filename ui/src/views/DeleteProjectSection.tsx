@@ -1,3 +1,4 @@
+import { TRASH } from "../platform";
 import { useState } from "react";
 import { useBackend } from "../backend-context";
 import { errorMessage } from "../hooks";
@@ -89,7 +90,7 @@ export function DeleteProjectSection({
               checked={deleteFolder}
               onChange={(e) => setDeleteFolder(e.target.checked)}
             />
-            Also move the local project folder to the Recycle Bin
+            Also move the local project folder to the {TRASH}
           </label>
           <label>
             Type <strong>{expectedName}</strong> to confirm

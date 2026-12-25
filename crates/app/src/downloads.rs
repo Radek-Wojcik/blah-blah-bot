@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::platform::exe_name;
+
+#[cfg(target_os = "linux")]
+mod tar_gz;
+
 /// Streaming read/write chunk size (64 KiB).
 const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -77,7 +82,8 @@ pub struct Pin {
 }
 
 /// pinned, not verified by an actual download; the app fails closed if the hash differs
-pub const LLAMA_CPP_ZIP: Pin = Pin {
+#[cfg(windows)]
+pub const LLAMA_CPP_ARCHIVE: Pin = Pin {
     url: "https://github.com/ggml-org/llama.cpp/releases/download/b12774/llama-b12774-bin-win-cuda-12.4-x64.zip",
     file_name: "llama-b12774-bin-win-cuda-12.4-x64.zip",
     size: 357_985_904,
@@ -85,11 +91,30 @@ pub const LLAMA_CPP_ZIP: Pin = Pin {
 };
 
 /// pinned, not verified by an actual download; the app fails closed if the hash differs
-pub const CUDART_ZIP: Pin = Pin {
+#[cfg(windows)]
+pub const CUDART_ARCHIVE: Pin = Pin {
     url: "https://github.com/ggml-org/llama.cpp/releases/download/b12774/cudart-llama-bin-win-cuda-12.4-x64.zip",
     file_name: "cudart-llama-bin-win-cuda-12.4-x64.zip",
     size: 391_443_627,
     sha256: "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+};
+
+/// The Linux x86_64 build of the same release. Size and digest are the ones GitHub records.
+#[cfg(not(windows))]
+pub const LLAMA_CPP_ARCHIVE: Pin = Pin {
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12774/llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    file_name: "llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    size: 220_356_732,
+    sha256: "0b21de91989e04e7cca05a320b1c075046ce427b59256ba51038df61e52bd5fe",
+};
+
+/// The CUDA runtime libraries of the Linux build.
+#[cfg(not(windows))]
+pub const CUDART_ARCHIVE: Pin = Pin {
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12774/cudart-llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    file_name: "cudart-llama-b12774-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    size: 594_377_009,
+    sha256: "b8fd3ce0bf1a3f437bcd2b2df81e635828d58f3c9f0606faddbe813d56589590",
 };
 
 /// pinned, not verified by an actual download; the app fails closed if the hash differs
@@ -952,12 +977,26 @@ fn extract_zip_inner(
     Ok(written_total)
 }
 
-/// Extracts every archive of `zip_paths` into a staging folder next to `final_dir` (inside the
+/// Unpacks one pinned archive: a ZIP (Windows build) or a gzipped tar (Linux build).
+fn extract_archive(
+    path: &Path,
+    target_dir: &Path,
+    max_unpacked: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<u64, DownloadError> {
+    #[cfg(target_os = "linux")]
+    if path.to_string_lossy().ends_with(".tar.gz") {
+        return tar_gz::extract(path, target_dir, max_unpacked, cancel);
+    }
+    extract_zip_checked(path, target_dir, max_unpacked, Some(cancel))
+}
+
+/// Extracts every archive of `archive_paths` into a staging folder next to `final_dir` (inside the
 /// same app data folder, never `%TEMP%`) and only then swaps it into place with a rename, so
 /// `final_dir` is either complete or untouched. The staging folder is removed on any failure,
 /// including cancellation.
 pub fn extract_archives_atomic(
-    zip_paths: &[PathBuf],
+    archive_paths: &[PathBuf],
     final_dir: &Path,
     max_unpacked: u64,
     cancel: &Arc<AtomicBool>,
@@ -1004,11 +1043,11 @@ pub fn extract_archives_atomic(
 
     let result = (|| {
         let mut remaining = max_unpacked;
-        for zip_path in zip_paths {
+        for path in archive_paths {
             if cancel.load(Ordering::SeqCst) {
                 return Err(DownloadError::Cancelled);
             }
-            let used = extract_zip_checked(zip_path, &staging, remaining, Some(cancel))?;
+            let used = extract_archive(path, &staging, remaining, cancel)?;
             remaining = remaining.saturating_sub(used);
         }
         if cancel.load(Ordering::SeqCst) {
@@ -1056,16 +1095,17 @@ pub fn is_llama_server_stem(stem: &str) -> bool {
     s.starts_with("llama-server") || s == MANAGED_LLAMA_STEM
 }
 
-/// Finds `llama-server.exe` under `root` (the managed extraction folder) and renames it, in
-/// place, to `blah-blah-bot-llm.exe`, so its sibling DLLs keep loading. Returns the path to
-/// use. An already renamed exe is returned as is; `None` when neither exists. If the rename
-/// fails the original path is returned, which still works.
+/// Finds llama-server under `root` (the managed extraction folder) and renames it, in place,
+/// to [`MANAGED_LLAMA_STEM`], so the libraries next to it keep loading (Windows searches the
+/// folder of the program, the Linux build has `$ORIGIN` as its library path). Returns the path
+/// to use. An already renamed program is returned as is; `None` when neither exists. If the
+/// rename fails the original path is returned, which still works.
 pub fn rename_managed_llama(root: &Path) -> Option<PathBuf> {
-    let renamed_name = format!("{MANAGED_LLAMA_STEM}.exe");
+    let renamed_name = exe_name(MANAGED_LLAMA_STEM);
     if let Some(done) = find_file_in_tree(root, &renamed_name, 3) {
         return Some(done);
     }
-    let original = find_file_in_tree(root, "llama-server.exe", 3)?;
+    let original = find_file_in_tree(root, &exe_name("llama-server"), 3)?;
     let target = original.with_file_name(renamed_name);
     // Antivirus scanners often hold a freshly extracted exe for a moment: retry briefly.
     let mut last_err = None;
@@ -1239,6 +1279,17 @@ mod tests {
             let _ = stream.flush();
         });
         (format!("http://{addr}/artifact.bin"), handle)
+    }
+
+    #[test]
+    fn the_llama_server_pins_are_well_formed() {
+        for pin in [LLAMA_CPP_ARCHIVE, CUDART_ARCHIVE] {
+            assert!(validate_url_host(pin.url, DownloadPolicy::PRODUCTION).is_ok());
+            assert!(validate_file_name(pin.file_name).is_ok());
+            assert!(pin.url.ends_with(pin.file_name));
+            assert!(pin.url.contains(LLAMA_SERVER_RELEASE));
+            assert_eq!(pin.sha256.len(), 64);
+        }
     }
 
     #[test]
@@ -2022,12 +2073,12 @@ mod tests {
         let dir = TestDir::new("dl-rename-llama");
         let bin = dir.path().join("b1").join("bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("llama-server.exe"), b"MZ").unwrap();
+        fs::write(bin.join(exe_name("llama-server")), b"MZ").unwrap();
         fs::write(bin.join("ggml.dll"), b"dll").unwrap();
         let got = rename_managed_llama(dir.path()).expect("found");
-        assert_eq!(got, bin.join("blah-blah-bot-llm.exe"));
+        assert_eq!(got, bin.join(exe_name(MANAGED_LLAMA_STEM)));
         assert!(got.is_file());
-        assert!(!bin.join("llama-server.exe").exists());
+        assert!(!bin.join(exe_name("llama-server")).exists());
         assert_eq!(fs::read(bin.join("ggml.dll")).unwrap(), b"dll");
         // A second run (re-extraction already renamed) is a no-op that returns the same path.
         assert_eq!(rename_managed_llama(dir.path()), Some(got));
@@ -2048,12 +2099,12 @@ mod tests {
         let sibling = dir.path().join("sibling");
         fs::create_dir_all(&managed).unwrap();
         fs::create_dir_all(&sibling).unwrap();
-        fs::write(managed.join("llama-server.exe"), b"MZ").unwrap();
-        fs::write(sibling.join("llama-server.exe"), b"MZ").unwrap();
+        fs::write(managed.join(exe_name("llama-server")), b"MZ").unwrap();
+        fs::write(sibling.join(exe_name("llama-server")), b"MZ").unwrap();
         rename_managed_llama(&managed).expect("found");
-        assert!(managed.join("blah-blah-bot-llm.exe").is_file());
-        assert!(sibling.join("llama-server.exe").is_file());
-        assert!(!sibling.join("blah-blah-bot-llm.exe").exists());
+        assert!(managed.join(exe_name(MANAGED_LLAMA_STEM)).is_file());
+        assert!(sibling.join(exe_name("llama-server")).is_file());
+        assert!(!sibling.join(exe_name(MANAGED_LLAMA_STEM)).exists());
     }
 
     #[test]
@@ -2063,9 +2114,12 @@ mod tests {
         let final_dir = root.join("b1");
         let backup = root.join(".b1.old");
         fs::create_dir_all(&backup).expect("backup");
-        fs::write(backup.join("blah-blah-bot-llm.exe"), b"working").expect("exe");
+        fs::write(backup.join(exe_name(MANAGED_LLAMA_STEM)), b"working").expect("exe");
         let z1 = dir.path().join("a.zip");
-        write_test_zip(&z1, &[("bin/llama-server.exe", b"new")]);
+        write_test_zip(
+            &z1,
+            &[(&format!("bin/{}", exe_name("llama-server")), b"new")],
+        );
         // A failed extraction (missing archive) must leave the renamed install usable.
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = extract_archives_atomic(
@@ -2074,13 +2128,16 @@ mod tests {
             MAX_UNPACKED_BYTES,
             &cancel,
         );
-        assert!(final_dir.join("blah-blah-bot-llm.exe").is_file());
+        assert!(final_dir.join(exe_name(MANAGED_LLAMA_STEM)).is_file());
         assert!(!backup.exists());
         // A re-download replaces the whole folder; the new exe is then renamed again.
         extract_archives_atomic(&[z1], &final_dir, MAX_UNPACKED_BYTES, &cancel).expect("swap");
         let got = rename_managed_llama(&final_dir).expect("found");
-        assert_eq!(got, final_dir.join("bin").join("blah-blah-bot-llm.exe"));
-        assert!(!final_dir.join("blah-blah-bot-llm.exe").exists());
+        assert_eq!(
+            got,
+            final_dir.join("bin").join(exe_name(MANAGED_LLAMA_STEM))
+        );
+        assert!(!final_dir.join(exe_name(MANAGED_LLAMA_STEM)).exists());
     }
 
     #[test]

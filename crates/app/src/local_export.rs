@@ -12,6 +12,7 @@ use store::Store;
 
 use crate::draft_commands;
 use crate::ipc::{IpcError, IpcResult};
+use crate::platform;
 use crate::processing_commands::meeting_dir;
 use crate::settings::{CycleRepoSetting, Settings};
 use crate::state::AppState;
@@ -25,7 +26,16 @@ pub fn default_local_save_dir(data_dir: &Path) -> PathBuf {
     if std::env::var_os("BBB_DATA_DIR").is_some_and(|v| !v.is_empty()) {
         return data_dir.join("notes");
     }
-    default_local_save_dir_with(std::env::var_os("USERPROFILE").as_deref(), data_dir)
+    let home = platform::home_dir();
+    #[cfg(not(windows))]
+    if let Some(home) = &home {
+        return notes_in(&platform::documents_dir(home));
+    }
+    default_local_save_dir_with(home.as_deref().map(Path::as_os_str), data_dir)
+}
+
+fn notes_in(documents: &Path) -> PathBuf {
+    documents.join("Blah Blah Bot").join("notes")
 }
 
 pub fn default_local_save_dir_with(
@@ -33,10 +43,7 @@ pub fn default_local_save_dir_with(
     data_dir: &Path,
 ) -> PathBuf {
     if let Some(home) = user_profile.filter(|s| !s.is_empty()) {
-        return PathBuf::from(home)
-            .join("Documents")
-            .join("Blah Blah Bot")
-            .join("notes");
+        return notes_in(&Path::new(home).join("Documents"));
     }
     if let Some(parent) = data_dir.parent() {
         parent.join("notes")
@@ -307,9 +314,10 @@ fn local_and_unprotected(folder: &Path, protected: &Protected) -> IpcResult<()> 
         .map(|p| lower(&fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
     for folder in around {
         if real.starts_with(&folder) {
-            return Err(refused(
-                "application, Windows and recordings folders cannot be used".into(),
-            ));
+            return Err(refused(format!(
+                "application, {} and recordings folders cannot be used",
+                platform::SYSTEM_LABEL
+            )));
         }
     }
     Ok(())
@@ -528,8 +536,10 @@ fn real_folder_or_taken(dir: &Path) -> IpcResult<()> {
 fn local_target(path: &Path, links: u8) -> Option<PathBuf> {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
-        // Only Windows has drive prefixes.
-        return (!cfg!(windows) && path.is_absolute()).then(|| path.to_path_buf());
+        // Only Windows has drive prefixes. Elsewhere no path names another computer, and the
+        // links are resolved by the caller; `..` is refused here as below.
+        let plain = path.is_absolute() && !path.components().any(|c| c == Component::ParentDir);
+        return (!cfg!(windows) && plain).then(|| path.to_path_buf());
     };
     let letter = match prefix.kind() {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,

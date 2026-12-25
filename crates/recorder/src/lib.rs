@@ -5,10 +5,11 @@
 //! (`seg-NNNNN.wav`). All tracks share one session clock, so a track that starts later only
 //! needs a start offset on that clock.
 //!
-//! The modules that contain only logic (`timeline`, `journal`, `track`, `tracker`, `drift`,
-//! `push`, `wav`, `convert`, `detect`) build and are tested on every platform. The modules that talk to the
-//! Windows audio stack (`capture`, `sessions`, `sysutil`) exist on Windows only.
+//! Everything that talks to the operating system lives in one folder per platform (`windows`,
+//! `linux`) with the same modules and signatures; [`platform`] is the one of this build. The
+//! modules outside those folders are shared and re-export what the platform provides.
 
+pub mod capture;
 pub mod convert;
 pub mod detect;
 pub mod detect_trace;
@@ -19,32 +20,27 @@ pub mod mic_tuning;
 pub mod push;
 pub mod recovery;
 pub mod screenshot;
+pub mod session;
+pub mod sessions;
+pub mod source_list;
 pub mod source_state;
+pub mod sysutil;
 pub mod timeline;
 pub mod track;
 pub mod tracker;
 pub mod wav;
 
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod platform;
 #[cfg(windows)]
-pub mod capture;
-#[cfg(windows)]
-pub mod power;
-#[cfg(windows)]
-pub mod session;
-#[cfg(windows)]
-pub mod sessions;
-#[cfg(windows)]
-pub mod source_list;
-#[cfg(windows)]
-pub mod sysutil;
+#[path = "windows/mod.rs"]
+mod platform;
 
 #[cfg(test)]
 mod test_util;
 
-#[cfg(windows)]
 pub use capture::{AudioLevels, LEVEL_BARS};
 pub use error::{RecorderError, Result};
-#[cfg(windows)]
-pub use power::SystemWakeLock;
-#[cfg(windows)]
+pub use platform::power::SystemWakeLock;
 pub use session::RecordingSession;

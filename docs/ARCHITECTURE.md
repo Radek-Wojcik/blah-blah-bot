@@ -17,7 +17,7 @@ This document describes the target architecture for version 1.0. Component choic
 
 **Out of scope**
 
-- Linux and macOS.
+- macOS. Linux can be built from source, see [ADR 0030](decisions/0030-linux-support.md) (Proposed).
 - Live transcription or any model inference while recording.
 - Obtaining consent from meeting participants. This is the user's responsibility.
 - Per-user voice recording through a Discord bot, and task export to Todoist and Trello. Both are candidates for a later release.
@@ -233,7 +233,7 @@ Each target has its own template and its own rule (`auto`, `on-approval`, `off`;
 
 ### 4.11 `secrets` (Rust)
 
-- **Responsibility:** GitHub token, Discord webhook URLs and bot tokens, Notion integration tokens, cloud API keys, Hugging Face token. Stored in Windows Credential Manager. Configuration files hold references to entries, never values.
+- **Responsibility:** GitHub token, Discord webhook URLs and bot tokens, Notion integration tokens, cloud API keys, Hugging Face token. Stored in Windows Credential Manager, on Linux in the Secret Service (GNOME Keyring, KWallet). Configuration files hold references to entries, never values.
 - **Entries:** `github-token@<api host>` (found again only for that host), `target:<name>` for the secrets a cycle file refers to as `cred:<name>` (a Discord webhook `discord`, a Discord bot token `discord-bot` or a Notion integration token `notion`), and the Hugging Face and model keys as before. The `target:` namespace is separate, so a `cred:` reference written in a shared repository cannot reach an application secret. Each target secret is validated for its shape when saved (Discord host and `/api/webhooks/<id>/<token>` for a webhook, three dot-separated parts of 50–120 characters for a Discord bot token, `ntn_` or `secret_` prefix of 20–200 characters for a Notion token), shown only in masked form (`discord.com webhook 1234...5678`, `bot MTIz...`, `ntn_...6789`), never returned to the interface, and scrubbed from every stored or logged error text.
 
 ### 4.12 `knowledge` (Rust) and the `kb` worker processes
@@ -544,6 +544,7 @@ See [ADR 0005](decisions/0005-llm-backend.md).
 | `windows` crate | Win32 bindings | MIT OR Apache-2.0 | Confirmed (0.62.2) |
 | `nvml-wrapper` crate | GPU guard | MIT OR Apache-2.0 | Confirmed (0.13.0) |
 | `keyring-core`, `windows-native-keyring-store` crates | Secret storage (the `keyring` 4 crate is a demo wrapper; applications use these directly) | MIT OR Apache-2.0 | Confirmed (1.0.1, 1.1.0) |
+| `libpulse-binding`, `x11rb`, `zbus`, `zbus-secret-service-keyring-store` crates | Linux only: audio, screenshots, wake lock, secret storage | MIT OR Apache-2.0; `zbus` MIT | Confirmed (2.30.1, 0.13.2, 5.19.0, 1.0.1) |
 | `huggingface_hub` | Model download with progress, offline cache lookup | Apache-2.0 | Confirmed (2.4.0; strict about incomplete snapshots, so file lists are explicit) |
 | faster-whisper, Whisper large-v3 | ASR | MIT | Confirmed (1.2.1) |
 | Parakeet-TDT-0.6B-v3 | ASR alternative | CC-BY-4.0 | Confirmed |

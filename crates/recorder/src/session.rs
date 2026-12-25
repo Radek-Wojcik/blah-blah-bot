@@ -1,8 +1,8 @@
 //! A recording session: one session clock, one journal, and any number of sources that can
 //! be added and removed while recording.
 //!
-//! Capture itself is behind [`CaptureBackend`]. [`WasapiBackend`] talks to the Windows audio
-//! stack; [`ToneBackend`] generates sine tones in real time through the same writer and
+//! Capture itself is behind [`CaptureBackend`]. [`SystemBackend`] talks to the audio
+//! system of the platform; [`ToneBackend`] generates sine tones in real time through the same writer and
 //! journal, which lets tests, the demo mode and soak runs exercise everything except the
 //! audio hardware.
 
@@ -21,7 +21,7 @@ use crate::error::{RecorderError, Result};
 use crate::journal::{Entry, Journal, JOURNAL_FILE_NAME};
 use crate::push::{PushTrack, TabItem, TabSource};
 use crate::source_state::{CaptureStatus, EndReason, SourceMachine, SourcePhase, TransitionError};
-use crate::sysutil::{qpc_now_hns, unix_ms};
+use crate::sysutil::{monotonic_hns, unix_ms};
 use crate::timeline::{ms_to_samples, segment_samples, SAMPLE_RATE};
 use crate::track::TrackWriter;
 
@@ -163,10 +163,11 @@ fn fail(state: &SharedState, message: &str) {
     }
 }
 
-/// Real capture through WASAPI.
-pub struct WasapiBackend;
+/// Real capture through the audio system of the platform (WASAPI on Windows, PulseAudio or
+/// PipeWire on Linux).
+pub struct SystemBackend;
 
-impl CaptureBackend for WasapiBackend {
+impl CaptureBackend for SystemBackend {
     fn run(&self, spec: SourceSpec, track: String, ctx: Arc<CaptureContext>, state: SharedState) {
         let source = match spec {
             SourceSpec::Microphone => Source::Mic(None),
@@ -578,7 +579,7 @@ impl Session {
             backend,
             dir: dir.to_path_buf(),
             journal: Arc::new(Mutex::new(journal)),
-            clock_start_hns: qpc_now_hns(),
+            clock_start_hns: monotonic_hns(),
             base_offset_ms: 0.0,
             seg_samples,
             started_unix_ms,
@@ -623,7 +624,7 @@ impl Session {
             backend,
             dir: dir.to_path_buf(),
             journal: Arc::new(Mutex::new(journal)),
-            clock_start_hns: qpc_now_hns(),
+            clock_start_hns: monotonic_hns(),
             base_offset_ms,
             seg_samples,
             started_unix_ms,
@@ -651,7 +652,7 @@ impl Session {
     /// Milliseconds on the session clock.
     pub fn now_ms(&self) -> f64 {
         self.base_offset_ms
-            + crate::timeline::hns_to_ms(qpc_now_hns().saturating_sub(self.clock_start_hns))
+            + crate::timeline::hns_to_ms(monotonic_hns().saturating_sub(self.clock_start_hns))
     }
 
     fn unique_track_name(&mut self, spec: &SourceSpec) -> String {

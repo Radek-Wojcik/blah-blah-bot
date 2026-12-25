@@ -1,3 +1,4 @@
+import { LLAMA_SERVER_EXAMPLE } from "../../platform";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useBackend } from "../../backend-context";
 import { BrowseButton } from "../../components/BrowseButton";
@@ -514,7 +515,7 @@ export function AiModelsTab({ onDirtyChange, registerHandle }: EditableTabProps)
                   llama-server executable
                   <input
                     value={draft.llamaServerPath}
-                    placeholder="C:\Tools\llama\llama-server.exe"
+                    placeholder={LLAMA_SERVER_EXAMPLE}
                     onChange={(e) => setDraft({ ...draft, llamaServerPath: e.target.value })}
                   />
                 </label>

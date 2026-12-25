@@ -1,3 +1,4 @@
+import { SECRET_STORE } from "../platform";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend-context";
 import { AudioRetentionHelp } from "../components/AudioRetentionHelp";
@@ -1870,8 +1871,8 @@ export function ProjectSettingsModal({
                             onChange={(e) => patchBot({ token: e.target.value })}
                           />
                           <small>
-                            The name of a secret in the Windows Credential Manager, written
-                            cred:name. Store the bot token in Settings &gt; Connectors.
+                            The name of a secret in the {SECRET_STORE}, written cred:name. Store the
+                            bot token in Settings &gt; Connectors.
                           </small>
                         </label>
                         <FieldProblems issues={issues} path="targets.discord.bot.token" />
@@ -1948,7 +1949,7 @@ export function ProjectSettingsModal({
                             <label htmlFor={webhookRefInputId}>Webhook credential reference</label>
                             <HelpPopover
                               title="Credential reference"
-                              text="Use cred:name to reference a Discord webhook stored safely in Windows Credential Manager. Never paste raw webhook URLs here."
+                              text={`Use cred:name to reference a Discord webhook stored safely in ${SECRET_STORE}. Never paste raw webhook URLs here.`}
                               recommended="cred:discord/project"
                             />
                           </div>
@@ -1998,8 +1999,8 @@ export function ProjectSettingsModal({
                                 }}
                               />
                               <small>
-                                Stored in Windows Credential Manager under {trimmedWebhookRef}; the
-                                URL is never written to Git or shown again.
+                                Stored in {SECRET_STORE} under {trimmedWebhookRef}; the URL is never
+                                written to Git or shown again.
                               </small>
                             </label>
                             {webhookMsg && (

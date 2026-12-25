@@ -4781,14 +4781,12 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            use std::os::unix::fs::PermissionsExt;
             cfg.uv = dir.path().join("uv.sh");
             let script = format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *--check*) exit 1;; esac\n",
                 log.display()
             );
-            std::fs::write(&cfg.uv, script).unwrap();
-            std::fs::set_permissions(&cfg.uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+            test_tmp::write_script(&cfg.uv, &script);
         }
         let error = fetch_search_model(&cfg, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
         assert_eq!(error.message, "update the environment first");

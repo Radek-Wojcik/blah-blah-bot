@@ -1,3 +1,4 @@
+import { SECRET_STORE } from "../../platform";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useBackend } from "../../backend-context";
 import { ExternalLink } from "../ExternalLink";
@@ -367,12 +368,12 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               GitHub Token
             </h3>
             <HelpPopover
-              title="GitHub Token & Windows Credential Manager"
+              title={`GitHub Token & ${SECRET_STORE}`}
               recommended="Connect your account, or a fine-grained token with Administration, Contents and Issues read/write"
             >
               <p>
-                Tokens are written directly to the <strong>Windows Credential Manager</strong> and
-                never stored in project files, reports, or logs.
+                Tokens are written directly to the <strong>{SECRET_STORE}</strong> and never stored
+                in project files, reports, or logs.
               </p>
               <p>
                 Required permissions: <strong>Contents (Read &amp; Write)</strong> to push meeting
@@ -409,7 +410,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                   <SecretCard
                     key={h.host}
                     label={`GitHub Token (${h.host})`}
-                    storedText="Token stored in Windows Credential Manager"
+                    storedText={`Token stored in ${SECRET_STORE}`}
                     emptyText="No token stored"
                     isSet={h.tokenSet}
                     placeholder="github_pat_…"
@@ -461,16 +462,15 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               recommended="Read-only access token after accepting gated model terms"
             >
               <p>
-                Stored safely in <strong>Windows Credential Manager</strong>. Only needed to
-                download gated speaker diarization models after accepting their terms on Hugging
-                Face.
+                Stored safely in <strong>{SECRET_STORE}</strong>. Only needed to download gated
+                speaker diarization models after accepting their terms on Hugging Face.
               </p>
             </HelpPopover>
           </div>
           {processing && (
             <SecretCard
               label="Hugging Face Token"
-              storedText="Token stored in Windows Credential Manager"
+              storedText={`Token stored in ${SECRET_STORE}`}
               emptyText="No token stored"
               isSet={processing.hfTokenSet}
               placeholder="hf_…"
@@ -496,8 +496,8 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
               recommended="Use local endpoints whenever possible; Cloud requires confirmation per meeting"
             >
               <p>
-                API keys are stored per host in <strong>Windows Credential Manager</strong> and are
-                never read back into the UI.
+                API keys are stored per host in <strong>{SECRET_STORE}</strong> and are never read
+                back into the UI.
               </p>
               <p>
                 Cloud endpoints only receive transcript text and screenshot descriptions after you
@@ -557,7 +557,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                   emptyText="No API key stored"
                   isSet={processing.llm.externalKeySet}
                   placeholder="Optional bearer key"
-                  help="Stored in Windows Credential Manager for the external OpenAI-compatible host."
+                  help={`Stored in ${SECRET_STORE} for the external OpenAI-compatible host.`}
                   onDraft={onDraft}
                   onStore={(k) => backend.setExternalKey(k).then(load)}
                   onClear={() => backend.clearExternalKey().then(load)}
@@ -607,7 +607,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                   isSet={processing.llm.cloudKeySet}
                   tokenPage={cloudKeyPage(processing.llm.cloud.baseUrl)}
                   placeholder="API key"
-                  help="Stored in Windows Credential Manager for per-meeting cloud extraction."
+                  help={`Stored in ${SECRET_STORE} for per-meeting cloud extraction.`}
                   onDraft={onDraft}
                   onStore={(k) => backend.setCloudKey(k).then(load)}
                   onClear={() => backend.clearCloudKey().then(load)}
@@ -633,7 +633,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                 recommended="Switch a project's Discord target to Bot mode in Project Settings, then store the token here"
               >
                 <p>
-                  Bot tokens are stored in <strong>Windows Credential Manager</strong> under a{" "}
+                  Bot tokens are stored in <strong>{SECRET_STORE}</strong> under a{" "}
                   <code>cred:discord-bot/…</code> reference and never written to project files or
                   shown again.
                 </p>
@@ -709,7 +709,7 @@ export function ConnectorsTab({ onDirtyChange, registerHandle }: Partial<Editabl
                 recommended="Internal integration token shared with your Notion tasks database"
               >
                 <p>
-                  Notion tokens are stored in <strong>Windows Credential Manager</strong> under a{" "}
+                  Notion tokens are stored in <strong>{SECRET_STORE}</strong> under a{" "}
                   <code>cred:notion/…</code> reference and never written to project files or shown
                   again.
                 </p>

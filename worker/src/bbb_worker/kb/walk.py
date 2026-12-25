@@ -370,7 +370,8 @@ def walk(
         # The real name, so that a short 8.3 name does not hide a secret.
         real = Path(os.path.realpath(root))
         reason = file_reason(real.name, info, real.parent.name)
-        full = source["path"].replace("\\", "/").rstrip("/").casefold()
+        # Without the leading slash of a Linux path, which `_excluded_names` strips as well.
+        full = source["path"].replace("\\", "/").strip("/").casefold()
         names = _excluded_names(source)
         if not reason and (root.name.casefold() in names or full in names):
             reason = "excluded"

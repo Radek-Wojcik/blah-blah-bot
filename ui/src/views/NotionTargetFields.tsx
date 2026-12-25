@@ -1,3 +1,4 @@
+import { SECRET_STORE } from "../platform";
 import { useMemo, useState } from "react";
 import { useBackend } from "../backend-context";
 import { issuesOf } from "../cycles";
@@ -128,8 +129,8 @@ export function NotionTargetFields(props: {
           onChange={(e) => patch({ token: e.target.value })}
         />
         <small>
-          The name of a secret in the Windows Credential Manager, written cred:name. Store the token
-          in Settings &gt; Connectors.
+          The name of a secret in the {SECRET_STORE}, written cred:name. Store the token in Settings
+          &gt; Connectors.
         </small>
         <FieldProblems issues={issues} path="targets.notion.token" />
       </label>
