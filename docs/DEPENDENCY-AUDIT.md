@@ -28,6 +28,10 @@ Tool versions from the 2026-11-24 local audit: cargo 1.100.0, npm 11.20.0, node 
 - **Pinned first-run downloads (`crates/app/src/downloads.rs`):** adds `zip 9.8.2` (`default-features = false`, `features = ["deflate-flate2"]`, MIT) and its permissive transitive crates for extracting the pinned `llama.cpp` archives, bringing the Windows normal-dependency third-party crate count from `309` to `316` (verified via `cargo metadata --filter-platform x86_64-pc-windows-msvc`).
 - **CI `audit` job:** `.github/workflows/ci.yml` installs `cargo-deny` and runs `scripts/audit-deps.ps1` (without `continue-on-error`), exercising `cargo deny check advisories bans licenses sources` against `deny.toml` (`[graph] targets = ["x86_64-pc-windows-msvc"]`) alongside `npm audit` and `pip-audit`. Unused `"Apache-2.0 WITH LLVM-exception"` was removed from `deny.toml`.
 
+## Linux build (unreleased)
+
+Not covered by `deny.toml` and the script, which check the Windows target only. `cargo metadata --filter-platform x86_64-unknown-linux-gnu` lists 412 third-party crates, 123 of them not in the Windows list (mostly the GTK and WebKit bindings of Tauri); all offer MIT, Apache-2.0, ISC or Zlib. Their advisories have not been checked. For Windows the same command now lists 318 instead of 316 crates: `cmov` and `ctutils` are enabled by a Linux dependency and are not built on Windows (`cargo tree --target x86_64-pc-windows-msvc` does not show them).
+
 ## 1.1.0 additions
 
 Rust: the only new crate is the workspace crate `knowledge`; no third-party crate was added (316 as before). UI and extension: no new packages.

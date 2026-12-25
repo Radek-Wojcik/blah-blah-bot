@@ -3,36 +3,54 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import os
+import sys
+from pathlib import Path
 from typing import Any
 
 from .. import models, protocol, terms
 from ..manifest import SAMPLE_RATE, Manifest, load_track_audio
 from . import write_json
 
+# In the order they depend on each other; cuDNN loads its own parts from its folder.
+_CUDA_LIBRARIES = ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9")
+
+
+def _nvidia_packages() -> list[Path]:
+    """Folders of the installed nvidia-* wheels."""
+    bases = (Path(root) / "nvidia" for root in sys.path)
+    return [package for base in bases if base.is_dir() for package in base.iterdir()]
+
+
+def _add_dll_folders(packages: list[Path]) -> None:
+    for package in packages:
+        bin_dir = package / "bin"
+        if bin_dir.is_dir():
+            os.add_dll_directory(str(bin_dir))
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
+def _preload_shared_libraries(packages: list[Path]) -> None:
+    """Load the libraries now: the loader finds a loaded library by its name, while a change of
+    LD_LIBRARY_PATH has no effect on a running process."""
+    for name in _CUDA_LIBRARIES:
+        for library in (package / "lib" / name for package in packages):
+            if library.is_file():
+                ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
+                break
+
 
 def _prepare_cuda_libraries() -> None:
-    """Make the cuBLAS and cuDNN DLLs from the nvidia-* wheels findable by CTranslate2."""
-    import os
-    import sys
-    from pathlib import Path
-
-    if sys.platform != "win32":
-        return
-    for root in sys.path:
-        base = Path(root) / "nvidia"
-        if not base.is_dir():
-            continue
-        for lib in base.iterdir():
-            bin_dir = lib / "bin"
-            if bin_dir.is_dir():
-                os.add_dll_directory(str(bin_dir))
-                os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+    """Make cuBLAS and cuDNN from the nvidia-* wheels findable by CTranslate2."""
+    if sys.platform == "win32":
+        _add_dll_folders(_nvidia_packages())
+    elif sys.platform == "linux":
+        _preload_shared_libraries(_nvidia_packages())
 
 
 def _env_int(name: str, default: int, low: int = 1, high: int = 64) -> int:
     """A whole number from the environment within [low, high]; `default` when unset or invalid."""
-    import os
-
     try:
         value = int(os.environ.get(name, ""))
     except ValueError:

@@ -23,6 +23,7 @@ use crate::cycle_commands::EVENT_CYCLES;
 use crate::cycles::{self, CycleDto, ParticipantSync};
 use crate::ipc::{self, IpcError, IpcResult, MeetingDetails};
 use crate::local_export;
+use crate::platform;
 use crate::processing;
 use crate::processing_commands::meeting_dir;
 use crate::recording;
@@ -651,7 +652,7 @@ fn hf_cache_root() -> Option<PathBuf> {
     hf_cache_root_from(
         std::env::var_os("HF_HUB_CACHE"),
         std::env::var_os("HF_HOME"),
-        std::env::var_os("USERPROFILE"),
+        platform::home_dir().map(PathBuf::into_os_string),
     )
 }
 
@@ -828,11 +829,7 @@ fn find_llama_server(configured: &str, data_dir: &Path) -> Option<String> {
             return Some(p.to_string_lossy().into_owned());
         }
     }
-    let exe_name = if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
+    let exe_name = &platform::exe_name("llama-server");
     let mut candidates = vec![
         data_dir.join("bin").join(exe_name),
         data_dir.join("llama").join(exe_name),
@@ -850,11 +847,13 @@ fn find_llama_server(configured: &str, data_dir: &Path) -> Option<String> {
         candidates.push(base.join("Programs").join("llama.cpp").join(exe_name));
         candidates.push(base.join("llama.cpp").join(exe_name));
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let base = PathBuf::from(home);
+    let home = platform::home_dir();
+    if let Some(base) = &home {
         candidates.push(base.join("llama.cpp").join(exe_name));
         candidates.push(base.join("scoop").join("shims").join(exe_name));
     }
+    let installed = platform::llama_install_dirs(home.as_deref());
+    candidates.extend(installed.iter().map(|dir| dir.join(exe_name)));
     for cand in candidates {
         if cand.is_file() {
             return Some(cand.to_string_lossy().into_owned());
@@ -994,12 +993,13 @@ fn auto_detect_search_dirs(
     if let Some(parent) = data_dir.parent() {
         search_dirs.push(parent.join("models"));
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let base = PathBuf::from(home);
+    let home = platform::home_dir();
+    if let Some(base) = &home {
         search_dirs.push(base.join("models"));
         search_dirs.push(base.join(".lmstudio").join("models"));
         search_dirs.push(base.join(".cache").join("lm-studio").join("models"));
     }
+    search_dirs.extend(platform::model_store_dirs(home.as_deref()));
     search_dirs
 }
 
@@ -1813,7 +1813,7 @@ mod tests {
 
     #[test]
     fn auto_detect_searches_both_lm_studio_folders() {
-        let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        let Some(home) = platform::home_dir() else {
             return;
         };
         let search = auto_detect_search_dirs(

@@ -139,6 +139,20 @@ def test_prompt_has_context_and_nothing_excluded(tmp_path):
     assert body["model"] == "fake"
 
 
+def test_patterns_sent_to_the_server_have_no_digit_escape():
+    """Ollama cannot parse a backslash-d in a pattern and answers HTTP 500."""
+    original = schema.load("extraction")
+    sent = llm_client.response_format("extraction", original)["json_schema"]["schema"]
+
+    def time_pattern(of):
+        return of["properties"]["items"]["items"]["properties"]["time"]["pattern"]
+
+    assert "\\\\d" not in json.dumps(sent)
+    assert time_pattern(sent) == "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+    # The answer is still checked against the schema as it is written.
+    assert time_pattern(original) == r"^\d{2}:\d{2}:\d{2}$"
+
+
 def test_named_transcript_is_preferred(tmp_path):
     named = small_transcript()
     named["speakers"][1]["label"] = "Sam"

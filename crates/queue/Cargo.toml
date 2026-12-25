@@ -21,7 +21,11 @@ sha2 = "0.10"
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_JobObjects", "Win32_Security"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
+test-tmp = { path = "../test-tmp" }
 jsonschema = { version = "0.30", default-features = false }
 tempfile = "3"
 

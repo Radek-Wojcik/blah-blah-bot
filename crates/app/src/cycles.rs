@@ -2658,6 +2658,8 @@ pub fn delete_cycle_participant(
 /// does not accept, but only from a local drive path (`\\?\C:\...`, any letter case, with a
 /// separator after the drive). `\\?\UNC\...`, `\\?\Volume{...}\...`, `\\?\C:foo` and
 /// everything else is returned unchanged. Works on path components, not on lossy text.
+/// Only Windows has such prefixes, so elsewhere only the tests use it.
+#[cfg(any(windows, test))]
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     use std::path::{Component, Prefix};
     let mut comps = path.components();
@@ -2754,30 +2756,53 @@ pub fn move_to_recycle_bin(path: &Path) -> IpcResult<()> {
 
 #[cfg(not(windows))]
 pub fn move_to_recycle_bin(path: &Path) -> IpcResult<()> {
-    if path.exists() {
-        std::fs::remove_dir_all(path).map_err(|e| {
-            IpcError::new("io", format!("could not remove {}: {e}", path.display()))
-        })?;
+    move_to_trash_with(TRASH_PROGRAM, path)
+}
+
+/// GLib's tool for the desktop trash; GTK desktops have it.
+#[cfg(not(windows))]
+const TRASH_PROGRAM: &str = "gio";
+
+/// Like the Windows one, it never deletes for good: any failure leaves the folder.
+#[cfg(not(windows))]
+fn move_to_trash_with(program: &str, path: &Path) -> IpcResult<()> {
+    if !path.exists() {
+        return Ok(());
     }
-    Ok(())
+    let moved = std::process::Command::new(program)
+        .args(["trash", "--"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let why = match moved {
+        Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        Err(e) => format!("{program} could not be started: {e}"),
+    };
+    Err(IpcError::new(
+        "io",
+        format!(
+            "could not move {} to the trash ({why}); the folder was left in place",
+            path.display()
+        ),
+    ))
 }
 
 /// Whether the entry at `path` is a symlink or a Windows junction / reparse point.
 fn is_link(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_symlink() || is_reparse_point(&meta))
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -4704,6 +4729,20 @@ targets:
             // Remove the junction itself, never its target.
             let _ = std::fs::remove_dir(&link);
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_folder_the_trash_does_not_take_is_left_in_place() {
+        let dir = test_tmp::TestDir::new("cycles-trash");
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        for program in ["false", "no-such-trash-program"] {
+            let e = move_to_trash_with(program, &folder).unwrap_err();
+            assert!(e.message.contains("left in place"), "{}", e.message);
+            assert!(folder.is_dir());
+        }
+        assert!(move_to_trash_with("false", &dir.path().join("missing")).is_ok());
     }
 
     #[cfg(windows)]

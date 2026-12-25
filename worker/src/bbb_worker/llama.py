@@ -131,6 +131,13 @@ def draft_args(model: Path, *, mmproj: Path | None, ctx: int, slots: int) -> lis
     return ["--spec-type", "draft-mtp", "--spec-draft-model", str(draft)]
 
 
+def without_gpu_layers(cmd: list[str]) -> list[str]:
+    """The command without `-ngl`: llama-server then keeps on the GPU what fits and the rest
+    in normal memory."""
+    at = cmd.index("-ngl")
+    return cmd[:at] + cmd[at + 2 :]
+
+
 class _ExitedEarly(RuntimeError):
     """The server process ended before it was ready."""
 
@@ -191,7 +198,8 @@ def running(
     extra_args: Sequence[str] = (),
     startup_timeout_s: float = 300.0,
 ) -> Iterator[str]:
-    """Run llama-server with all layers on the GPU and yield its base URL.
+    """Run llama-server and yield its base URL. All layers go on the GPU; if the server exits
+    early with that, it is started once more and chooses itself how many fit.
 
     The process is always terminated on exit, so no model stays loaded between stages.
     `port=0` picks a free port.
@@ -238,13 +246,22 @@ def running(
         with suppress(_ExitedEarly, TimeoutError):
             proc = _start([*cmd, *draft], base, startup_timeout_s)
     with_draft = proc is not None
+    fitted = False
     if proc is None:
-        proc = _start(cmd, base, startup_timeout_s)
+        try:
+            proc = _start(cmd, base, startup_timeout_s)
+        except _ExitedEarly:
+            # Most often the model does not fit on the card. Slower, but it works.
+            proc = _start(without_gpu_layers(cmd), base, startup_timeout_s)
+            fitted = True
     try:
         # Inside the `try`: writing to a closed stderr must not leave the server running.
         if draft:
             note = "on" if with_draft else "failed, started without it"
             print(f"llama-server: MTP draft {note}", file=sys.stderr, flush=True)
+        if fitted:
+            note = "started again with only the part of the model on the GPU that fits"
+            print(f"llama-server: {note}", file=sys.stderr, flush=True)
         yield base
     finally:
         _stop(proc)

@@ -21,6 +21,7 @@ mod llm;
 mod local_export;
 mod logging;
 mod overlay;
+mod platform;
 mod processing;
 mod processing_commands;
 mod project_commands;

@@ -179,7 +179,7 @@ pub fn check_path(
     for folder in &protected.refused {
         let folder = resolved(folder);
         if inside(&real, &folder) || inside(&folder, &real) {
-            return invalid("Windows and application data folders cannot be used");
+            return invalid("system and application data folders cannot be used");
         }
     }
     if protected

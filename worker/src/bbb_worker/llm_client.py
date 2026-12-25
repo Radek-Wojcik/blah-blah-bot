@@ -312,8 +312,23 @@ class Completion:
     seconds: float
 
 
+def _portable_patterns(node: Any) -> Any:
+    """A copy of a schema with `\\d` in every `pattern` written as `[0-9]`. Ollama copies the
+    escape into its grammar, cannot parse it and answers HTTP 500."""
+    if isinstance(node, dict):
+        return {
+            k: v.replace(r"\d", "[0-9]")
+            if k == "pattern" and isinstance(v, str)
+            else _portable_patterns(v)
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [_portable_patterns(v) for v in node]
+    return node
+
+
 def response_format(name: str, schema: dict[str, Any]) -> dict[str, Any]:
-    clean = {k: v for k, v in schema.items() if k not in ("$schema", "$id")}
+    clean = {k: _portable_patterns(v) for k, v in schema.items() if k not in ("$schema", "$id")}
     return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": clean}}
 
 

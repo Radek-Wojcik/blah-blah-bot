@@ -36,6 +36,28 @@ pub fn root() -> PathBuf {
     root
 }
 
+/// Writes an executable script that a test can start at once.
+///
+/// A separate process writes it. When this process has the file open for writing, a child that
+/// another test thread forks at that moment inherits the handle, and starting the script fails
+/// with "Text file busy".
+#[cfg(unix)]
+pub fn write_script(path: &Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("start sh");
+    let mut stdin = writer.stdin.take().expect("the input of sh");
+    stdin
+        .write_all(script.as_bytes())
+        .expect("write the script");
+    drop(stdin);
+    assert!(writer.wait().expect("wait for sh").success());
+}
+
 impl TestDir {
     /// A new empty folder; `label` says what it is for (letters, digits and dashes).
     pub fn new(label: &str) -> TestDir {

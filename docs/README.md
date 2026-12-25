@@ -5,6 +5,7 @@ Index of all project documentation for Blah Blah Bot. Start with the [main READM
 ## Getting started & usage
 
 - [Installing on Windows](INSTALL.md) — per-user NSIS installer payload, SHA-256 verification, SmartScreen and Defender guidance, first-run downloads, build steps, and clean-machine test checklist
+- [Building and running on Linux](LINUX.md) — packages, build, differences from Windows, and the audio tests
 - [User guide](USER-GUIDE.md) — first-run wizard, projects and briefings, recording and media import, processing queue, speaker labeling, draft editing, publishing, and 6-tab Settings
 - [Browser extension: install and pair](guides/extension.md) — loading the unpacked Chrome extension, pairing over `127.0.0.1`, capturing tabs and tab groups, and Google Meet detection
 - [Screenshots & visual tour](SCREENSHOTS.md) — full gallery of demo-mode screenshots and workflow GIFs
@@ -15,7 +16,7 @@ Index of all project documentation for Blah Blah Bot. Start with the [main READM
 - [How it works](HOW-IT-WORKS.md) — 9-stage processing pipeline, report modes, LLM backends, and on-device models
 - [Project repository format](CYCLES.md) — `cycle.yaml`, `topics.yaml`, `meeting.json`, Markdown templates, and Git layout
 - [Architecture](ARCHITECTURE.md) — crate structure, IPC boundary, worker lifecycle, and storage model
-- [Architecture decision records](decisions/README.md) — ADRs 0001–0028 documenting technical choices and trade-offs
+- [Architecture decision records](decisions/README.md) — ADRs 0001–0030 documenting technical choices and trade-offs
 
 ## Benchmarks, quality & limitations
 

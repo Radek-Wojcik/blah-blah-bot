@@ -4,11 +4,25 @@ What this build does not do, and what has not been measured. Numbers come from t
 
 ## Platform
 
-- **Windows 10/11 only.** Recording uses Windows audio capture. Windows 10 was verified on build 19045 only; Windows 11 has not been tested, neither recording nor installation (G2).
+- **Windows 10/11 only.** Linux is experimental and has [its own list](#linux). Recording uses Windows audio capture. Windows 10 was verified on build 19045 only; Windows 11 has not been tested, neither recording nor installation (G2).
 - **NVIDIA GPU required for best speed.** Processing targets a 12 GB-class NVIDIA GPU and waits when the driver gives no NVML readings. Peak video memory was 8.5 GB for a 2 hour recording 9,743 MiB for the extraction of a 10 hour transcript; the highest peak of any Stage 8 regression step was 9,813 MiB. Smaller cards and non-NVIDIA/CPU-only setups have not been tested.
 - **Large first-run downloads.** `llama-server` and the default language model (~8 GB), along with speech models and the Python environment (~7.4 GB), are downloaded on first run rather than bundled in the installer.
 - **Unsigned installer.** Windows SmartScreen and Windows Defender warnings are expected ([INSTALL.md](INSTALL.md)); an earlier unsigned build triggered a Defender heuristic warning (`Bearfoos.A!ml`). Clean-machine installation and a Defender scan of the updated `zlib` build remain pending manual verification.
 - **Per-user NSIS installer only.** Only a per-user NSIS installer exists (no machine-wide MSI).
+
+## Linux
+
+Experimental, tested on one machine ([LINUX.md](LINUX.md), [ADR 0030](decisions/0030-linux-support.md)).
+
+- **X11 only.** Under Wayland screenshots and the global hotkeys are not supported, and recording was not tested.
+- **x86_64 and NVIDIA only**, as on Windows. Only a `.deb` package can be built.
+- The first 60 to 80 ms of every new playback stream of a recorded application are missing, because the stream has to appear before it can be recorded.
+- An application is always recorded with its child processes. Sandboxed applications (Flatpak, Snap) may be missing from the list of applications, because they report process ids of their own namespace.
+- A device that disappears is opened again for 10 seconds; after that the track ends with an error.
+- The wake lock needs systemd-logind and stops automatic sleep. Closing the lid or choosing sleep in the menu may still suspend the computer.
+- Deleting a project moves its folder to the trash with `gio`; without it the folder stays where it is.
+- With 8 GB of video memory the default language model does not fit completely and a part runs on the processor: measured about 15 tokens per second written and 800 read. The report of a one minute meeting took 82 seconds. Long meetings were not measured.
+- Not tested: real calls (Teams, Discord, a browser), a restart of the audio server or a change of the default device during a recording, several monitors or scale factors, recordings of several hours, the browser extension, and speaker separation with the real model.
 
 ## Recording
 

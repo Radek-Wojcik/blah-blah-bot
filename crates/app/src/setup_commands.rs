@@ -13,7 +13,7 @@ use store::LlmKind;
 use tauri::State;
 
 use crate::downloads::{
-    self, DownloadError, DownloadPhase, CUDART_ZIP, GEMMA_12B_Q4_K_M, LLAMA_CPP_ZIP,
+    self, DownloadError, DownloadPhase, CUDART_ARCHIVE, GEMMA_12B_Q4_K_M, LLAMA_CPP_ARCHIVE,
 };
 use crate::ipc::{IpcError, IpcResult};
 use crate::processing::{BusyGuard, Processing};
@@ -534,7 +534,7 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
         .name("download-llama-server".into())
         .spawn(move || {
             let started = Instant::now();
-            let total_bytes = LLAMA_CPP_ZIP.size + CUDART_ZIP.size;
+            let total_bytes = LLAMA_CPP_ARCHIVE.size + CUDART_ARCHIVE.size;
             processing.emit_setup_event(SetupProgressEvent {
                 task: SetupTask::LlamaServer,
                 phase: SetupPhase::Started,
@@ -546,8 +546,12 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
             });
 
             let pins = [
-                (&LLAMA_CPP_ZIP, 0u64, "Downloading llama-server"),
-                (&CUDART_ZIP, LLAMA_CPP_ZIP.size, "Downloading CUDA runtime"),
+                (&LLAMA_CPP_ARCHIVE, 0u64, "Downloading llama-server"),
+                (
+                    &CUDART_ARCHIVE,
+                    LLAMA_CPP_ARCHIVE.size,
+                    "Downloading CUDA runtime",
+                ),
             ];
             let mut archive_paths: Vec<PathBuf> = Vec::with_capacity(pins.len());
             let mut outcome: Result<(), DownloadError> = Ok(());
@@ -623,9 +627,10 @@ pub fn download_llama_server(state: State<'_, AppState>) -> IpcResult<()> {
                         }
                     }
                     None => {
-                        outcome = Err(DownloadError::Failed(
-                            "llama-server.exe was not found in the extracted archive".to_string(),
-                        ));
+                        outcome = Err(DownloadError::Failed(format!(
+                            "{} was not found in the extracted archive",
+                            crate::platform::exe_name("llama-server")
+                        )));
                     }
                 }
             }

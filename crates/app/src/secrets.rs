@@ -22,7 +22,12 @@ pub fn endpoint_key(base: &str, host: &str) -> String {
 /// Register the credential store. Call once at start; failure only disables secrets.
 pub fn init() {
     #[cfg(windows)]
-    match windows_native_keyring_store::Store::new() {
+    use windows_native_keyring_store::Store;
+    // The Secret Service: GNOME Keyring, KWallet or KeePassXC.
+    #[cfg(target_os = "linux")]
+    use zbus_secret_service_keyring_store::Store;
+
+    match Store::new() {
         Ok(store) => keyring_core::set_default_store(store),
         Err(e) => tracing::warn!(error = %e, "credential store not available"),
     }

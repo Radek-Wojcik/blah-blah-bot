@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use recorder::screenshot::Frame;
-use recorder::session::{CaptureBackend, RoutingBackend, ToneBackend, WasapiBackend};
+use recorder::session::{CaptureBackend, RoutingBackend, SystemBackend, ToneBackend};
 use tauri::{AppHandle, Manager};
 
 use crate::briefing::{BriefingSource, PublishingSource};
@@ -122,10 +122,8 @@ impl AppState {
                     app.path().app_data_dir()?,
                     app.path().app_local_data_dir()?,
                     app.path().app_config_dir()?,
-                    app.path()
-                        .document_dir()?
-                        .join("BlahBlahBot")
-                        .join("recordings"),
+                    crate::platform::default_recordings_dir(app.path().document_dir().ok())
+                        .ok_or("the documents folder cannot be found")?,
                 ),
             };
         std::fs::create_dir_all(&data_dir)?;
@@ -141,7 +139,7 @@ impl AppState {
         let devices: Arc<dyn CaptureBackend> = if demo {
             Arc::new(ToneBackend)
         } else {
-            Arc::new(WasapiBackend)
+            Arc::new(SystemBackend)
         };
         let loaded = Settings::load(&settings_path);
         // Browser tabs come from the bridge, in demo mode as well.

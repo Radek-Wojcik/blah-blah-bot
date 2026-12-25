@@ -558,16 +558,19 @@ mod tests {
 
     #[test]
     fn a_network_recordings_folder_is_refused_unless_it_was_already_set() {
+        // Linux has no syntax for another computer: what is refused there is a relative path.
+        let (refused, code, local) = if cfg!(windows) {
+            (r"\\host\share\rec", "path_network", r"D:\Rec")
+        } else {
+            ("share/rec", "path_not_absolute", "/mnt/data/rec")
+        };
         let mut current = Settings::default();
         let mut new = current.clone();
-        new.recordings_dir = r"\\host\share\rec".into();
-        assert_eq!(
-            new.check_new_locations(&current).unwrap_err().code,
-            "path_network"
-        );
+        new.recordings_dir = refused.into();
+        assert_eq!(new.check_new_locations(&current).unwrap_err().code, code);
         current.recordings_dir = new.recordings_dir.clone();
         assert!(new.check_new_locations(&current).is_ok());
-        new.recordings_dir = r"D:\Rec".into();
+        new.recordings_dir = local.into();
         assert!(new.check_new_locations(&current).is_ok());
         new.recordings_dir = String::new();
         assert!(new.check_new_locations(&current).is_ok());

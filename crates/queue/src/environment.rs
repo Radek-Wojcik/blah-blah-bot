@@ -44,6 +44,8 @@ pub fn set_uv_defaults(cmd: &mut Command) {
 /// environment built from one. Without it (a shared development environment, tests) the
 /// environment is left as it is.
 pub fn set_python_preference(cmd: &mut Command, managed: bool) {
+    // A shell set up for another Python (ROS, conda) would put its packages in front of ours.
+    cmd.env_remove("PYTHONPATH").env_remove("PYTHONHOME");
     // Inherited settings must not override the choice made here.
     for key in [
         "UV_NO_MANAGED_PYTHON",
@@ -286,11 +288,7 @@ pub fn python_install_command(
     if let Some(dir) = cache_dir {
         cmd.env("UV_CACHE_DIR", dir);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    crate::job::isolate(&mut cmd);
     cmd
 }
 

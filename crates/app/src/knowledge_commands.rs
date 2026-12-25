@@ -28,6 +28,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ipc::{background_task_error, IpcError, IpcResult};
 use crate::llm::{self, LlmSettings};
+use crate::platform;
 use crate::processing::{JobState, JobView, SearchModelStatus};
 use crate::state::AppState;
 use crate::{knowledge_meetings, local_export, secrets};
@@ -277,11 +278,8 @@ fn default_recordings(app: &AppHandle) -> IpcResult<PathBuf> {
     if let Some(dir) = std::env::var_os("BBB_DATA_DIR") {
         return Ok(PathBuf::from(dir).join("recordings"));
     }
-    let documents = app
-        .path()
-        .document_dir()
-        .map_err(|_| IpcError::new("internal", "the documents folder cannot be found"))?;
-    Ok(documents.join("BlahBlahBot").join("recordings"))
+    platform::default_recordings_dir(app.path().document_dir().ok())
+        .ok_or_else(|| IpcError::new("internal", "the documents folder cannot be found"))
 }
 
 /// Every recordings folder to keep out: the current, the default and the earlier ones. Without
@@ -307,15 +305,9 @@ pub(crate) fn protected(app: &AppHandle, state: &AppState) -> IpcResult<Protecte
     })
 }
 
-/// The Windows folder, application data and the folders of this application.
+/// The folders of the system and of application data, and those of this application.
 pub(crate) fn refused_folders(state: &AppState) -> Vec<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let mut refused: Vec<PathBuf> = [var("SystemRoot"), var("APPDATA"), var("ProgramData")]
-        .into_iter()
-        .flatten()
-        .collect();
-    // The whole `AppData` folder, with `Local` and `LocalLow`.
-    refused.extend(var("LOCALAPPDATA").and_then(|p| p.parent().map(Path::to_path_buf)));
+    let mut refused = platform::system_folders();
     refused.push(state.data_dir().to_path_buf());
     refused.extend(state.knowledge().root().parent().map(Path::to_path_buf));
     refused

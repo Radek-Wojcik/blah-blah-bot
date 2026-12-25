@@ -9,7 +9,6 @@
 //! The report holds the measurements the Stage 1 thresholds are checked against: CPU of the
 //! recording process as a share of all logical processors, working set, buffers lost, and
 //! whether every track is complete and continuous.
-#![cfg(windows)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use recorder::journal::replay_file;
 use recorder::recovery::recover;
-use recorder::session::{Session, SourceSpec, WasapiBackend};
+use recorder::session::{Session, SourceSpec, SystemBackend};
 use recorder::sysutil::{logical_cpus, os_info, process_cpu_seconds, working_set_bytes};
 
 struct Args {
@@ -56,21 +55,10 @@ fn parse() -> Result<Args, String> {
     Ok(a)
 }
 
-/// Ask Windows not to sleep while this thread lives (the screen may still turn off).
-fn keep_system_awake() {
-    use windows::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-    };
-    // SAFETY: plain Win32 call with flag constants; it only sets a per-thread request.
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse()?;
-    keep_system_awake();
-    let mut session = Session::start(&args.dir, 60, Arc::new(WasapiBackend))?;
+    let _awake = recorder::SystemWakeLock::acquire();
+    let mut session = Session::start(&args.dir, 60, Arc::new(SystemBackend))?;
     if args.mic {
         session.add_source(SourceSpec::Microphone, "microphone")?;
     }

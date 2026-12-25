@@ -233,7 +233,12 @@ fn show(app: &AppHandle) -> tauri::Result<()> {
                 Ok((pos.x, pos.y, size.width, size.height)
                     == (rect.x, rect.y, rect.width, rect.height))
             };
-        if !placed(&w)? {
+        if cfg!(target_os = "linux") {
+            // The window manager places the window when it is shown, and answers later: reading
+            // the position back now would always give the old one.
+            w.set_position(PhysicalPosition::new(rect.x, rect.y))?;
+            w.set_size(PhysicalSize::new(rect.width, rect.height))?;
+        } else if !placed(&w)? {
             tracing::warn!(
                 ?rect,
                 "overlay window was moved or resized by the system; placing it again"

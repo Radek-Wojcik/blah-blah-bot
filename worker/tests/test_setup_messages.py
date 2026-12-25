@@ -108,6 +108,8 @@ def test_llama_env_strips_hf_tokens(monkeypatch, tmp_path):
         llama.running(tmp_path / "model.gguf", startup_timeout_s=1),
     ):
         pass
-    assert len(seen_envs) == 1
-    assert "HF_TOKEN" not in seen_envs[0]
-    assert "HUGGING_FACE_HUB_TOKEN" not in seen_envs[0]
+    # The start with all layers on the GPU, then the one with what fits.
+    assert len(seen_envs) == 2
+    for seen in seen_envs:
+        assert "HF_TOKEN" not in seen
+        assert "HUGGING_FACE_HUB_TOKEN" not in seen

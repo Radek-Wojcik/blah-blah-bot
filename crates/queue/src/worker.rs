@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use store::{LlmChoice, LlmKind, MeetingDetails, MeetingState, Screenshot, Segment, Store, Track};
 
 use crate::environment::{self, set_python_preference};
+use crate::job::kill_tree;
 use crate::stage::Stage;
 use crate::supervisor::RunError;
 
@@ -363,23 +364,6 @@ pub fn build_manifest_with_continuations(
     Ok(doc)
 }
 
-/// Kill a process and everything it started (the worker may have a `llama-server` child).
-fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn command(cfg: &WorkerConfig, args: &[&str]) -> Command {
     command_with(cfg, None, args)
 }
@@ -427,11 +411,7 @@ fn command_with(cfg: &WorkerConfig, launcher: Option<&Launcher>, args: &[&str]) 
     if let Some(p) = &cfg.llama_draft {
         cmd.env("BBB_LLAMA_DRAFT_FILE", p);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    crate::job::isolate(&mut cmd);
     cmd
 }
 
@@ -577,7 +557,7 @@ fn run_process_watched(
         .spawn()
         .map_err(|e| RunError::new(format!("could not start the worker: {e}")))?;
     // The child runs briefly unattached; a crash of the app in that window is accepted.
-    crate::job::attach(&child);
+    let _job = crate::job::attach(&child);
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
 
@@ -757,11 +737,7 @@ fn ensure_environment_command(cfg: &WorkerConfig) -> Command {
     }
     set_python_preference(&mut cmd, cfg.managed_python);
     environment::set_uv_defaults(&mut cmd);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    crate::job::isolate(&mut cmd);
     cmd
 }
 
@@ -1049,7 +1025,7 @@ fn run_sync(
         .spawn()
         .map_err(|e| RunError::new(format!("could not run uv ({}): {e}", cfg.uv.display())))?;
     // The child runs briefly unattached; a crash of the app in that window is accepted.
-    crate::job::attach(&child);
+    let _job = crate::job::attach(&child);
     let stderr = child.stderr.take();
     let err_tail = std::thread::spawn(move || {
         let mut tail = std::collections::VecDeque::new();
@@ -2453,16 +2429,13 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            use std::os::unix::fs::PermissionsExt;
             let _ = windows;
             let path = dir.join("uv.sh");
             let log = dir.join("calls.txt");
-            std::fs::write(
+            test_tmp::write_script(
                 &path,
-                format!("#!/bin/sh\necho \"$@\" >> '{}'\n{unix}\n", log.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                &format!("#!/bin/sh\necho \"$@\" >> '{}'\n{unix}\n", log.display()),
+            );
             path
         }
     }
