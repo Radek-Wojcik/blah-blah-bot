@@ -1,13 +1,14 @@
 name: Release
 
 # Runs only when a version tag is pushed. It never runs for branches or pull requests.
-# It builds the installer and the extension zip and creates a DRAFT release; a person publishes it after checking it.
+# It builds the installer and the extension zip and creates a DRAFT release, then adds the
+# experimental Debian package; a person publishes it after checking it.
 on:
   push:
     tags:
       - "v*.*.*"
 
-# No permissions by default; the one job asks for what it needs.
+# No permissions by default; each job asks for what it needs.
 permissions: {}
 
 concurrency:
@@ -108,3 +109,54 @@ jobs:
             --notes-file target/release-notes.md `
             $installer.FullName $extension.FullName target/installer/SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  linux-package:
+    # Experimental (docs/decisions/0030). It runs after the draft exists, so a failure here
+    # leaves the Windows release as it is.
+    needs: installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      # Only the last step (gh release upload) uses the token; the checkout does not keep it.
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build packages
+        # The same list as in docs/LINUX.md.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang libclang-dev curl git libssl-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libpulse-dev libdbus-1-dev
+
+      - name: Rust toolchain
+        run: |
+          rustup show
+          cargo --version
+
+      - name: Build the package
+        run: scripts/build-deb.sh
+
+      - name: Check that the package installs
+        run: |
+          sudo apt-get install -y ./target/installer/*_amd64.deb
+          test -x /usr/bin/blah-blah-bot
+          ! ldd /usr/bin/blah-blah-bot | grep 'not found'
+
+      - name: Add the package to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd target/installer
+          sha256sum -- *_amd64.deb > SHA256SUMS-linux.txt
+          gh release upload "$TAG" ./*_amd64.deb SHA256SUMS-linux.txt
