@@ -43,6 +43,8 @@ Captured in demo mode (`BBB_DEMO=1`) with fictional data and mock servers. See t
 
 > **Windows SmartScreen:** The installer is **not signed** by default. After verifying its SHA-256 hash against `SHA256SUMS.txt`, choose **More info** then **Run anyway** ([SmartScreen & Defender guide](docs/INSTALL.md#smartscreen)). Clean-machine installation and a Defender scan of the 1.1.0 build are still pending manual verification.
 
+> **Linux:** this project is developed for Windows only. A community port maintained by [@X-Lemon-X](https://github.com/X-Lemon-X) is in the [`feat/linux-port` branch of their fork](https://github.com/X-Lemon-X/blah-blah-bot/tree/feat/linux-port); it is experimental and not tested or supported here.
+
 ### Requirements
 
 - **OS:** Windows 10 version 2004+ (verified on build 19045; Windows 11 is untested).
