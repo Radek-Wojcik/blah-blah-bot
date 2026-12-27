@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-23
+## [1.1.0] - 2026-12-27
 
 A project can now have a knowledge base built from the owner's folders and files and from approved meetings, with a summary and questions answered with their sources. A project that publishes nowhere can now approve its meetings on this computer.
 
